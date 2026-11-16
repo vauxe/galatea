@@ -415,7 +415,7 @@ let tests =
                           reconnect = ignore
                           revealResult = ignore }
 
-                    let search =
+                    let toggleAttention =
                         TerminalPanels(actions)
                             .Render(
                                 state,
@@ -424,25 +424,32 @@ let tests =
                                     { state.panel.Value with
                                         notice = Some "Snapshot copy" }
                             )
-                        |> findButton "Search"
+                        |> findButton "Attention only: off"
                         |> Option.get
 
-                    search ()
-                    let query = queued[0]
-                    let accepted, effects = act query state
-                    Expect.isNonEmpty effects "the active page can search"
+                    toggleAttention ()
+                    let queuedActions = List.ofSeq queued
+
+                    let accepted, effects =
+                        ((state, []), queuedActions)
+                        ||> List.fold (fun (curr, acc) action ->
+                            let next, nextEffects = act action curr
+                            next, acc @ nextEffects)
+
+                    Expect.isNonEmpty effects "the active page can query"
                     Expect.isSome accepted.panel.Value.request "query belongs to the active page"
 
                     state <- state |> act ClientAction.OpenAttention |> fst
 
-                    let reject expected action =
-                        let actual, effects = act action expected
-                        Expect.equal actual expected "stale callbacks leave the entire snapshot unchanged"
-                        Expect.isEmpty effects "stale callbacks cannot issue requests"
+                    let reject expected =
+                        for action in queuedActions do
+                            let actual, effects = act action expected
+                            Expect.equal actual expected "stale callbacks leave the entire snapshot unchanged"
+                            Expect.isEmpty effects "stale callbacks cannot issue requests"
 
-                    reject state query
+                    reject state
                     queued.Clear()
-                    search ()
+                    toggleAttention ()
                     Expect.isEmpty queued "covered button callbacks cannot invoke host actions"
 
                     state <-
@@ -452,10 +459,10 @@ let tests =
                         |> act ClientAction.ClosePanel
                         |> fst
 
-                    reject state query
+                    reject state
                     state <- state |> act (ClientAction.OpenPanel PanelKind.Sessions) |> fst
                     Expect.notEqual state.activePanel (Some originalId) "reopening gets a new action owner"
-                    reject state query
+                    reject state
 
                 testCase "covered Settings reject queued edits and accept them after return"
                 <| fun () ->
@@ -1499,7 +1506,8 @@ let tests =
                         { Key = "files:entry:Path or name"
                           Region = "panel"
                           Bounds = Rect.Empty
-                          IsEditor = true }
+                          IsEditor = true
+                          SkipVerticalNavigation = false }
 
                     let fallback = ClientNavigation.fallback reopened "panel" [ editor ]
                     Expect.equal fallback.Value.Key editor.Key "missing prior control falls back inside panel"

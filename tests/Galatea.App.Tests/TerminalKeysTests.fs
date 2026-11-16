@@ -8,6 +8,8 @@ let private focus =
     { new IFocusControl with
         member _.FocusNext() = ()
         member _.FocusPrevious() = ()
+        member _.FocusVertical _ = ()
+        member _.FocusHorizontal _ = ()
         member _.Focus _ = () }
 
 let private bindings () = Bindings(focus)

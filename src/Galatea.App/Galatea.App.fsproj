@@ -98,6 +98,7 @@
     <Compile Include="Tui/ClientNavigation.fs" />
     <Compile Include="Tui/CommandAvailability.fs" />
     <Compile Include="Tui/ClientComposer.fs" />
+    <Compile Include="Tui/OscilloscopeView.fs" />
     <Compile Include="Tui/ConversationView.fs" />
     <Compile Include="Tui/ClientEffects.fs" />
     <Compile Include="Tui/ClientChrome.fs" />
@@ -107,7 +108,6 @@
     <Compile Include="Tui/PanelControls.fs" />
     <Compile Include="Tui/ReferencePanel.fs" />
     <Compile Include="Tui/QuestionPanel.fs" />
-    <Compile Include="Tui/PreferencesPanel.fs" />
     <Compile Include="Tui/ItemPanel.fs" />
     <Compile Include="Tui/NoticePanel.fs" />
     <Compile Include="Tui/StatusPanel.fs" />

@@ -25,6 +25,7 @@ type TranscriptKind =
     | Tool
     | Reasoning
     | Notice
+    | Compacted
     | Source
 
 type SummaryRole =

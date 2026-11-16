@@ -24,12 +24,13 @@ module internal SetupPanel =
         let editDefault = renderEditDefault frame
         let defaultValue = renderDefaultValue frame
         let button = renderButton frame
-        let entry = renderEntry frame
         let list = renderList frame
         let defaultDraftControls = renderDefaultDraftControls frame
 
-        defaultDraftControls ()
+        rows.Add(renderInspectorTabs frame)
         let saved = settings |> Option.map _.saved
+
+        rows.Add(renderSectionHeader frame "Provider & Credentials")
 
         for name in
             [ SettingField.Kind
@@ -39,7 +40,9 @@ module internal SetupPanel =
               SettingField.BaseUrl ] do
             let value = defaultValue name (SettingFields.field name saved)
 
-            rows.Add(entry name.key (PanelField.Default name) value)
+            rows.Add(renderEntryWithLabel frame name.key name.label (PanelField.Default name) value)
+
+        rows.Add(renderSectionHeader frame "Provider Presets")
 
         rows.Add(
             buttons (
@@ -56,14 +59,27 @@ module internal SetupPanel =
 
         let choices = settings |> Option.map _.model_choices |> Option.defaultValue []
 
+        let currentCandidateModel =
+            defaultValue SettingField.Model (SettingFields.field SettingField.Model saved)
+
+        rows.Add(renderSectionHeader frame "Model Presets")
+
         rows.Add(
             list (
                 choices
-                |> List.map (fun name -> name, name, fun () -> editDefault SettingField.Model name)
+                |> List.map (fun name ->
+                    let tag =
+                        if name = currentCandidateModel then
+                            "selected"
+                        else
+                            "select"
+
+                    name, formatMenuRow frame.width name tag, fun () -> editDefault SettingField.Model name)
             )
         )
 
-        rows.Add(text "Enter environment variable names or authentication file paths. Never paste a secret here.")
+        rows.Add(mutedNote frame "Variable names or file paths only — never paste secrets.")
+        defaultDraftControls ()
 
         if not savingDefaults then
-            rows.Add(button "Save defaults" (fun () -> dispatch ClientAction.ApplyDefaults))
+            rows.Add(buttons [ button "Save defaults" (fun () -> dispatch ClientAction.ApplyDefaults) ])

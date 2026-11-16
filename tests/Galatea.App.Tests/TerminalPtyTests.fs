@@ -588,7 +588,7 @@ let private run () =
                         rows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("┃ "))
 
                     backgroundSearch > 0
-                    && rows[22].Contains "Ctrl+P commands"
+                    && rows[22].Contains "/ commands"
                     && String.IsNullOrWhiteSpace rows[23]
                     && not (String.IsNullOrWhiteSpace rows[composerY - 1])
                     && String.IsNullOrWhiteSpace rows[composerY + 1])
@@ -629,7 +629,7 @@ let private run () =
             Expect.isTrue (String.IsNullOrWhiteSpace initialRows[composerY + 1]) "PTY composer gap is blank"
             Expect.isTrue (initialRows[composerY - 1].StartsWith("─")) "PTY horizon draws a full-width rule"
             Expect.isFalse (initialRows |> Array.exists isComposerBorder) "input has no enclosing border"
-            Expect.stringContains initialRows[22] "Ctrl+P commands" "idle footer advertises command discovery"
+            Expect.stringContains initialRows[22] "/ commands" "idle footer advertises command discovery"
             Expect.isTrue (String.IsNullOrWhiteSpace initialRows[23]) "PTY outer footer row stays blank"
             write "hello\r"
             let! first = nextWorkRequest ()
@@ -1261,7 +1261,7 @@ let private runKeyboardWorkflow () =
 
                 expectRequest
 
-            until (fun () -> screen.Contains "Ctrl+P commands" && screen.Contains "Shared") "initial render"
+            until (fun () -> screen.Contains "/ commands" && screen.Contains "Shared") "initial render"
             let startupRows = screen.Rows
 
             let startupComposerY =
@@ -1274,13 +1274,13 @@ let private runKeyboardWorkflow () =
                 "unknown PTY background keeps horizon rule"
 
             Expect.equal startupRows[startupComposerY + 1] rule "unknown PTY background gets a bottom input rule"
-            Expect.stringContains startupRows[22] "Ctrl+P commands" "PTY idle footer keeps command discovery"
+            Expect.stringContains startupRows[22] "/ commands" "PTY idle footer keeps command discovery"
             Expect.isTrue (String.IsNullOrWhiteSpace startupRows[23]) "PTY idle footer has an outer blank row"
             let! startupSettings = expectRequest "startup settings" (fun request -> text "kind" request = "settings")
             do! respond "settings" (text "id" startupSettings) settings
-            write "\u0010new session\r"
+            write "/new session\r"
             settle ()
-            write "\u0010model\r"
+            write "/model\r"
 
             let! modelQuery =
                 expectRequest "model settings" (fun request ->
@@ -1288,19 +1288,23 @@ let private runKeyboardWorkflow () =
                     && text "operation" request = "get"
                     && not (fst (request.TryGetProperty "workdir")))
 
-            until (fun () -> screen.Contains "Current model:" && screen.Contains "Candidate:") "model loading"
+            until (fun () -> screen.Contains "Current model" && screen.Contains "Candidate") "model loading"
             Expect.isFalse (screen.Contains "custom-model") "choices wait for the settings response"
             do! respond "settings" (text "id" modelQuery) settings
             until (fun () -> screen.Contains "custom-model") "model choices"
 
-            for _ in 1..2 do
-                write "\t"
-                pump false
+            write "\t"
+            pump false
 
             write "\u001b[B"
             pump false
             write "\r"
-            until (fun () -> screen.Contains "Candidate: custom-model") "model choice"
+
+            until
+                (fun () ->
+                    screen.Rows
+                    |> Array.exists (fun (row: string) -> row.Contains "Candidate" && row.Contains "custom-model"))
+                "model choice"
 
             for _ in 1..3 do
                 write "\t"
@@ -1334,9 +1338,8 @@ let private runKeyboardWorkflow () =
             write workspace
             until (fun () -> screen.Contains "galatea-pty-workflow-") "directory entered"
 
-            for _ in 1..2 do
-                write "\t"
-                pump false
+            write "\t"
+            pump false
 
             write "\r"
             until (fun () -> screen.Contains "Use directory") "Files options"
@@ -1374,7 +1377,7 @@ let private runKeyboardWorkflow () =
             do! respond "workspace" (text "id" search) searchBody
 
             until
-                (fun () -> screen.Contains("› " + referenceFile.Substring(0, min 24 referenceFile.Length)))
+                (fun () -> screen.Contains("▍ " + referenceFile.Substring(0, min 24 referenceFile.Length)))
                 "reference result"
 
             write "\u001b[B"
@@ -1578,7 +1581,6 @@ let private runKeyboardWorkflow () =
             pump false
             write "\r"
             until (fun () -> screen.Contains "1 retained reference") "references panel"
-            write "\t"
             settle ()
             write "\r"
             until (fun () -> screen.Contains "workspace reference") "captured reference reader"
@@ -1630,7 +1632,7 @@ let private runKeyboardWorkflow () =
 
             let disclosureFocused () =
                 let target = buttonStyle "Show children"
-                target <> buttonStyle "Search" && target <> buttonStyle "New session"
+                target <> buttonStyle "State: all" && target <> buttonStyle "New session"
 
             let mutable steps = 0
 
@@ -1703,39 +1705,12 @@ let private runKeyboardWorkflow () =
             let! settingsQuery = expectRequest "session settings" (fun request -> text "kind" request = "settings")
             do! respond "settings" (text "id" settingsQuery) settings
             settle ()
-
-            let interfaceFocused () =
-                let target = buttonStyle "Interface"
-
-                target <> buttonStyle "Current Session"
-                && target <> buttonStyle "New Session defaults"
-
-            let mutable settingsSteps = 0
-
-            while not (interfaceFocused ()) && settingsSteps < 12 do
-                write "\t"
-                settle ()
-                settingsSteps <- settingsSteps + 1
-
-            Expect.isTrue (interfaceFocused ()) "keyboard focus reaches Interface settings"
-            write "\r"
-            until (fun () -> screen.Contains "Symbols: Unicode") "interface preferences"
-            clickTextButton 0 "Symbols: Unicode"
-            until (fun () -> screen.Contains "Symbols: Simple") "simple symbols in the preference draft"
-            clickTextButton 0 "Apply preferences"
-            let preferencesPath = Path.Combine(agent, "tui.json")
-            until (fun () -> File.Exists preferencesPath) "saved preferences"
-            use preferences = JsonDocument.Parse(File.ReadAllText preferencesPath)
-
-            Expect.isTrue
-                (preferences.RootElement.GetProperty("simple_symbols").GetBoolean())
-                "interface saves the symbol preference"
-
+            until (fun () -> screen.Contains "[Status]") "Config inspector tabs"
+            clickTextButton 0 "Status"
+            until (fun () -> screen.Contains "Copy full status") "status inspector"
             write "\u001b"
             settle ()
-            write "\u001b"
-            settle ()
-            until (fun () -> not (screen.Contains "Symbols: Simple")) "Settings returns to the conversation"
+            until (fun () -> not (screen.Contains "Copy full status")) "Status returns to the conversation"
             let commandFile = Path.Combine(data, "command.txt")
 
             write (

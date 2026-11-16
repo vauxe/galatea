@@ -62,6 +62,8 @@ let private view (sample: Sample) () =
               Ui.button "OK" (fun () -> sample.Activated.Add "ok") |> Ui.key "ok"
               Ui.listBox
                   { Items = [ "first"; "second"; "third" ]
+                    ValueColumns = []
+                    ActiveWhenUnfocused = false
                     ViewKey = None
                     Selected = sample.Selected
                     OnFocus = fun index -> sample.Selected <- index
@@ -934,7 +936,7 @@ let tests =
                         do! waitUntil "activation" (fun () -> sample.Activated.Contains "ok")
                         device.Push "\t\u001b[B\u001b[B"
                         do! waitUntil "list movement" (fun () -> sample.Selected = 2)
-                        do! waitScreen device "› third"
+                        do! waitScreen device "▍ third"
                         device.Push "\r"
                         do! waitUntil "list activation" (fun () -> sample.Activated.Contains "item 2")
                         device.Push "\u001b[Z\u001b[Z"
@@ -2650,6 +2652,8 @@ let tests =
                                       Ui.text "New row"
                                   Ui.listBox
                                       { Items = [ "kind"; "model" ]
+                                        ValueColumns = []
+                                        ActiveWhenUnfocused = false
                                         ViewKey = None
                                         Selected = 0
                                         OnFocus = ignore
@@ -2690,6 +2694,8 @@ let tests =
                 <| fun () ->
                     let spec =
                         { Items = [ "A"; "B" ]
+                          ValueColumns = []
+                          ActiveWhenUnfocused = false
                           ViewKey = None
                           Selected = 0
                           OnFocus = ignore

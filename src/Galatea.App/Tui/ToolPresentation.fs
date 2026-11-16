@@ -173,11 +173,10 @@ module ToolPresentation =
 
                 let description =
                     match loaded with
-                    | Some slice when
+                    | Some({ text = Some sliceText }) when
                         media.StartsWith("text/", StringComparison.OrdinalIgnoreCase)
-                        && slice.text.IsSome
                         ->
-                        slice.text.Value
+                        sliceText
                     | Some _ -> "Preview unavailable for this media type"
                     | None when (part.preview |> Option.defaultValue "") <> "" ->
                         (part.preview |> Option.defaultValue "")

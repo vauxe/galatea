@@ -75,6 +75,10 @@ module internal TranscriptLayout =
                 else
                     firstPrefix
 
+            let isSubagentMessage =
+                entry.kind = Message
+                && String.Equals(entry.label, "Agent message", StringComparison.Ordinal)
+
             let marker =
                 if showDisclosure then
                     if entry.expanded then
@@ -83,6 +87,8 @@ module internal TranscriptLayout =
                         "[+] "
                     else
                         "▸ "
+                elif isSubagentMessage then
+                    if simpleSymbols then "* " else "◇ "
                 else
                     ""
 
@@ -169,8 +175,19 @@ module internal TranscriptLayout =
             if horizontal then
                 rendered.Add(row entry (slice 0 cells.Length) hardBreak true style start finish)
             else
-                let quotePrefix = style = Quote && width >= 6
-                let lineWidth = if quotePrefix then max 1 (width - 2) else width
+                let vocalMeasure =
+                    if entry.kind = AssistantMessage || entry.kind = UserMessage then
+                        min width 74
+                    else
+                        width
+
+                let quotePrefix = style = Quote && vocalMeasure >= 6
+
+                let lineWidth =
+                    if quotePrefix then
+                        max 1 (vocalMeasure - 2)
+                    else
+                        vocalMeasure
 
                 let quoteRail =
                     if quotePrefix then
@@ -230,13 +247,16 @@ module internal TranscriptLayout =
                 flush cells.Length hardBreak
 
         let body =
-            if (entry.kind = Tool || entry.kind = Reasoning) && entry.text = "" then
+            if
+                (entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted)
+                && entry.text = ""
+            then
                 []
             else
                 rendered |> Seq.toList
 
         let header =
-            if entry.kind = Tool || entry.kind = Reasoning then
+            if entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted then
                 []
             else
                 headerRows simpleSymbols width SpineRole.None entry (entry.kind = Shell)
@@ -264,6 +284,63 @@ module internal TranscriptLayout =
         else
             header @ body
 
+    let private compactedSeamRow simpleSymbols width (entry: TranscriptEntry) hasBody =
+        let width = max 1 width
+
+        let marker =
+            if hasBody then
+                if entry.expanded then
+                    if simpleSymbols then "[-] " else "▾ "
+                elif simpleSymbols then
+                    "[+] "
+                else
+                    "▸ "
+            else
+                ""
+
+        let emblem = if simpleSymbols then "* " else "✦ "
+
+        let labelCells =
+            summaryGlyphs simpleSymbols (max 1 (width - 8)) (emblem + marker) entry
+
+        let labelWidth = labelCells |> Array.sumBy _.width
+
+        let centerCells =
+            Array.append
+                (clusters (emblem + marker) 0
+                 |> Array.map (fun cell ->
+                     { cell with
+                         copyText = ""
+                         sourceStart = -1
+                         sourceEnd = -1 }))
+                labelCells
+
+        let centerWidth = centerCells |> Array.sumBy _.width
+        let ruleChar = if simpleSymbols then "-" else "─"
+
+        let fullCells =
+            if width >= centerWidth + 6 && labelWidth > 0 then
+                let rem = width - centerWidth - 2
+                let leftLen = max 2 (rem / 2)
+                let rightLen = max 2 (rem - leftLen)
+
+                let makeRule text =
+                    clusters text 0
+                    |> Array.map (fun cell ->
+                        { cell with
+                            copyText = ""
+                            sourceStart = -1
+                            sourceEnd = -1 })
+
+                Array.concat
+                    [ makeRule (String.replicate leftLen ruleChar + " ")
+                      centerCells
+                      makeRule (" " + String.replicate rightLen ruleChar) ]
+            else
+                centerCells
+
+        row entry (TranscriptSlice.Direct fullCells) true false DetailHeader -1 -1
+
     // Cache the full body so streaming appends reuse geometry. Apply the display
     // limit afterwards, including when an append first crosses the limit.
     let presentRows simpleSymbols width spineRole (entry: TranscriptEntry) (body: TranscriptRow list) =
@@ -275,47 +352,75 @@ module internal TranscriptLayout =
             |> List.mapi (fun index (row: TranscriptRow) -> row.WithPrefix(if index = 0 then first else cont))
 
         if entry.kind = Tool || entry.kind = Reasoning then
-            let limited = List.length body > 20
-            let header = headerRows simpleSymbols width spineRole entry limited
+            let hasBody = not body.IsEmpty
+
+            let autoFolds =
+                entry.complete && (TranscriptPresentation.summaryBadge entry.state).IsNone
+
+            let showDisclosure = hasBody && (autoFolds || List.length body > 4)
+
+            let header = headerRows simpleSymbols width spineRole entry showDisclosure
             let continues = spineRole = SpineRole.Start || spineRole = SpineRole.Middle
 
             let first, bodyCont =
                 if indent = 4 then
-                    if continues then
+                    if entry.kind = Reasoning then
+                        let trace =
+                            decoration (
+                                if continues then
+                                    if simpleSymbols then "| : " else "│ ⋮ "
+                                elif simpleSymbols then
+                                    "  : "
+                                else
+                                    "  ⋮ "
+                            )
+
+                        trace, trace
+                    elif continues then
                         let trunk = decoration (if simpleSymbols then "|   " else "│   ")
                         trunk, trunk
-                    elif entry.kind = Tool then
-                        decoration (if simpleSymbols then "  | " else "  └ "), continuation
                     else
-                        continuation, continuation
+                        decoration (if simpleSymbols then "  | " else "  └ "), continuation
                 else
                     continuation, continuation
 
-            let visible =
-                if limited && not entry.expanded then
-                    List.take 20 body
+            if entry.expanded || not hasBody then
+                header @ withIndent first bodyCont body
+            elif autoFolds then
+                if header.IsEmpty then
+                    withIndent first bodyCont (List.truncate 1 body)
                 else
-                    body
-
-            let rendered = withIndent first bodyCont visible
-
-            if limited && not entry.expanded then
-                let hidden = List.length body - 20
+                    header
+            elif List.length body <= 4 then
+                header @ withIndent first bodyCont body
+            else
+                let hidden = List.length body - 4
                 let noun = if hidden = 1 then "line" else "lines"
 
-                header
-                @ rendered
-                @ [ (omissionRow simpleSymbols (width - indent) entry (sprintf "… %d more %s (expand)" hidden noun))
+                let omitted =
+                    (omissionRow
+                        simpleSymbols
+                        (max 1 (width - indent))
+                        entry
+                        (sprintf "… %d earlier %s (expand)" hidden noun))
                         .WithPrefix
-                        bodyCont ]
+                        first
+
+                header @ [ omitted ] @ withIndent bodyCont bodyCont (List.skip hidden body)
+        elif entry.kind = Compacted then
+            let hasBody = not body.IsEmpty
+            let seam = compactedSeamRow simpleSymbols width entry hasBody
+
+            if entry.expanded && hasBody then
+                seam :: withIndent continuation continuation body
             else
-                header @ rendered
+                [ seam ]
         elif entry.kind = UserMessage then
             let beam =
                 if indent = 0 then
                     continuation
                 else
-                    decoration (if simpleSymbols then "| " else "┃ ")
+                    decoration (if simpleSymbols then "| " else "▐ ")
 
             // Delivery labels remain above the literal input; its body gets a left beam.
             let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)

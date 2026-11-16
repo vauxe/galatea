@@ -60,12 +60,12 @@ module ConversationLinks =
                     else
                         Some 1
 
-                if
-                    line.IsNone
-                    || String.IsNullOrWhiteSpace path
+                match line with
+                | None -> None
+                | Some _ when
+                    String.IsNullOrWhiteSpace path
                     || path |> Seq.exists Char.IsControl
                     || scheme && not drive
-                then
+                    ->
                     None
-                else
-                    Some(ConversationLink.File(path, line.Value))
+                | Some lineNumber -> Some(ConversationLink.File(path, lineNumber))

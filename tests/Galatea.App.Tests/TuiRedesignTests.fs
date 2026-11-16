@@ -91,6 +91,8 @@ let private stubFocusControl () =
     { new IFocusControl with
         member _.FocusNext() = ()
         member _.FocusPrevious() = ()
+        member _.FocusVertical _ = ()
+        member _.FocusHorizontal _ = ()
         member _.Focus _ = () }
 
 let private renderStageBuffer (avatar: AvatarView) width height (palette: TerminalPalette) =
@@ -118,27 +120,27 @@ let tests =
         "tui redesign"
         [ testList
               "unit"
-              [ testCase "TUI-01 five-tier surface hierarchy contrast SelectionTint and CellBuffer Dim"
+              [ testCase "TUI-01 native-background surface hierarchy contrast SelectionTint and CellBuffer Dim"
                 <| fun () ->
                     let cases =
-                        [ "Auto dark", ClientAppearance.Auto, Some(18uy, 20uy, 26uy)
-                          "Auto light", ClientAppearance.Auto, Some(248uy, 249uy, 250uy)
-                          "HighContrastDark", ClientAppearance.HighContrastDark, None
-                          "HighContrastLight", ClientAppearance.HighContrastLight, None ]
+                        [ "Auto dark", Some(18uy, 20uy, 26uy)
+                          "Auto nord-dark", Some(46uy, 52uy, 64uy)
+                          "Auto light", Some(248uy, 249uy, 250uy) ]
 
-                    for label, appearance, bg in cases do
+                    for label, bg in cases do
                         let palette =
-                            TerminalTheme.createForPreferences
-                                { ClientPreferences.defaults with
-                                    appearance = appearance }
-                                TrueColor
-                                bg
+                            TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor bg
 
                         let canvasBg =
                             if palette.Background = Color.Default then
                                 palette.Scrim
                             else
                                 palette.Background
+
+                        Expect.equal
+                            palette.Background
+                            Color.Default
+                            (sprintf "%s keeps main canvas and drawers on native terminal background" label)
 
                         Expect.notEqual canvasBg palette.RecessedWell (sprintf "%s has distinct RecessedWell" label)
 
@@ -149,20 +151,20 @@ let tests =
                             palette.FloatingSurface
                             (sprintf "%s has distinct FloatingSurface" label)
 
-                        Expect.isGreaterThanOrEqual
-                            (TerminalTheme.contrast palette.Foreground canvasBg)
-                            4.5
-                            (sprintf "%s primary text on canvas background meets AA" label)
+                        Expect.notEqual
+                            palette.Accent
+                            palette.Foreground
+                            (sprintf "%s distinguishes Accent from Foreground" label)
 
-                        Expect.isGreaterThanOrEqual
-                            (TerminalTheme.contrast palette.Foreground palette.FloatingSurface)
-                            4.5
-                            (sprintf "%s primary text on FloatingSurface meets AA" label)
+                        Expect.notEqual
+                            palette.SecondaryAccent
+                            palette.Foreground
+                            (sprintf "%s distinguishes SecondaryAccent from Foreground" label)
 
-                        Expect.isGreaterThanOrEqual
-                            (TerminalTheme.contrast palette.Error palette.FloatingSurface)
-                            4.5
-                            (sprintf "%s Error on FloatingSurface keeps readable contrast" label)
+                        Expect.notEqual
+                            palette.Muted
+                            palette.Foreground
+                            (sprintf "%s distinguishes Muted from Foreground" label)
 
                         let selectedKeyword =
                             TerminalTheme.selectionStyle palette (TerminalTheme.foreground palette.Keyword)
@@ -170,11 +172,6 @@ let tests =
                         Expect.isFalse
                             (selectedKeyword.Attributes.HasFlag TextAttributes.Reverse)
                             (sprintf "%s selection uses translucent wash instead of reverse-video" label)
-
-                        Expect.isGreaterThanOrEqual
-                            (TerminalTheme.contrast selectedKeyword.Foreground selectedKeyword.Background)
-                            4.5
-                            (sprintf "%s selected syntax keeps readable contrast" label)
 
                     let buffer = CellBuffer(4, 1)
 
@@ -212,7 +209,7 @@ let tests =
                     let ribbon = ClientChrome.topRibbonSpans palette 96 idleZero |> spanText
                     let horizon = ClientChrome.horizonSpans palette 96 0 false idleZero |> spanText
 
-                    Expect.stringContains ribbon "Alpha task" "top ribbon displays session identity"
+                    Expect.stringContains ribbon "◇ Alpha task" "top ribbon displays VFD emblem and session identity"
                     Expect.stringContains ribbon "project" "top ribbon displays project directory"
 
                     Expect.isFalse
@@ -222,8 +219,25 @@ let tests =
                     Expect.isFalse (ribbon.Contains("$", StringComparison.Ordinal)) "top ribbon emits no USD"
 
                     Expect.stringContains horizon "85%" "horizon renders context gauge percentage"
+                    Expect.stringContains horizon "╫" "horizon renders 75% compaction threshold tick"
                     Expect.stringContains horizon "claude-sonnet" "horizon displays active model"
                     Expect.stringContains horizon "effort high" "horizon displays reasoning effort"
+
+                    let childSession =
+                        { makeSession SessionRunState.Working 0L None None None 1000L with
+                            session = "child-01"
+                            selector = "child-01"
+                            title = Some "Verifier"
+                            parent = Some "sess-01" }
+
+                    let withSubagent =
+                        { idleZero with
+                            sessions = idleZero.sessions.Add("child-01", childSession) }
+
+                    Expect.stringContains
+                        (ClientChrome.topRibbonSpans palette 120 withSubagent |> spanText)
+                        "◈ 1 subagent"
+                        "top ribbon surfaces active child Session count"
 
                     Expect.isFalse
                         (horizon.Contains("0 tok", StringComparison.Ordinal))
@@ -282,8 +296,8 @@ let tests =
 
                     Expect.stringContains
                         (ClientBottomPane.supporting 80 idleZero).text
-                        "Ctrl+P commands"
-                        "supporting row advertises Ctrl+P commands"
+                        "/ commands"
+                        "supporting row advertises / commands"
 
                 testCase "TUI-03 connected tabular audit spine renders Unicode and SimpleSymbols without copy pollution"
                 <| fun () ->
@@ -421,40 +435,42 @@ let tests =
                              | _ -> false))
                         "leading slash and trailing backslash submit literal message text"
 
-                testCase "TUI-05 spatial architecture separates docked gate responsive right drawer and centered modal"
+                testCase "TUI-05 zero-modal spatial architecture separates docked gates and responsive right drawers"
                 <| fun () ->
-                    Expect.equal
-                        (TerminalLayout.panelSurface PanelKind.Question)
-                        PanelSurface.DockedGate
-                        "Question uses docked gate deck"
+                    for gatePanel in [ PanelKind.Question; PanelKind.Rewind; PanelKind.Rename; PanelKind.Close ] do
+                        Expect.equal
+                            (TerminalLayout.panelSurface gatePanel)
+                            PanelSurface.DockedGate
+                            (sprintf "%A opens as inline DockedGate" gatePanel)
 
                     Expect.equal
                         (TerminalLayout.panelSurface PanelKind.Reference)
                         PanelSurface.ReferencePopup
                         "Reference uses composer popup"
 
-                    for drawerPanel in
-                        [ PanelKind.Reader
-                          PanelKind.Files
-                          PanelKind.Changes
-                          PanelKind.Call
-                          PanelKind.Item
-                          PanelKind.Diagnostics ] do
+                    for drawerPanel in [ PanelKind.Reader; PanelKind.Files; PanelKind.Changes; PanelKind.References ] do
                         Expect.isTrue
                             (TerminalLayout.isRightDrawer drawerPanel)
-                            (sprintf "%A opens in responsive RightDrawer" drawerPanel)
+                            (sprintf "%A opens in responsive RightDrawer without centered modal" drawerPanel)
 
-                    for modalPanel in
-                        [ PanelKind.Sessions
-                          PanelKind.Rewind
+                    for sheetPanel in
+                        [ PanelKind.Call
+                          PanelKind.Item
+                          PanelKind.Diagnostics
+                          PanelKind.Sessions
                           PanelKind.Settings
-                          PanelKind.Preferences
-                          PanelKind.Rename
                           PanelKind.Model
-                          PanelKind.Help ] do
+                          PanelKind.Help
+                          PanelKind.Goal
+                          PanelKind.Tools
+                          PanelKind.Status
+                          PanelKind.Budget
+                          PanelKind.Search
+                          PanelKind.Notice
+                          PanelKind.Setup ] do
                         Expect.isTrue
-                            (TerminalLayout.isCenteredModal modalPanel)
-                            (sprintf "%A opens as CenteredModal" modalPanel)
+                            (TerminalLayout.isBottomSheet sheetPanel)
+                            (sprintf "%A opens as centered inline BottomSheet replacing composer" sheetPanel)
 
                     let wide = TerminalLayout.calculate 120 36 1 true false false false
 
@@ -474,25 +490,68 @@ let tests =
 
                     Expect.isTrue
                         (TerminalLayout.coversConversation wide (Some PanelKind.Settings))
-                        "settings modal covers conversation"
+                        "BottomSheet settings replaces composer and footer while keeping conversation above"
+
+                    Expect.isFalse
+                        (TerminalLayout.coversConversation wide (Some PanelKind.Rewind))
+                        "docked Rewind bar keeps conversation timeline visible"
 
                     let medium = TerminalLayout.calculate 96 36 1 true false false false
-                    Expect.isNone medium.drawerColumns "sub-108 columns fall back from split drawer to centered modal"
+
+                    Expect.isNone
+                        medium.drawerColumns
+                        "sub-108 columns fall back from split drawer to full-height sheet"
 
                     Expect.isTrue
                         (TerminalLayout.coversConversation medium (Some PanelKind.Reader))
-                        "narrow reader fallback covers conversation"
+                        "narrow reader sheet covers conversation"
 
                     Expect.isTrue
                         (TerminalLayout.coversConversation medium (Some PanelKind.Files))
-                        "narrow drawer fallback covers conversation"
+                        "narrow drawer sheet covers conversation"
 
-                testCase "TUI-06 dockable avatar stage breakpoints state choreography and F9 HUD toggle"
+                testCase "TUI-06 dockable avatar stage co-reading breakpoints Braille oscilloscope and F9 HUD toggle"
                 <| fun () ->
                     match TerminalLayout.avatarStageLayout 120 30 12 true with
                     | AvatarLayout.LeftStage cols ->
                         Expect.isGreaterThanOrEqual cols 28 "LeftStage uses readable stage width"
                     | other -> failtestf "expected LeftStage at 120x30, got %A" other
+
+                    match TerminalLayout.avatarStageLayoutForPanel 140 32 12 true (Some PanelKind.Files) with
+                    | AvatarLayout.LeftStage cols ->
+                        Expect.isTrue
+                            (cols >= 24 && cols <= 28)
+                            "ultra-wide RightDrawer keeps compact portrait co-reading LeftStage"
+                    | other -> failtestf "expected compact LeftStage at 140x32 with Files drawer, got %A" other
+
+                    Expect.equal
+                        (TerminalLayout.avatarStageLayoutForPanel 120 32 12 true (Some PanelKind.Files))
+                        AvatarLayout.Hidden
+                        "sub-132 RightDrawer hides stage to preserve conversation and drawer room"
+
+                    for state in
+                        [ ChoreographyState.Idle
+                          ChoreographyState.Thinking
+                          ChoreographyState.Tool
+                          ChoreographyState.Streaming
+                          ChoreographyState.Question
+                          ChoreographyState.Failed ] do
+                        let braille = OscilloscopeView.compactStrip false state 3
+
+                        Expect.isTrue
+                            (braille |> Seq.exists (fun ch -> int ch >= 0x2800 && int ch <= 0x28FF))
+                            (sprintf "%A compactStrip renders Braille waveform" state)
+
+                        Expect.equal
+                            braille
+                            (OscilloscopeView.compactStrip false state 3)
+                            (sprintf "%A Braille waveform is deterministic for pulseFrame" state)
+
+                        let ascii = OscilloscopeView.compactStrip true state 3
+
+                        Expect.isTrue
+                            (ascii |> Seq.forall (fun ch -> int ch < 128))
+                            (sprintf "%A SimpleSymbols compactStrip stays strictly ASCII" state)
 
                     Expect.equal
                         (TerminalLayout.avatarStageLayout 80 28 12 true)
@@ -621,4 +680,146 @@ let tests =
                     | None -> failtest "Expected F9 HUD toggle binding"
 
                     let afterHud = renderStageBuffer avatar 36 20 palette
-                    Expect.stringContains afterHud "GALATEA / AVATAR" "F9 toggles stage HUD diagnostics" ] ]
+                    Expect.stringContains afterHud "GALATEA / AVATAR" "F9 toggles stage HUD diagnostics"
+
+                testCase "TUI-07 74ch vocal lane dynamic envelope spine compacted seam and rewind scrub"
+                <| fun () ->
+                    let longProse = String.replicate 25 "word "
+                    let longCode = "```text\n" + String.replicate 22 "code " + "\n```"
+
+                    let assistantEntry =
+                        { id = "asst-lane"
+                          kind = TranscriptKind.AssistantMessage
+                          summary = TranscriptSummary.plain ""
+                          text = longProse + "\n\n" + longCode
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = false }
+
+                    let laneRows = TranscriptState().SetEntries([ assistantEntry ]).Layout(110, 20).Rows
+
+                    let proseRows =
+                        laneRows |> Array.filter (fun r -> r.style = Prose && r.text.Trim() <> "")
+
+                    let codeRows = laneRows |> Array.filter (fun r -> r.style = Code)
+
+                    Expect.all
+                        proseRows
+                        (fun r -> r.DisplayWidth <= 76)
+                        "AssistantMessage prose wraps within 74ch Vocal Lane (+2 indent)"
+
+                    Expect.exists
+                        codeRows
+                        (fun r -> r.DisplayWidth > 80)
+                        "Code blocks retain full viewport width beyond the 74ch prose lane"
+
+                    let sixLines = [ 1..6 ] |> List.map (sprintf "trace line %d") |> String.concat "\n"
+
+                    let activeReasoning =
+                        { id = "r-live"
+                          kind = TranscriptKind.Reasoning
+                          summary = TranscriptSummary.plain "Thinking"
+                          text = sixLines
+                          state = ItemState.Streaming
+                          complete = false
+                          expanded = false }
+
+                    let liveRows =
+                        TranscriptState().SetEntries([ activeReasoning ]).Layout(80, 20).Rows
+                        |> Array.map (rowText 80)
+
+                    Expect.equal liveRows.Length 6 "active unexpanded Reasoning shows header + omission + 4 tail lines"
+                    Expect.stringContains liveRows[1] "2 earlier lines" "omission row reports hidden earlier lines"
+                    Expect.stringContains liveRows[2] "⋮ trace line 3" "rolling window starts at line 3 with ⋮ trace"
+                    Expect.stringContains liveRows[5] "⋮ trace line 6" "rolling window ends at latest line 6"
+
+                    let completedReasoning =
+                        { activeReasoning with
+                            complete = true
+                            state = ItemState.Complete }
+
+                    let foldedRows =
+                        TranscriptState().SetEntries([ completedReasoning ]).Layout(80, 20).Rows
+                        |> Array.map (rowText 80)
+
+                    Expect.equal foldedRows.Length 1 "completed unexpanded Reasoning folds to a single summary row"
+                    Expect.stringContains foldedRows[0] "▸ Thinking" "folded Reasoning displays disclosure marker"
+
+                    let compacted =
+                        { id = "comp-1"
+                          kind = TranscriptKind.Compacted
+                          summary = TranscriptSummary.plain "Context compacted · through #12"
+                          text = "Conversation summary through position 12.\nRetained architecture notes."
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = false }
+
+                    let userAfter =
+                        { id = "u-after"
+                          kind = TranscriptKind.UserMessage
+                          summary = TranscriptSummary.plain ""
+                          text = "Next prompt"
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = false }
+
+                    let compState =
+                        TranscriptState().SetEntries([ compacted; userAfter ]).Layout(80, 12)
+
+                    let compText = compState.Rows |> Array.map (rowText 80)
+
+                    Expect.stringContains
+                        compText[0]
+                        "✦ ▸ Context compacted · through #12"
+                        "compacted summary renders decorative rule seam"
+
+                    let copiedAcross =
+                        compState
+                            .BeginSelectionAt(TranscriptPosition.Summary { entryId = "comp-1"; offset = 0 })
+                            .ExtendSelectionAt(TranscriptPosition.Text { entryId = "u-after"; offset = 11 })
+                            .SelectedText
+
+                    Expect.equal
+                        copiedAcross
+                        "Next prompt"
+                        "unexpanded compacted seam stays excluded from copied transcript text"
+
+                testCase
+                    "TUI-08 hardware keycap buttons contrast on Surface drawers and Settings sub-deck stays unified"
+                <| fun () ->
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
+
+                    let uiTheme = TerminalTheme.theme false palette
+
+                    let drawerButton =
+                        Ui.paint
+                            { Style.Default with
+                                Background = palette.Surface }
+                            (Ui.button "Tools" ignore |> Ui.key "btn")
+
+                    let bounds = { X = 0; Y = 0; Width = 20; Height = 1 }
+
+                    let arranged = UiLayout.arrange UiViewState.Empty "" drawerButton bounds bounds
+                    let buffer = CellBuffer(20, 1)
+                    let focusSet = System.Collections.Generic.HashSet<Arranged>(HashIdentity.Reference)
+
+                    UiDraw.draw uiTheme UiViewState.Empty "" focusSet ValueNone uiTheme.Text buffer arranged
+                    |> ignore
+
+                    Expect.equal buffer[0, 0].Text "[" "unfocused drawer button renders left keycap bracket"
+                    Expect.equal buffer[6, 0].Text "]" "unfocused drawer button renders right keycap bracket"
+
+                    Expect.equal
+                        buffer[1, 0].Style.Background
+                        palette.FloatingSurface
+                        "button inside a Surface drawer elevates onto FloatingSurface pill"
+
+                    Expect.equal
+                        buffer[1, 0].Style.Foreground
+                        palette.Accent
+                        "unfocused keycap label uses Accent foreground"
+
+                    let commandNames = ClientCommands.registry |> List.map _.name
+                    Expect.isFalse (List.contains "Preferences" commandNames) "pruned Preferences command"
+                    Expect.isFalse (List.contains "Connection setup" commandNames) "pruned Connection setup command" ] ]

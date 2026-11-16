@@ -447,8 +447,7 @@ let private completionTests =
 
               Expect.equal commands.Length 1 "one action in the menu"
               Expect.equal commands.Head.name "New session" "one command name"
-              Expect.stringContains commands.Head.purpose "new conversation" "the purpose explains the action"
-              Expect.stringContains commands.Head.purpose "keep history" "the purpose explains retention"
+              Expect.equal commands.Head.purpose "New conversation" "the purpose names the action"
               let help = TerminalHelp.content
               Expect.stringContains help "Ctrl+P" "help advertises the Ctrl+P omni-palette"
               Expect.stringContains help "New session" "help uses the current command name"
@@ -842,7 +841,7 @@ let tests =
                                             presentation.Push "\u001b"
                                             do! wait "again"
                                             presentation.Push "\u001b"
-                                            do! wait "Confirm the pending"
+                                            do! wait "Confirm pending rewind"
 
                                             do! presentation.WaitForFocusedMetric("rewind:list", cancellation.Token)
 
@@ -1086,13 +1085,25 @@ let tests =
 
                                 do! sendQuery writer "settings" (Request.id settings) projectSettings cancellation.Token
 
-                                do! presentation.WaitFor("reasoning_effort · high", cancellation.Token)
+                                do!
+                                    Galatea.TestSupport.TestWait.Until(
+                                        (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun (r: string) ->
+                                                r.Contains "Reasoning effort" && r.Contains "high")),
+                                        TimeSpan.FromSeconds 3.
+                                    )
+                                    |> fun t ->
+                                        task {
+                                            let! ok = t
+                                            Expect.isTrue ok "Reasoning effort shows high"
+                                        }
 
                                 do! presentation.TabToMetric("settings:list:settings-fields", cancellation.Token)
 
                                 presentation.Push("\r")
-                                do! presentation.WaitFor("Model choices", cancellation.Token)
-                                do! presentation.TabToMetric("settings:entry:model", cancellation.Token)
+                                do! presentation.WaitFor("Edit · Model", cancellation.Token)
+                                do! presentation.WaitForFocusedMetric("settings:entry:model", cancellation.Token)
                                 presentation.Push("\u001b[F")
 
                                 do! presentation.WaitForEditorCursor("inherited-model".Length, cancellation.Token)
@@ -1104,9 +1115,22 @@ let tests =
 
                                 presentation.Push("selected-model")
                                 do! presentation.WaitFor("selected-model", cancellation.Token)
-                                do! presentation.TabToMetric("settings:button:Apply", cancellation.Token)
                                 presentation.Push("\r")
-                                do! presentation.WaitFor("reasoning_effort · high", cancellation.Token)
+
+                                do!
+                                    Galatea.TestSupport.TestWait.Until(
+                                        (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun (r: string) ->
+                                                r.Contains "Reasoning effort" && r.Contains "high")),
+                                        TimeSpan.FromSeconds 3.
+                                    )
+                                    |> fun t ->
+                                        task {
+                                            let! ok = t
+                                            Expect.isTrue ok "Reasoning effort retains high after model edit"
+                                        }
+
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
                                 presentation.Push("first message\r")
@@ -1152,6 +1176,16 @@ let tests =
                             use peer = new ClientConnectionFixture()
                             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
+                            let prefDir =
+                                Path.Combine(Path.GetTempPath(), "galatea-auto-prefs-" + Guid.NewGuid().ToString("N"))
+
+                            Directory.CreateDirectory prefDir |> ignore
+                            let prefPath = Path.Combine(prefDir, "tui.json")
+
+                            match ClientPreferences.save prefPath ClientPreferences.defaults with
+                            | Ok() -> ()
+                            | Error err -> failtestf "Failed to write auto preferences: %s" err
+
                             try
                                 let reader = peer
                                 let writer = peer
@@ -1159,10 +1193,11 @@ let tests =
                                 let presentation = TestPresentation(background = (0xfauy, 0xf8uy, 0xf5uy))
 
                                 let running =
-                                    TerminalClient.runWith
+                                    TerminalClient.runWithPreferences
                                         presentation.Device
                                         presentation.Attach
                                         (fun _ -> Ok())
+                                        (Some prefPath)
                                         (Path.GetTempPath())
                                         "main"
                                         connection
@@ -1304,7 +1339,7 @@ let tests =
                                     "Home moves to the start of the draft"
 
                                 presentation.Push("\u0010Workspace")
-                                do! presentation.WaitFor("Workspace —", cancellation.Token)
+                                do! presentation.WaitFor("▍ Workspace", cancellation.Token)
 
                                 Expect.equal presentation.FocusedRegion (Some "omni") "omni-palette owns focus"
 
@@ -1436,9 +1471,9 @@ let tests =
                                         Array.init 120 (fun x -> (presentation.Cell(x, y) |> Option.get).Background))
 
                                 presentation.Push("\u0010Rename")
-                                do! presentation.WaitFor("Rename session —", cancellation.Token)
+                                do! presentation.WaitFor("▍ Rename session", cancellation.Token)
                                 presentation.Push("\r")
-                                do! presentation.WaitFor("Title:", cancellation.Token)
+                                do! presentation.WaitFor("╭─ Title ─", cancellation.Token)
                                 do! presentation.TabToMetric("rename:entry:Title", cancellation.Token)
 
                                 let inlineBounds () =
@@ -1504,7 +1539,7 @@ let tests =
                                             "closing the inline form restores the underlying background without residue"
 
                                 presentation.Push("\u0010Search")
-                                do! presentation.WaitFor("Search —", cancellation.Token)
+                                do! presentation.WaitFor("▍ Search", cancellation.Token)
                                 presentation.Push("\r")
                                 do! presentation.WaitFor("Find in conversation", cancellation.Token)
                                 presentation.Push("\u001b")
@@ -1512,7 +1547,7 @@ let tests =
                                 do! presentation.TabToRegion("conversation", cancellation.Token)
                                 do! presentation.TabToRegion("composer", cancellation.Token)
                                 presentation.Push("\u0010Help")
-                                do! presentation.WaitFor("Help —", cancellation.Token)
+                                do! presentation.WaitFor("▍ Help", cancellation.Token)
                                 presentation.Push("\r")
                                 do! presentation.WaitFor("Keyboard and commands", cancellation.Token)
                                 presentation.Push("\u001b")
@@ -1532,7 +1567,7 @@ let tests =
                                 presentation.Push("\u001b[H")
                                 do! presentation.WaitForEditorCursor(0, cancellation.Token)
                                 presentation.Push("\u0010Sessions")
-                                do! presentation.WaitFor("Sessions —", cancellation.Token)
+                                do! presentation.WaitFor("▍ Sessions", cancellation.Token)
                                 presentation.Push("\r")
 
                                 let! sessions =
@@ -1578,7 +1613,8 @@ let tests =
                             finally
                                 cancellation.Cancel()
 
-                                cancellation.Cancel()
+                                if Directory.Exists prefDir then
+                                    Directory.Delete(prefDir, true)
                     }
                 testCaseTask
                     "pasted text stays in composer; newline shortcut sends one multiline message; stream updates in place"
@@ -1696,7 +1732,7 @@ let tests =
                                 do! resize 40 16
 
                                 Expect.isTrue
-                                    (presentation.ScreenContains "Ctrl+P Settings")
+                                    (presentation.ScreenContains "/settings")
                                     "narrow notice keeps its configuration action"
 
                                 do! resize 80 24
@@ -1715,16 +1751,19 @@ let tests =
                                         let frameY = rows |> Array.findIndex (fun row -> row.StartsWith("┃ "))
                                         Expect.equal rows[frameY].Length width "composer uses the available width"
                                         Expect.equal frameY (height - 4) "composer stays fixed above the compact footer"
-                                        let rule = String.replicate width "─"
 
                                         Expect.isTrue
                                             (rows[frameY - 1].StartsWith("─") && rows[frameY - 1].Contains("echo"))
-                                            "unknown background renders the horizon rule with model"
+                                            "horizon rule renders with model"
 
-                                        Expect.equal
-                                            rows[frameY + 1]
-                                            rule
-                                            "unknown background gets a bottom composer rule"
+                                        Expect.isTrue
+                                            (rows[frameY + 1].StartsWith("─"))
+                                            "default Auto composer renders a bottom input rule on unknown terminal background"
+
+                                        Expect.isTrue
+                                            (presentation.Cell(0, frameY + 1)
+                                             |> Option.exists (fun cell -> not cell.Background.HasValue))
+                                            "default Auto composer leaves native terminal background untouched"
 
                                         Expect.equal
                                             (presentation.Bounds "footer.supporting" |> Option.map _.Y)
@@ -1768,7 +1807,7 @@ let tests =
                                         return frameY
                                     }
 
-                                let! wideFrameY = checkEmptyConversation 80 24 (Some "Ctrl+P commands")
+                                let! wideFrameY = checkEmptyConversation 80 24 (Some "/ commands")
 
                                 Expect.isFalse (presentation.ScreenContains "← Sessions") "idle hints omit ← Sessions"
 
@@ -1781,7 +1820,7 @@ let tests =
                                     "dismissed notice stays hidden on resize"
 
                                 Expect.isTrue
-                                    (presentation.ScreenContains "Ctrl+P commands")
+                                    (presentation.ScreenContains "/ commands")
                                     "narrow footer retains command guidance"
 
                                 let narrowRows = presentation.Screen.Split('\n')
@@ -1799,7 +1838,7 @@ let tests =
                                      |> nonNull)
                                     "narrow top ribbon retains the directory"
 
-                                let! narrowFrameY = checkEmptyConversation 40 16 (Some "Ctrl+P commands")
+                                let! narrowFrameY = checkEmptyConversation 40 16 (Some "/ commands")
 
                                 Expect.isLessThan
                                     narrowFrameY
@@ -1807,7 +1846,7 @@ let tests =
                                     "composer stays at the bottom as height changes"
 
                                 do! resize 40 12
-                                let! _ = checkEmptyConversation 40 12 (Some "Ctrl+P commands")
+                                let! _ = checkEmptyConversation 40 12 (Some "/ commands")
                                 ()
 
                                 let checkShortInput width height =
@@ -1863,7 +1902,7 @@ let tests =
                                 do! checkShortInput 40 10
                                 do! checkShortInput 20 6
                                 do! resize 80 24
-                                let! landingFrameY = checkEmptyConversation 80 24 (Some "Ctrl+P commands")
+                                let! landingFrameY = checkEmptyConversation 80 24 (Some "/ commands")
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
                                 presentation.Push("\u001b[200~landing draft\u001b[201~")
                                 do! presentation.WaitFor("landing draft", cancellation.Token)
@@ -1896,7 +1935,7 @@ let tests =
 
                                     do! Task.Delay(20, cancellation.Token)
 
-                                let! measuredFrame = checkEmptyConversation 80 24 (Some "Ctrl+P commands")
+                                let! measuredFrame = checkEmptyConversation 80 24 (Some "/ commands")
 
                                 Expect.equal
 
@@ -1939,20 +1978,24 @@ let tests =
 
                                 let selectedCell x y =
                                     presentation.Cell(x, y)
-                                    |> Option.exists (fun cell -> cell.Attributes.HasFlag TextAttributes.Reverse)
+                                    |> Option.exists (fun cell ->
+                                        cell.Attributes.HasFlag TextAttributes.Reverse
+                                        || (cell.Background.HasValue
+                                            && (presentation.Cell(0, y)
+                                                |> Option.forall (fun margin -> cell.Background <> margin.Background))))
 
                                 let! frameBeforeMenu = checkEmptyConversation 80 24 None
                                 do! presentation.TabToRegion("composer", cancellation.Token)
                                 presentation.Push("\u0010Sessions")
-                                do! presentation.WaitFor("Sessions —", cancellation.Token)
+                                do! presentation.WaitFor("▍ Sessions", cancellation.Token)
 
                                 Expect.equal presentation.FocusedRegion (Some "omni") "omni-palette owns focus"
 
                                 let menuRows = presentation.Screen.Split('\n')
-                                let sessionsY = menuRows |> Array.findIndex (fun row -> row.Contains("Sessions —"))
+                                let sessionsY = menuRows |> Array.findIndex (fun row -> row.Contains("▍ Sessions"))
 
                                 let sessionsX =
-                                    menuRows[sessionsY].IndexOf("Sessions —", StringComparison.Ordinal) + 1
+                                    menuRows[sessionsY].IndexOf("▍ Sessions", StringComparison.Ordinal) + 2
 
                                 let composerY = menuRows |> Array.findIndex (fun row -> row.StartsWith("┃ "))
                                 Expect.isLessThan sessionsY composerY "omni-palette appears above the composer"
@@ -2400,8 +2443,8 @@ let tests =
 
                                 Expect.equal
                                     (supportingRow ())
-                                    "Esc Interrupt · Ctrl+P commands"
-                                    "empty draft keeps the command-palette shortcut discoverable"
+                                    "Esc Interrupt · / commands"
+                                    "empty draft keeps the slash-command shortcut discoverable"
 
                                 presentation.Push("followup")
                                 do! presentation.WaitFor("Send to next request", cancellation.Token)
@@ -2960,11 +3003,29 @@ let tests =
                                         testSettings
                                         cancellation.Token
 
-                                do! presentation.WaitFor("Current model: echo", cancellation.Token)
+                                let waitKvRow (key: string) (value: string) =
+                                    Galatea.TestSupport.TestWait.Until(
+                                        (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun r -> r.Contains key && r.Contains value)),
+                                        TimeSpan.FromSeconds 3.
+                                    )
+                                    |> fun t ->
+                                        task {
+                                            let! ok = t
+
+                                            if not ok then
+                                                failtestf
+                                                    "Expected KV row %A -> %A. Screen:\n%s"
+                                                    key
+                                                    value
+                                                    presentation.Screen
+                                        }
+
+                                do! waitKvRow "Current model" "echo"
 
                                 Expect.isTrue
-                                    (presentation.ScreenContains
-                                        "New conversation · local choice until the first message")
+                                    (presentation.ScreenContains "New conversation")
                                     "the short model form names its target"
 
                                 let focusByKeyboard target key =
@@ -2991,19 +3052,20 @@ let tests =
                                 presentation.Push("\u001b[B")
                                 do! Task.Delay(50, cancellation.Token)
                                 presentation.Push("\r")
-                                do! presentation.WaitFor("Candidate: review-model", cancellation.Token)
+                                do! waitKvRow "Candidate" "review-model"
 
                                 Expect.isTrue
-                                    (presentation.ScreenContains "Current model: echo")
+                                    (presentation.Screen.Split('\n')
+                                     |> Array.exists (fun r -> r.Contains "Current model" && r.Contains "echo"))
                                     "candidate is not effective yet"
 
                                 do! focusByKeyboard "model:button:Use for this conversation" "\t"
                                 presentation.Push("\r")
 
-                                do! presentation.WaitFor("Current model: review-model", cancellation.Token)
+                                do! waitKvRow "Current model" "review-model"
 
                                 presentation.Push("\u001b")
-                                do! presentation.WaitForAbsent("Current model:", cancellation.Token)
+                                do! presentation.WaitForAbsent("Active Binding", cancellation.Token)
                                 presentation.Push("\u0010files\r")
 
                                 let! files =
@@ -3298,22 +3360,13 @@ let tests =
                                         let settled () =
                                             let rows = presentation.Screen.TrimEnd('\n').Split('\n')
 
-                                            match presentation.Bounds "modal" with
+                                            match presentation.Bounds "inspector.sheet" with
                                             | Some bounds ->
                                                 rows.Length = lines
                                                 && (rows |> Array.forall (fun row -> row.Length = columns))
-                                                && bounds.Width <= columns - 4
-                                                && bounds.Height <= lines - 2
-                                                && bounds.X >= 0
-                                                && bounds.Y >= 0
-                                                && rows[bounds.Y].Substring(bounds.X, bounds.Width).StartsWith('╭')
-                                                && rows[bounds.Y].Substring(bounds.X, bounds.Width).EndsWith('╮')
-                                                && rows[bounds.Bottom - 1]
-                                                    .Substring(bounds.X, bounds.Width)
-                                                    .StartsWith('╰')
-                                                && rows[bounds.Bottom - 1]
-                                                    .Substring(bounds.X, bounds.Width)
-                                                    .EndsWith('╯')
+                                                && bounds.Width = columns
+                                                && bounds.Y = 1
+                                                && bounds.Height = lines - 1
                                             | None -> false
 
                                         while not (settled ()) do
@@ -3452,6 +3505,7 @@ let tests =
                                 do! presentation.WaitFor("Remove reference", cancellation.Token)
                                 do! focusByKeyboard "reader:button:Remove reference" "\t"
                                 presentation.Push("\r")
+                                do! presentation.WaitForAbsent("Remove reference", cancellation.Token)
                                 do! presentation.WaitForAbsent("References (1)", cancellation.Token)
                                 do! presentation.TabToRegion("composer", cancellation.Token)
                                 presentation.Push("\u0010model\r")
@@ -3481,10 +3535,10 @@ let tests =
                                         cancellation.Token
 
 
-                                do! presentation.WaitFor("Current model: review-model", cancellation.Token)
+                                do! waitKvRow "Current model" "review-model"
 
                                 presentation.Push("\u001b")
-                                do! presentation.WaitForAbsent("Current model:", cancellation.Token)
+                                do! presentation.WaitForAbsent("Active Binding", cancellation.Token)
                                 presentation.Push("!")
                                 do! presentation.WaitFor("Shell · local", cancellation.Token)
 
@@ -3568,10 +3622,11 @@ let tests =
 
                                 do! sendQuery writer "sessions" (Request.id sessionList) sessionsBody cancellation.Token
 
-                                do! presentation.WaitFor("Search:", cancellation.Token)
+                                do! presentation.WaitFor("╭─ Search ─", cancellation.Token)
 
                                 Expect.isFalse
-                                    (presentation.ScreenContains "Search: review")
+                                    (presentation.ScreenContains "⌕ review"
+                                     || presentation.ScreenContains "⌕  review")
                                     "conversation search does not filter the Sessions list"
 
                                 do! presentation.WaitFor("Show children", cancellation.Token)
@@ -3607,9 +3662,8 @@ let tests =
 
                                 presentation.Push("\u0010status\r")
 
-                                do! presentation.WaitFor("Conversation: Child analysis", cancellation.Token)
-
-                                do! presentation.WaitFor("Session: child-id", cancellation.Token)
+                                do! waitKvRow "Conversation" "Child analysis"
+                                do! waitKvRow "Session" "child-id"
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForAbsent("Copy full status", cancellation.Token)
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)

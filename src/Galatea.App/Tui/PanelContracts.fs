@@ -49,20 +49,20 @@ module TerminalHelp =
         + ".\n\n"
         + "Interrupt, clear input, or quit: "
         + configured KeyActionId.ComposerInterrupt
-        + ". In a picker or Settings, this returns without applying edits or interrupting the agent. In the conversation, active work and pending interruption keep the draft. When idle, a nonempty composer draft is cleared with undo; an empty composer exits only when no panel or unsent reference remains.\n\n"
+        + ". In a picker or Config menu, this closes an inline input or returns to the conversation without interrupting the agent. In the conversation, active work and pending interruption keep the draft. When idle, a nonempty composer draft is cleared with undo; an empty composer exits only when no panel or unsent reference remains.\n\n"
         + "Exit or delete forward: "
         + configured KeyActionId.ComposerExit
-        + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. Choose Quit from Ctrl+P to exit explicitly.\n\n"
-        + "Move between controls and reading areas: "
+        + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. Use /quit to exit explicitly.\n\n"
+        + "Move between controls and reading areas: Up/Down switch rows, Left/Right switch tabs (Status, Config, Tools, Goal) or cycle values directly in Config, Enter edits boxed text fields inline, and "
         + configured KeyActionId.PanelNextControl
         + " / "
         + configured KeyActionId.PanelPreviousControl
-        + ". Dismiss a panel or selection: "
+        + " cycle controls. Dismiss a panel or selection: "
         + configured KeyActionId.PanelDismiss
-        + ". With no active interaction, this interrupts running work and preserves the draft. When idle with an empty composer, press it twice to edit a previous prompt.\n\n"
-        + "Command palette: "
+        + ". Ctrl+C inside any menu returns directly to the conversation. With no active interaction, Esc interrupts running work and preserves the draft. When idle with an empty composer, press Esc twice to edit a previous prompt.\n\n"
+        + "Slash commands: type / at the start of the composer (or press "
         + configured KeyActionId.OmniPalette
-        + " opens or closes the command palette without changing your composer draft. Type to filter; Up/Down select; Enter runs the selected action; Esc closes. Actions also include the selected message and open file.\n\n"
+        + ") to open the command menu. Type to filter; Up/Down select; Enter runs the selected command; Esc closes. Paths such as /etc/hosts remain literal message text.\n\n"
         + "Commands: "
         + (ClientCommands.registry |> List.map _.name |> String.concat ", ")
         + ". New session starts a new conversation; previous Sessions and their work remain.\n\n"
@@ -117,15 +117,14 @@ module SessionListPresentation =
                     |> Seq.tryHead
 
                 let priority, activity =
-                    match active with
-                    | Some call when call.state = CallRunState.Blocked -> 0L, "Needs resolution: " + call.target.name
+                    match active, snapshot.goal with
+                    | Some call, _ when call.state = CallRunState.Blocked -> 0L, "Needs resolution: " + call.target.name
                     | _ when snapshot.state = SessionRunState.Blocked -> 0L, "Needs resolution"
                     | _ when snapshot.state = SessionRunState.Paused -> 0L, "Paused"
                     | _ when snapshot.state = SessionRunState.Stopped -> 0L, "Stopped"
-                    | _ when snapshot.goal |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting) ->
-                        0L, "Goal waiting: " + snapshot.goal.Value.reason
+                    | _, Some goal when goal.state = GoalRunState.Waiting -> 0L, "Goal waiting: " + goal.reason
                     | _ when snapshot.state = SessionRunState.Ended -> 2L, "Ended"
-                    | Some call -> 1L, "Running " + call.target.name
+                    | Some call, _ -> 1L, "Running " + call.target.name
                     | _ when snapshot.state = SessionRunState.Running -> 1L, "Running model request"
                     | _ when snapshot.state = SessionRunState.Runnable -> 1L, "Ready to respond"
                     | _ -> 2L, "Idle"
@@ -461,11 +460,8 @@ type internal PanelRenderFrame =
       width: int
       height: int option
       unread: bool option
-      capabilities: TerminalCapabilities option
-      persistPreferences: bool option
       prepareReader: (ReaderKey -> TranscriptState -> unit) option
       palette: TerminalPalette
       actions: TerminalPanelActions
       details: PanelDetailsCache
-      ellipsis: string
       rows: ResizeArray<Element> }

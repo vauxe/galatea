@@ -3,9 +3,9 @@ namespace Galatea.Tui
 [<RequireQualifiedAccess>]
 type PanelSurface =
     | DockedGate
+    | BottomSheet
     | RightDrawer
     | ReferencePopup
-    | CenteredModal
 
 [<RequireQualifiedAccess>]
 type AvatarLayout =
@@ -15,7 +15,6 @@ type AvatarLayout =
 
 type TerminalLayout =
     { headerRows: int
-      horizonRows: int
       composerRows: int
       composerGapRows: int
       supportingRows: int
@@ -33,18 +32,21 @@ module TerminalLayout =
 
     let panelSurface =
         function
-        | PanelKind.Question -> PanelSurface.DockedGate
+        | PanelKind.Question
+        | PanelKind.Rewind
+        | PanelKind.Rename
+        | PanelKind.Close -> PanelSurface.DockedGate
         | PanelKind.Reference -> PanelSurface.ReferencePopup
         | PanelKind.Reader
         | PanelKind.Files
         | PanelKind.Changes
+        | PanelKind.References -> PanelSurface.RightDrawer
         | PanelKind.Call
         | PanelKind.Item
-        | PanelKind.Diagnostics -> PanelSurface.RightDrawer
+        | PanelKind.Diagnostics
         | PanelKind.Settings
         | PanelKind.Model
         | PanelKind.Setup
-        | PanelKind.References
         | PanelKind.Sessions
         | PanelKind.Search
         | PanelKind.Status
@@ -52,26 +54,22 @@ module TerminalLayout =
         | PanelKind.Budget
         | PanelKind.Tools
         | PanelKind.Help
-        | PanelKind.Notice
-        | PanelKind.Preferences
-        | PanelKind.Rename
-        | PanelKind.Close
-        | PanelKind.Rewind -> PanelSurface.CenteredModal
+        | PanelKind.Notice -> PanelSurface.BottomSheet
 
     let isDockedGate name =
         panelSurface name = PanelSurface.DockedGate
 
+    let isBottomSheet name =
+        panelSurface name = PanelSurface.BottomSheet
+
     let isRightDrawer name =
         panelSurface name = PanelSurface.RightDrawer
-
-    let isCenteredModal name =
-        panelSurface name = PanelSurface.CenteredModal
 
     let coversConversation (layout: TerminalLayout) (panelOpt: PanelKind option) =
         match panelOpt with
         | Some name ->
             match panelSurface name with
-            | PanelSurface.CenteredModal -> true
+            | PanelSurface.BottomSheet -> true
             | PanelSurface.RightDrawer -> layout.drawerColumns.IsNone
             | PanelSurface.DockedGate
             | PanelSurface.ReferencePopup -> false
@@ -86,6 +84,19 @@ module TerminalLayout =
             AvatarLayout.TopCameo(min 14 (rows - conversationRows))
         else
             AvatarLayout.Hidden
+
+    let avatarStageLayoutForPanel columns rows conversationRows avatarEnabled (panelOpt: PanelKind option) =
+        if not avatarEnabled then
+            AvatarLayout.Hidden
+        else
+            match panelOpt with
+            | Some name when isBottomSheet name -> AvatarLayout.Hidden
+            | Some name when isRightDrawer name ->
+                if columns >= 132 && rows >= 18 then
+                    AvatarLayout.LeftStage(min 28 (max 24 (columns * 18 / 100)))
+                else
+                    AvatarLayout.Hidden
+            | _ -> avatarStageLayout columns rows conversationRows true
 
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
@@ -117,7 +128,6 @@ module TerminalLayout =
                 None
 
         { headerRows = 1
-          horizonRows = composerGapRows
           composerRows = composerRows
           composerGapRows = composerGapRows
           supportingRows = supportingRows

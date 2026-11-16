@@ -1027,8 +1027,32 @@ let tests =
 
                     let rendered = reader.Rows |> Array.map _.text |> String.concat "\n"
 
+                    Expect.equal
+                        (reader.Rows |> Array.filter (fun row -> row.text <> "") |> Array.length)
+                        3
+                        "completed unexpanded reasoning and consecutive tools fold to individual 1-line spine rows"
+
+                    Expect.stringContains rendered "▸ Reasoning" "reasoning folds to a summary spine row"
+
+                    let expandedState =
+                        { state with
+                            conversations =
+                                state.conversations.Add(
+                                    "main",
+                                    { state.conversations["main"] with
+                                        expanded = Set.ofList [ "reason"; "read-one"; "read-two" ] }
+                                ) }
+
+                    let expandedProjected =
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 expandedState
+
+                    let expandedRendered =
+                        expandedProjected.interaction.readers[(ReaderKey.Conversation "main")].Rows
+                        |> Array.map _.text
+                        |> String.concat "\n"
+
                     for text in [ "reasoning text"; "first file contents"; "second file contents" ] do
-                        Expect.stringContains rendered text "short output needs no expansion"
+                        Expect.stringContains expandedRendered text "expanding spine entries reveals full output"
                 testCase "stream deltas retain immutable segments and materialize once per revision"
                 <| fun _ ->
                     let chunk = String.replicate 64 "x"

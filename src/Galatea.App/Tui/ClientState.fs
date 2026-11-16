@@ -56,7 +56,15 @@ module ClientState =
     let queryHistory query state = ClientDispatch.queryHistory query state
     let sessionQuery panel state = ClientDispatch.sessionQuery panel state
     let control create state = ClientDispatch.control create state
-    let inputHistory shell state = ClientDispatch.inputHistory shell state
+
+    let userApprovalCall questionId (state: ClientSnapshot) =
+        state.calls.TryFind questionId
+        |> Option.orElseWith (fun () ->
+            selectedSession state
+            |> Option.bind (fun selected -> selected.active_calls |> List.tryFind (fun call -> call.call = questionId)))
+        |> Option.filter (fun call ->
+            call.approval
+            |> Option.exists (fun approval -> approval.reviewer = "user" && approval.status = "awaiting_user"))
 
     let canBrowseInput direction state =
         ClientDispatch.canBrowseInput direction state
@@ -215,7 +223,26 @@ module ClientState =
                 []
 
     let private actSetEditor key editor (state: ClientSnapshot) =
+        let previousText =
+            state.interaction.editors.TryFind key
+            |> Option.map _.Text
+            |> Option.defaultValue ""
+
         let next = updateEditor key (fun _ -> editor) state
+
+        let next =
+            if previousText = editor.Text then
+                next
+            else
+                { next with
+                    interaction =
+                        { next.interaction with
+                            slashIndex = 0
+                            slashDismissed =
+                                if editor.Text.StartsWith("/", StringComparison.Ordinal) then
+                                    next.interaction.slashDismissed |> Option.filter ((=) editor.Text)
+                                else
+                                    None } }
 
         match next.interaction.referenceOrigin, next.panel with
         | Some(target, start), Some panel when
@@ -561,7 +588,11 @@ module ClientState =
             |> Option.defaultValue (Error "No settings were supplied.")
 
         match request with
-        | Ok request -> applyAction (ClientAction.QuerySettings request) (querySettings request) state
+        | Ok request ->
+            let cleared =
+                ClientPanelUpdate.update (PanelOwner.Conversation state.selected) PanelAction.ClearSelectedField state
+
+            applyAction (ClientAction.QuerySettings request) (querySettings request) cleared
         | Error reason ->
             applyAction
                 (ClientAction.ValidationFailed((ClientOperation.Settings SettingsOperation.SetDefaults), reason))
@@ -632,10 +663,10 @@ module ClientState =
         let view = conversation next
 
         match view.items.TryFind id with
-        | Some value when view.expanded.Contains id && value.kind = ItemKind.Tool && value.call.IsSome ->
+        | Some({ call = Some callId } as value) when view.expanded.Contains id && value.kind = ItemKind.Tool ->
             readHistory
                 { ConversationQuery.empty with
-                    record = Some(RecordId.create value.call.Value) }
+                    record = Some(RecordId.create callId) }
                 next
         | Some value when
             view.expanded.Contains id
@@ -662,6 +693,14 @@ module ClientState =
 
                 current.choose selection
 
+            let summary =
+                match workdir, model, effort with
+                | _, Some m, Some e -> Some(sprintf "Model: %s · effort: %s." m e)
+                | _, Some m, None -> Some(sprintf "Session model: %s." m)
+                | _, None, Some e -> Some(sprintf "Reasoning effort: %s." e)
+                | Some w, None, None -> Some(sprintf "Working directory: %s." w)
+                | None, None, None -> None
+
             let next =
                 change
                     state.selected
@@ -671,6 +710,13 @@ module ClientState =
                             modelChoice = choose v.modelChoice model
                             effortChoice = choose v.effortChoice effort })
                     state
+
+            let next =
+                match summary with
+                | Some msg ->
+                    { next with
+                        feedback = ClientFeedback.progress msg next.feedback }
+                | None -> next
 
             if directoryChanged then
                 applyAction ClientAction.QueryConfiguration queryConfiguration next
@@ -696,6 +742,10 @@ module ClientState =
                         { v with
                             effortChoice = BindingChoice.Inherited((draft state v.workdir).effort) })
                     state
+
+            let next =
+                { next with
+                    feedback = ClientFeedback.progress "Reasoning effort: default." next.feedback }
 
             applyAction ClientAction.QueryConfiguration queryConfiguration next
         else
@@ -792,12 +842,16 @@ module ClientState =
             applyAction ClientAction.StopAgent actStopAgent state
 
     let private actRemoveReference token (state: ClientSnapshot) =
-        change
-            state.selected
-            (fun v ->
-                { v with
-                    references = v.references |> List.filter (fun r -> r.token <> token) })
-            state,
+        let next =
+            change
+                state.selected
+                (fun v ->
+                    { v with
+                        references = v.references |> List.filter (fun r -> r.token <> token) })
+                state
+
+        { next with
+            feedback = ClientFeedback.progress ("Removed @" + token + ".") next.feedback },
         []
 
     let private actCopyLatest (state: ClientSnapshot) =
@@ -858,6 +912,15 @@ module ClientState =
                  [])
 
     let private actOpenPanel name (state: ClientSnapshot) =
+        let panelChanged = state.panel |> Option.map _.name <> Some name
+
+        let state =
+            if panelChanged && (ClientFeedback.actionTransient state.feedback).IsSome then
+                { state with
+                    feedback = { state.feedback with transient = None } }
+            else
+                state
+
         let state = clearOmniPalette state
 
         let data =
@@ -869,53 +932,55 @@ module ClientState =
                 None
 
         let next =
-            match state.panel with
-            | Some panel when panel.name = name && panel.owner = state.selected ->
+            match state.panel, state.activePanel with
+            | Some panel, Some activeId when panel.name = name && panel.owner = state.selected ->
                 if name = PanelKind.Question then
-                    ClientPanels.update state.activePanel.Value (ClientPanel.withData data) state
+                    ClientPanels.update activeId (ClientPanel.withData data) state
                 else
                     state
             | _ -> ClientPanels.openPanel name data state
 
         let model = pageState next
-        let panel = next.panel.Value
 
-        match name with
-        | PanelKind.Sessions ->
-            let query = sessionQuery panel next
-            applyAction (ClientAction.QuerySessions query) (actQuerySessions query) next
-        | PanelKind.Settings
-        | PanelKind.Model
-        | PanelKind.Setup ->
-            let request = SettingsRequest.Get None
-            applyAction (ClientAction.QuerySettings request) (querySettings request) next
-        | PanelKind.Files ->
-            let action =
-                if
-                    panel.data
-                    |> Option.exists (function
-                        | ClientPanelData.Workspace(WorkspaceReply.Search _) -> true
-                        | _ -> false)
-                then
-                    WorkspaceAction.Search(
-                        panel.searchSource
-                        |> Option.map snd
-                        |> Option.defaultValue model.fileSearchDirectory,
-                        panel.searchSource |> Option.map fst |> Option.defaultValue model.fileSearch,
-                        WorkspaceSearchMode.Paths,
-                        None,
-                        50
-                    )
-                else
-                    let root = if panel.tree.root = "" then "." else panel.tree.root
-                    WorkspaceAction.List(root, None, 128, false)
+        match next.panel with
+        | None -> next, []
+        | Some panel ->
+            match name with
+            | PanelKind.Sessions ->
+                let query = sessionQuery panel next
+                applyAction (ClientAction.QuerySessions query) (actQuerySessions query) next
+            | PanelKind.Settings
+            | PanelKind.Model
+            | PanelKind.Setup ->
+                let request = SettingsRequest.Get None
+                applyAction (ClientAction.QuerySettings request) (querySettings request) next
+            | PanelKind.Files ->
+                let action =
+                    if
+                        panel.data
+                        |> Option.exists (function
+                            | ClientPanelData.Workspace(WorkspaceReply.Search _) -> true
+                            | _ -> false)
+                    then
+                        WorkspaceAction.Search(
+                            panel.searchSource
+                            |> Option.map snd
+                            |> Option.defaultValue model.fileSearchDirectory,
+                            panel.searchSource |> Option.map fst |> Option.defaultValue model.fileSearch,
+                            WorkspaceSearchMode.Paths,
+                            None,
+                            50
+                        )
+                    else
+                        let root = if panel.tree.root = "" then "." else panel.tree.root
+                        WorkspaceAction.List(root, None, 128, false)
 
-            sendWorkspace action next
-        | PanelKind.Changes -> sendWorkspace (WorkspaceAction.GitStatus(".", None, 50)) next
-        | PanelKind.Rewind -> history true next.selected None None next
-        | PanelKind.Tools ->
-            applyAction (ClientAction.RefreshCapabilities("", None)) (actRefreshCapabilities "" None) next
-        | _ -> next, []
+                sendWorkspace action next
+            | PanelKind.Changes -> sendWorkspace (WorkspaceAction.GitStatus(".", None, 50)) next
+            | PanelKind.Rewind -> history true next.selected None None next
+            | PanelKind.Tools ->
+                applyAction (ClientAction.RefreshCapabilities("", None)) (actRefreshCapabilities "" None) next
+            | _ -> next, []
 
     let private actOpenAttention (state: ClientSnapshot) =
         let next =
@@ -927,12 +992,15 @@ module ClientState =
             else
                 let opened = ClientPanels.openFresh PanelKind.Sessions None state
 
-                ClientPanels.update
-                    opened.activePanel.Value
-                    (fun panel ->
-                        { panel with
-                            view = { panel.view with attentionOnly = true } })
-                    opened
+                match opened.activePanel with
+                | Some pageId ->
+                    ClientPanels.update
+                        pageId
+                        (fun panel ->
+                            { panel with
+                                view = { panel.view with attentionOnly = true } })
+                        opened
+                | None -> opened
 
         applyAction (ClientAction.OpenPanel PanelKind.Sessions) (actOpenPanel PanelKind.Sessions) next
 
@@ -1034,7 +1102,8 @@ module ClientState =
                 next, effects
 
     let private tryDismissInteraction (state: ClientSnapshot) =
-        if state.interaction.omniPalette.IsSome then
+        match state.interaction.omniPalette, state.panel with
+        | Some _, _ ->
             Some(
                 { state with
                     interaction =
@@ -1042,10 +1111,66 @@ module ClientState =
                             omniPalette = None } },
                 []
             )
-        elif state.panel.IsSome then
-            Some(applyAction ClientAction.ClosePanel actClosePanel state)
-        else
-            None
+        | None, Some currentPanel ->
+            let pState = panelState state
+            let settingsSelected = pState.settings.ActiveField
+
+            let filterFocusedAndNonEmpty field =
+                let text = panelText field "" state
+
+                text <> ""
+                && (state.focusOrigin.key |> Option.exists PanelControlKey.isFilterEntry)
+
+            if
+                currentPanel.name = PanelKind.Settings
+                && (settingsSelected.IsSome || pState.settings.editingSessionBudget)
+            then
+                let cleared =
+                    ClientPanelUpdate.update
+                        (PanelOwner.Conversation state.selected)
+                        PanelAction.ClearSelectedField
+                        state
+
+                let cleaned =
+                    if
+                        pState.settings.scope = SettingsScope.Defaults
+                        && not (ClientRequests.savingDefaults cleared)
+                    then
+                        ClientPanelUpdate.update
+                            (PanelOwner.Conversation cleared.selected)
+                            PanelAction.DiscardDefaults
+                            cleared
+                    else
+                        cleared
+
+                Some(cleaned, [])
+            elif
+                currentPanel.name = PanelKind.Settings
+                && pState.settings.defaultsDraft.IsSome
+                && not (ClientRequests.savingDefaults state)
+            then
+                Some(
+                    ClientPanelUpdate.update (PanelOwner.Conversation state.selected) PanelAction.DiscardDefaults state,
+                    []
+                )
+            elif
+                currentPanel.name = PanelKind.Settings
+                && filterFocusedAndNonEmpty PanelField.SettingsFilter
+            then
+                Some(ClientEditors.setPanelText state.selected PanelField.SettingsFilter "" state, [])
+            elif
+                currentPanel.name = PanelKind.Model
+                && filterFocusedAndNonEmpty PanelField.ModelFilter
+            then
+                Some(ClientEditors.setPanelText state.selected PanelField.ModelFilter "" state, [])
+            elif currentPanel.name = PanelKind.Goal && pState.goalEdit.isEditing then
+                Some(
+                    ClientPanelUpdate.update (PanelOwner.Conversation state.selected) PanelAction.CancelGoalEdit state,
+                    []
+                )
+            else
+                Some(applyAction ClientAction.ClosePanel actClosePanel state)
+        | None, None -> None
 
     let private actInspectConversationItem id (state: ClientSnapshot) =
         let reader =
@@ -1115,9 +1240,9 @@ module ClientState =
         if recoveredWork || retainedWork || pendingHistoryChange then
             let message =
                 if pendingHistoryChange then
-                    "Unconfirmed history changes remain. Confirm them before exiting, or choose Quit from Ctrl+P."
+                    "Unconfirmed history changes remain. Confirm them before exiting, or use /quit."
                 else
-                    "Recovered drafts remain. Review them before exiting, or choose Quit from Ctrl+P."
+                    "Recovered drafts remain. Review them before exiting, or use /quit."
 
             let noticed, noticeEffects =
                 applyAction (ClientAction.Notice message) (actNotice message) state
@@ -1134,7 +1259,7 @@ module ClientState =
             state, [ ClientEffect.Quit ]
         else
             let message =
-                "Unsent references remain. Send or remove them before exiting, or choose Quit from Ctrl+P."
+                "Unsent references remain. Send or remove them before exiting, or use /quit."
 
             applyAction (ClientAction.Notice message) (actNotice message) state
 
@@ -1313,6 +1438,7 @@ module ClientState =
             let arrived, nextEffects = dispatchAction destination selected
             arrived, firstEffects @ nextEffects
         | ClientAction.OpenPanel name -> actOpenPanel name state
+        | ClientAction.SwitchPanel name -> actOpenPanel name state
         | ClientAction.OpenAttention -> actOpenAttention state
         | ClientAction.OpenCall callId -> actOpenCall callId state
         | ClientAction.InspectConversationItem id -> actInspectConversationItem id state
@@ -1360,13 +1486,20 @@ module ClientState =
                     { state.interaction with
                         omniPalette = None } },
             []
-        | ClientAction.LoadPreferences result -> actLoadPreferences result state
-        | ClientAction.EditPreferences draft ->
+        | ClientAction.MoveSlash delta ->
             { state with
                 interaction =
                     { state.interaction with
-                        preferencesDraft = draft } },
+                        slashIndex = state.interaction.slashIndex + delta } },
             []
+        | ClientAction.DismissSlash text ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        slashIndex = 0
+                        slashDismissed = Some text } },
+            []
+        | ClientAction.LoadPreferences result -> actLoadPreferences result state
         | ClientAction.RevealSearchResult id -> actRevealSearchResult id state
         | ClientAction.ReturnToSearch -> actReturnToSearch state
         | ClientAction.InsertComposerText part -> actInsertComposerText part state

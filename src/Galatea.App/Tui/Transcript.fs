@@ -353,6 +353,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
 
                         if
                             source = ""
+                            || (entry.kind = Compacted && region = TranscriptRegion.Summary)
                             || order candidate > order last
                             || order candidate < (entryOrder[first.EntryId],
                                                   (if regionOf first = TranscriptRegion.Summary then 0 else 1),
@@ -389,7 +390,10 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                 let intervals =
                                     if
                                         region = TranscriptRegion.Body
-                                        && (entry.kind = Tool || entry.kind = Reasoning || entry.kind = Shell)
+                                        && (entry.kind = Tool
+                                            || entry.kind = Reasoning
+                                            || entry.kind = Shell
+                                            || entry.kind = Compacted)
                                         && not entry.expanded
                                     then
                                         entryRows entry.id
@@ -582,10 +586,13 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
         selection <- selection |> Option.bind (fun saved -> captureSelection saved.anchor position)
 
     let keepCursorInHorizontalView () =
-        match cursor |> Option.bind findRow with
-        | Some index when rows[index].horizontal ->
+        match
+            cursor
+            |> Option.bind (fun cur -> findRow cur |> Option.map (fun index -> cur, index))
+        with
+        | Some(cur, index) when rows[index].horizontal ->
             let row = rows[index]
-            let position = cursor.Value.Offset
+            let position = cur.Offset
             let extent = row.DisplayWidth
             let column, cellWidth = row.ColumnAtSource position
             horizontal <- min horizontal (max 0 (max extent (column + cellWidth) - width))
@@ -987,6 +994,14 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 Some row.entryId
             elif
                 row.style = DetailHeader
+                && row.kind = Compacted
+                && column < row.DisplayWidth
+                && entries
+                   |> List.exists (fun entry -> entry.id = row.entryId && not (String.IsNullOrEmpty entry.text))
+            then
+                Some row.entryId
+            elif
+                row.style = DetailHeader
                 && (row.kind = Tool || row.kind = Reasoning || row.kind = Shell)
             then
                 let marker = if simpleSymbols then 4 else 2
@@ -1062,7 +1077,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                     None)
 
         match current with
-        | Some(TranscriptPosition.Summary source) when
+        | Some(TranscriptPosition.Summary source as currentPosition) when
             (findEntry source.entryId
              |> Option.exists (fun entry ->
                  source.offset < (TranscriptSummaryLayout.summarySource entry).Length
@@ -1083,7 +1098,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
 
                 if extend || keyboardSelecting then
                     selection <-
-                        captureSelection (selection |> Option.map _.anchor |> Option.defaultValue current.Value) next
+                        captureSelection (selection |> Option.map _.anchor |> Option.defaultValue currentPosition) next
 
                 cursor <- Some next
 
@@ -1297,10 +1312,8 @@ type TranscriptState
                         changes.Add(id, change)
                         change)
 
-        match sourceChange with
-        | Some _ when basis.selection.IsSome || basis.cursor.IsSome ->
-            let transition = Option.get pendingSourceChange
-
+        match pendingSourceChange, validCursor with
+        | Some transition, _ when basis.selection.IsSome || basis.cursor.IsSome ->
             let cursorIsValid position =
                 match validCursor, position with
                 | Some isValid, _ -> isValid position
@@ -1331,10 +1344,10 @@ type TranscriptState
                 Some entries,
                 pendingSourceChange
             )
-        | _ when basis.selection.IsNone && validCursor.IsSome ->
+        | _, Some isValid when basis.selection.IsNone ->
             TranscriptState(
                 { basis with
-                    cursor = basis.cursor |> Option.filter validCursor.Value },
+                    cursor = basis.cursor |> Option.filter isValid },
                 Some entries,
                 pendingSourceChange
             )
@@ -1364,7 +1377,6 @@ type TranscriptState
                     pendingSourceChange
                 )
             | None -> this.SetEntries entries.Value
-        | _ when basis.selection.IsSome || basis.cursor.IsSome -> this.SetEntries entries.Value
         | _ -> TranscriptState(basis, Some entries, pendingSourceChange)
 
     member this.Entry(id) = this.Current.entryIndex.TryFind id

@@ -10,26 +10,12 @@ open Galatea.Protocol
 open Galatea.Json
 open System.Threading
 
-type ClientAppearance =
-    | Auto
-    | HighContrastDark
-    | HighContrastLight
-
-type ClientPreferences =
-    { avatar: AvatarOptions option
-      appearance: ClientAppearance
-      colorEnabled: bool
-      simpleSymbols: bool }
+type ClientPreferences = { avatar: AvatarOptions option }
 
 /// Local presentation preferences. Callers choose the exact path; this module
 /// neither looks up application data nor changes backend configuration.
 module ClientPreferences =
-    let defaults: ClientPreferences =
-        { avatar = None
-          appearance = Auto
-          colorEnabled = true
-          simpleSymbols = false }
-
+    let defaults: ClientPreferences = { avatar = None }
 
     type AvatarFile =
         { model: string
@@ -41,17 +27,12 @@ module ClientPreferences =
           render_fps: float option
           output_fps: float option }
 
-    /// Wire shape of `tui.json`. Field names are the JSON member names.
+    /// Wire shape of `tui.json`. Legacy presentation keys are accepted and ignored on load.
     type File =
         { avatar: AvatarFile option
           appearance: string option
           color_enabled: bool option
           simple_symbols: bool option }
-
-    let private appearanceWire =
-        [ Auto, "auto"
-          HighContrastDark, "high_contrast_dark"
-          HighContrastLight, "high_contrast_light" ]
 
     let private lightingWire =
         [ AvatarLighting.Studio, "studio"; AvatarLighting.Authored, "authored" ]
@@ -68,14 +49,7 @@ module ClientPreferences =
             |> List.tryPick (fun (candidate, name) -> if name = raw then Some candidate else None)
             |> ofOption errorMessage
 
-    let private appearanceName = wireName appearanceWire
     let private lightingName = wireName lightingWire
-
-    let private parseAppearance =
-        parseWire
-            appearanceWire
-            defaults.appearance
-            "$.appearance must be auto, high_contrast_dark, or high_contrast_light."
 
     let validate (preferences: ClientPreferences) =
         match preferences.avatar with
@@ -146,13 +120,7 @@ module ClientPreferences =
     let private fromFile (file: File) : Result<ClientPreferences, string> =
         result {
             let! avatar = file.avatar |> traverseOption parseAvatar
-            let! appearance = parseAppearance file.appearance
-
-            return
-                { avatar = avatar
-                  appearance = appearance
-                  colorEnabled = file.color_enabled |> Option.defaultValue defaults.colorEnabled
-                  simpleSymbols = file.simple_symbols |> Option.defaultValue defaults.simpleSymbols }
+            return { avatar = avatar }
         }
 
     let private toFile (preferences: ClientPreferences) : File =
@@ -167,9 +135,9 @@ module ClientPreferences =
                   lighting = Some(lightingName options.Lighting)
                   render_fps = Some options.RenderFps
                   output_fps = Some options.OutputFps })
-          appearance = Some(appearanceName preferences.appearance)
-          color_enabled = Some preferences.colorEnabled
-          simple_symbols = Some preferences.simpleSymbols }
+          appearance = None
+          color_enabled = None
+          simple_symbols = None }
 
     let load path =
         result {

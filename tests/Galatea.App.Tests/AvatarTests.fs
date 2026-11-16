@@ -1212,8 +1212,7 @@ let tests =
                                     ClientPreferences.save path initial |> Result.defaultWith failtest
                                     let loaded = ClientPreferences.load path |> Result.defaultWith failtest
 
-                                    ClientPreferences.save path { loaded with simpleSymbols = true }
-                                    |> Result.defaultWith failtest
+                                    ClientPreferences.save path loaded |> Result.defaultWith failtest
 
                                     return
                                         Expect.equal
@@ -1498,7 +1497,7 @@ let tests =
 
                                     do!
                                         waitFor "settings replace avatar" (fun () ->
-                                            device.Contains "Settings" && not (device.Contains "AAAAAAAA"))
+                                            device.Contains "Config" && not (device.Contains "AAAAAAAA"))
 
                                     device.Push "\u001b"
                                     return! waitFor "avatar restored" (fun () -> device.Contains "AAAAAAAA")

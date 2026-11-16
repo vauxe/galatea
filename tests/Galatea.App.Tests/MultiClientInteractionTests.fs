@@ -380,7 +380,7 @@ let tests =
                                                     "terminal stays active after backend disconnect"
 
                                                 presentation.Push("\u0010reconnect")
-                                                do! waitFor presentation "Reconnect —" cancellation.Token
+                                                do! waitFor presentation "▍ Reconnect" cancellation.Token
                                                 presentation.Push("\r")
                                                 let secondReader = secondPeer
                                                 let secondWriter = secondPeer

@@ -40,6 +40,7 @@ type internal AvatarView
     let mutable help = false
     let mutable reported = false
     let mutable lastChoreography = ""
+    let mutable lastCoReading = false
     let fpsWindow = Stopwatch.StartNew()
     let mutable lastSequence = 0L
     let mutable renderFps, renderMs = 0, 0.
@@ -129,7 +130,8 @@ type internal AvatarView
                 bindings.Bind(press, callback)
             | _ -> ()
 
-    member _.Publish(width, height, snapshot: ClientSnapshot) =
+    member _.Publish(width, height, snapshot: ClientSnapshot, ?coReading: bool) =
+        let isCoReading = defaultArg coReading false
         let items = (ClientState.conversation snapshot).items
 
         if
@@ -144,45 +146,33 @@ type internal AvatarView
                 items
                 |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Streaming)
 
-        let sessionOpt =
-            (ClientState.conversation snapshot).session
-            |> Option.bind snapshot.sessions.TryFind
+        let choreographyState =
+            OscilloscopeView.choreographyWithStreaming (Some assistantStreaming) snapshot
 
-        let hasQuestion = sessionOpt |> Option.bind _.question |> Option.isSome
-
-        let hasFailure =
-            sessionOpt |> Option.exists (fun s -> s.state = SessionRunState.Failed)
-
-        let activityDesc = ClientChrome.activity snapshot |> Option.map snd
-
-        let choreography =
-            if hasFailure then
-                "Failed"
-            elif hasQuestion then
-                "Question"
-            elif assistantStreaming then
-                "Streaming"
-            elif
-                activityDesc
-                |> Option.exists (fun desc -> desc.StartsWith("Running ", StringComparison.Ordinal))
-            then
-                "Tool"
-            elif activityDesc.IsSome then
-                "Thinking"
-            else
-                "Idle"
+        let choreography = choreographyState.name
 
         let choreographed =
-            if choreography <> lastChoreography then
+            if choreography <> lastChoreography || isCoReading <> lastCoReading then
                 lastChoreography <- choreography
+                lastCoReading <- isCoReading
 
-                match choreography with
-                | "Failed" -> Some(Expression.Surprise, Vector2(-0.12f, -0.18f), None)
-                | "Question" -> Some(Expression.Happy, Vector2(0.0f, 0.14f), Some Galatea.Avatar.Action.Nod)
-                | "Streaming" -> Some(Expression.Happy, Vector2(0.0f, 0.08f), None)
-                | "Tool" -> Some(Expression.Neutral, Vector2(0.18f, -0.06f), None)
-                | "Thinking" -> Some(Expression.Shy, Vector2(-0.15f, 0.12f), None)
-                | _ -> Some(Expression.Neutral, Vector2.Zero, None)
+                let expr, baseGaze, actionOpt =
+                    match choreographyState with
+                    | ChoreographyState.Failed -> Expression.Surprise, Vector2(-0.12f, -0.18f), None
+                    | ChoreographyState.Question ->
+                        Expression.Happy, Vector2(0.0f, 0.14f), Some Galatea.Avatar.Action.Nod
+                    | ChoreographyState.Streaming -> Expression.Happy, Vector2(0.0f, 0.08f), None
+                    | ChoreographyState.Tool -> Expression.Neutral, Vector2(0.18f, -0.06f), None
+                    | ChoreographyState.Thinking -> Expression.Shy, Vector2(-0.15f, 0.12f), None
+                    | ChoreographyState.Idle -> Expression.Neutral, Vector2.Zero, None
+
+                let adjustedGaze =
+                    if isCoReading then
+                        Vector2(Math.Clamp(baseGaze.X + 0.30f, -1.f, 1.f), baseGaze.Y)
+                    else
+                        baseGaze
+
+                Some(expr, adjustedGaze, actionOpt)
             else
                 None
 
@@ -259,7 +249,13 @@ type internal AvatarView
             palette
             |> Option.map _.RecessedWell
             |> Option.filter ((<>) Color.Default)
-            |> Option.defaultValue (Rgb(7uy, 12uy, 19uy))
+            |> Option.defaultValue (Rgb(7uy, 11uy, 16uy))
+
+        let hairline =
+            palette
+            |> Option.map _.Hairline
+            |> Option.filter ((<>) Color.Default)
+            |> Option.defaultValue (Rgb(34uy, 52uy, 68uy))
 
         Ui.canvas
             { Measure = fun _ -> height
@@ -269,6 +265,33 @@ type internal AvatarView
                     match displayed with
                     | Some frame -> frame.Draw painter
                     | None -> painter.FillAll(Style.Default |> Style.withBackground background)
+
+                    // Holographic plinth glow along the bottom edge (Pepper's Ghost stage).
+                    if not help && painter.Height >= 8 && painter.Width >= 14 then
+                        let plinthLen = min 18 (max 8 (painter.Width / 2))
+                        let plinthX = max 0 ((painter.Width - plinthLen) / 2)
+                        let plinthY = painter.Height - 1
+
+                        let plinthBg =
+                            displayed
+                            |> Option.map (fun frame ->
+                                frame.Background(
+                                    Math.Clamp(plinthX, 0, frame.Width - 1),
+                                    Math.Clamp(plinthY, 0, frame.Height - 1)
+                                ))
+                            |> Option.defaultValue background
+
+                        let plinthRule = String.replicate plinthLen "─"
+
+                        painter.Write(
+                            plinthX,
+                            plinthY,
+                            plinthRule,
+                            Style.foreground hairline
+                            |> Style.withBackground plinthBg
+                            |> Style.withAttributes TextAttributes.Dim
+                        )
+                        |> ignore
 
                     let label x y text color =
                         if y >= 0 && y < painter.Height && x >= 0 && x < painter.Width then
@@ -427,8 +450,6 @@ type internal AvatarView
 
             bindings.Drag <- Some(drag false)
             bindings.RightDrag <- Some(drag true))
-
-    member this.Element(height: int) = this.RenderStage(columns, height)
 
     interface IDisposable with
         member _.Dispose() =

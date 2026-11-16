@@ -737,21 +737,28 @@ let tests =
                     let selected = ClientFeedback.select "main" next
                     Expect.equal selected.notice (Some "blocked again") "new operation may announce a failure"
 
-                testCase "preference results correlate to latest save without rolling back local appearance"
+                testCase "preference results correlate to latest save without rolling back local preferences"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
 
-                    let dark =
-                        { ClientPreferences.defaults with
-                            appearance = HighContrastDark }
+                    let avatarPrefs fps =
+                        { avatar =
+                            Some
+                                { Galatea.Avatar.AvatarOptions.Model = "/model.pmx"
+                                  Toons = None
+                                  Materials = None
+                                  Motion = None
+                                  Gpu = None
+                                  Lighting = Galatea.Avatar.AvatarLighting.Studio
+                                  RenderFps = fps
+                                  OutputFps = fps } }
 
-                    let light =
-                        { dark with
-                            appearance = HighContrastLight }
+                    let firstPrefs = avatarPrefs 30.
+                    let secondPrefs = avatarPrefs 60.
 
-                    let first = initial |> act (ClientAction.ChangePreferences(dark, true))
+                    let first = initial |> act (ClientAction.ChangePreferences(firstPrefs, true))
                     let firstId = first.interaction.preferencesPending.Value
-                    let second = first |> act (ClientAction.ChangePreferences(light, true))
+                    let second = first |> act (ClientAction.ChangePreferences(secondPrefs, true))
                     let secondId = second.interaction.preferencesPending.Value
 
                     let late =
@@ -773,17 +780,14 @@ let tests =
                             late
                         |> fst
 
-                    Expect.equal
-                        failed.interaction.preferences.appearance
-                        HighContrastLight
-                        "local appearance stays applied"
+                    Expect.equal failed.interaction.preferences secondPrefs "local preferences stay applied"
 
                     Expect.stringContains
                         failed.interaction.preferencesNotice.Value
                         "save failed"
                         "persistence failure is explicit"
 
-                    let retry = failed |> act (ClientAction.ChangePreferences(light, true))
+                    let retry = failed |> act (ClientAction.ChangePreferences(secondPrefs, true))
 
                     let doneState =
                         (ClientTransition.update 120 40)

@@ -97,6 +97,12 @@ type ClientFeedback =
         |> Option.orElse this.transient
 
 module ClientFeedback =
+    [<Literal>]
+    let demoEchoNotice = "Demo echo · /settings"
+
+    let actionTransient (feedback: ClientFeedback) =
+        feedback.transient |> Option.filter (fun t -> t <> "" && t <> demoEchoNotice)
+
     let empty =
         { conditions = Map.empty
           actionOwner = None

@@ -38,30 +38,52 @@ module internal CallPanel =
             | Some current -> current.state = CallRunState.Blocked
             | None -> blockedBySession
 
+        let targetName =
+            call |> Option.map _.target.name |> Option.defaultValue "Unavailable"
+
+        let stateLabel =
+            call
+            |> Option.map _.state.key
+            |> Option.defaultValue (
+                if blocked then
+                    "blocked (Session snapshot)"
+                else
+                    "Unavailable"
+            )
+
+        let approvalLabel =
+            call
+            |> Option.bind _.approval
+            |> Option.map (fun approval ->
+                TranscriptPresentation.approvalLabel approval + " (" + approval.reviewer + ")")
+
+        rows.Add(
+            renderKvGrid
+                frame
+                [ yield "Call", selectedCall
+                  yield "Target", targetName
+                  yield "State", stateLabel
+                  yield
+                      "Session",
+                      (call
+                       |> Option.map _.session
+                       |> Option.defaultValue (
+                           ClientState.selectedSession state
+                           |> Option.map _.session
+                           |> Option.defaultValue "Unavailable"
+                       ))
+                  match approvalLabel with
+                  | Some label -> yield "Approval", label
+                  | None -> () ]
+        )
+
+        rows.Add(renderSectionHeader frame "Details")
+
         let facts =
-            [ "Call: " + selectedCall
-              "Target: "
-              + (call |> Option.map _.target.name |> Option.defaultValue "Unavailable")
-              "State: "
-              + (call
-                 |> Option.map _.state.key
-                 |> Option.defaultValue (
-                     if blocked then
-                         "blocked (Session snapshot)"
-                     else
-                         "Unavailable"
-                 ))
-              "Session: "
-              + (call
-                 |> Option.map _.session
-                 |> Option.defaultValue (
-                     ClientState.selectedSession state
-                     |> Option.map _.session
-                     |> Option.defaultValue "Unavailable"
-                 ))
-              "Problem: "
-              + (call |> Option.bind _.problem |> Option.defaultValue "Unavailable")
-              "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]
+            [ match call |> Option.bind _.problem with
+              | Some problem -> yield "Problem: " + problem
+              | None -> ()
+              yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]
 
         let retainedText =
             retained

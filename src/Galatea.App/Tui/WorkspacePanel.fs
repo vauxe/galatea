@@ -36,7 +36,7 @@ module internal WorkspacePanel =
     let renderWorkspaceToolbar (frame: PanelRenderFrame) =
         let panel = frame.panel
         let rows = frame.rows
-        let ellipsis = frame.ellipsis
+        let ellipsis = "…"
         let dispatch = renderDispatch frame
         let actions = renderActions frame
         let pageModel = renderPageModel frame
@@ -65,6 +65,13 @@ module internal WorkspacePanel =
 
         let changeDirectory = renderDirectoryChange frame
         let openDirectory = renderOpenDirectory frame
+
+        if not reading then
+            rows.Add(
+                renderWorkspaceDeck frame (fun () ->
+                    if searchPage.IsSome then
+                        openDirectory (if directoryRoot = "" then "." else directoryRoot))
+            )
 
         if panel.name = PanelKind.Files then
             rows.Add(
@@ -105,17 +112,8 @@ module internal WorkspacePanel =
             rows.Add(
                 buttons
                     [ if panel.name = PanelKind.Changes then
-                          button "Files" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Files))
                           button "Refresh" refresh
                       else
-                          if searchPage.IsSome then
-                              button "Files" (fun () ->
-                                  openDirectory (if directoryRoot = "" then "." else directoryRoot))
-
-                          button "Changes" (fun () ->
-                              changePage (PanelAction.SetWorkspaceOptions false)
-                              dispatch (ClientAction.OpenPanel PanelKind.Changes))
-
                           button (if workspaceOptions then "Hide options" else "Options") (fun () ->
                               changePage (PanelAction.SetWorkspaceOptions(not (pageModel ()).workspaceOptions))) ]
             )
@@ -153,45 +151,70 @@ module internal WorkspacePanel =
 
         let lineValue = ClientEditors.panelText actions.target PanelField.Line "" state
         let button = renderButton frame
-        let entry = renderEntry frame
         let workspace = renderWorkspace frame
 
+        let entryAccept = renderEntryAccept frame
         let offsetField = PanelField.ByteOffset file
         let offsetDraft () = fieldText offsetField ""
 
-        rows.Add(
-            Ui.horizontal
-                [ (entry "Go to byte" offsetField (offsetDraft ())).FillWidth()
-                  button "Go" (fun () ->
-                      match Int32.TryParse(offsetDraft ()) with
-                      | true, position when position >= 0 ->
-                          workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset(int64 position), 8192))
-                      | _ ->
-                          dispatch (
-                              ClientAction.ValidationFailed(
-                                  (ClientOperation.Workspace WorkspaceOperation.Preview),
-                                  "Enter a nonnegative byte offset."
-                              )
-                          )) ]
-            |> Ui.fixedHeight 1
-        )
+        let goByte () =
+            match Int32.TryParse(offsetDraft ()) with
+            | true, position when position >= 0 ->
+                workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset(int64 position), 8192))
+            | _ ->
+                dispatch (
+                    ClientAction.ValidationFailed(
+                        (ClientOperation.Workspace WorkspaceOperation.Preview),
+                        "Enter a nonnegative byte offset."
+                    )
+                )
 
-        rows.Add(
-            Ui.horizontal
-                [ (entry "Go to line" PanelField.Line lineValue).FillWidth()
-                  button "Go to line" (fun () ->
-                      match Int32.TryParse(fieldText PanelField.Line "") with
-                      | true, position when position > 0 ->
-                          workspace (WorkspaceAction.Preview(file, PreviewPosition.Line position, 8192))
-                      | _ ->
-                          dispatch (
-                              ClientAction.ValidationFailed(
-                                  (ClientOperation.Workspace WorkspaceOperation.Preview),
-                                  "Enter a positive line number."
-                              )
-                          )) ]
-            |> Ui.fixedHeight 1
-        )
+        let goLine () =
+            match Int32.TryParse(fieldText PanelField.Line "") with
+            | true, position when position > 0 ->
+                workspace (WorkspaceAction.Preview(file, PreviewPosition.Line position, 8192))
+            | _ ->
+                dispatch (
+                    ClientAction.ValidationFailed(
+                        (ClientOperation.Workspace WorkspaceOperation.Preview),
+                        "Enter a positive line number."
+                    )
+                )
+
+        let byteRow =
+            let box = (entryAccept "Go to byte" offsetField (offsetDraft ()) goByte).FillWidth()
+            let btn = button "Go" goByte
+
+            let paddedBtn =
+                if defaultArg frame.height 24 >= 7 && frame.width >= 18 then
+                    Ui.pad 1 0 1 0 btn
+                else
+                    btn
+
+            Ui.horizontal [ box; paddedBtn ]
+
+        let lineRow =
+            let box = (entryAccept "Go to line" PanelField.Line lineValue goLine).FillWidth()
+            let btn = button "Go to line" goLine
+
+            let paddedBtn =
+                if defaultArg frame.height 24 >= 7 && frame.width >= 18 then
+                    Ui.pad 1 0 1 0 btn
+                else
+                    btn
+
+            Ui.horizontal [ box; paddedBtn ]
+
+        if frame.width >= 56 then
+            rows.Add(
+                Ui.horizontal
+                    [ byteRow |> Ui.fillWidth
+                      Ui.text " " |> Ui.fixedWidth 2
+                      lineRow |> Ui.fillWidth ]
+            )
+        else
+            rows.Add(byteRow)
+            rows.Add(lineRow)
 
     let renderWorkspacePreview (frame: PanelRenderFrame) =
         let savedReader =
@@ -319,7 +342,6 @@ module internal WorkspacePanel =
 
     let rec renderDirectoryTree (frame: PanelRenderFrame) depth directoryPath =
         let current = frame.actions.current
-        let preferences = (fun () -> (frame.actions.current ()).interaction.preferences)
 
         let panel = frame.panel
         let changePage = renderChangePage frame
@@ -363,12 +385,7 @@ module internal WorkspacePanel =
                         let prefix =
                             String.replicate depth "  "
                             + (if isDirectory then
-                                   (if (preferences ()).simpleSymbols then
-                                        if expandedDirectories.Contains file then "[-] " else "[+] "
-                                    elif expandedDirectories.Contains file then
-                                        "▾ "
-                                    else
-                                        "▸ ")
+                                   if expandedDirectories.Contains file then "▾ " else "▸ "
                                else
                                    "  ")
 

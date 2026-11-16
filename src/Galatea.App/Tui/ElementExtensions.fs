@@ -22,4 +22,3 @@ module internal ElementExtensions =
         member this.FillHeight() = Ui.fillHeight this
         member this.FillWidth() = Ui.fillWidth this
         member this.Fill() = Ui.fill this
-        member this.Bind(configure: Bindings -> unit) = Ui.bind configure this

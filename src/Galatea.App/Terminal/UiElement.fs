@@ -43,6 +43,7 @@ type Theme =
     { Text: Style
       Muted: Style
       Accent: Style
+      SecondaryAccent: Style
       Attention: Style
       Error: Style
       SimpleSymbols: bool
@@ -51,6 +52,7 @@ type Theme =
       Border: Style
       FocusedBorder: Style
       Surface: Color
+      FloatingSurface: Color
       Scrim: Color
       Placeholder: Style }
 
@@ -58,14 +60,16 @@ type Theme =
         { Text = Style.Default
           Muted = Style.Default |> Style.withAttributes TextAttributes.Dim
           Accent = Style.Default |> Style.withAttributes TextAttributes.Bold
+          SecondaryAccent = Style.Default |> Style.withAttributes TextAttributes.Bold
           Attention = Style.Default |> Style.withAttributes TextAttributes.Bold
           Error = Style.Default |> Style.withAttributes TextAttributes.Bold
           SimpleSymbols = false
           Selected = Style.Default |> Style.withAttributes TextAttributes.Reverse
           Hover = Style.Default |> Style.withAttributes TextAttributes.Underline
-          Border = Style.Default
+          Border = Style.Default |> Style.withAttributes TextAttributes.Dim
           FocusedBorder = Style.Default |> Style.withAttributes TextAttributes.Bold
           Surface = Default
+          FloatingSurface = Default
           Scrim = Default
           Placeholder = Style.Default |> Style.withAttributes TextAttributes.Dim }
 
@@ -90,6 +94,8 @@ type DragSession =
 type IFocusControl =
     abstract FocusNext: unit -> unit
     abstract FocusPrevious: unit -> unit
+    abstract FocusVertical: delta: int -> unit
+    abstract FocusHorizontal: delta: int -> unit
     abstract Focus: key: string -> unit
 
 /// Identifies a built-in role on a key binding so customizers can rebind or remove it without hardcoding key chords.
@@ -258,12 +264,23 @@ type ButtonSpec =
       Style: Style option
       Activate: unit -> unit }
 
+[<RequireQualifiedAccess; Struct>]
+type ListValueTone =
+    | Accent
+    | SecondaryAccent
+    | Muted
+    | Attention
+
 /// A list with one highlighted item. `Selected` is the owner's current choice;
 /// the list follows it whenever it changes, and reports keyboard or pointer
 /// movement through `OnFocus`.
 type ListSpec =
     {
         Items: string list
+        /// Optional `(valueStartIndex, tone)` per item for right-aligned value coloring.
+        ValueColumns: (int * ListValueTone) option list
+        /// Draw the active selection marker (`▍ ` / `> `) even while focus is elsewhere.
+        ActiveWhenUnfocused: bool
         /// Optional owner identity for retained view state, independent of the focus key.
         ViewKey: string option
         Selected: int
@@ -315,6 +332,8 @@ type Element =
         Key: string
         /// A named area for focus navigation, such as "composer".
         Region: string
+        /// Exclude from `FocusVertical` unless no other target exists in that direction.
+        SkipVerticalNavigation: bool
         Width: Size
         Height: Size
         Configure: (Bindings -> unit) list
@@ -355,6 +374,7 @@ module Ui =
         { Node = node
           Key = ""
           Region = ""
+          SkipVerticalNavigation = false
           Width = Size.Fill 1
           Height = Size.Content
           Configure = [] }
@@ -449,6 +469,11 @@ module Ui =
 
     let key value (element: Element) = { element with Key = value }
     let region value (element: Element) = { element with Region = value }
+
+    let skipVertical (element: Element) =
+        { element with
+            SkipVerticalNavigation = true }
+
     let width size (element: Element) = { element with Width = size }
     let height size (element: Element) = { element with Height = size }
 

@@ -44,15 +44,14 @@ let tests =
                                     Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
                                     Expect.equal shared.supportingRows full.supportingRows "supporting controls"
                                     Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
-                testCase "idle footer advertises Ctrl+P commands without slash duplication"
+                testCase "idle footer advertises / commands"
                 <| fun _ ->
                     let empty = draft ""
                     let wide = footer 80 empty
-                    Expect.stringContains wide.text "Ctrl+P commands" "idle footer advertises Ctrl+P commands"
-                    Expect.isFalse (wide.text.Contains "/ commands") "slash command hint is removed"
+                    Expect.stringContains wide.text "/ commands" "idle footer advertises / commands"
 
                     let narrow = footer 40 empty
-                    Expect.stringContains narrow.text "Ctrl+P commands" "40-column idle footer retains Ctrl+P commands"
+                    Expect.stringContains narrow.text "/ commands" "40-column idle footer retains / commands"
 
                     Expect.isLessThanOrEqual
                         (TextWidth.measure narrow.text)
@@ -129,17 +128,9 @@ let tests =
                 <| fun _ ->
                     let state = draft ""
 
-                    let state =
-                        { state with
-                            interaction =
-                                { state.interaction with
-                                    preferences =
-                                        { state.interaction.preferences with
-                                            simpleSymbols = true } } }
-
                     let text = (footer 80 state).text
-                    Expect.isFalse (text.Contains("Left Sessions")) "simple symbols omit Left Sessions"
-                    Expect.isFalse (text.Contains("← Sessions")) "rich symbols omit ← Sessions"
+                    Expect.isFalse (text.Contains("Left Sessions")) "hints omit Left Sessions"
+                    Expect.isFalse (text.Contains("← Sessions")) "hints omit ← Sessions"
                 testCase "complete hints fit narrow windows without partial key labels"
                 <| fun _ ->
                     for width in [ 20; 28; 40; 60; 80 ] do

@@ -2571,15 +2571,14 @@ let tests =
                     Expect.isEmpty conversation.interaction.navigation "explicit destination consumes origin"
                     let settingsFromStatus = step (ClientAction.OpenPanel PanelKind.Settings) status
 
-                    let preferences =
-                        step (ClientAction.OpenPanel PanelKind.Preferences) settingsFromStatus
+                    let helpPanel = step (ClientAction.OpenPanel PanelKind.Help) settingsFromStatus
 
-                    let settingsAgain = step ClientAction.ClosePanel preferences
+                    let settingsAgain = step ClientAction.ClosePanel helpPanel
 
                     Expect.equal
                         (settingsAgain.panel |> Option.map _.name)
                         (Some PanelKind.Settings)
-                        "closing preferences returns to Settings"
+                        "closing Help returns to Settings"
 
                     let statusAgain = step ClientAction.ClosePanel settingsAgain
 
@@ -2597,7 +2596,7 @@ let tests =
 
                     let covered =
                         settingsFromStatus
-                        |> step (ClientAction.OpenPanel PanelKind.Preferences)
+                        |> step (ClientAction.OpenPanel PanelKind.Help)
                         |> step (ClientAction.OpenPanel PanelKind.Status)
 
                     let received, _ = (ClientTransition.update 120 40) response covered
@@ -2605,7 +2604,7 @@ let tests =
 
                     Expect.equal
                         (afterStatus.panel |> Option.map _.name)
-                        (Some PanelKind.Preferences)
+                        (Some PanelKind.Help)
                         "closing covered status returns through the panel stack"
 
                     let afterPrefs = step ClientAction.ClosePanel afterStatus
@@ -2613,7 +2612,7 @@ let tests =
                     Expect.equal
                         (afterPrefs.panel |> Option.map _.name)
                         (Some PanelKind.Settings)
-                        "closing preferences returns to Settings"
+                        "closing Help returns to Settings"
 
                     let afterSettings = step ClientAction.ClosePanel afterPrefs
 
@@ -2636,7 +2635,7 @@ let tests =
                     Expect.isEmpty restored.interaction.navigation "all return frames were consumed"
 
 
-                testCase "opening settings requests its Back control before tab navigation"
+                testCase "opening settings focuses its interactive list directly instead of Back"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply (ClientAction.OpenPanel PanelKind.Settings) initial
@@ -2647,13 +2646,15 @@ let tests =
                         { Key = key
                           Region = region
                           Bounds = Rect.Empty
-                          IsEditor = region = "composer" }
+                          IsEditor = region = "composer"
+                          SkipVerticalNavigation = false }
 
                     let targets =
                         [ target "settings:button:Back" "panel"
-                          target "settings:button:Current Session" "panel"
-                          target "settings:button:New Session defaults" "panel"
-                          target "settings:button:Interface" "panel"
+                          target "settings:button:Status" "panel"
+                          target "settings:button:Config" "panel"
+                          target "settings:button:Tools" "panel"
+                          target "settings:list:settings-fields" "panel"
                           target "main:message" "composer" ]
 
                     Expect.equal focused.interaction.terminal.FocusedRegion "panel" "panel is the requested region"
@@ -2662,8 +2663,8 @@ let tests =
 
                     Expect.equal
                         (ClientNavigation.fallback focused "panel" targets |> Option.map _.Key)
-                        (Some "settings:button:Back")
-                        "the first Settings tab stop is Back"
+                        (Some "settings:list:settings-fields")
+                        "Settings opens directly onto its parameter list"
 
                 testCase "reference capture closes its matching panel in one state transition"
                 <| fun _ ->

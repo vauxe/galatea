@@ -96,7 +96,11 @@ let tests =
 
                         let selectedCell x y =
                             terminal.Cell(x, y)
-                            |> Option.exists (fun cell -> cell.Attributes.HasFlag TextAttributes.Reverse)
+                            |> Option.exists (fun cell ->
+                                cell.Attributes.HasFlag TextAttributes.Reverse
+                                || (cell.Background.HasValue
+                                    && (terminal.Cell(0, y)
+                                        |> Option.forall (fun margin -> cell.Background <> margin.Background))))
 
                         let findText () =
                             terminal.Screen.Split('\n')

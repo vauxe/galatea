@@ -288,34 +288,29 @@ module internal ItemPanel =
                    else "Copy message"),
                   copy copyAction
                   match retained with
-                  | Some item when
-                      item.kind = ItemKind.User
-                      && item.state = ItemState.Pending
-                      && item.record.IsSome
-                      ->
+                  | Some({ kind = ItemKind.User
+                           state = ItemState.Pending
+                           record = Some identity }) ->
                       "withdraw",
                       "Withdraw pending message",
-                      (fun () ->
-                          let identity = item.record.Value
-                          control (fun session -> ControlRequest.WithdrawInput(session, identity.value)))
+                      (fun () -> control (fun session -> ControlRequest.WithdrawInput(session, identity.value)))
                   | _ -> ()
                   match retained with
-                  | Some item when
-                      item.kind = ItemKind.User
-                      && item.record.IsSome
-                      && (ClientState.rewindCandidates state
-                          |> List.exists (fun candidate -> candidate.id = item.id))
+                  | Some({ kind = ItemKind.User
+                           record = Some identity } as item) when
+                      ClientState.rewindCandidates state
+                      |> List.exists (fun candidate -> candidate.id = item.id)
                       ->
                       "rewind",
                       "Rewind before this turn",
-                      (fun () -> dispatch (ClientAction.RewindPrompt item.record.Value.value))
+                      (fun () -> dispatch (ClientAction.RewindPrompt identity.value))
 
                       "fork",
                       "Fork before this turn",
                       (fun () ->
                           let selector = "fork-" + Guid.NewGuid().ToString("N")
 
-                          control (fun session -> ControlRequest.Fork(session, selector, Some item.record.Value.value)))
+                          control (fun session -> ControlRequest.Fork(session, selector, Some identity.value)))
                   | _ -> ()
                   if not contextSelected then
                       match contextCode with
@@ -467,16 +462,12 @@ module internal ItemPanel =
                             )
                         )
 
-                        let chunk = value.text
-
-                        if chunk.IsSome then
+                        match value.text with
+                        | Some chunk ->
                             rows.Add(
-                                display
-                                    (ReaderSlot.Part index)
-                                    (sprintf "Retained bytes %d–%d" start finish)
-                                    chunk.Value
+                                display (ReaderSlot.Part index) (sprintf "Retained bytes %d–%d" start finish) chunk
                             )
-                        else
+                        | None ->
                             rows.Add(
                                 display
                                     (ReaderSlot.Part index)

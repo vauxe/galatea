@@ -86,49 +86,70 @@ module internal ModelPanel =
 
                 dispatch (ClientState.control (fun session -> ControlRequest.Bind(session, change)) latest)
 
-        rows.Add(
-            text (
-                if view.session.IsSome then
-                    "Current Session · "
-                    + (ClientState.selectedSession state
-                       |> Option.map SessionDisplay.snapshot
-                       |> Option.defaultValue "New session")
-                else
-                    "New conversation · local choice until the first message"
-            )
-        )
-
-        rows.Add(text ("Current model: " + (if currentModel = "" then "unspecified" else currentModel)))
+        rows.Add(renderInspectorTabs frame)
+        rows.Add(renderSectionHeader frame "Active Binding")
 
         rows.Add(
-            text (
-                "Current reasoning: "
-                + (if currentEffort = "" then "default" else currentEffort)
-            )
+            renderKvGrid
+                frame
+                [ "Scope",
+                  (if view.session.IsSome then
+                       "Current Session · "
+                       + (ClientState.selectedSession state
+                          |> Option.map SessionDisplay.snapshot
+                          |> Option.defaultValue "New session")
+                   else
+                       "New conversation")
+                  "Current model", (if currentModel = "" then "unspecified" else currentModel)
+                  "Current reasoning", (if currentEffort = "" then "default" else currentEffort)
+                  "Saved default", SettingFields.field SettingField.Model saved
+                  "Candidate", (if chosenModel = "" then "none" else chosenModel) ]
         )
 
-        rows.Add(text ("Saved default: " + SettingFields.field SettingField.Model saved))
-        rows.Add(text ("Candidate: " + (if chosenModel = "" then "none" else chosenModel)))
+        rows.Add(renderSectionHeader frame "Model")
         rows.Add(renderEntryAccept frame "Model" PanelField.Model chosenModel apply)
+
+        let modelFilter = (fieldText PanelField.ModelFilter "").Trim()
+
+        let filteredModels =
+            settingsChoices _.model_choices
+            |> List.filter (fun name ->
+                modelFilter = ""
+                || name.Contains(modelFilter, StringComparison.OrdinalIgnoreCase))
+
+        let savedDefaultModel = SettingFields.field SettingField.Model saved
 
         rows.Add(
             listNamed
                 PanelListSlot.ModelChoices
-                (settingsChoices _.model_choices
-                 |> List.map (fun name -> name, name, fun () -> setDraft PanelField.Model name))
+                (filteredModels
+                 |> List.map (fun name ->
+                     let tag =
+                         if name = currentModel then "current"
+                         elif name = savedDefaultModel then "default"
+                         else "select"
+
+                     name, formatMenuRow frame.width name tag, fun () -> setDraft PanelField.Model name))
         )
 
+        if (settingsChoices _.model_choices).Length > 4 then
+            rows.Add(renderFilterRow frame PanelField.ModelFilter)
+
+        rows.Add(renderSectionHeader frame "Reasoning")
         rows.Add(renderEntryAccept frame "Reasoning effort" PanelField.ReasoningEffort chosenEffort apply)
 
         rows.Add(
             listNamed
                 PanelListSlot.ReasoningChoices
-                (("", "Default reasoning", fun () -> setDraft PanelField.ReasoningEffort "")
+                (("",
+                  formatMenuRow frame.width "Default reasoning" (if currentEffort = "" then "current" else "select"),
+                  fun () -> setDraft PanelField.ReasoningEffort "")
                  :: (settingsChoices _.reasoning_choices
-                     |> List.map (fun name -> name, name, fun () -> setDraft PanelField.ReasoningEffort name)))
+                     |> List.map (fun name ->
+                         name,
+                         formatMenuRow frame.width name (if name = currentEffort then "current" else "select"),
+                         fun () -> setDraft PanelField.ReasoningEffort name)))
         )
-
-        rows.Add(text "The backend checks model and reasoning choices when applied.")
 
         rows.Add(
             buttons
@@ -137,6 +158,5 @@ module internal ModelPanel =
                            "Use in this Session"
                        else
                            "Use for this conversation")
-                      apply
-                  button "More settings" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Settings)) ]
+                      apply ]
         )

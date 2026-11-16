@@ -1027,11 +1027,11 @@ let tests =
 
                         Expect.equal
                             (view.Rows |> Array.map _.text)
-                            [| "┃ Request"
+                            [| "▐ Request"
                                ""
-                               "╭─ Thinking"
-                               "│   check one"
-                               "╰─ Read source"
+                               "╭─ ▾ Thinking"
+                               "│ ⋮ check one"
+                               "╰─ ▾ Read source"
                                "  └ first result"
                                "    second result"
                                ""
@@ -1049,7 +1049,7 @@ let tests =
                         Expect.isNone (view.HitTest(0, 4)) "tool spine inset is outside summary text"
 
                         Expect.equal
-                            (view.HitTest(3, 4))
+                            (view.HitTest(5, 4))
                             (Some(TranscriptPosition.Summary(position "tool" 0)))
                             "tool text remains the summary hit target"
 
@@ -1085,7 +1085,12 @@ let tests =
                             summary = { parts = [ ActionPart, "Run" ] } }
 
                     let simple = (state 40 8 [ tool; answer ]).SetSimpleSymbols(true).Layout(40, 8)
-                    Expect.equal simple.Rows[0].text "-- Run" "simple symbols retain the tool spine inset"
+
+                    Expect.equal
+                        simple.Rows[0].text
+                        "-- [-] Run"
+                        "simple symbols retain the tool spine inset and disclosure"
+
                     Expect.equal simple.Rows[1].text "  | abcdef" "simple symbols retain the tool branch"
                     Expect.equal simple.Rows[3].text "  abcdef" "simple symbols retain the assistant inset"
 
@@ -1126,38 +1131,40 @@ let tests =
                            "You"
                            "alpha"
                            ""
-                           "╭─ Read source"
-                           "│   hidden"
-                           "╰─ Run tests"
-                           "  └ unshown"
+                           "╭─ ▸ Read source"
+                           "╰─ ▸ Run tests"
                            ""
                            "Assistant"
                            "omega" |]
-                        "adjacent labelled blocks connect via activity spine, and short tool output is inline"
+                        "adjacent labelled blocks connect via activity spine, and completed tools fold to 1-line spine rows"
 
                     view <- select view { entryId = "user"; offset = 1 } { entryId = "assistant"; offset = 3 }
 
                     Expect.equal
                         view.SelectedText
-                        "lpha\n\nRead source\n\nhidden\n\nRun tests\n\nunshown\n\nAssistant\n\nome"
-                        "copy includes visible summaries and inline output"
+                        "lpha\n\nRead source\n\nRun tests\n\nAssistant\n\nome"
+                        "copy includes visible summaries and excludes folded tool bodies"
 
-                    view <- view.Layout(16, 12)
+                    view <- view.Layout(20, 12)
 
                     Expect.equal
                         view.SelectedText
-                        "lpha\n\nRead source\n\nhidden\n\nRun tests\n\nunshown\n\nAssistant\n\nome"
+                        "lpha\n\nRead source\n\nRun tests\n\nAssistant\n\nome"
                         "selection remains region anchored after resize"
 
                     view <-
                         view.SetEntries [ entry "plain" "preface"; user; { read with expanded = true }; run; assistant ]
 
-                    view <- view.Layout(16, 12)
-                    Expect.equal view.Rows[4].text "╭─ Read source" "short output has no disclosure marker"
+                    view <- view.Layout(20, 12)
+
+                    Expect.equal
+                        view.Rows[4].text
+                        "╭─ ▾ Read source"
+                        "expanded completed tool marks its disclosure state"
 
                     Expect.equal
                         view.SelectedText
-                        "lpha\n\nRead source\n\nhidden\n\nRun tests\n\nunshown\n\nAssistant\n\nome"
+                        "lpha\n\nRead source\n\nRun tests\n\nAssistant\n\nome"
                         "later expansion cannot grow the previously captured selection"
                 testCase "complete Markdown hides syntax while incomplete source stays visible"
                 <| fun _ ->
@@ -1792,7 +1799,7 @@ let tests =
                     view <- view.SetEntries [ entry "older" "before"; entry "a" "first"; entry "b" "second" ]
                     view <- view.Layout(8, 1)
                     Expect.equal view.VisibleRows[0].entryId "a" "prepended page does not jump the reader"
-                testCase "short reasoning shows its body without an expansion control"
+                testCase "short reasoning folds when complete and unfolds on expansion"
                 <| fun _ ->
                     let item =
                         { entry "reason" "hidden" with
@@ -1804,23 +1811,23 @@ let tests =
 
                     Expect.equal
                         (view.Rows |> Array.map _.text)
-                        [| "╶─ Reasoning"; "    hidden" |]
-                        "short body is visible"
+                        [| "╶─ ▸ Reasoning" |]
+                        "completed unexpanded reasoning folds to a single summary row"
 
-                    Expect.equal (view.HitDisclosure(0, 0)) None "short detail has no disclosure"
+                    Expect.equal (view.HitDisclosure(3, 0)) (Some "reason") "folded reasoning exposes disclosure"
                     view <- view.SetEntries [ { item with expanded = true } ]
                     view <- view.Layout(30, 5)
 
                     Expect.equal
                         (view.Rows |> Array.map _.text)
-                        [| "╶─ Reasoning"; "    hidden" |]
-                        "expansion has no effect"
+                        [| "╶─ ▾ Reasoning"; "  ⋮ hidden" |]
+                        "expansion reveals the trace body"
 
                     Expect.equal
                         (view.Rows[0].cells |> List.map _.sourceStart)
-                        [ -1; -1; -1; 0; 1; 2; 3; 4; 5; 6; 7; 8 ]
-                        "header text stays selectable after the decorative spine"
-                testCase "tool and reasoning previews start only after twenty rendered body rows"
+                        [ -1; -1; -1; -1; -1; 0; 1; 2; 3; 4; 5; 6; 7; 8 ]
+                        "header text stays selectable after the decorative spine and disclosure"
+                testCase "active tool and reasoning show a rolling four-row window and fold when complete"
                 <| fun _ ->
                     for kind in [ Tool; Reasoning ] do
                         let label = if kind = Tool then "Read source" else "Reasoning"
@@ -1828,48 +1835,70 @@ let tests =
                         let lines count =
                             [ 1..count ] |> List.map (sprintf "line%02d") |> String.concat "\n"
 
-                        let item =
-                            { entry "detail" (lines 20) with
+                        let active =
+                            { entry "detail" (lines 4) with
                                 kind = kind
                                 summary = TranscriptSummary.plain label
+                                state = Galatea.Protocol.ItemState.Streaming
+                                complete = false
                                 expanded = false }
 
-                        let finalBodyRow = "    line20"
-                        let expandedFinalRow = "    line21"
+                        let finalFourRow = if kind = Reasoning then "  ⋮ line04" else "    line04"
+                        let rollingFinalRow = if kind = Reasoning then "  ⋮ line05" else "    line05"
+                        let expandedFinalRow = if kind = Reasoning then "  ⋮ line21" else "    line21"
 
-                        let exactlyTwenty = state 80 25 [ item ]
-                        Expect.equal exactlyTwenty.Rows.Length 21 "twenty body rows are shown in full"
-                        Expect.equal exactlyTwenty.Rows[0].text ("╶─ " + label) "short header has no disclosure"
-                        Expect.equal (exactlyTwenty.HitDisclosure(0, 0)) None "full output has no disclosure"
-                        Expect.equal exactlyTwenty.Rows[20].text finalBodyRow "last full row stays visible"
+                        let inlineFour = state 80 25 [ active ]
+                        Expect.equal inlineFour.Rows.Length 5 "four active body rows are shown in full"
+                        Expect.equal inlineFour.Rows[0].text ("╶─ " + label) "short active header has no disclosure"
+                        Expect.equal (inlineFour.HitDisclosure(0, 0)) None "inline active output has no disclosure"
+                        Expect.equal inlineFour.Rows[4].text finalFourRow "fourth active row stays visible"
 
-                        let preview = state 80 25 [ { item with text = lines 21 } ]
-                        Expect.equal preview.Rows.Length 22 "long output has twenty rows and an omission"
-                        Expect.equal preview.Rows[0].text ("╶─ ▸ " + label) "long output has a disclosure"
-                        Expect.equal preview.Rows[20].text finalBodyRow "preview keeps its first twenty rows"
-                        Expect.equal preview.Rows[21].style Omission "omission is a separate row"
+                        let rolling = state 80 25 [ { active with text = lines 5 } ]
 
                         Expect.equal
-                            preview.Rows[21].text
-                            "    … 1 more line (expand)"
-                            "omission reports the number of hidden rendered rows"
+                            rolling.Rows.Length
+                            6
+                            "active output above four rows renders omission + four tail rows"
 
-                        Expect.equal (preview.HitDisclosure(2, 0)) None "header spine inset is not disclosure"
-                        Expect.equal (preview.HitDisclosure(3, 0)) (Some "detail") "long output can expand"
-                        Expect.equal (preview.HitDisclosure(5, 0)) None "summary starts after the disclosure"
+                        Expect.equal rolling.Rows[0].text ("╶─ ▸ " + label) "rolling window header has a disclosure"
+                        Expect.equal rolling.Rows[1].style Omission "omission precedes the rolling tail window"
 
-                        let simple = preview.SetSimpleSymbols(true).Layout(80, 25)
+                        Expect.equal
+                            rolling.Rows[1].text
+                            ((if kind = Reasoning then "  ⋮ " else "  └ ") + "… 1 earlier line (expand)")
+                            "omission reports the number of hidden earlier rows"
+
+                        Expect.equal rolling.Rows[5].text rollingFinalRow "rolling window ends on the latest row"
+                        Expect.equal (rolling.HitDisclosure(2, 0)) None "header spine inset is not disclosure"
+                        Expect.equal (rolling.HitDisclosure(3, 0)) (Some "detail") "rolling output can expand"
+                        Expect.equal (rolling.HitDisclosure(5, 0)) None "summary starts after the disclosure"
+
+                        let simple = rolling.SetSimpleSymbols(true).Layout(80, 25)
                         Expect.equal simple.Rows[0].text ("-- [+] " + label) "simple disclosure keeps its inset"
                         Expect.equal (simple.HitDisclosure(2, 0)) None "simple inset is not disclosure"
                         Expect.equal (simple.HitDisclosure(6, 0)) (Some "detail") "full simple marker is clickable"
                         Expect.equal (simple.HitDisclosure(7, 0)) None "simple summary is not disclosure"
 
+                        let folded =
+                            state
+                                80
+                                25
+                                [ { active with
+                                      text = lines 21
+                                      state = Galatea.Protocol.ItemState.Complete
+                                      complete = true } ]
+
+                        Expect.equal folded.Rows.Length 1 "completed unexpanded entry folds to one summary row"
+                        Expect.equal folded.Rows[0].text ("╶─ ▸ " + label) "folded header retains disclosure"
+
                         let expanded =
                             state
                                 80
                                 25
-                                [ { item with
+                                [ { active with
                                       text = lines 21
+                                      state = Galatea.Protocol.ItemState.Complete
+                                      complete = true
                                       expanded = true } ]
 
                         Expect.equal expanded.Rows.Length 22 "expansion restores the whole body"
@@ -1881,21 +1910,21 @@ let tests =
                     let lines count = String.replicate count "abcd"
 
                     let item =
-                        { entry "tool" (lines 10) with
+                        { entry "tool" (lines 2) with
                             kind = Tool
                             summary = { parts = [ ActionPart, "Run" ] }
                             complete = false
                             expanded = false }
 
-                    let exactlyTwenty = state 6 25 [ item ]
-                    Expect.equal exactlyTwenty.Rows.Length 21 "ten four-column chunks wrap to twenty inset rows"
-                    Expect.equal (exactlyTwenty.HitDisclosure(0, 0)) None "wrapped output fitting limit stays inline"
+                    let inlineFour = state 6 25 [ item ]
+                    Expect.equal inlineFour.Rows.Length 5 "two four-column chunks wrap to four inset rows"
+                    Expect.equal (inlineFour.HitDisclosure(0, 0)) None "wrapped output fitting limit stays inline"
 
-                    let preview = exactlyTwenty.SetEntries [ { item with text = lines 11 } ]
-                    Expect.equal preview.Rows.Length 22 "one more wrapped line makes a preview"
-                    Expect.equal preview.Rows[20].text "    cd" "first twenty rendered rows remain visible"
-                    Expect.equal preview.Rows[21].style Omission "streaming output indicates omitted rows"
-                    Expect.equal preview.Rows[21].text "    …" "narrow omission remains recognizable"
+                    let preview = inlineFour.SetEntries [ { item with text = lines 3 } ]
+                    Expect.equal preview.Rows.Length 6 "crossing four wrapped rows switches to rolling tail window"
+                    Expect.equal preview.Rows[1].style Omission "streaming output indicates omitted earlier rows"
+                    Expect.equal preview.Rows[1].text "  └ …" "narrow omission remains recognizable"
+                    Expect.equal preview.Rows[5].text "    cd" "latest wrapped tail row remains visible"
 
                     let describe (view: TranscriptState) =
                         view.Rows
@@ -1903,34 +1932,34 @@ let tests =
 
                     Expect.equal
                         (describe preview)
-                        (describe (state 6 25 [ { item with text = lines 11 } ]))
+                        (describe (state 6 25 [ { item with text = lines 3 } ]))
                         "crossing the preview boundary matches a fresh layout"
 
-                    let appended = preview.SetEntries [ { item with text = lines 12 } ]
-                    Expect.equal appended.Rows[1].text "  └ ab" "append never replaces the initial preview"
-                    Expect.equal appended.Rows[20].text "    cd" "append keeps the same preview boundary"
-                    Expect.equal appended.Rows[21].style Omission "append still marks hidden output"
+                    let appended = preview.SetEntries [ { item with text = lines 4 } ]
+                    Expect.equal appended.Rows.Length 6 "rolling window stays bounded across appends"
+                    Expect.equal appended.Rows[1].style Omission "append still marks hidden earlier output"
+                    Expect.equal appended.Rows[5].text "    cd" "append keeps the newest tail row visible"
 
                     Expect.equal
                         (describe appended)
-                        (describe (state 6 25 [ { item with text = lines 12 } ]))
+                        (describe (state 6 25 [ { item with text = lines 4 } ]))
                         "later streamed appends match a fresh layout"
 
                     let expanded =
                         appended.SetEntries
                             [ { item with
-                                  text = lines 12
+                                  text = lines 4
                                   expanded = true } ]
 
-                    Expect.equal expanded.Rows[24].text "    cd" "manual expansion reaches the appended tail"
+                    Expect.equal expanded.Rows[8].text "    cd" "manual expansion reaches the full wrapped body"
 
                     let collapsed =
                         expanded.SetEntries
                             [ { item with
-                                  text = lines 12
+                                  text = lines 4
                                   expanded = false } ]
 
-                    Expect.equal collapsed.Rows[21].style Omission "collapsing returns to the initial preview"
+                    Expect.equal collapsed.Rows[1].style Omission "collapsing returns to the rolling window"
                 testCase "dragging right across a reasoning summary selects its own text"
                 <| fun _ ->
                     let item =
@@ -2032,12 +2061,16 @@ let tests =
                         { entry "reason" (lines "reason") with
                             kind = Reasoning
                             summary = TranscriptSummary.plain "Reasoning"
+                            state = Galatea.Protocol.ItemState.Streaming
+                            complete = false
                             expanded = false }
 
                     let tool =
                         { entry "tool" (lines "result") with
                             kind = Tool
                             summary = TranscriptSummary.plain "Read source"
+                            state = Galatea.Protocol.ItemState.Streaming
+                            complete = false
                             expanded = false }
 
                     let reply = entry "reply" "answer"
@@ -2048,20 +2081,20 @@ let tests =
                             .BeginSelectionAt(TranscriptPosition.Summary(position "reason" 0))
                             .ExtendSelectionAt(TranscriptPosition.Text(position "reply" 3))
 
-                    let firstTwenty prefix =
-                        [ 1..20 ] |> List.map (sprintf "%s%02d" prefix) |> String.concat "\n"
+                    let tailFour prefix =
+                        [ 18..21 ] |> List.map (sprintf "%s%02d" prefix) |> String.concat "\n"
 
                     let expected =
                         "Reasoning\n\n"
-                        + firstTwenty "reason"
+                        + tailFour "reason"
                         + "\n\nRead source\n\n"
-                        + firstTwenty "result"
+                        + tailFour "result"
                         + "\n\nans"
 
-                    Expect.equal selected.SelectedText expected "copy contains only rendered preview source"
-                    Expect.equal selected.SelectedMarkdown expected "hidden source stays outside Markdown copy"
-                    Expect.isFalse (selected.SelectedText.Contains "reason21") "omitted reasoning is excluded"
-                    Expect.isFalse (selected.SelectedText.Contains "result21") "omitted result is excluded"
+                    Expect.equal selected.SelectedText expected "copy contains only rendered rolling-window source"
+                    Expect.equal selected.SelectedMarkdown expected "hidden earlier source stays outside Markdown copy"
+                    Expect.isFalse (selected.SelectedText.Contains "reason01") "omitted earlier reasoning is excluded"
+                    Expect.isFalse (selected.SelectedText.Contains "result01") "omitted earlier result is excluded"
 
                     let expanded =
                         selected.SetEntries [ { reason with expanded = true }; { tool with expanded = true }; reply ]
@@ -2077,7 +2110,7 @@ let tests =
 
                     Expect.equal
                         (message.Rows |> Array.map _.text)
-                        [| "┃ **literal**"; "┃ next" |]
+                        [| "▐ **literal**"; "▐ next" |]
                         "user source stays literal"
 
                     Expect.equal
@@ -2100,7 +2133,7 @@ let tests =
 
                     Expect.equal
                         (wrapped.Rows |> Array.map _.text)
-                        [| "┃ abcd"; "┃ efg"; "┃ next" |]
+                        [| "▐ abcd"; "▐ efg"; "▐ next" |]
                         "hard and soft continuations share the input beam"
 
                     Expect.equal
@@ -2208,12 +2241,16 @@ let tests =
                     view <- view.Scroll 1
                     Expect.equal view.VisibleRows[0].text "  └ line01" "reader can inspect source"
                     view <- view.SetEntries [ entry "before" "earlier"; folded; entry "after" "later" ]
-                    Expect.equal view.VisibleRows[0].text "  └ line01" "collapse keeps a still-visible source anchor"
 
-                    Expect.isTrue
-                        (view.Rows
-                         |> Array.exists (fun row -> row.entryId = "tool" && row.style = Omission))
-                        "collapsed detail again caps the output"
+                    Expect.equal
+                        view.VisibleRows[0].text
+                        "╶─ ▸ Read · src/Auth.fs · 21 lines"
+                        "collapse keeps the folded entry header in view"
+
+                    Expect.equal
+                        (view.Rows |> Array.filter (fun row -> row.entryId = "tool" && row.text <> "")).Length
+                        1
+                        "collapsed completed detail folds back to a single spine row"
                 testCase "bookmark restores source anchored reading and selection after resize"
                 <| fun _ ->
                     let mutable view = state 4 2 [ entry "a" "abcdef"; entry "b" "tail" ]

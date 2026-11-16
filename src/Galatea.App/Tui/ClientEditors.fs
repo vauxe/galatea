@@ -208,12 +208,23 @@ module ClientPanelUpdate =
                         { model.item with
                             selectedPartIndex = index } }
                 state
-        | PanelAction.SetCall value -> writeModel { model with selectedCall = value } state
         | PanelAction.SetSettingsScope value ->
             writeModel
                 { model with
                     settings = { model.settings with scope = value } }
                 state
+        | PanelAction.SelectSessionBudget value ->
+            state
+            |> ClientEditors.setText (key PanelField.TokenBudget) value
+            |> writeModel
+                { model with
+                    settings =
+                        { model.settings with
+                            editingSessionBudget = true
+                            selectedSessionField = None
+                            defaultsDraft =
+                                model.settings.defaultsDraft
+                                |> Option.map (fun draft -> { draft with selectedField = None }) } }
         | PanelAction.SelectSessionField(field, value) ->
             state
             |> ClientEditors.setText (key (PanelField.Session field)) value
@@ -221,7 +232,19 @@ module ClientPanelUpdate =
                 { model with
                     settings =
                         { model.settings with
+                            editingSessionBudget = false
                             selectedSessionField = Some field } }
+        | PanelAction.ClearSelectedField ->
+            writeModel
+                { model with
+                    settings =
+                        { model.settings with
+                            editingSessionBudget = false
+                            selectedSessionField = None
+                            defaultsDraft =
+                                model.settings.defaultsDraft
+                                |> Option.map (fun draft -> { draft with selectedField = None }) } }
+                state
         | PanelAction.CancelGoalEdit ->
             writeModel
                 { model with

@@ -47,6 +47,8 @@ module internal ReferencePanel =
         rows.Add(
             Ui.listBox
                 { Items = candidates |> List.map _.path
+                  ValueColumns = []
+                  ActiveWhenUnfocused = true
                   ViewKey = Some(panel.listViewKey PanelListSlot.Completion)
                   Selected =
                     candidates
@@ -72,7 +74,7 @@ module internal ReferencePanel =
                             dispatch (
                                 ClientState.workspace (WorkspaceAction.CaptureFile(item.path, 0L, None, None)) state
                             )) }
-            |> Ui.key "reference:completion"
+            |> Ui.key (PanelControlKey.list PanelKind.Reference PanelListSlot.Completion)
             |> Ui.fixedHeight (max 1 (min 6 candidates.Length))
         )
 

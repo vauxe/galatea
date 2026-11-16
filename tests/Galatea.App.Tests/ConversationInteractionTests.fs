@@ -210,11 +210,8 @@ let tests =
               [ testCaseTask "host review frames update without suggesting execution or requiring color"
                 <| fun () ->
                     task {
-                        let preferences =
-                            { ClientPreferences.defaults with
-                                colorEnabled = false }
-
-                        let palette = TerminalTheme.createForPreferences preferences Palette16 None
+                        let palette =
+                            TerminalTheme.createForPreferences ClientPreferences.defaults Palette16 None
 
                         let summary: Galatea.Protocol.ToolSummary =
                             { action = "Run on host"
@@ -466,7 +463,7 @@ let tests =
                         let output = [ 1..24 ] |> List.map (sprintf "line%02d") |> String.concat "\n"
 
                         let item =
-                            { entry "tool" Tool "Run" output true with
+                            { entry "tool" Tool "Run" output false with
                                 expanded = false }
 
                         do!
@@ -474,24 +471,24 @@ let tests =
                                 40
                                 24
                                 [ item ]
-                                "4 more lines"
+                                "20 earlier lines"
                                 (fun view presentation _ expansions _ cancellation ->
                                     task {
-                                        Expect.equal (view ()).Rows[21].style Omission "output is previewed initially"
+                                        Expect.equal (view ()).Rows[1].style Omission "output is previewed initially"
 
                                         Expect.equal
-                                            (view ()).Rows[21].text
-                                            "    … 4 more lines (expand)"
-                                            "count matches hidden rows"
+                                            (view ()).Rows[1].text
+                                            "  └ … 20 earlier lines (expand)"
+                                            "count matches hidden earlier rows"
 
-                                        let x, y = findText presentation "4 more lines"
+                                        let x, y = findText presentation "20 earlier lines"
                                         presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
 
                                         do!
                                             waitUntil presentation cancellation "omission expansion" (fun () ->
                                                 (view ()).Entries.Head.expanded)
 
-                                        do! presentation.WaitFor("line21", cancellation)
+                                        do! presentation.WaitFor("line01", cancellation)
 
                                         Expect.equal
                                             (expansions.ToArray())
@@ -795,10 +792,9 @@ let tests =
                     task {
                         let palette =
                             TerminalTheme.createForPreferences
-                                { ClientPreferences.defaults with
-                                    appearance = HighContrastDark }
+                                ClientPreferences.defaults
                                 TrueColor
-                                None
+                                (Some(18uy, 20uy, 26uy))
 
                         let rgb color =
                             match color with
@@ -848,27 +844,28 @@ let tests =
                                         let gap = presentation.Cell(0, requestY) |> Option.get
                                         let prompt = presentation.Cell(0, requestY - 1) |> Option.get
 
-                                        Expect.equal prompt.Text "┃" "user prompt uses the vertical beam"
+                                        Expect.equal prompt.Text "▐" "user prompt uses the left accent beam"
 
                                         Expect.equal
                                             prompt.Foreground.Value
-                                            (rgb palette.Accent)
-                                            "user prompt beam uses accent"
+                                            (rgb palette.SecondaryAccent)
+                                            "user prompt beam uses secondary accent"
 
-                                        Expect.equal
-                                            prompt.Background.Value
-                                            (rgb palette.Surface)
-                                            "user prompt beam sits on the surface"
+                                        Expect.isFalse
+                                            prompt.Background.HasValue
+                                            "user prompt beam sits directly on native terminal canvas"
 
-                                        Expect.equal
-                                            (cellAt "request").Background.Value
-                                            (rgb palette.Surface)
-                                            "user source uses the same surface"
+                                        Expect.isFalse
+                                            (cellAt "request").Background.HasValue
+                                            "user source sits directly on native canvas without block fill"
 
-                                        Expect.equal
-                                            gap.Background.Value
-                                            (rgb palette.Background)
-                                            "inter-entry spacing keeps the canvas"
+                                        Expect.isTrue
+                                            ((cellAt "request").Attributes.HasFlag TextAttributes.Bold)
+                                            "user source uses bold emphasis"
+
+                                        Expect.isFalse
+                                            gap.Background.HasValue
+                                            "inter-entry spacing keeps the native terminal canvas"
 
                                         Expect.equal
                                             (cellAt "bold").Foreground.Value
@@ -914,14 +911,12 @@ let tests =
                                     })
 
                     }
-                testCaseTask "color Off leaves the conversation hierarchy and source copy usable"
+                testCaseTask "unknown terminal background keeps semantic foregrounds native canvas and source copy"
                 <| fun () ->
                     task {
-                        let preferences =
-                            { ClientPreferences.defaults with
-                                colorEnabled = false }
+                        let palette =
+                            TerminalTheme.createForPreferences ClientPreferences.defaults Palette16 None
 
-                        let palette = TerminalTheme.createForPreferences preferences Palette16 None
                         let user = entry "user" UserMessage "" "Request" true
                         let reason = entry "reason" Reasoning "Thinking" "check" true
 
@@ -949,12 +944,12 @@ let tests =
                                     task {
                                         Expect.stringContains
                                             presentation.Screen
-                                            "┃ Request"
+                                            "▐ Request"
                                             "user source retains its prompt"
 
                                         Expect.stringContains
                                             presentation.Screen
-                                            "╭─ Thinking"
+                                            "╭─ ▾ Thinking"
                                             "reasoning heading is visible"
 
                                         Expect.stringContains presentation.Screen "│   result" "tool branch is visible"
@@ -976,36 +971,32 @@ let tests =
                                         let waitingStatus = cellAt "waiting · Run"
                                         let _, requestY = findText presentation "Request"
                                         let prompt = presentation.Cell(0, requestY - 1) |> Option.get
-                                        Expect.equal prompt.Text "┃" "color Off keeps the vertical input beam"
+                                        Expect.equal prompt.Text "▐" "unknown background keeps the vertical input beam"
 
-                                        Expect.isFalse
+                                        Expect.isTrue
                                             prompt.Foreground.HasValue
-                                            "color Off beam keeps the terminal foreground"
+                                            "unknown background beam uses semantic secondary accent"
 
                                         Expect.isFalse
                                             prompt.Background.HasValue
-                                            "color Off beam keeps the terminal background"
+                                            "unknown background beam keeps native terminal background"
 
-                                        Expect.isFalse
+                                        Expect.isTrue
                                             reasoning.Foreground.HasValue
-                                            "color Off uses terminal foreground"
+                                            "unknown background reasoning uses semantic muted color"
 
                                         Expect.isFalse
                                             reasoning.Background.HasValue
-                                            "color Off uses terminal background"
+                                            "unknown background reasoning keeps native terminal background"
 
-                                        Expect.isFalse (hasBold reasoning) "reasoning label stays quiet without color"
-                                        Expect.isTrue (hasBold action) "tool action remains emphasized without color"
+                                        Expect.isFalse (hasBold reasoning) "reasoning label stays quiet"
+                                        Expect.isTrue (hasBold action) "tool action remains emphasized"
                                         Expect.isFalse (hasBold target) "tool path remains ordinary text"
                                         Expect.isFalse (hasBold outcome) "tool outcome remains ordinary text"
 
-                                        Expect.isTrue
-                                            (hasBold failure)
-                                            "failure state remains emphasized without color"
+                                        Expect.isTrue (hasBold failure) "failure state remains emphasized"
 
-                                        Expect.isTrue
-                                            (hasBold waitingStatus)
-                                            "waiting state remains emphasized without color"
+                                        Expect.isTrue (hasBold waitingStatus) "waiting state remains emphasized"
 
                                         Expect.isFalse
                                             (hasBold (cellAt "secret.txt"))

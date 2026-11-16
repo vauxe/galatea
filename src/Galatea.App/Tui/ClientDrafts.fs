@@ -113,16 +113,16 @@ module internal ClientDrafts =
         =
         let contextOnly = origin.shellDisplayId.IsSome
 
-        match state.conversations.TryFind target with
-        | None ->
+        match state.conversations.TryFind target, messageReason target state with
+        | None, _ ->
             { state with
                 feedback = localFeedback ClientOperation.Message "The originating conversation is unavailable." state },
             []
-        | Some _ when (messageReason target state).IsSome ->
+        | Some _, Some reason ->
             { state with
-                feedback = localFeedback ClientOperation.Message (messageReason target state).Value state },
+                feedback = localFeedback ClientOperation.Message reason state },
             []
-        | Some _ when not contextOnly && hasPendingCapture target state ->
+        | Some _, None when not contextOnly && hasPendingCapture target state ->
             { state with
                 feedback =
                     localFeedback
@@ -130,8 +130,8 @@ module internal ClientDrafts =
                         ("Reference capture is still in progress. The draft has been kept; send after capture finishes.")
                         state },
             []
-        | Some _ when String.IsNullOrWhiteSpace text && (contextOnly || references.IsEmpty) -> state, []
-        | Some _ when
+        | Some _, None when String.IsNullOrWhiteSpace text && (contextOnly || references.IsEmpty) -> state, []
+        | Some _, None when
             int64 text.Length > ClientLimits.maxMessageUtf8Bytes
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
             ->
@@ -149,7 +149,7 @@ module internal ClientDrafts =
                                  ClientLimits.maxMessageUtf8Bytes)
                         state },
             []
-        | Some _ when
+        | Some _, None when
             (state.pending
              |> Map.toSeq
              |> Seq.sumBy (fun (_, pending) ->
@@ -169,7 +169,7 @@ module internal ClientDrafts =
                              "Too many messages are awaiting admission. The draft has been kept; wait for receipts or resolve unconfirmed messages.")
                         state },
             []
-        | Some view ->
+        | Some view, None ->
             let creating =
                 state.pending
                 |> Map.exists (fun _ pending ->

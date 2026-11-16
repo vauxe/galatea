@@ -271,10 +271,11 @@ Other expression and standard bone bindings retain their existing behavior.
 The conversation reserves space for normal input padding, status, required controls, and at least four reading rows.
 The composer grows with explicit newlines or wrapped text, up to six visible input rows.
 Stage placement adapts to viewport geometry through `AvatarLayout`:
-- `LeftStage`: on wide viewports (`>= 110` columns and `>= 18` rows), the stage docks on the left (`28`–`38` columns) separated by a structural vertical hairline so the conversation and composer retain full vertical height.
+- `LeftStage`: on wide viewports (`>= 110` columns and `>= 18` rows), the stage docks on the left (`28`–`38` columns) without a vertical divider rule, blending its `#070B10` stage canvas and subtle bottom plinth glow directly into the conversation background so the conversation and composer retain full vertical height. On ultra-wide viewports (`>= 132` columns), opening a right Inspector drawer retains a compact portrait `LeftStage` (`24`–`28` columns) and biases gaze rightward (`+0.30` X) toward the inspected content.
 - `TopCameo`: on medium viewports (`60`–`109` columns) with at least `12` rows remaining above the minimum conversation area, the stage docks above the conversation, capped at `14` rows, and yields height as the multiline composer grows.
-- `Hidden`: insufficient width or height hides the avatar and pauses its animation clock before crowding the conversation area.
-Client panels, settings, and other work views temporarily suspend the docked stage when full-screen or split space requires it.
+- `Hidden`: insufficient width or height, or split drawers below `132` columns, hide the avatar and pause its animation clock before crowding the conversation area.
+
+When no GPU avatar stage is active, empty zero-state conversations and active spine tips render a deterministic pure-CPU `2×4` Braille oscilloscope and formant waveform (`OscilloscopeView`) driven by the same six choreography states (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`).
 
 Session-state choreography drives subtle gaze, expression, and nodding cues from the selected Session snapshot (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`), while `F1`–`F5` provide manual framing, expression, and action overrides.
 

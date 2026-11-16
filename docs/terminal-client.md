@@ -32,9 +32,9 @@ Independence and ownership:
 Explicit effects:
 
 - Require explicit acceptance for sending, capture, configuration, and execution controls. Show the target, effect, pending state, and supported recovery.
-- Pause, Resume, Stop, and Compact execute directly; Close confirms because it ends the Session. Settings and preferences change only on Apply.
+- Pause, Resume, Stop, and Compact execute directly; Close confirms because it ends the Session. Settings applies cyclic options (`Left`/`Right`) immediately and commits inline text edits directly on `Enter`.
 - Distinguish admission, execution, retained content, and model-context inclusion. A receipt, process exit, answered question, or completed child report does not establish task success.
-- Report unknown effects, failed saves, and failed copies honestly. A failed operation never falls back to partial or different content.
+- Report unknown effects, failed saves, and failed copies honestly, and surface live action confirmations (`✓`) and errors (`!`) both in the supporting footer and inline in open panel headers without shifting control positions. A failed operation never falls back to partial or different content.
 
 Drafts and recovery:
 
@@ -51,7 +51,7 @@ Content and sources:
 
 Presentation:
 
-- Labels carry meaning without color, hover, motion, or font. Simple symbols changes only decoration; Color Off keeps labels, emphasis, underline, and reverse selection.
+- Labels carry meaning without hover, motion, or custom fonts, pairing semantic foreground colors with bold, dim, underline, and reverse-video cues on the native terminal background.
 - Measure cells and clip at grapheme boundaries. Wrap prose at language boundaries while keeping code, paths, and diffs literal.
 - Tool entries render the host summary generically; the client has one argument and result formatter and never interprets tool names.
 - Keyboard and cell-grid tests alone do not establish screen-reader support.
@@ -74,15 +74,15 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 
 | key | effect |
 |---|---|
-| Enter | run the selected omni-palette action, otherwise send a message or execute in Shell mode; apply the focused panel action |
+| Enter | run the selected `/` or omni-palette command, otherwise send a message or execute in Shell mode; confirm and save staged option values or panel actions |
 | Alt+Enter, Shift+Enter | insert a newline inside the editor (when the terminal reports the chord) |
-| Ctrl+P | toggle the modal omni-palette without changing the composer draft |
-| Esc | Dismiss the active interaction first (including the omni-palette or `@` completion), or return focus to the composer. From the composer, interrupt running work without clearing the draft. Leave idle Shell mode. From an empty, idle message composer, press twice to edit a previous prompt. |
-| Ctrl+C | Dismiss the omni-palette, `@` completion, a menu, browser, or utility view first. Otherwise, interrupt execution, clear composer text, or exit an empty composer under the rules below. |
+| `/` at composer start | open the dual-pane command menu inline above the composer (`Ctrl+P` also toggles the omni-palette while keeping a non-slash draft) |
+| Esc, Ctrl+C | Inside menus, cancel an uncommitted field edit, staged option, or focused non-empty filter, or step back one menu level (returning to the composer from a top-level panel). In the composer, `Esc` clears a bare `/` command prefix, dismisses `/query` completion while keeping literal text, interrupts running work without clearing the draft, leaves idle Shell mode, or (pressed twice when empty and idle) edits a previous prompt; `Ctrl+C` interrupts execution, clears composer text, or exits an empty eligible composer. |
 | Ctrl+D | Exit from an empty, focused conversation composer with no unsent references or open picker. Otherwise, delete the character at the cursor in a focused editor. |
-| Tab, Shift+Tab | move between visible controls and reading areas; stay inside an open menu; Tab attaches the selected candidate during `@` reference completion |
-| Up, Down | Select an omni-palette match when open, navigate the focused list or editor, or browse history from an empty composer. |
-| Left, Right | Move by a user-perceived character in an editor. Without Shift, collapse a selection to its corresponding edge. |
+| Tab, Shift+Tab | autocomplete the selected `/` command or attach the selected `@` candidate; move between visible controls and reading areas |
+| Up, Down | Select a `/` or omni-palette command when open; inside menus, navigate list items or move vertically between rows (tabs, filter, list, editor, and action buttons); browse history from an empty composer. |
+| Left, Right | Switch submenu tabs directly when focused on the tab bar (`Status · Config · Tools · Goal`), open the focused Session on `Right` in the `Sessions` list, cycle and apply option values (`Config` `Provider`/`Model`/`Reasoning`) directly in place, move between buttons on an action row, or move by a character in an editor. |
+| Alt+Left, Alt+Right (`Alt+[`, `Alt+]`) | Switch between deck tabs (`Status · Config · Tools · Goal` or `Files · Changes`) from any control inside the panel without moving focus to the top tab bar. |
 | Ctrl+Left, Ctrl+Right | move by a word in an editor |
 | Shift+arrows | extend the focused editor or reader selection when the terminal reports the chord; never replace text with a recalled input |
 | Home, End | reach the current logical editor line boundary; Ctrl+Home/End reach the draft boundary |
@@ -95,14 +95,14 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 
 | composer input | behavior |
 |---|---|
-| `/` in composer | sent as literal message text (paths such as `/etc/hosts` trigger no command layer) |
+| `/` at composer start | open the command menu inline; paths containing a second `/` (such as `/etc/hosts`) remain literal message text |
 | `!` at composer start | enter local Shell mode, preserving both drafts |
 | `@` at message start or after whitespace | permitted file completion outside code, paste, and Shell; capture before attaching |
 | `Enter` / trailing `\` | `Enter` submits the message; a trailing `\` stays literal text. Use `Shift+Enter` or `Alt+Enter` to insert a newline. |
 | bracketed paste | one literal undoable insertion, including `/`, `!`, `@`, and newlines |
 
-Ctrl+C first dismisses the omni-palette, `@` completion, menus, browsers, Settings, or utility readers without
-interrupting execution or discarding edits. In the conversation it interrupts the selected agent
+Ctrl+C and Esc inside any menu cancel an uncommitted field edit, staged option, or focused non-empty filter, or step back one menu level (returning to the conversation from a top-level panel)
+without interrupting execution or discarding composer drafts. In the conversation, Ctrl+C interrupts the selected agent
 or local Shell command. While interruption is pending it cannot clear or exit.
 When idle it clears focused composer text with undo, or exits an empty eligible composer.
 Ctrl+D exits only from an empty focused conversation composer without open interaction/references;
@@ -115,15 +115,15 @@ Message and Shell histories remain separate, and recall never reattaches referen
 ### Contextual key hints
 
 - Derive hints from the same focus, mode, bindings, and availability as dispatch.
-  They describe current actions, including `@` completion, omni-palette navigation, sending, reference acceptance, dismissal,
+  They describe current actions, including `/` command discovery, `@` completion, sending, reference acceptance, dismissal,
   and local-shell interruption. Keep them in the supporting row or owning panel, with the full
-  list in Help. Omit unavailable hints; the omni-palette retains unavailable actions with reasons.
-- Chrome separates a single-row top ribbon (Session identity breadcrumb, problems, history sync progress, Goal badge, child count, working directory, Git branch, host mode) from a full-width composer horizon gauge showing active progress while scrolled, context window percentage, model, active reasoning effort, and charged/budgeted token counts without currency estimates. Routine `Idle` and zero-token states remain silent, and `Answer question` appears in the supporting row when a structured `Question` cannot dock.
-- Inspection panels (`Reader`, `Files`, `Changes`, `Call`, `Item`, `Diagnostics`) open as a split right drawer on wide terminals (`>= 108` columns and `>= 10` work rows) and fall back to centered scrim modals on narrower screens; management and action panels (`Sessions`, `Rewind`, `Settings`, `Preferences`, `Model`, `Goal`, `Budget`, `Status`, `Tools`, `Help`, `Notice`, `Close`, `Search`, `References`, `Setup`, `Rename`) open as centered scrim modals. Structured `Question` gates dock below the scrollable conversation transcript when vertical room permits, and `@` `Reference` completion opens as a floating popup anchored above the composer.
+  list in Help. Omit unavailable hints; the `Ctrl+P` command palette retains unavailable actions with reasons while `/` omits them.
+- Chrome separates a borderless single-row top header (`◇` emblem, Session identity breadcrumb, problems, history sync progress, Goal badge, active subagent count, working directory, Git branch, host mode, and `!N` attention count) from a full-width composer horizon gauge showing active progress while scrolled, a segmented context-window bar with an explicit `75%` compaction-threshold tick (`╫`), context percentage, model, active reasoning effort, and charged/budgeted token counts without currency estimates. Routine `Idle` and zero-token states remain silent, and `Answer question` appears in the supporting row when a structured `Question` cannot dock.
+- No panel uses a centered scrim modal. Structured `Question`, `Rewind`, `Rename`, and `Close` actions dock inline below the visible conversation transcript (`DockedGate`), keeping timeline context readable; user-mode tool approvals display an `Approval required` interlock rejecting bare single-digit shortcuts while confirming via `Up`/`Down` + `Enter`, and `Rewind` highlights the selected prompt, dims subsequent turns, warns that workspace files are not reverted, and offers `Fork before prompt` directly below the list (`Down` + `Enter`). Workspace source and diff views (`Reader`, `Files`, `Changes`, `References`) open in a right sliding drawer on wide terminals (`>= 108` columns and `>= 10` work rows) and expand into a full-height sheet beneath the top header on narrower screens. All control, status, and search menus (`Status`, `Settings`/`Config`, `Tools`, `Goal`, `Budget`, `Model`, `Setup`, `Help`, `Notice`, `Sessions`, `Search`, `Call`, `Item`, `Diagnostics`) open in one unified `74`-column centered sheet (`BottomSheet`) beneath the top header, replacing the conversation splash/composer and footer cleanly without unreachable controls below, with keys aligned on the left and values right-aligned in semantic colors across both read-only tables and interactive lists. `Config` presents all `Session` and `Global` settings on one flat filterable list with full-width titled rounded input boxes (`Filter` and inline field editors), a live contextual description of the focused option, and no extra batch-save buttons: `Up`/`Down` move vertically between rows, `Left`/`Right` switch submenu tabs (`Status · Config · Tools · Goal`) or cycle and immediately apply option values (`Provider`/`Model`/`Reasoning`), `Enter` opens a bordered inline input box beneath the visible list (and `Enter` inside the box saves directly), and `Esc`/`Ctrl+C` cancel uncommitted inline edits or step back one level. Galatea always reuses the native terminal background across all surfaces out of the box, selecting vivid dark or light RGB foregrounds when `OSC 11` reports a background and named ANSI 16 semantic foregrounds when `OSC 11` is absent. On wide screens (`>= 116` columns) when no drawer or sheet is open and active `Goal`, `@file` reference digests, or child Sessions exist, a borderless right Live Rack surfaces them alongside the `74`-column prose lane; `@` `Reference` completion and `/` command completion (filtering out unavailable commands) open as centered popups anchored above the composer (`>= 76` columns showing dual-pane live preview).
 
-### Omni-palette commands
+### Slash and omni-palette commands
 
-Press `Ctrl+P` to filter and run commands without modifying composer drafts:
+Type `/` at the start of the composer (or press `Ctrl+P` to keep an existing draft) to filter and run commands:
 
 | command | action |
 |---|---|
@@ -135,17 +135,16 @@ Press `Ctrl+P` to filter and run commands without modifying composer drafts:
 | `Changes` | open the Changes browser for the current workspace |
 | `Status` | inspect current Session, connection, model, and usage details |
 | `Answer question` | open the active structured Question panel |
-| `Tools and access` | inspect selected tools, available capabilities, activation sources, and access scope |
-| `Warnings` | inspect unresolved notices and failures |
+| `Tools` (`access`) | inspect selected tools, available capabilities, activation sources, and access scope |
+| `Warnings` (`alerts`) | inspect unresolved notices and failures |
 | `Search` | search the current conversation |
-| `Model` | choose a model and supported reasoning effort |
-| `Settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |
+| `Model` | choose and filter a model and supported reasoning effort |
+| `Settings` (`config`) | filter, cycle (`Left`/`Right`), and edit `Session` (including token budget) and `Global` (including provider, credentials, and endpoint) settings on one flat screen |
 | `Copy reply` | copy the latest completed agent reply in the current Session |
 | `Shell` / `Message` | switch between local Shell mode and agent messages |
 | `Pause` / `Resume` / `Stop` | pause starting new agent work, resume paused work, or cancel execution |
 | `Close session` | end this Session after confirmation |
-| `Goal` | inspect the objective, decision, and observations; explicitly edit, resume, or clear continued work |
-| `Budget` | set the Session token budget |
+| `Goal` | inspect and edit the objective directly; resume or clear continued work |
 | `Edit previous prompt` | choose a previous prompt, rewind before its turn, and restore it for editing |
 | `Fork conversation` | create and select a new Session from the current conversation |
 | `Compact context` | request context compaction directly |

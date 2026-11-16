@@ -70,3 +70,5 @@ module internal NoticePanel =
                         rows.Add(text "Reconnect before sending this message again.")
                         rows.Add(button "Reconnect" actions.reconnect)
                 | _ -> ()
+
+        rows.Add(renderMenuHint frame "Esc back")

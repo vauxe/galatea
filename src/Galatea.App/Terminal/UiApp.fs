@@ -319,6 +319,8 @@ type UiApp
         { new IFocusControl with
             member _.FocusNext() = move 1
             member _.FocusPrevious() = move -1
+            member _.FocusVertical delta = moveVertical delta
+            member _.FocusHorizontal delta = moveHorizontal delta
 
             member _.Focus key =
                 updateInteraction (fun state -> { state with FocusedKey = key }) }
@@ -339,6 +341,81 @@ type UiApp
             updateInteraction (fun state ->
                 { state with
                     FocusedKey = targets[next].Key })
+
+    and moveHorizontal delta =
+        if delta <> 0 then
+            let currentKey = (interaction ()).FocusedKey
+
+            match targets |> List.tryFind (fun target -> target.Key = currentKey) with
+            | Some current when current.Region <> "" ->
+                let rowPeers =
+                    targets
+                    |> List.filter (fun target -> target.Region = current.Region && target.Bounds.Y = current.Bounds.Y)
+                    |> List.sortBy _.Bounds.X
+
+                if rowPeers.Length > 1 then
+                    let idx =
+                        rowPeers
+                        |> List.tryFindIndex (fun target -> target.Key = currentKey)
+                        |> Option.defaultValue 0
+
+                    let nextIdx = (idx + delta + rowPeers.Length) % rowPeers.Length
+
+                    updateInteraction (fun state ->
+                        { state with
+                            FocusedKey = rowPeers[nextIdx].Key })
+            | _ -> ()
+
+    and moveVertical delta =
+        if delta <> 0 then
+            let currentKey = (interaction ()).FocusedKey
+
+            match targets |> List.tryFind (fun target -> target.Key = currentKey) with
+            | Some current when current.Region <> "" ->
+                let candidates =
+                    targets
+                    |> List.filter (fun target ->
+                        target.Region = current.Region
+                        && (if delta < 0 then
+                                target.Bounds.Y < current.Bounds.Y
+                            else
+                                target.Bounds.Y > current.Bounds.Y))
+
+                let preferred =
+                    candidates |> List.filter (fun target -> not target.SkipVerticalNavigation)
+
+                let pool =
+                    if delta < 0 then preferred
+                    elif preferred.IsEmpty then candidates
+                    else preferred
+
+                if not pool.IsEmpty then
+                    let targetY =
+                        if delta < 0 then
+                            (pool |> List.maxBy _.Bounds.Y).Bounds.Y
+                        else
+                            (pool |> List.minBy _.Bounds.Y).Bounds.Y
+
+                    let rowTargets =
+                        pool
+                        |> List.filter (fun target -> target.Bounds.Y = targetY)
+                        |> List.sortBy _.Bounds.X
+
+                    let chosen =
+                        rowTargets
+                        |> List.minBy (fun candidate ->
+                            if
+                                current.Bounds.X >= candidate.Bounds.X
+                                && current.Bounds.X < candidate.Bounds.Right
+                            then
+                                0
+                            else
+                                min
+                                    (abs (candidate.Bounds.X - current.Bounds.X))
+                                    (abs (candidate.Bounds.Right - current.Bounds.X)))
+
+                    updateInteraction (fun state -> { state with FocusedKey = chosen.Key })
+            | _ -> ()
 
     let rowsOf (spec: EditSpec) key =
         let columns =
@@ -409,6 +486,10 @@ type UiApp
         | Button spec ->
             target.Bind(KeyPress.Of Key.Enter, spec.Activate, BindingRole.Activate)
             target.Bind(KeyPress.Of Key.Space, spec.Activate, BindingRole.Activate)
+            target.Bind(KeyPress.Of Key.Left, (fun () -> target.Focus.FocusHorizontal -1))
+            target.Bind(KeyPress.Of Key.Right, (fun () -> target.Focus.FocusHorizontal 1))
+            target.Bind(KeyPress.Of Key.Up, (fun () -> target.Focus.FocusVertical -1))
+            target.Bind(KeyPress.Of Key.Down, (fun () -> target.Focus.FocusVertical 1))
             target.Click <- Some(fun _ -> spec.Activate())
         | Scroll _ when key <> "" ->
             target.Wheel <-
@@ -437,8 +518,25 @@ type UiApp
                 spec.OnFocus index
 
             let page = max 1 (node.Bounds.Height - 1)
-            target.Bind(KeyPress.Of Key.Up, (fun () -> go (current () - 1)))
-            target.Bind(KeyPress.Of Key.Down, (fun () -> go (current () + 1)))
+
+            target.Bind(
+                KeyPress.Of Key.Up,
+                fun () ->
+                    if current () > 0 then
+                        go (current () - 1)
+                    else
+                        target.Focus.FocusVertical -1
+            )
+
+            target.Bind(
+                KeyPress.Of Key.Down,
+                fun () ->
+                    if current () < spec.Items.Length - 1 then
+                        go (current () + 1)
+                    else
+                        target.Focus.FocusVertical 1
+            )
+
             target.Bind(KeyPress.Of Key.PageUp, (fun () -> go (current () - page)))
             target.Bind(KeyPress.Of Key.PageDown, (fun () -> go (current () + page)))
             target.Bind(KeyPress.Of Key.Home, (fun () -> go 0))
@@ -487,10 +585,16 @@ type UiApp
             bind (KeyPress.Of(Key.End, ctrl)) (fun () -> spec.OnChange(editor.MoveDocumentEnd()))
             bind (KeyPress.Of(Key.Home, ctrl ||| shift)) (fun () -> spec.OnChange(editor.MoveDocumentStart true))
             bind (KeyPress.Of(Key.End, ctrl ||| shift)) (fun () -> spec.OnChange(editor.MoveDocumentEnd true))
-            bind (KeyPress.Of Key.Up) (fun () -> verticalMove spec key -1 false |> ignore)
-            bind (KeyPress.Of Key.Down) (fun () -> verticalMove spec key 1 false |> ignore)
-            bind (KeyPress.Of(Key.Up, shift)) (fun () -> verticalMove spec key -1 true |> ignore)
-            bind (KeyPress.Of(Key.Down, shift)) (fun () -> verticalMove spec key 1 true |> ignore)
+
+            if spec.Multiline then
+                bind (KeyPress.Of Key.Up) (fun () -> verticalMove spec key -1 false |> ignore)
+                bind (KeyPress.Of Key.Down) (fun () -> verticalMove spec key 1 false |> ignore)
+                bind (KeyPress.Of(Key.Up, shift)) (fun () -> verticalMove spec key -1 true |> ignore)
+                bind (KeyPress.Of(Key.Down, shift)) (fun () -> verticalMove spec key 1 true |> ignore)
+            else
+                bind (KeyPress.Of Key.Up) (fun () -> target.Focus.FocusVertical -1)
+                bind (KeyPress.Of Key.Down) (fun () -> target.Focus.FocusVertical 1)
+
             bind (KeyPress.Of Key.Backspace) (fun () -> spec.OnChange(editor.DeleteBackward()))
             bind (KeyPress.Of Key.Delete) (fun () -> spec.OnChange(editor.DeleteForward()))
             bind (KeyPress.Of(Key.Backspace, ctrl)) (fun () -> spec.OnChange(editor.DeleteWordBackward()))

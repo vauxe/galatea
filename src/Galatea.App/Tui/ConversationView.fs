@@ -73,7 +73,13 @@ module ConversationView =
             else
                 tokenColor palette cell.token
                 |> Option.defaultValue (
-                    if promoteStrong && has InlineStyle.Strong && row.Foreground = palette.Foreground then
+                    if
+                        has InlineStyle.Code
+                        && row.Foreground = palette.Foreground
+                        && palette.Accent <> Color.Default
+                    then
+                        palette.Accent
+                    elif promoteStrong && has InlineStyle.Strong && row.Foreground = palette.Foreground then
                         palette.Accent
                     else
                         row.Foreground
@@ -102,7 +108,14 @@ module ConversationView =
             Attributes = attributes
             Link = link }
 
-    let private drawSigil (palette: TerminalPalette) simpleSymbols (workspace: string) (painter: Painter) =
+    let private drawSigil
+        (palette: TerminalPalette)
+        simpleSymbols
+        (choreography: ChoreographyState)
+        (pulseFrame: int)
+        (workspace: string)
+        (painter: Painter)
+        =
         let mark =
             if simpleSymbols then
                 "+  G A L A T E A"
@@ -122,11 +135,19 @@ module ConversationView =
 
         let hints =
             if simpleSymbols then
-                "Ctrl+P commands; @ attach; ! shell"
+                "/ commands; @ attach; ! shell"
             else
-                "Ctrl+P commands · @ attach · ! shell"
+                "/ commands · @ attach · ! shell"
 
-        let lines =
+        let waveRows =
+            if painter.Height >= 14 && painter.Width >= 34 then
+                let waveWidth = min 44 (max 24 (painter.Width * 2 / 5))
+                let waveHeight = if painter.Height >= 18 then 5 else 3
+                OscilloscopeView.renderRows palette simpleSymbols choreography pulseFrame waveWidth waveHeight
+            else
+                [||]
+
+        let textLines =
             [ yield mark, Style.foreground palette.Accent |> Style.withAttributes TextAttributes.Bold
               if folder <> "" then
                   yield folder, Style.foreground palette.Muted
@@ -136,11 +157,27 @@ module ConversationView =
               if painter.Width >= 48 then
                   yield hints, Style.foreground palette.Muted ]
 
-        let startY = max 0 ((painter.Height - lines.Length) / 2)
+        let gapRows = if waveRows.Length > 0 then 1 else 0
+        let totalRows = waveRows.Length + gapRows + textLines.Length
+        let startY = max 0 ((painter.Height - totalRows) / 2)
 
-        for index = 0 to lines.Length - 1 do
-            let text, style = lines[index]
-            let y = startY + index
+        for wIndex = 0 to waveRows.Length - 1 do
+            let y = startY + wIndex
+
+            if y >= 0 && y < painter.Height then
+                let spans = waveRows[wIndex]
+                let rowWidth = spans |> List.sumBy (fun s -> TextWidth.measure s.Text)
+                let mutable x = max 0 ((painter.Width - rowWidth) / 2)
+
+                for span in spans do
+                    if x < painter.Width then
+                        x <- painter.Write(x, y, span.Text, span.Style)
+
+        let textStartY = startY + waveRows.Length + gapRows
+
+        for index = 0 to textLines.Length - 1 do
+            let text, style = textLines[index]
+            let y = textStartY + index
 
             if y >= 0 && y < painter.Height then
                 let measured = TextWidth.measure text
@@ -151,6 +188,8 @@ module ConversationView =
         (palette: TerminalPalette)
         (emptySigil: string option)
         (spineTip: Span list option)
+        (oscilloscope: ChoreographyState * int)
+        (rewindScrub: (string * Set<string>) option)
         (state: TranscriptState)
         (painter: Painter)
         =
@@ -166,13 +205,11 @@ module ConversationView =
         let state = state.Layout(painter.Width, transcriptHeight)
         let rows = state.VisibleRows
 
-        if
-            state.Entries.IsEmpty
-            && emptySigil.IsSome
-            && painter.Height >= 4
-            && painter.Width >= 20
-        then
-            drawSigil palette state.SimpleSymbols emptySigil.Value painter
+        match emptySigil with
+        | Some sigil when state.Entries.IsEmpty && painter.Height >= 4 && painter.Width >= 20 ->
+            let choreo, pulse = oscilloscope
+            drawSigil palette state.SimpleSymbols choreo pulse sigil painter
+        | _ -> ()
 
         let cursorPosition = state.Cursor
 
@@ -196,48 +233,66 @@ module ConversationView =
             let policy = TranscriptPresentation.statePolicy entryState
             let failed = entryState = ItemState.Failed || entryState = ItemState.Refused
 
-            let attributes =
+            let isRewindTarget =
+                rewindScrub |> Option.exists (fun (targetId, _) -> targetId = row.entryId)
+
+            let isRewindGhosted =
+                rewindScrub |> Option.exists (fun (_, ghosted) -> ghosted.Contains row.entryId)
+
+            let baseAttributes =
                 match row.style with
                 | Heading
                 | Subheading
                 | TableHeader -> TextAttributes.Bold
                 | CodeHeader -> TextAttributes.Italic
                 | DetailHeader when not secondary -> TextAttributes.Bold
+                | _ when row.kind = UserMessage && row.style <> DetailHeader -> TextAttributes.Bold
+                | _ when row.kind = Reasoning && row.style <> DetailHeader -> TextAttributes.Italic
                 | _ -> TextAttributes.None
 
-            let rowColor =
-                match row.style with
-                | Heading when row.kind = TranscriptKind.Notice && failed -> palette.Error
-                | Heading when row.kind = TranscriptKind.Notice && policy.needsAttention -> palette.Attention
-                | Heading when row.kind = TranscriptKind.Notice -> palette.Accent
-                | Heading when row.kind <> TranscriptKind.Reasoning -> palette.Accent
-                | Subheading -> palette.Foreground
-                | TableHeader -> palette.Accent
-                | TableDivider -> palette.Hairline
-                | CodeHeader -> palette.Muted
-                | DetailHeader when not secondary && failed -> palette.Error
-                | DetailHeader when not secondary && policy.needsAttention -> palette.Attention
-                | DetailHeader when not secondary && policy.active -> palette.Accent
-                | _ when row.kind = TranscriptKind.Reasoning -> palette.Muted
-                | Omission
-                | Quote -> palette.Muted
-                | _ -> palette.Foreground
+            let attributes =
+                if isRewindGhosted then
+                    baseAttributes ||| TextAttributes.Dim
+                else
+                    baseAttributes
 
-            // Added and removed diff lines tint their whole row.
+            let rowColor =
+                if isRewindGhosted then
+                    palette.Muted
+                else
+                    match row.style with
+                    | Heading when row.kind = TranscriptKind.Notice && failed -> palette.Error
+                    | Heading when row.kind = TranscriptKind.Notice && policy.needsAttention -> palette.Attention
+                    | Heading when row.kind = TranscriptKind.Notice -> palette.Accent
+                    | Heading when row.kind <> TranscriptKind.Reasoning -> palette.Accent
+                    | Subheading when row.kind <> TranscriptKind.Reasoning && palette.Function <> Color.Default ->
+                        palette.Function
+                    | Subheading -> palette.Foreground
+                    | TableHeader -> palette.Accent
+                    | TableDivider -> palette.Hairline
+                    | CodeHeader -> palette.Muted
+                    | DetailHeader when row.kind = TranscriptKind.Compacted -> palette.Muted
+                    | DetailHeader when not secondary && failed -> palette.Error
+                    | DetailHeader when not secondary && policy.needsAttention -> palette.Attention
+                    | DetailHeader when not secondary && policy.active -> palette.Accent
+                    | _ when row.kind = TranscriptKind.Reasoning || row.kind = TranscriptKind.Compacted -> palette.Muted
+                    | Omission
+                    | Quote -> palette.Muted
+                    | _ -> palette.Foreground
+
+            // Added and removed diff lines tint their whole row; user messages stay
+            // cleanly on the canvas with a left modulation accent bar unless targeted by Rewind.
             let rowBackground =
-                match row.style, row.FirstToken with
-                | CodeHeader, _ -> palette.RecessedWell
-                | Code, Some Added -> palette.AddedBackground
-                | Code, Some Removed -> palette.RemovedBackground
-                | Code, _ -> palette.RecessedWell
-                | TableHeader, _ -> palette.Surface
-                | _ when
-                    row.kind = UserMessage
-                    && row.style <> DetailHeader
-                    && (row.sourceStart >= 0 || row.DisplayWidth > 0)
-                    ->
+                if isRewindTarget && row.DisplayWidth > 0 then
                     palette.Surface
-                | _ -> palette.Background
+                else
+                    match row.style, row.FirstToken with
+                    | CodeHeader, _ -> palette.RecessedWell
+                    | Code, Some Added -> palette.AddedBackground
+                    | Code, Some Removed -> palette.RemovedBackground
+                    | Code, _ -> palette.RecessedWell
+                    | TableHeader, _ -> palette.Surface
+                    | _ -> palette.Background
 
             let rowStyle =
                 { Style.Default with
@@ -297,9 +352,23 @@ module ConversationView =
                             then
                                 { normal with
                                     Foreground = palette.Muted }
+                            elif row.kind = Message && row.style = DetailHeader && cell.sourceStart < 0 then
+                                { normal with
+                                    Foreground = palette.SecondaryAccent }
+                            elif row.kind = Compacted && row.style = DetailHeader && cell.sourceStart < 0 then
+                                { normal with
+                                    Foreground =
+                                        if cell.text = "✦" || cell.text = "*" then
+                                            palette.Accent
+                                        else
+                                            palette.Hairline }
                             elif row.kind = UserMessage && cell.sourceStart < 0 then
                                 { normal with
-                                    Foreground = palette.Accent }
+                                    Foreground =
+                                        if isRewindGhosted then
+                                            palette.Muted
+                                        else
+                                            palette.SecondaryAccent }
                             elif row.style = Quote && cell.sourceStart < 0 && x < 6 then
                                 { normal with
                                     Foreground = palette.Accent }
@@ -643,12 +712,19 @@ module ConversationView =
         (configureKeys: Bindings -> unit)
         (emptySigil: string option)
         (spineTip: Span list option)
+        (oscilloscope: ChoreographyState * int)
+        (rewindScrub: (string * Set<string>) option)
         : Element =
         let expand id =
             (current ()).Entries
             |> List.tryFind (fun entry -> entry.id = id)
             |> Option.iter (fun entry ->
-                if entry.kind = Tool || entry.kind = Reasoning || entry.kind = Shell then
+                if
+                    entry.kind = Tool
+                    || entry.kind = Reasoning
+                    || entry.kind = Shell
+                    || entry.kind = Compacted
+                then
                     onExpand id)
 
         let snapshot = current ()
@@ -674,7 +750,7 @@ module ConversationView =
             configureKeys bindings
 
         Ui.canvas
-            { Draw = draw palette emptySigil spineTip snapshot
+            { Draw = draw palette emptySigil spineTip oscilloscope rewindScrub snapshot
               Measure = fun _ -> 0
               Focusable = true }
         |> Ui.key key
@@ -708,4 +784,6 @@ module ConversationView =
             onBlankClick
             configureKeys
             None
+            None
+            (ChoreographyState.Idle, 0)
             None

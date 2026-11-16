@@ -23,7 +23,6 @@ type PanelKind =
     | Diagnostics
     | Help
     | Notice
-    | Preferences
     | Rename
     | Close
     | Rewind
@@ -50,7 +49,6 @@ type PanelKind =
         | PanelKind.Diagnostics -> "diagnostics"
         | PanelKind.Help -> "help"
         | PanelKind.Notice -> "notice"
-        | PanelKind.Preferences -> "preferences"
         | PanelKind.Rename -> "rename"
         | PanelKind.Close -> "close"
         | PanelKind.Rewind -> "rewind"
@@ -126,6 +124,20 @@ type SettingField =
         | SettingField.Workdir -> "workdir"
         | SettingField.Tools -> "tools"
 
+    member this.label =
+        match this with
+        | SettingField.Kind -> "Provider"
+        | SettingField.Model -> "Model"
+        | SettingField.BaseUrl -> "Base URL"
+        | SettingField.KeyEnvironment -> "API key variable"
+        | SettingField.AuthFile -> "Auth file"
+        | SettingField.ContextWindow -> "Context window"
+        | SettingField.MaxTokens -> "Max output tokens"
+        | SettingField.ReasoningEffort -> "Reasoning effort"
+        | SettingField.LocalRoot -> "Local root"
+        | SettingField.Workdir -> "Working directory"
+        | SettingField.Tools -> "Allowed tools"
+
 [<RequireQualifiedAccess>]
 type CapabilityStatus =
     | Unavailable
@@ -170,6 +182,8 @@ type PanelField =
     | Line
 
     | Query
+    | SettingsFilter
+    | ModelFilter
     | SessionQuery
     | DirectoryFilter
     | Path
@@ -196,8 +210,6 @@ type EditorKey =
 [<RequireQualifiedAccess>]
 type ReaderSlot =
     | Recovered of string
-    | Budget
-    | Tools
     | Part of int
     | Diagnostics
     | Body
@@ -211,8 +223,6 @@ type ReaderSlot =
     member this.key =
         match this with
         | ReaderSlot.Recovered id -> "recovered-" + id
-        | ReaderSlot.Budget -> "budget"
-        | ReaderSlot.Tools -> "tools"
         | ReaderSlot.Part index -> "part-" + string<int> index
         | ReaderSlot.Diagnostics -> "diagnostics"
         | ReaderSlot.Body -> "body"
@@ -284,3 +294,57 @@ type ComposerControl =
         | "composer.sharing" -> Some ComposerControl.Sharing
         | "composer.message-mode" -> Some ComposerControl.MessageMode
         | _ -> None
+
+[<RequireQualifiedAccess>]
+type OmniControl =
+    | Editor
+    | Preview
+    | Card
+
+    member this.key =
+        match this with
+        | OmniControl.Editor -> "omni:editor"
+        | OmniControl.Preview -> "omni.preview"
+        | OmniControl.Card -> "omni-palette"
+
+[<RequireQualifiedAccess>]
+type PanelControlKey =
+    | Button of panel: PanelKind * label: string
+    | Entry of panel: PanelKind * label: string
+    | List of PanelListKey
+    | Display of panel: PanelKind * slot: ReaderSlot option
+    | Scroll of panel: PanelKind * name: string
+
+    member this.key =
+        match this with
+        | PanelControlKey.Button(panel, "") -> panel.key + ":button"
+        | PanelControlKey.Button(panel, label) -> panel.key + ":button:" + label
+        | PanelControlKey.Entry(panel, "") -> panel.key + ":entry"
+        | PanelControlKey.Entry(panel, label) -> panel.key + ":entry:" + label
+        | PanelControlKey.List listKey -> listKey.terminalKey
+        | PanelControlKey.Display(panel, slot) ->
+            panel.key
+            + (slot |> Option.map (fun s -> ":" + s.key) |> Option.defaultValue "")
+            + ":display"
+        | PanelControlKey.Scroll(panel, name) -> panel.key + ":scroll:" + name
+
+    static member list panel slot =
+        (PanelControlKey.List { panel = panel; slot = slot }).key
+
+    static member button panel label =
+        (PanelControlKey.Button(panel, label)).key
+
+    static member entry panel label =
+        (PanelControlKey.Entry(panel, label)).key
+
+    static member display panel slot =
+        (PanelControlKey.Display(panel, slot)).key
+
+    static member scroll panel name =
+        (PanelControlKey.Scroll(panel, name)).key
+
+    static member isBackButton (panel: PanelKind) (key: string) =
+        key = PanelControlKey.button panel "Back"
+
+    static member isFilterEntry(key: string) =
+        key.EndsWith(":entry:Filter", System.StringComparison.Ordinal)

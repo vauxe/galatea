@@ -141,10 +141,9 @@ See the [new interface contract](client.md#inbound-objects) for the intended adm
 
 ## Top-level configuration
 
-The terminal client saves display preferences in `tui.json` in the same application directory.
-It accepts `appearance`, `color_enabled`, `simple_symbols`, and `avatar`; key bindings are fixed.
-Change them through **Settings** (`Ctrl+P`) → Interface.
-They apply immediately in that client and load when another client starts.
+The terminal client reads optional client-local startup preferences from `tui.json` in the same application directory.
+It accepts `avatar` (and ignores legacy `appearance`, `color_enabled`, and `simple_symbols` fields if present); key bindings are fixed.
+Galatea always reuses the native terminal background across all surfaces while selecting legible semantic foreground and accent colors automatically.
 This file contains no model credentials or backend settings.
 Its optional `avatar` field configures client-local 3D presentation at startup.
 See [Terminal avatar](avatar.md) for fields, asset paths, and native build requirements.

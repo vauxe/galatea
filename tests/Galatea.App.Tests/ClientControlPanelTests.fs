@@ -184,78 +184,6 @@ let tests =
                     Expect.isNone
                         (CommandAvailability.reason state (ClientAction.ResumeAgent))
                         "stopping differs from idle"
-                testCaseTask "Preferences drafts stage changes without altering the composer"
-                <| fun () ->
-                    task {
-                        let initialState = initial PanelKind.Preferences
-                        let composer = TextEditor "unsent draft"
-                        let history = [| "older draft" |], 0
-
-                        let state =
-                            { initialState with
-                                interaction =
-                                    { initialState.interaction with
-                                        editors =
-                                            initialState.interaction.editors.Add((EditorKey.Message "draft"), composer)
-                                        historyPositions =
-                                            initialState.interaction.historyPositions.Add(
-                                                (EditorKey.Message "draft"),
-                                                history
-                                            ) } }
-
-                        do!
-                            inspectSized 110 72 state (fun presentation token _ _ snapshot ->
-                                task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "Symbols: Unicode"
-
-                                            do! click presentation token "preferences:button:Symbols: Unicode"
-
-
-                                            let! awaited1 =
-                                                Galatea.TestSupport.TestWait.Until(
-                                                    (fun () ->
-                                                        (fst (snapshot ())).interaction.preferencesDraft
-                                                        |> Option.exists _.simpleSymbols),
-                                                    TimeSpan.FromSeconds 2.
-                                                )
-
-                                            Expect.isTrue (awaited1) "the symbol change is staged"
-
-                                            do! click presentation token "preferences:button:Discard changes"
-
-
-                                            let! awaited2 =
-                                                Galatea.TestSupport.TestWait.Until(
-                                                    (fun () -> (fst (snapshot ())).interaction.preferencesDraft.IsNone),
-                                                    TimeSpan.FromSeconds 2.
-                                                )
-
-                                            Expect.isTrue (awaited2) "Discard clears staged preferences"
-                                            let current, _ = snapshot ()
-
-                                            Expect.equal
-                                                current.interaction.preferences
-                                                state.interaction.preferences
-                                                "effective preferences stay unchanged"
-
-                                            Expect.isTrue
-                                                (obj.ReferenceEquals(
-                                                    current.interaction.editors[(EditorKey.Message "draft")],
-                                                    composer
-                                                ))
-                                                "composer editor is untouched"
-
-                                            return
-                                                Expect.equal
-                                                    current.interaction.historyPositions[(EditorKey.Message "draft")]
-                                                    history
-                                                    "history is untouched"
-                                        }
-                                })
-
-                    }
 
                 testCase "waiting goal is presented as Session attention"
                 <| fun _ ->
@@ -370,7 +298,8 @@ let tests =
                                 task {
                                     return!
                                         task {
-                                            do! shown presentation token "Budget owner: root"
+                                            do! shown presentation token "Budget owner"
+                                            do! shown presentation token "root"
                                             do! shown presentation token "shared root budget"
                                             do! shown presentation token "Open root budget"
                                             return! absent presentation token "Apply new total"
@@ -415,11 +344,12 @@ let tests =
                                 task {
                                     return!
                                         task {
-                                            do! shown presentation token "Selected tools: file.read"
+                                            do! shown presentation token "Allowed tools"
+                                            do! shown presentation token "file.read"
 
-                                            do! shown presentation token "file.read · selected · unavailable"
+                                            do! shown presentation token "selected · unavailable"
 
-                                            return! shown presentation token "request offer."
+                                            return! shown presentation token "Host Capabilities"
                                         }
                                 })
 
@@ -448,10 +378,10 @@ let tests =
                                             do! shown presentation token "Loading"
 
                                             let tabRow () =
-                                                presentation.Bounds "settings:button:Interface" |> Option.map _.Y
+                                                presentation.Bounds "settings:button:Tools" |> Option.map _.Y
 
                                             let! loadingBounds =
-                                                presentation.WaitForBounds("settings:button:Interface", token)
+                                                presentation.WaitForBounds("settings:button:Tools", token)
 
                                             let loadingY = Some loadingBounds.Y
                                             replace settled
@@ -480,7 +410,7 @@ let tests =
                                 task {
                                     return!
                                         task {
-                                            do! shown presentation token "model:"
+                                            do! shown presentation token "Model"
                                             do! focusEditor presentation token "setup:entry:model"
                                             presentation.Push "\u001b[H"
 
@@ -593,7 +523,7 @@ let tests =
                                 task {
                                     return!
                                         task {
-                                            do! shown presentation token "Model:"
+                                            do! shown presentation token "Model"
                                             do! focusEditor presentation token "model:entry:Model"
                                             presentation.Push "\u001b[Hnew-"
                                             do! shown presentation token "new-"
@@ -696,7 +626,7 @@ let tests =
                 testCaseTask "settings and connection setup submit the reviewed draft version"
                 <| fun () ->
                     task {
-                        for panelName, buttonName in [ PanelKind.Settings, "Apply"; PanelKind.Setup, "Save defaults" ] do
+                        for panelName in [ PanelKind.Settings; PanelKind.Setup ] do
                             let state = initial panelName
 
                             let settings =
@@ -728,9 +658,13 @@ let tests =
                                         return!
                                             task {
                                                 do! shown presentation token "Saved model: echo"
-                                                do! shown presentation token buttonName
 
-                                                do! click presentation token (panelName.key + ":button:" + buttonName)
+                                                if panelName = PanelKind.Setup then
+                                                    do! shown presentation token "Save defaults"
+                                                    do! click presentation token "setup:button:Save defaults"
+                                                else
+                                                    do! presentation.TabToMetric("settings:entry:model", token)
+                                                    presentation.Push("\r")
 
 
                                                 let! submitted =
@@ -770,63 +704,48 @@ let tests =
                                                         token
                                                         "Saving defaults. New edits remain in the draft."
 
-
-                                                do!
-                                                    presentation.WaitForNoBounds(
-                                                        panelName.key + ":button:" + buttonName,
-                                                        token
-                                                    )
+                                                if panelName = PanelKind.Setup then
+                                                    do!
+                                                        presentation.WaitForNoBounds(
+                                                            "setup:button:Save defaults",
+                                                            token
+                                                        )
+                                                else
+                                                    do! presentation.WaitForNoBounds("settings:entry:model", token)
 
 
                                                 return
                                                     Expect.isNone
-                                                        (presentation.Bounds(panelName.key + ":button:" + buttonName))
+                                                        (presentation.Bounds(panelName.key + ":button:Save defaults"))
                                                         "the form shows its pending save instead of another save button"
                                             }
                                     })
 
                     }
-                testCaseTask "Tools Edit access opens current Session settings and Apply binds this Session"
+                testCaseTask "Tools panel edits Allowed tools directly in place without leaving Tools"
                 <| fun () ->
                     task {
                         let state = initial PanelKind.Tools
-
-                        let state =
-                            { state with
-                                panelStates =
-                                    Map.ofList
-                                        [ "draft",
-                                          { ConversationPanelState.empty with
-                                              settings =
-                                                  { SettingsPanelDraftState.empty with
-                                                      scope = SettingsScope.Defaults } } ] }
 
                         do!
                             inspect state (fun presentation token act _ snapshot ->
                                 task {
                                     return!
                                         task {
-                                            do! shown presentation token "Edit access"
-                                            do! click presentation token "tools:button:Edit access"
-
-                                            do! shown presentation token "Current Session. Changes are refused"
-
-                                            let opened, _ = snapshot ()
-
-                                            Expect.equal
-                                                (ClientState.panelState opened).settings.scope
-                                                SettingsScope.Session
-                                                "scope is reset"
+                                            do! shown presentation token "╭─ Allowed tools ─"
 
                                             act (
                                                 ClientAction.UpdatePanel(
                                                     PanelOwner.Conversation("draft"),
-                                                    PanelAction.SelectSessionField(SettingField.Tools, "shell\nopen")
+                                                    PanelAction.SetFieldText(
+                                                        PanelField.Session SettingField.Tools,
+                                                        "shell, open"
+                                                    )
                                                 )
                                             )
 
-                                            do! shown presentation token "tools:"
-                                            do! click presentation token "settings:button:Apply"
+                                            do! presentation.TabToMetric("tools:entry:tools", token)
+                                            presentation.Push("\r")
 
                                             let! submitted =
                                                 Galatea.TestSupport.TestWait.Until(
@@ -841,8 +760,16 @@ let tests =
                                                     TimeSpan.FromSeconds 2.
                                                 )
 
-                                            Expect.isTrue submitted "Apply dispatches a binding request"
-                                            let _, emitted = snapshot ()
+                                            Expect.isTrue
+                                                submitted
+                                                "Enter in Allowed tools dispatches a binding request"
+
+                                            let afterState, emitted = snapshot ()
+
+                                            Expect.equal
+                                                (afterState.panel |> Option.map _.name)
+                                                (Some PanelKind.Tools)
+                                                "editing Allowed tools stays inside Tools without jumping to Config"
 
                                             let binding =
                                                 emitted
@@ -857,13 +784,13 @@ let tests =
                                             Expect.equal
                                                 (ClientJson.text "session" binding)
                                                 "root"
-                                                "Apply targets the selected Session"
+                                                "Allowed tools targets the selected Session"
 
                                             return
                                                 Expect.equal
                                                     (ClientJson.array "tools" binding |> List.map _.GetString())
                                                     [ "shell"; "open" ]
-                                                    "Apply submits the access scope"
+                                                    "Allowed tools submits the parsed tool list"
                                         }
                                 })
 

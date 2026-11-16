@@ -16,7 +16,6 @@ module internal GoalPanel =
         let state = frame.state
         let rows = frame.rows
         let dispatch = renderDispatch frame
-        let change = renderChange frame
         let panelState = ClientState.panelState state
 
         let draftFor = renderDraftFor frame
@@ -26,36 +25,42 @@ module internal GoalPanel =
             && (ClientState.selectedSession state).IsNone
 
         let button = renderButton frame
-        let entry = renderEntry frame
         let control = renderControl frame
         let display = renderDisplay frame
 
         let snapshot = ClientState.selectedSession state
         let goal = snapshot |> Option.bind _.goal
 
-        let content =
-            match goal with
-            | None when selectedMetadataMissing -> "Goal information is unavailable until Session details load."
-            | None -> "No goal is recorded for this Session."
-            | Some goal ->
-                String.concat
-                    "\n"
-                    [ "Objective: " + goal.objective
-                      "Revision: " + string<int64> goal.revision
-                      "State: " + goal.state.key
-                      "Reason: " + (if goal.reason = "" then "Unavailable" else goal.reason)
-                      "Observations: "
-                      + (if goal.evidence.IsEmpty then
-                             "None"
-                         else
-                             goal.evidence |> List.map _.value |> String.concat ", ") ]
+        rows.Add(renderInspectorTabs frame)
 
-        rows.Add(display ReaderSlot.Goal "Goal" content)
+        if selectedMetadataMissing then
+            rows.Add(mutedNote frame "Goal information is unavailable until Session details load.")
+        else
+            rows.Add(renderSectionHeader frame "Session Goal")
+
+            match goal with
+            | Some currentGoal ->
+                rows.Add(
+                    renderKvGrid
+                        frame
+                        [ "State", currentGoal.state.key
+                          "Revision", string<int64> currentGoal.revision
+                          "Evidence", string<int> currentGoal.evidence.Length
+                          if currentGoal.reason <> "" then
+                              "Reason", currentGoal.reason ]
+                )
+
+                rows.Add(renderSectionHeader frame "Objective")
+                rows.Add(display ReaderSlot.Goal "Goal" currentGoal.objective)
+            | None ->
+                rows.Add(renderKvGrid frame [ "State", "None"; "Summary", "No goal is recorded for this Session." ])
+
+                rows.Add(mutedNote frame "Goals keep the agent working across turns until the objective is met.")
 
         goal
         |> Option.iter (fun currentGoal ->
             if not currentGoal.evidence.IsEmpty then
-                rows.Add(text "Observations")
+                rows.Add(renderSectionHeader frame "Observations")
 
                 for source in currentGoal.evidence do
                     rows.Add(
@@ -73,39 +78,55 @@ module internal GoalPanel =
 
                 if panelState.goalEdit.NeedsReview liveRevision then
                     rows.Add(
-                        text
+                        mutedNote
+                            frame
                             "The recorded goal changed while this draft was open. Review the current definition above before applying your draft."
                     )
 
-                rows.Add(entry "Objective" PanelField.GoalObjective (draftFor PanelField.GoalObjective))
+                let submitGoal () =
+                    if panelState.goalEdit.baseRevision <> liveRevision then
+                        dispatch ClientAction.ReviewGoalEdit
+                    else
+                        dispatch ClientAction.ApplyGoalEdit
+
+                rows.Add(
+                    renderEntryAccept
+                        frame
+                        "Objective"
+                        PanelField.GoalObjective
+                        (draftFor PanelField.GoalObjective)
+                        submitGoal
+                )
 
                 if panelState.goalEdit.baseRevision <> liveRevision then
-                    rows.Add(button "Review current definition" (fun () -> dispatch ClientAction.ReviewGoalEdit))
-                else
-                    rows.Add(button "Apply goal" (fun () -> dispatch ClientAction.ApplyGoalEdit))
-
-                rows.Add(button "Keep current goal" (fun () -> change (PanelAction.CancelGoalEdit)))
+                    rows.Add(
+                        buttons [ button "Review current definition" (fun () -> dispatch ClientAction.ReviewGoalEdit) ]
+                    )
             else
                 rows.Add(
-                    button (if goal.IsSome then "Edit goal" else "Set goal") (fun () ->
-                        dispatch ClientAction.BeginGoalEdit)
+                    buttons
+                        [ button (if goal.IsSome then "Edit goal" else "Set goal") (fun () ->
+                              dispatch ClientAction.BeginGoalEdit)
+                          match goal with
+                          | Some currentGoal ->
+                              button "Clear goal" (fun () ->
+                                  control (fun session ->
+                                      ControlRequest.Goal
+                                          { session = session
+                                            expected_revision = currentGoal.revision
+                                            definition = None }))
+
+                              button "Stop work" (fun () -> dispatch ClientAction.StopAgent)
+                          | None -> () ]
                 )
-
-            if goal.IsSome then
-                rows.Add(text "Clear goal stops automatic continuation; it does not cancel admitted actions.")
-
-                rows.Add(
-                    button "Clear goal" (fun () ->
-                        control (fun session ->
-                            ControlRequest.Goal
-                                { session = session
-                                  expected_revision = goal.Value.revision
-                                  definition = None }))
-                )
-
-                rows.Add(text "Stop work cancels this Session and its descendants; effects may be uncertain.")
-                rows.Add(button "Stop work" (fun () -> dispatch (ClientAction.StopAgent)))
         elif snapshot |> Option.exists (fun selected -> selected.parent.IsSome) then
-            rows.Add(
-                text "This child goal is part of its parent assignment. Change the assignment from the parent Session."
-            )
+            rows.Add(mutedNote frame "Managed by parent Session.")
+
+        rows.Add(
+            renderMenuHint
+                frame
+                (if editable && panelState.goalEdit.isEditing then
+                     "Enter save · Esc cancel · ←→ switch tab"
+                 else
+                     "←→ switch tab · Esc back")
+        )

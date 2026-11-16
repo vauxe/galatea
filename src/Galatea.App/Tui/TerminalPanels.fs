@@ -14,8 +14,14 @@ open PanelControls
 type TerminalPanels(actions: TerminalPanelActions) =
     let details = PanelDetailsCache()
 
-    let preferences () =
-        (actions.current ()).interaction.preferences
+    static member IsSelfScrolling(name: PanelKind) =
+        name = PanelKind.Sessions
+        || name = PanelKind.Question
+        || name = PanelKind.Rewind
+        || name = PanelKind.Item
+        || name = PanelKind.Diagnostics
+        || name = PanelKind.Setup
+        || name = PanelKind.Model
 
     member _.ClearToolDetailsCache() = details.Clear()
 
@@ -27,11 +33,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
             ?width: int,
             ?height: int,
             ?unread: bool,
-            ?capabilities: TerminalCapabilities,
-            ?persistPreferences: bool,
             ?prepareReader: ReaderKey -> TranscriptState -> unit
         ) : Element =
-        let panel = panel |> Option.defaultWith (fun () -> state.panel.Value)
+        let panel =
+            match panel |> Option.orElse state.panel with
+            | Some active -> active
+            | None -> invalidOp "TerminalPanels.Render requires an active panel."
 
         let pageId =
             pageId
@@ -48,26 +55,21 @@ type TerminalPanels(actions: TerminalPanelActions) =
               width = max 1 (defaultArg width 68)
               height = height
               unread = unread
-              capabilities = capabilities
-              persistPreferences = persistPreferences
               prepareReader = prepareReader
-              ellipsis = if (preferences ()).simpleSymbols then "..." else "…"
               actions = actions
               details = details
               palette = actions.palette ()
               rows = ResizeArray<Element>() }
 
-        renderMissingMetadata frame
         renderHeading frame
+        renderMissingMetadata frame
 
         let panel = frame.panel
         let rows = frame.rows
-        let metricName = renderMetricName frame
 
         match panel.state with
         | PanelState.Reference _ -> ReferencePanel.view frame
         | PanelState.Question _ -> QuestionPanel.view frame
-        | PanelState.Preferences -> PreferencesPanel.view frame
         | PanelState.Item
         | PanelState.Diagnostics -> ItemPanel.view frame
         | PanelState.Notice -> NoticePanel.view frame
@@ -91,17 +93,43 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | PanelState.Budget -> BudgetPanel.view frame
         | PanelState.Tools -> ToolsPanel.view frame
 
+        let cycleDeck delta =
+            let deck =
+                match panel.name with
+                | PanelKind.Status
+                | PanelKind.Settings
+                | PanelKind.Model
+                | PanelKind.Setup
+                | PanelKind.Tools
+                | PanelKind.Goal
+                | PanelKind.Budget -> [| PanelKind.Status; PanelKind.Settings; PanelKind.Tools; PanelKind.Goal |]
+                | PanelKind.Files
+                | PanelKind.Changes -> [| PanelKind.Files; PanelKind.Changes |]
+                | _ -> [||]
+
+            if deck.Length > 1 then
+                let currentTab =
+                    match panel.name with
+                    | PanelKind.Model
+                    | PanelKind.Setup -> PanelKind.Settings
+                    | PanelKind.Budget -> PanelKind.Goal
+                    | other -> other
+
+                let idx = Array.tryFindIndex ((=) currentTab) deck |> Option.defaultValue 0
+                let nextTab = deck[(idx + delta + deck.Length) % deck.Length]
+                renderDispatch frame (ClientAction.SwitchPanel nextTab)
+
         let content =
             Ui.vertical (List.ofSeq rows)
             |> Ui.fillWidth
-            |> Ui.bind (TerminalKeys.configureNavigation)
+            |> Ui.bind (fun bindings ->
+                TerminalKeys.configureNavigation bindings
+                bindings.Bind("Alt+Left", fun () -> cycleDeck -1)
+                bindings.Bind("Alt+Right", fun () -> cycleDeck 1)
+                bindings.Bind("Alt+[", fun () -> cycleDeck -1)
+                bindings.Bind("Alt+]", fun () -> cycleDeck 1))
 
-        if
-            panel.name = PanelKind.Sessions
-            || panel.name = PanelKind.Question
-            || panel.name = PanelKind.Item
-            || panel.name = PanelKind.Diagnostics
-        then
-            content |> Ui.scroll |> Ui.key (metricName "scroll" "content")
+        if TerminalPanels.IsSelfScrolling panel.name then
+            content |> Ui.scroll |> Ui.key (PanelControlKey.scroll panel.name "content")
         else
             content

@@ -55,6 +55,8 @@ let tests =
                     let list =
                         Ui.listBox
                             { Items = [ "› … literal" ]
+                              ValueColumns = []
+                              ActiveWhenUnfocused = false
                               ViewKey = None
                               Selected = 0
                               OnFocus = ignore
@@ -68,6 +70,8 @@ let tests =
                 <| fun () ->
                     let spec page =
                         { Items = [ for index in 0..19 -> string index ]
+                          ValueColumns = []
+                          ActiveWhenUnfocused = false
                           ViewKey = Some page
                           Selected = 0
                           OnFocus = ignore

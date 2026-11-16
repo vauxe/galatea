@@ -33,11 +33,7 @@ module ClientBottomPane =
         |> List.tryHead
         |> Option.map (fun key -> key + " " + label)
 
-    let private separator (state: ClientSnapshot) =
-        if state.interaction.preferences.simpleSymbols then
-            "; "
-        else
-            " · "
+    let private separator (_: ClientSnapshot) = " · "
 
     let private fitText columns separator parts =
         parts
@@ -55,7 +51,6 @@ module ClientBottomPane =
     let supporting columns (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
         let editor = ClientComposer.editor state
-        let preferences = state.interaction.preferences
         let origin = ClientNavigation.origin state
         let region = origin.region
         let dismissesView = state.panel.IsSome
@@ -93,13 +88,19 @@ module ClientBottomPane =
 
             { text = text; action = action }
 
-        match state.notice with
+        let activeProblem =
+            state.feedback.current
+            |> Option.bind state.feedback.conditions.TryFind
+            |> Option.filter (fun c -> not c.dismissed)
+            |> Option.map _.text
+
+        match state.notice, activeProblem, sendRestriction with
         | _ when state.interaction.backtrackPrimed && ClientState.canBacktrack state ->
             fit None [ hint KeyActionId.PanelDismiss "again to edit a previous prompt" ]
-        | Some notice ->
-            { text = singleLine notice
+        | Some _, Some problemText, _ ->
+            { text = singleLine problemText
               action = Some FooterAction.Details }
-        | None when
+        | _ when
             ClientComposer.focused state
             && state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
             ->
@@ -115,13 +116,16 @@ module ClientBottomPane =
                     [ hint KeyActionId.ComposerSend "attach"
                       Some "Tab attach"
                       hint KeyActionId.PanelDismiss "back" ]
-        | None when not conversation.shellMode && not state.connected ->
+        | _ when not conversation.shellMode && not state.connected ->
             fit (Some FooterAction.Reconnect) [ Some "Draft kept locally" ]
-        | None when sendRestriction.IsSome ->
-            { text = "Cannot send: " + singleLine sendRestriction.Value
+        | _, _, Some restriction ->
+            { text = "Cannot send: " + singleLine restriction
               action = Some FooterAction.Status }
-        | None when region <> FocusRegion.Composer -> fit defaultAction [ hint KeyActionId.PanelDismiss "Back" ]
-        | None when not (ClientComposer.focused state) ->
+        | Some notice, _, _ ->
+            { text = singleLine notice
+              action = Some FooterAction.Details }
+        | None, _, _ when region <> FocusRegion.Composer -> fit defaultAction [ hint KeyActionId.PanelDismiss "Back" ]
+        | None, _, _ when not (ClientComposer.focused state) ->
             let label =
                 match origin.composerControl with
                 | Some ComposerControl.References -> "References"
@@ -134,7 +138,7 @@ module ClientBottomPane =
                 | _ -> "Activate"
 
             fit defaultAction [ hint KeyActionId.PanelAccept label; hint KeyActionId.PanelDismiss "Back" ]
-        | None when conversation.shellMode ->
+        | None, _, _ when conversation.shellMode ->
             fit
                 defaultAction
                 [ if ClientComposer.executionActive state then
@@ -143,7 +147,7 @@ module ClientBottomPane =
                       hint KeyActionId.ComposerSend "Run"
                   if not (ClientComposer.executionActive state) then
                       hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Message") ]
-        | None ->
+        | None, _, _ ->
             fit
                 defaultAction
                 [ if ClientComposer.executionActive state then
@@ -159,16 +163,11 @@ module ClientBottomPane =
                            else
                                "Send")
                   else
-                      hint KeyActionId.OmniPalette "commands"
+                      Some "/ commands"
 
                       if not (ClientComposer.executionActive state) then
                           if ClientState.canBrowseInput 1 state then
-                              Some(
-                                  if preferences.simpleSymbols then
-                                      "Up History"
-                                  else
-                                      "↑ History"
-                              )
+                              Some "↑ History"
 
                           if ClientState.canBacktrack state then
                               hint KeyActionId.PanelDismiss "twice: edit previous" ]
@@ -193,9 +192,10 @@ module ClientBottomPane =
         let safe = singleLine
         let headerShown = layout.headerRows > 0
 
-        let mainActivityVisible =
-            reader.Follow
-            && not (TerminalLayout.coversConversation layout (snapshot.panel |> Option.map _.name))
+        let conversationCovered =
+            TerminalLayout.coversConversation layout (snapshot.panel |> Option.map _.name)
+
+        let mainActivityVisible = reader.Follow && not conversationCovered
 
         let attentionLabel = "!" + string<int> snapshot.attention.Count
 
@@ -231,16 +231,10 @@ module ClientBottomPane =
 
                 if palette.Surface = Color.Default then
                     let rule () =
-                        let symbol =
-                            if snapshot.interaction.preferences.simpleSymbols then
-                                "-"
-                            else
-                                "─"
-
                         Ui.spans
                             Clip
                             [ [ Ui.span
-                                    (String.replicate columns symbol)
+                                    (String.replicate columns "─")
                                     (TerminalTheme.foreground palette.Hairline
                                      |> Style.withAttributes TextAttributes.Dim) ] ]
                         |> Ui.fixedHeight 1
@@ -273,14 +267,6 @@ module ClientBottomPane =
                     [ Ui.spans Clip [ spans ] |> Ui.fillWidth
                       if not snapshot.attention.IsEmpty then
                           attentionButton ])
-            |> fun bar ->
-                if palette.Background <> Color.Default && palette.RecessedWell <> Color.Default then
-                    Ui.paint
-                        { Style.Default with
-                            Background = palette.RecessedWell }
-                        bar
-                else
-                    bar
             |> Ui.key "header.ribbon"
             |> Ui.fixedHeight 1
 
@@ -288,11 +274,7 @@ module ClientBottomPane =
             if conversation.references.IsEmpty then
                 []
             else
-                let sep =
-                    if snapshot.interaction.preferences.simpleSymbols then
-                        " "
-                    else
-                        "  "
+                let sep = "  "
 
                 let chips =
                     conversation.references
@@ -316,89 +298,109 @@ module ClientBottomPane =
                 [ Ui.span ("  " + chips + extra) (TerminalTheme.foreground palette.Accent) ]
 
         let rows =
-            [ if headerShown then
-                  ribbon
-              Ui.vertical [ content ] |> Ui.fillHeight
-              if jump then
-                  Ui.horizontal
-                      [ Ui.empty |> Ui.fillWidth
-                        Ui.styledButton
-                            (TerminalTheme.foreground palette.Accent
-                             |> Style.withAttributes TextAttributes.Bold)
-                            (if snapshot.interaction.preferences.simpleSymbols then
-                                 "Latest"
-                             else
-                                 "↓ Latest")
-                            (fun () -> actions.jumpToLatest ())
-                        |> Ui.key "conversation.latest"
-                        |> Ui.bind (TerminalKeys.configureControl)
-                        Ui.empty |> Ui.fillWidth ]
-                  |> Ui.inRegion FocusRegion.Conversation
-                  |> Ui.fixedHeight 1
-              if not conversation.references.IsEmpty then
-                  Ui.horizontal
-                      [ button
-                            ComposerControl.References.key
-                            (sprintf "References (%d)" conversation.references.Length)
-                            (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.References))
-                        Ui.spans Ellipsis [ referenceChips ] |> Ui.fillWidth ]
+            if conversationCovered then
+                [ if headerShown then
+                      ribbon
+                  Ui.vertical [ content ] |> Ui.fillHeight ]
+            else
+                [ if headerShown then
+                      ribbon
+                  Ui.vertical [ content ] |> Ui.fillHeight
+                  if jump then
+                      Ui.horizontal
+                          [ Ui.empty |> Ui.fillWidth
+                            Ui.styledButton
+                                (TerminalTheme.foreground palette.Accent
+                                 |> Style.withAttributes TextAttributes.Bold)
+                                "↓ Latest"
+                                (fun () -> actions.jumpToLatest ())
+                            |> Ui.key "conversation.latest"
+                            |> Ui.bind (TerminalKeys.configureControl)
+                            Ui.empty |> Ui.fillWidth ]
+                      |> Ui.inRegion FocusRegion.Conversation
+                      |> Ui.fixedHeight 1
+                  if not conversation.references.IsEmpty then
+                      Ui.horizontal
+                          [ button
+                                ComposerControl.References.key
+                                (sprintf "References (%d)" conversation.references.Length)
+                                (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.References))
+                            Ui.spans Ellipsis [ referenceChips ] |> Ui.fillWidth ]
+                      |> Ui.inRegion FocusRegion.Composer
+                      |> Ui.fixedHeight 1
+                  if conversation.shellMode then
+                      let compactShell = columns < 60
+
+                      let sharingLabel =
+                          if compactShell then
+                              if conversation.shareShell then "Shared" else "Local"
+                          elif conversation.shareShell then
+                              "Share with agent"
+                          else
+                              "Local only"
+
+                      let messageLabel =
+                          if compactShell || ClientComposer.executionActive snapshot then
+                              "Message"
+                          else
+                              "Message"
+                              + (ClientKeys.keysFor KeyActionId.PanelDismiss
+                                 |> List.tryHead
+                                 |> Option.map (sprintf " (%s)")
+                                 |> Option.defaultValue "")
+
+                      let shellContextWidth =
+                          max 1 (columns - sharingLabel.Length - messageLabel.Length - 4)
+
+                      Ui.horizontal
+                          [ Ui.text (
+                                ClientChrome.abbreviateWithSymbols
+                                    false
+                                    shellContextWidth
+                                    ((if compactShell then "Shell " else "Shell · local · ")
+                                     + safe conversation.workdir)
+                            )
+                            |> Ui.fillWidth
+                            button ComposerControl.Sharing.key sharingLabel (fun () ->
+                                actions.dispatch (ClientAction.SetShellSharing(not conversation.shareShell)))
+                            button ComposerControl.MessageMode.key messageLabel actions.exitShell ]
+                      |> Ui.inRegion FocusRegion.Composer
+                      |> Ui.fixedHeight 1
+                  composerContent
+                  |> TerminalTheme.composer palette
                   |> Ui.inRegion FocusRegion.Composer
-                  |> Ui.fixedHeight 1
-              if conversation.shellMode then
-                  let compactShell = columns < 60
+                  |> Ui.fixedHeight (layout.composerRows + 2 * layout.composerGapRows)
+                  if layout.supportingRows > 0 then
+                      let supportingColor =
+                          if
+                              snapshot.feedback.current
+                              |> Option.bind snapshot.feedback.conditions.TryFind
+                              |> Option.exists (fun c -> not c.dismissed)
+                          then
+                              palette.Attention
+                          elif
+                              supporting.action = Some FooterAction.Details
+                              && (ClientFeedback.actionTransient snapshot.feedback).IsSome
+                          then
+                              palette.Accent
+                          else
+                              palette.Muted
 
-                  let sharingLabel =
-                      if compactShell then
-                          if conversation.shareShell then "Shared" else "Local"
-                      elif conversation.shareShell then
-                          "Share with agent"
-                      else
-                          "Local only"
-
-                  let messageLabel =
-                      if compactShell || ClientComposer.executionActive snapshot then
-                          "Message"
-                      else
-                          "Message"
-                          + (ClientKeys.keysFor KeyActionId.PanelDismiss
-                             |> List.tryHead
-                             |> Option.map (sprintf " (%s)")
-                             |> Option.defaultValue "")
-
-                  let shellContextWidth =
-                      max 1 (columns - sharingLabel.Length - messageLabel.Length - 4)
-
-                  Ui.horizontal
-                      [ Ui.text (
-                            ClientChrome.abbreviateWithSymbols
-                                snapshot.interaction.preferences.simpleSymbols
-                                shellContextWidth
-                                ((if compactShell then "Shell " else "Shell · local · ")
-                                 + safe conversation.workdir)
-                        )
-                        |> Ui.fillWidth
-                        button ComposerControl.Sharing.key sharingLabel (fun () ->
-                            actions.dispatch (ClientAction.SetShellSharing(not conversation.shareShell)))
-                        button ComposerControl.MessageMode.key messageLabel actions.exitShell ]
-                  |> Ui.inRegion FocusRegion.Composer
-                  |> Ui.fixedHeight 1
-              composerContent
-              |> TerminalTheme.composer palette
-              |> Ui.inRegion FocusRegion.Composer
-              |> Ui.fixedHeight (layout.composerRows + 2 * layout.composerGapRows)
-              if layout.supportingRows > 0 then
-                  (match supportingAction with
-                   | Some(key, label, action) ->
-                       Ui.horizontal
-                           [ button key label action
-                             Ui.text " " |> Ui.fixedWidth 1
-                             Ui.spans Ellipsis [ [ Ui.span supportingText (TerminalTheme.foreground palette.Muted) ] ]
-                             |> Ui.fillWidth ]
-                   | None -> Ui.spans Ellipsis [ [ Ui.span supportingText (TerminalTheme.foreground palette.Muted) ] ])
-                  |> Ui.pad 1 1 0 0
-                  |> Ui.key "footer.supporting"
-                  |> Ui.fixedHeight 1
-              if layout.bottomPaddingRows > 0 then
-                  Ui.text "" |> Ui.key "footer.padding" |> Ui.fixedHeight layout.bottomPaddingRows ]
+                      (match supportingAction with
+                       | Some(key, label, action) ->
+                           Ui.horizontal
+                               [ button key label action
+                                 Ui.text " " |> Ui.fixedWidth 1
+                                 Ui.spans
+                                     Ellipsis
+                                     [ [ Ui.span supportingText (TerminalTheme.foreground supportingColor) ] ]
+                                 |> Ui.fillWidth ]
+                       | None ->
+                           Ui.spans Ellipsis [ [ Ui.span supportingText (TerminalTheme.foreground supportingColor) ] ])
+                      |> Ui.pad 1 1 0 0
+                      |> Ui.key "footer.supporting"
+                      |> Ui.fixedHeight 1
+                  if layout.bottomPaddingRows > 0 then
+                      Ui.text "" |> Ui.key "footer.padding" |> Ui.fixedHeight layout.bottomPaddingRows ]
 
         Ui.vertical rows |> Ui.fill

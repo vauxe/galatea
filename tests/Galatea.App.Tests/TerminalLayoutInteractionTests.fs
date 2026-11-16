@@ -284,7 +284,7 @@ let tests =
                                                 cancellation.Token
 
                                         presentation.Push "\u0010help"
-                                        do! waitFor presentation "Help —" cancellation.Token
+                                        do! waitFor presentation "▍ Help" cancellation.Token
                                         presentation.Push "\r"
 
                                         do!
@@ -413,7 +413,8 @@ let tests =
                                                                 || presentation.Bounds "composer.horizon"
                                                                    |> Option.exists (fun h -> h.Y = y - 1))
                                                             && (rows < 12
-                                                                || lines[y + 1] = String.replicate columns "─")))
+                                                                || lines[y + 1] = String.replicate columns "─"
+                                                                || String.IsNullOrWhiteSpace lines[y + 1])))
                                                     && not (lines |> hasComposerBorder)
                                                     && (ribbonY
                                                         |> Option.exists (fun y ->
@@ -460,7 +461,7 @@ let tests =
 
                                 let awaitSettings () =
                                     task {
-                                        do! waitFor presentation "Interface" cancellation.Token
+                                        do! waitFor presentation "Tools" cancellation.Token
                                         return! waitAbsent presentation "Loading" cancellation.Token
                                     }
 
@@ -468,8 +469,8 @@ let tests =
                                     task {
                                         do! openCompletion ()
                                         presentation.Push("Workspace")
-                                        do! waitFor presentation "Workspace —" cancellation.Token
-                                        return clickText presentation "Workspace —"
+                                        do! waitFor presentation "▍ Workspace" cancellation.Token
+                                        return clickText presentation "▍ Workspace"
                                     }
 
                                 do! waitFor presentation "Message Galatea" cancellation.Token
@@ -525,15 +526,15 @@ let tests =
                                                     lines.Length = rows
                                                     && lines[0].Length = columns
                                                     && if columns >= 108 then
-                                                           presentation.ScreenContains "│ Files · "
+                                                           presentation.ScreenContains "│ ◇ Files · "
                                                            && (presentation.Bounds "composer" |> Option.isSome)
                                                        else
-                                                           match presentation.Bounds "modal" with
-                                                           | Some modal ->
-                                                               modal.Width < columns
-                                                               && modal.Height < rows
-                                                               && lines[modal.Y][modal.X] = '╭'
-                                                               && lines[modal.Bottom - 1][modal.Right - 1] = '╯'
+                                                           match presentation.Bounds "inspector.sheet" with
+                                                           | Some sheet ->
+                                                               sheet.Width = columns
+                                                               && sheet.Y = 1
+                                                               && sheet.Height = rows - 1
+                                                               && (presentation.Bounds "composer" |> Option.isNone)
                                                            | None -> false)
                                                 cancellation.Token
 
@@ -838,9 +839,7 @@ let tests =
                                         cancellation.Token
 
                                 do! openCompletion ()
-                                presentation.Push("Settings")
-                                do! waitFor presentation "Settings —" cancellation.Token
-                                clickText presentation "Settings —"
+                                presentation.Push("Settings\r")
                                 let! awaited137 = read reader cancellation.Token
 
                                 match awaited137 with
@@ -850,57 +849,24 @@ let tests =
 
                                 do! awaitSettings ()
 
-                                do! clickControl presentation "settings:button:Interface" cancellation.Token
+                                do! clickControl presentation "settings:button:Tools" cancellation.Token
 
-
-                                do! waitFor presentation "Preview — unapplied preferences" cancellation.Token
-
-                                do! waitFor presentation "Symbols: Unicode" cancellation.Token
-
-                                do! clickControl presentation "preferences:button:Symbols: Unicode" cancellation.Token
-
-                                do! waitFor presentation "Symbols: Simple" cancellation.Token
-                                do! waitFor presentation "> Running" cancellation.Token
-
-                                do! clickControl presentation "preferences:button:Discard changes" cancellation.Token
-
-                                do! waitFor presentation "Symbols: Unicode" cancellation.Token
-                                do! waitFor presentation "› Running" cancellation.Token
-
-                                do! clickControl presentation "preferences:button:Symbols: Unicode" cancellation.Token
-
-                                do! waitFor presentation "Symbols: Simple" cancellation.Token
-
-                                do! clickControl presentation "preferences:button:Apply preferences" cancellation.Token
-
-                                do! waitFor presentation "Symbols: Simple" cancellation.Token
+                                do! waitFor presentation "╭─ Search capabilities ─" cancellation.Token
                                 presentation.Push("\u0003")
 
                                 do!
                                     waitUntil
                                         presentation
-                                        "Ctrl+C returns from Interface to Settings"
+                                        "Ctrl+C in top-level Tools panel closes back to conversation"
                                         (fun () ->
-                                            presentation.Bounds "preferences:button:Back" |> Option.isNone
-                                            && (presentation.Bounds "settings:button:Interface" |> Option.isSome))
-                                        cancellation.Token
-
-                                presentation.Push("\u0003")
-
-                                do!
-                                    waitUntil
-                                        presentation
-                                        "Ctrl+C returns from Settings to conversation"
-                                        (fun () ->
-                                            presentation.Bounds "settings:button:Back" |> Option.isNone
+                                            presentation.Bounds "tools:button:Tools" |> Option.isNone
+                                            && presentation.Bounds "settings:button:Back" |> Option.isNone
                                             && presentation.FocusedRegion = Some "composer")
                                         cancellation.Token
 
                                 do! waitFor presentation "draft survives" cancellation.Token
                                 do! openCompletion ()
-                                presentation.Push("Settings")
-                                do! waitFor presentation "Settings —" cancellation.Token
-                                clickText presentation "Settings —"
+                                presentation.Push("Settings\r")
                                 let! awaited158 = read reader cancellation.Token
 
                                 match awaited158 with
@@ -917,15 +883,14 @@ let tests =
                                         (fun () -> presentation.FocusedRegion = Some "panel")
                                         cancellation.Token
 
+                                do! clickControl presentation "settings:button:Tools" cancellation.Token
 
-                                do! clickControl presentation "settings:button:Interface" cancellation.Token
-
-                                do! waitFor presentation "Symbols: Simple" cancellation.Token
+                                do! waitFor presentation "╭─ Search capabilities ─" cancellation.Token
                                 use noSave = new CancellationTokenSource(TimeSpan.FromMilliseconds 200.)
 
                                 try
                                     let! unexpected = read reader noSave.Token
-                                    failtestf "Interface preferences unexpectedly sent %A" unexpected
+                                    failtestf "Tools tab switch unexpectedly sent %A" unexpected
                                 with :? OperationCanceledException ->
                                     ()
 

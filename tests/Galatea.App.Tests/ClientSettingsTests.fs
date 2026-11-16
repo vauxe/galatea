@@ -681,7 +681,7 @@ let private unitTests =
                           act (ClientAction.OpenPanel name) (ClientState.create "/project" "main")
 
                       let id, _ = sent effects
-                      let covered = act (ClientAction.OpenPanel PanelKind.Preferences) opened |> fst
+                      let covered = act (ClientAction.OpenPanel PanelKind.Help) opened |> fst
 
                       let event =
                           if succeeded then
@@ -757,7 +757,7 @@ let private unitTests =
                           act (ClientAction.OpenPanel name) (ClientState.create "/project" "main")
 
                       let firstId, _ = sent effects
-                      let covered = act (ClientAction.OpenPanel PanelKind.Preferences) first |> fst
+                      let covered = act (ClientAction.OpenPanel PanelKind.Help) first |> fst
                       let second, effects = act (ClientAction.OpenPanel name) covered
                       let replacedId, _ = sent effects
 
@@ -774,7 +774,7 @@ let private unitTests =
                           refreshed.pending[replacedId].current
                           "only the active instance's old read is superseded"
 
-                      let covered = act (ClientAction.OpenPanel PanelKind.Preferences) refreshed |> fst
+                      let covered = act (ClientAction.OpenPanel PanelKind.Help) refreshed |> fst
                       let third, effects = act (ClientAction.OpenPanel name) covered
                       let thirdId, _ = sent effects
 
@@ -1246,7 +1246,7 @@ let private unitTests =
                   let modelRead, _ = sent effects
                   let model, effects = act ClientAction.QueryConfiguration model
                   let defaultsRead, _ = sent effects
-                  let covered = act (ClientAction.OpenPanel PanelKind.Preferences) model |> fst
+                  let covered = act (ClientAction.OpenPanel PanelKind.Help) model |> fst
 
                   let received =
                       receive

@@ -263,7 +263,8 @@ type FocusTarget =
     { Key: string
       Region: string
       Bounds: Rect
-      IsEditor: bool }
+      IsEditor: bool
+      SkipVerticalNavigation: bool }
 
 /// View state the runtime keeps between frames, by element key: list
 /// positions and scroll offsets. It is presentation only.
@@ -799,7 +800,8 @@ module internal UiLayout =
                         IsEditor =
                           match arranged.Element.Node with
                           | Edit _ -> true
-                          | _ -> false }
+                          | _ -> false
+                        SkipVerticalNavigation = arranged.Element.SkipVerticalNavigation }
               for child in arranged.Children do
                   yield! collect scrollContent child region ]
 
@@ -1096,27 +1098,51 @@ module internal UiDraw =
 
             children inherited
         | Button spec ->
-            let style =
-                if isFocused then
-                    theme.Selected
-                elif hovered then
-                    theme.Hover
-                else
+            if isFocused then
+                let style = resolve inherited theme.Selected
+
+                let label =
+                    if theme.Surface <> Default then
+                        " " + spec.Label + " "
+                    else
+                        UiLayout.buttonText spec.Label
+
+                painter.Write(0, 0, label, style) |> ignore
+            elif hovered then
+                let style = resolve inherited theme.Hover
+                painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
+            elif theme.Accent.Foreground <> Default then
+                let bg =
                     match spec.Style with
-                    | Some explicitStyle -> explicitStyle
-                    | None when theme.Surface <> Default && inherited.Background = Default ->
-                        { theme.Text with
-                            Background = theme.Surface }
-                    | None -> theme.Text
-                |> resolve inherited
+                    | Some explicitStyle when explicitStyle.Background <> Default -> explicitStyle.Background
+                    | _ when inherited.Background = theme.Surface && theme.FloatingSurface <> Default ->
+                        theme.FloatingSurface
+                    | _ when inherited.Background = Default -> theme.Surface
+                    | _ -> inherited.Background
 
-            let label =
-                if theme.Surface <> Default then
-                    " " + spec.Label + " "
-                else
-                    UiLayout.buttonText spec.Label
+                let labelStyle =
+                    match spec.Style with
+                    | Some explicitStyle ->
+                        { (resolve inherited explicitStyle) with
+                            Background = bg }
+                    | None ->
+                        { (resolve inherited theme.Accent) with
+                            Background = bg }
 
-            painter.Write(0, 0, label, style) |> ignore
+                let bracketStyle =
+                    match spec.Style with
+                    | Some explicitStyle when explicitStyle.Attributes.HasFlag TextAttributes.Bold -> labelStyle
+                    | _ ->
+                        { (resolve inherited theme.Border) with
+                            Background = bg }
+
+                let col1 = painter.Write(0, 0, "[", bracketStyle)
+                let col2 = painter.Write(col1, 0, spec.Label, labelStyle)
+                painter.Write(col2, 0, "]", bracketStyle) |> ignore
+            else
+                let style = defaultArg spec.Style theme.Text |> resolve inherited
+                painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
+
             ValueNone
         | ListBox spec ->
             let count = spec.Items.Length
@@ -1146,15 +1172,60 @@ module internal UiDraw =
                         else theme.Text
                         |> resolve inherited
 
-                    if selected && isFocused || rowHovered then
+                    if
+                        (selected && isFocused || rowHovered)
+                        && (style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse)
+                    then
                         painter.Fill(0, y, painter.Width, 1, style)
 
-                    let marker =
-                        if not selected then "  "
-                        elif theme.SimpleSymbols then "> "
-                        else "› "
+                    let showActiveBeam = isFocused || spec.ActiveWhenUnfocused
 
-                    painter.Write(0, y, marker + spec.Items[index], style) |> ignore
+                    let marker =
+                        if not selected then
+                            "  "
+                        elif showActiveBeam then
+                            (if theme.SimpleSymbols then "> " else "▍ ")
+                        elif theme.SimpleSymbols then
+                            "* "
+                        else
+                            "• "
+
+                    let itemText = spec.Items[index]
+
+                    let valueSplit = spec.ValueColumns |> List.tryItem index |> Option.flatten
+
+                    match valueSplit with
+                    | Some(valStart, tone) when
+                        valStart > 0 && valStart < itemText.Length && theme.Accent.Foreground <> Default
+                        ->
+                        let leftPart = marker + itemText.Substring(0, valStart)
+                        let valPart = itemText.Substring valStart
+
+                        let valStyle =
+                            if selected && isFocused then
+                                if style.Background <> Default || style.Attributes.HasFlag TextAttributes.Reverse then
+                                    style
+                                elif tone = ListValueTone.Attention then
+                                    { (resolve inherited theme.Attention) with
+                                        Attributes = TextAttributes.Bold }
+                                elif theme.SecondaryAccent.Foreground <> Default then
+                                    { (resolve inherited theme.SecondaryAccent) with
+                                        Attributes = TextAttributes.Bold }
+                                else
+                                    style
+                            elif rowHovered then
+                                style
+                            else
+                                match tone with
+                                | ListValueTone.Attention -> resolve inherited theme.Attention
+                                | ListValueTone.Muted -> resolve inherited theme.Muted
+                                | ListValueTone.SecondaryAccent when theme.SecondaryAccent.Foreground <> Default ->
+                                    resolve inherited theme.SecondaryAccent
+                                | _ -> resolve inherited theme.Accent
+
+                        let x1 = painter.Write(0, y, leftPart, style)
+                        painter.Write(x1, y, valPart, valStyle) |> ignore
+                    | _ -> painter.Write(0, y, marker + itemText, style) |> ignore
 
             ValueNone
         | Edit spec ->

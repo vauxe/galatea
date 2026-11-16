@@ -137,14 +137,13 @@ let private usage (output: TextWriter) =
     output.WriteLine ""
     output.WriteLine "Configuration: ~/.galatea/config.json; set GALATEA_HOME to an absolute directory to change it."
 
-    output.WriteLine
-        "The default model only echoes input. In the terminal UI, press Ctrl+P and choose Settings for a real model."
+    output.WriteLine "The default model only echoes input. In the terminal UI, type /settings for a real model."
 
     output.WriteLine
         "Set API-key environment variables before starting the backend; .env files are not loaded automatically."
 
     output.WriteLine "After changing backend configuration or credentials, restart the backend."
-    output.WriteLine "Press Ctrl+P in the terminal UI for actions and Help."
+    output.WriteLine "Type / in the terminal UI for commands and Help."
     output.WriteLine "Redirected input/output uses the script interface; diagnostics go to stderr."
 
 let private run arguments =

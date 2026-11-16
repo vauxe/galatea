@@ -135,11 +135,24 @@ let private clickText (presentation: TestPresentation) (label: string) =
     let line = row + 1
     presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
 
-let private withClient check =
+let private withClientPreferences (preferences: ClientPreferences option) check =
     task {
         if not (OperatingSystem.IsWindows()) then
             use peer = new ClientConnectionFixture()
             use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+
+            let prefRoot =
+                preferences
+                |> Option.map (fun value ->
+                    let dir =
+                        Path.Combine(Path.GetTempPath(), "galatea-ux-prefs-" + Guid.NewGuid().ToString("N"))
+
+                    Directory.CreateDirectory dir |> ignore
+                    let path = Path.Combine(dir, "tui.json")
+
+                    match ClientPreferences.save path value with
+                    | Ok() -> dir, path
+                    | Error err -> failtestf "Failed to write test preferences: %s" err)
 
             try
                 let reader = peer
@@ -149,12 +162,13 @@ let private withClient check =
                 let copies = ConcurrentQueue<string>()
 
                 let running =
-                    TerminalClient.runWith
+                    TerminalClient.runWithPreferences
                         presentation.Device
                         presentation.Attach
                         (fun text ->
                             copies.Enqueue text
                             Ok())
+                        (prefRoot |> Option.map snd)
                         (Path.GetTempPath())
                         "main"
                         connection
@@ -191,7 +205,14 @@ let private withClient check =
                             }))
             finally
                 cancellation.Cancel()
+
+                prefRoot
+                |> Option.iter (fun (dir, _) ->
+                    if Directory.Exists dir then
+                        Directory.Delete(dir, true))
     }
+
+let private withClient check = withClientPreferences None check
 
 let tests =
     testList
@@ -209,7 +230,8 @@ let tests =
                                     do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
                                     clickText presentation "Hide notice"
                                     clickText presentation "Back"
-                                    do! presentation.WaitFor("Ctrl+P commands", cancellation) |> waitUnit
+                                    do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("/ commands", cancellation) |> waitUnit
 
                                     let footerGeometry () =
                                         (presentation.Bounds "composer.horizon" |> Option.get).Y,
@@ -256,7 +278,7 @@ let tests =
                                     clickText presentation "Back"
 
                                     do! presentation.WaitForAbsent("Copy full notice", cancellation) |> waitUnit
-
+                                    let! _ = presentation.WaitForBounds("composer.horizon", cancellation)
 
                                     Expect.equal
                                         (footerGeometry ())
@@ -603,287 +625,97 @@ let tests =
 
                     }
 
-                testCaseTask "appearance applies to the live client and returns to Auto without losing the draft"
+                testCaseTask "unknown terminal background colors status fields while keeping native background"
                 <| fun () ->
                     task {
                         do!
-                            withClient (fun presentation reader writer _ _ cancellation ->
-                                task {
-                                    presentation.Push("draft")
-
-                                    do!
-                                        eventually presentation cancellation "draft entered" (fun () ->
-                                            presentation.FocusedEditor = Some("draft", 5))
-
-                                    presentation.Push("\u0001\u0010settings\r")
-                                    let! awaited65 = read reader cancellation
-
-                                    match awaited65 with
-                                    | SettingsRequest(id, _) -> do! respond writer "settings" id settings cancellation
-                                    | request -> failtestf "Expected Settings, got %A" request
-
-                                    do! presentation.WaitFor("Interface", cancellation) |> waitUnit
-                                    clickText presentation "Interface"
-
-                                    do!
-                                        presentation.WaitFor("Appearance: High contrast light", cancellation)
-                                        |> waitUnit
-
-
-                                    Expect.stringContains
-                                        presentation.Screen
-                                        "Selected text"
-                                        "preview includes a selection sample"
-
-                                    let statusPreview () =
-                                        presentation.Screen.Split('\n')
-                                        |> Array.find (fun line -> line.Contains("Horizon:", StringComparison.Ordinal))
-
-                                    Expect.stringContains (statusPreview ()) "echo" "preview uses current model value"
-                                    clickText presentation "Symbols: Unicode"
-                                    do! presentation.WaitFor("> Running", cancellation) |> waitUnit
-                                    clickText presentation "Discard changes"
-                                    do! presentation.WaitFor("› Running", cancellation) |> waitUnit
-                                    clickText presentation "Color: Auto"
-
-                                    do!
-                                        presentation.WaitFor("Color Off: appearance colors are inactive", cancellation)
-                                        |> waitUnit
-
-                                    clickText presentation "Color: Off"
-
-                                    do!
-                                        presentation.WaitForAbsent(
-                                            "Color Off: appearance colors are inactive",
-                                            cancellation
-                                        )
-                                        |> waitUnit
-
-                                    clickText presentation "Appearance: High contrast light"
-
-                                    do!
-                                        eventually presentation cancellation "light appearance is previewed" (fun () ->
-                                            presentation.Screen.Contains "Appearance: High contrast light · selected")
-
-
-                                    Expect.stringContains
-                                        presentation.Screen
-                                        "Preview — unapplied preferences"
-                                        "form labels preview"
-
-                                    Expect.isTrue
-                                        (presentation.Cell(0, 1)
-                                         |> Option.exists (fun cell -> not cell.Background.HasValue))
-                                        "preview leaves the effective terminal background unchanged"
-
-                                    clickText presentation "Apply preferences"
-
-                                    do!
-                                        eventually presentation cancellation "explicit light background" (fun () ->
-                                            presentation.Cell(0, 1)
-                                            |> Option.exists (fun cell ->
-                                                cell.Background.HasValue && cell.Background.Value.R = 255uy))
-
-                                    clickText presentation "Appearance: Auto"
-
-                                    do!
-                                        eventually presentation cancellation "Auto is previewed" (fun () ->
-                                            presentation.Screen.Contains "Appearance: Auto · selected")
-
-
-                                    Expect.isTrue
-                                        (presentation.Cell(0, 1)
-                                         |> Option.exists (fun cell ->
-                                             cell.Background.HasValue && cell.Background.Value.R = 255uy))
-                                        "preview keeps the applied light background"
-
-                                    clickText presentation "Discard changes"
-
-                                    do!
-                                        eventually
-                                            presentation
-                                            cancellation
-                                            "discard restores the applied choice"
-                                            (fun () ->
-                                                presentation.Screen.Contains
-                                                    "Appearance: High contrast light · selected")
-
-                                    clickText presentation "Appearance: Auto"
-
-                                    do!
-                                        eventually presentation cancellation "Auto draft is ready to apply" (fun () ->
-                                            presentation.Screen.Contains "Appearance: Auto · selected")
-
-                                    clickText presentation "Apply preferences"
-
-                                    do!
-                                        eventually presentation cancellation "Auto background restored" (fun () ->
-                                            presentation.Cell(0, 1)
-                                            |> Option.exists (fun cell -> not cell.Background.HasValue))
-
-                                    presentation.Push("\u001b")
-
-                                    do! presentation.WaitFor("Current Session", cancellation) |> waitUnit
-
-                                    presentation.Push("\u001b")
-
-                                    do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
-
-
-                                    Expect.equal
-                                        presentation.FocusedEditor
-                                        (Some("draft", 0))
-                                        "appearance preserves draft and cursor"
-
-                                    return! expectNoUserRequest reader writer cancellation
-                                })
-
-                    }
-                testCaseTask "Auto colors status fields on an unknown background and Color Off restores defaults"
-                <| fun () ->
-                    task {
-                        do!
-                            withClient (fun presentation reader writer _ _ cancellation ->
-                                task {
-                                    let ribbon () =
-                                        let rows = presentation.Screen.Split('\n')
-                                        let y = (presentation.Bounds "header.ribbon" |> Option.get).Y
-                                        rows[y], y
-
-                                    let horizon () =
-                                        let rows = presentation.Screen.Split('\n')
-                                        let y = (presentation.Bounds "composer.horizon" |> Option.get).Y
-                                        rows[y], y
-
-                                    let cellIn (line: string, y) (label: string) =
-                                        let x = line.IndexOf(label, StringComparison.Ordinal)
-                                        Expect.isTrue (x >= 0) (sprintf "row contains %s: %s" label line)
-                                        presentation.Cell(x, y) |> Option.get
-
-                                    do!
-                                        eventually presentation cancellation "model appears in the horizon" (fun () ->
-                                            let line, _ = horizon ()
-                                            line.Contains("echo", StringComparison.Ordinal))
-
-                                    let ribbonLine, ribbonY = ribbon ()
-                                    let horizonLine, horizonY = horizon ()
-
-                                    Expect.stringContains
-                                        ribbonLine
-                                        "New conversation"
-                                        "draft identity remains visible"
-
-                                    Expect.isFalse (ribbonLine.Contains "Idle") "idle state is omitted from top ribbon"
-                                    Expect.stringContains horizonLine "echo" "configured model remains visible"
-                                    let title = cellIn (ribbonLine, ribbonY) "New conversation"
-                                    let directory = cellIn (ribbonLine, ribbonY) (Path.GetTempPath())
-                                    let model = cellIn (horizonLine, horizonY) "echo"
-                                    let divider = cellIn (horizonLine, horizonY) "─"
-                                    Expect.isFalse title.Foreground.HasValue "identity keeps the ordinary foreground"
-
-                                    Expect.isFalse
-                                        (title.Attributes.HasFlag TextAttributes.Bold)
-                                        "identity does not use bold"
-
-                                    Expect.isTrue model.Foreground.HasValue "model uses an accent color"
-
-                                    Expect.notEqual
-                                        title.Foreground
-                                        model.Foreground
-                                        "model is distinct from session identity"
-
-                                    Expect.isFalse
-                                        directory.Foreground.HasValue
-                                        "directory retains the terminal foreground"
-
-                                    Expect.isFalse divider.Foreground.HasValue "divider remains muted"
-
-                                    for line, y in [ ribbonLine, ribbonY; horizonLine, horizonY ] do
-                                        for x = 0 to line.Length - 1 do
-                                            Expect.isFalse
-                                                ((presentation.Cell(x, y) |> Option.get).Attributes.HasFlag
-                                                    TextAttributes.Bold)
-                                                "status fields use color without bold"
-
-                                            Expect.isFalse
-                                                ((presentation.Cell(x, y) |> Option.get).Background.HasValue)
-                                                "Auto leaves the unknown terminal background untouched"
-
-                                    presentation.Push("\u0001\u0010settings\r")
-                                    let! awaited76 = read reader cancellation
-
-                                    match awaited76 with
-                                    | SettingsRequest(id, _) -> do! respond writer "settings" id settings cancellation
-                                    | request -> failtestf "Expected Settings, got %A" request
-
-                                    do! presentation.WaitFor("Interface", cancellation) |> waitUnit
-                                    clickText presentation "Interface"
-                                    do! presentation.WaitFor("Color: Auto", cancellation) |> waitUnit
-                                    clickText presentation "Color: Auto"
-
-                                    do!
-                                        presentation.WaitFor("Color Off: appearance colors are inactive", cancellation)
-                                        |> waitUnit
-
-                                    clickText presentation "Apply preferences"
-
-                                    do! presentation.WaitFor("Applied for this client.", cancellation) |> waitUnit
-
-                                    presentation.Push("\u001b")
-
-                                    do! presentation.WaitFor("Current Session", cancellation) |> waitUnit
-
-                                    presentation.Push("\u001b")
-
-                                    do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
-
-                                    let ribbon () =
-                                        let rows = presentation.Screen.Split('\n')
-                                        let y = (presentation.Bounds "header.ribbon" |> Option.get).Y
-                                        rows[y], y
-
-                                    let offLine, offY = ribbon ()
-
-                                    let horizonLine, horizonY =
-                                        let rows = presentation.Screen.Split('\n')
-                                        let y = (presentation.Bounds "composer.horizon" |> Option.get).Y
-                                        rows[y], y
-
-                                    Expect.stringContains offLine "New conversation" "Color Off retains ribbon text"
-                                    let rows = presentation.Screen.Split('\n')
-                                    let composerY = rows |> Array.findIndex (fun row -> row.StartsWith("┃ "))
-                                    let rule = String.replicate rows[composerY].Length "─"
-
-                                    Expect.isTrue
-                                        (rows[composerY - 1].StartsWith("─"))
-                                        "Color Off keeps the horizon boundary"
-
-                                    Expect.equal rows[composerY + 1] rule "Color Off keeps the bottom input boundary"
-
-                                    for x = 0 to offLine.Length - 1 do
-                                        let cell = presentation.Cell(x, offY) |> Option.get
+                            withClientPreferences
+                                (Some ClientPreferences.defaults)
+                                (fun presentation _ _ _ _ cancellation ->
+                                    task {
+                                        let ribbon () =
+                                            let rows = presentation.Screen.Split('\n')
+                                            let y = (presentation.Bounds "header.ribbon" |> Option.get).Y
+                                            rows[y], y
+
+                                        let horizon () =
+                                            let rows = presentation.Screen.Split('\n')
+                                            let y = (presentation.Bounds "composer.horizon" |> Option.get).Y
+                                            rows[y], y
+
+                                        let cellIn (line: string, y) (label: string) =
+                                            let x = line.IndexOf(label, StringComparison.Ordinal)
+                                            Expect.isTrue (x >= 0) (sprintf "row contains %s: %s" label line)
+                                            presentation.Cell(x, y) |> Option.get
+
+                                        do!
+                                            eventually
+                                                presentation
+                                                cancellation
+                                                "model appears in the horizon"
+                                                (fun () ->
+                                                    let line, _ = horizon ()
+                                                    line.Contains("echo", StringComparison.Ordinal))
+
+                                        let ribbonLine, ribbonY = ribbon ()
+                                        let horizonLine, horizonY = horizon ()
+
+                                        Expect.stringContains
+                                            ribbonLine
+                                            "New conversation"
+                                            "draft identity remains visible"
 
                                         Expect.isFalse
-                                            cell.Foreground.HasValue
-                                            "Color Off uses the terminal foreground"
+                                            (ribbonLine.Contains "Idle")
+                                            "idle state is omitted from top ribbon"
+
+                                        Expect.stringContains horizonLine "echo" "configured model remains visible"
+                                        let title = cellIn (ribbonLine, ribbonY) "New conversation"
+                                        let directory = cellIn (ribbonLine, ribbonY) (Path.GetTempPath())
+                                        let model = cellIn (horizonLine, horizonY) "echo"
+                                        let divider = cellIn (horizonLine, horizonY) "─"
 
                                         Expect.isFalse
-                                            cell.Background.HasValue
-                                            "Color Off uses the terminal background"
-
-                                    for x = 0 to horizonLine.Length - 1 do
-                                        let cell = presentation.Cell(x, horizonY) |> Option.get
+                                            title.Foreground.HasValue
+                                            "identity keeps the ordinary foreground"
 
                                         Expect.isFalse
-                                            cell.Foreground.HasValue
-                                            "Color Off horizon uses the terminal foreground"
+                                            (title.Attributes.HasFlag TextAttributes.Bold)
+                                            "identity does not use bold"
 
-                                        Expect.isFalse
-                                            cell.Background.HasValue
-                                            "Color Off horizon uses the terminal background"
+                                        Expect.isTrue model.Foreground.HasValue "model uses an accent color"
 
-                                    return ()
-                                })
+                                        Expect.notEqual
+                                            title.Foreground
+                                            model.Foreground
+                                            "model is distinct from session identity"
+
+                                        Expect.isTrue
+                                            directory.Foreground.HasValue
+                                            "directory uses semantic muted color instead of plain white"
+
+                                        Expect.notEqual
+                                            directory.Foreground
+                                            model.Foreground
+                                            "directory muted color differs from model accent"
+
+                                        Expect.isTrue
+                                            divider.Foreground.HasValue
+                                            "divider uses semantic hairline color instead of plain white"
+
+                                        for line, y in [ ribbonLine, ribbonY; horizonLine, horizonY ] do
+                                            for x = 0 to line.Length - 1 do
+                                                Expect.isFalse
+                                                    ((presentation.Cell(x, y) |> Option.get).Attributes.HasFlag
+                                                        TextAttributes.Bold)
+                                                    "status fields use color without bold"
+
+                                                Expect.isFalse
+                                                    ((presentation.Cell(x, y) |> Option.get).Background.HasValue)
+                                                    "native terminal background stays untouched"
+
+                                        return ()
+                                    })
 
                     }
                 testCaseTask "fullscreen file browsing exposes status details while preserving its query"
@@ -923,12 +755,16 @@ let tests =
 
                                     presentation.Push("\u0010status\r")
 
-                                    do! presentation.WaitFor("Connection: connected", cancellation) |> waitUnit
+                                    do!
+                                        eventually presentation cancellation "status connected row" (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun r ->
+                                                r.Contains "Connection" && r.Contains "connected"))
 
-
-                                    Expect.stringContains
-                                        presentation.Screen
-                                        "Conversation: New conversation"
+                                    Expect.isTrue
+                                        (presentation.Screen.Split('\n')
+                                         |> Array.exists (fun r ->
+                                             r.Contains "Conversation" && r.Contains "New conversation"))
                                         "status explains the target"
 
                                     presentation.Push("\u001b")
@@ -969,14 +805,21 @@ let tests =
                                     do! presentation.WaitFor("Path or name", cancellation) |> waitUnit
                                     presentation.Push("\u0010status\r")
 
-                                    do! presentation.WaitFor("Connection: connected", cancellation) |> waitUnit
+                                    do!
+                                        eventually presentation cancellation "status connected" (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun r ->
+                                                r.Contains "Connection" && r.Contains "connected"))
 
                                     peer.Disconnect()
 
-                                    do! presentation.WaitFor("Connection: disconnected", cancellation) |> waitUnit
+                                    do!
+                                        eventually presentation cancellation "status disconnected" (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun r ->
+                                                r.Contains "Connection" && r.Contains "disconnected"))
 
-
-                                    do! presentation.WaitFor("Last known execution:", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("Last known execution", cancellation) |> waitUnit
 
                                     clickText presentation "Copy full status"
 
@@ -1112,11 +955,13 @@ let tests =
                                             presentation.FocusedRegion = Some "omni")
 
                                     for query, expected, absent in
-                                        [ "", "New session —", "/new"
-                                          "status", "Status —", "Connection and status"
-                                          "notice", "Warnings —", "Notice details"
-                                          "message", "Search —", "Message —"
-                                          "reconnect", "No matching commands", "Reconnect —" ] do
+                                        [ "", "▍ New session", "  Preferences"
+                                          "", "  Settings", "  Connection setup"
+                                          "tools", "▍ Tools", "/new"
+                                          "status", "▍ Status", "Connection and status"
+                                          "notice", "▍ Warnings", "Notice details"
+                                          "message", "▍ Search", "▍ Message"
+                                          "reconnect", "No matching commands", "▍ Reconnect" ] do
                                         if query <> "" then
                                             presentation.Push(query)
 
@@ -1217,7 +1062,11 @@ let tests =
                                     do! presentation.WaitFor("Disconnected", cancellation) |> waitUnit
                                     presentation.Push("\u0010status\r")
 
-                                    do! presentation.WaitFor("Connection: disconnected", cancellation) |> waitUnit
+                                    do!
+                                        eventually presentation cancellation "status disconnected" (fun () ->
+                                            presentation.Screen.Split('\n')
+                                            |> Array.exists (fun r ->
+                                                r.Contains "Connection" && r.Contains "disconnected"))
 
                                     do! presentation.WaitFor("Copy full status", cancellation) |> waitUnit
                                     presentation.Push("\u001b")
@@ -1370,7 +1219,7 @@ let tests =
                                           goal = None
                                           binding =
                                             { model = "echo"
-                                              reasoning_effort = None
+                                              reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = [] }
                                           question = None
@@ -1428,6 +1277,437 @@ let tests =
                                     return! expectNoUserRequest reader writer cancellation
                                 })
 
+                    }
+                testCaseTask
+                    "user-mode approval rejects bare digits and confirms via Down+Enter while ordinary questions support single-hand choice"
+                <| fun () ->
+                    task {
+                        do!
+                            withClient (fun presentation reader writer _ _ cancellation ->
+                                task {
+                                    let approvalCall: CallSnapshot =
+                                        { session = "sess-gate"
+                                          call = "call-approve"
+                                          target = CallTargetView.Tool "shell"
+                                          state = CallRunState.Blocked
+                                          sequence = 1L
+                                          arguments = None
+                                          result = None
+                                          problem = None
+                                          summary = None
+                                          approval =
+                                            Some
+                                                { reviewer = "user"
+                                                  status = "awaiting_user"
+                                                  rationale = "Outside sandbox" } }
+
+                                    let baseSession =
+                                        { session = "sess-gate"
+                                          selector = "main"
+                                          title = Some "Gate check"
+                                          preview = ""
+                                          parent = None
+                                          state = SessionRunState.Waiting
+                                          goal = None
+                                          binding =
+                                            { model = "echo"
+                                              reasoning_effort = Some "high"
+                                              workdir = Path.GetTempPath()
+                                              tools = [] }
+                                          question =
+                                            Some
+                                                { id = "call-approve"
+                                                  text = "Execute external command?"
+                                                  options = [ "Deny"; "Approve once" ] }
+                                          budget_owner = "sess-gate"
+                                          budget_limit = None
+                                          balance = None
+                                          instance = "fixture"
+                                          revision = 1L
+                                          history_position = 0L
+                                          path_position = 0L
+                                          active_calls = [ approvalCall ]
+                                          tokens_charged = 0L
+                                          blocked_calls = [ "call-approve" ]
+                                          running_calls = 0
+                                          context =
+                                            { estimated_tokens = None
+                                              window_tokens = 10000L } }
+
+                                    do! send writer (Notification.Call approvalCall) cancellation
+                                    do! send writer (Notification.Session baseSession) cancellation
+                                    do! presentation.WaitFor("Approval required", cancellation) |> waitUnit
+                                    presentation.Push("\u001b")
+                                    do! presentation.WaitForFocusedRegion("composer", cancellation)
+                                    presentation.Push("/Answer question\r")
+
+                                    do! presentation.WaitFor("Approval required", cancellation) |> waitUnit
+                                    do! presentation.WaitForFocusedMetric("question:list", cancellation)
+
+                                    // Bare digit must NOT auto-approve a user-mode approval interlock.
+                                    presentation.Push("2")
+                                    do! expectNoUserRequest reader writer cancellation
+
+                                    // Down + Enter selects and submits Approve once without modifier chords.
+                                    presentation.Push("\u001b[B\r")
+                                    let! approvedReq = nextUserRequest reader writer cancellation
+
+                                    match approvedReq with
+                                    | Request.Answer(reqId, "sess-gate", "call-approve", "Approve once") ->
+                                        do!
+                                            send
+                                                writer
+                                                (Notification.Accepted(reqId, "sess-gate", "ans-1", 1L))
+                                                cancellation
+                                    | other -> failtestf "Expected Approve once answer request, got %A" other
+
+                                    // Ordinary structured question supports Down + Enter choice without Alt chords.
+                                    let ordinarySession =
+                                        { baseSession with
+                                            revision = 2L
+                                            active_calls = []
+                                            blocked_calls = []
+                                            question =
+                                                Some
+                                                    { id = "q-ordinary"
+                                                      text = "Pick target?"
+                                                      options = [ "Alpha"; "Beta" ] } }
+
+                                    do! send writer (Notification.Session ordinarySession) cancellation
+
+                                    do!
+                                        eventually
+                                            presentation
+                                            cancellation
+                                            "ordinary question or Next question button shown"
+                                            (fun () ->
+                                                presentation.Screen.Contains("Pick target?", StringComparison.Ordinal)
+                                                || presentation.Screen.Contains(
+                                                    "Next question",
+                                                    StringComparison.Ordinal
+                                                ))
+
+                                    if
+                                        not (presentation.Screen.Contains("Pick target?", StringComparison.Ordinal))
+                                    then
+                                        clickText presentation "Next question"
+
+                                    do! presentation.WaitFor("Pick target?", cancellation) |> waitUnit
+                                    do! presentation.WaitForFocusedMetric("question:list", cancellation)
+
+                                    presentation.Push("\u001b[B\r")
+
+                                    let mutable ordinaryReq = None
+
+                                    while ordinaryReq.IsNone do
+                                        let! req = nextUserRequest reader writer cancellation
+
+                                        match req with
+                                        | Request.Sessions(sid, _) ->
+                                            do! respond writer "sessions" sid """{"entries":[]}""" cancellation
+                                        | other -> ordinaryReq <- Some other
+
+                                    match ordinaryReq.Value with
+                                    | Request.Answer(_, "sess-gate", "q-ordinary", "Beta") -> ()
+                                    | other -> failtestf "Expected Beta answer from Down+Enter, got %A" other
+                                })
+                    }
+                testCaseTask "leading slash command menu switches sessions and Up/Down+Left/Right switches menu scopes"
+                <| fun () ->
+                    task {
+                        do!
+                            withClient (fun presentation _ writer _ _ cancellation ->
+                                task {
+                                    let rootSession =
+                                        { session = "sess-root"
+                                          selector = "main"
+                                          title = Some "Root session"
+                                          preview = ""
+                                          parent = None
+                                          state = SessionRunState.Working
+                                          goal = None
+                                          binding =
+                                            { model = "echo"
+                                              reasoning_effort = Some "high"
+                                              workdir = Path.GetTempPath()
+                                              tools = [] }
+                                          question = None
+                                          budget_owner = "sess-root"
+                                          budget_limit = None
+                                          balance = None
+                                          instance = "fixture"
+                                          revision = 1L
+                                          history_position = 0L
+                                          path_position = 0L
+                                          active_calls = []
+                                          tokens_charged = 0L
+                                          blocked_calls = []
+                                          running_calls = 1
+                                          context =
+                                            { estimated_tokens = Some 5000L
+                                              window_tokens = 10000L } }
+
+                                    let childSession =
+                                        { rootSession with
+                                            session = "sess-child"
+                                            selector = "child-1"
+                                            title = Some "Verifier worker"
+                                            parent = Some "sess-root" }
+
+                                    do! send writer (Notification.Session rootSession) cancellation
+                                    do! send writer (Notification.Session childSession) cancellation
+                                    do! presentation.WaitFor("Root session", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("subagent", cancellation) |> waitUnit
+
+                                    // Leading '/' in composer opens dual-pane command menu without leaving composer focus.
+                                    presentation.Push("/Session:")
+                                    let! _ = presentation.WaitForBounds("omni.preview", cancellation)
+                                    do! presentation.WaitFor("Session: Verifier worker", cancellation) |> waitUnit
+                                    Expect.equal presentation.FocusedRegion (Some "composer") "composer retains focus"
+
+                                    // Enter runs the highlighted Session: target and clears the '/...' command text.
+                                    presentation.Push("\r")
+
+                                    do!
+                                        presentation.WaitFor("Root session › Verifier worker", cancellation)
+                                        |> waitUnit
+
+                                    presentation.Push("/Session: Root\r")
+
+                                    do!
+                                        eventually presentation cancellation "returned to root session" (fun () ->
+                                            presentation.ScreenContains "◇ Root session"
+                                            && not (presentation.ScreenContains "Root session › Verifier worker"))
+
+                                    // Open Config via '/config': test live Filter, 1-level Esc/Ctrl+C step-back, and orthogonal Left/Right + Enter tabs.
+                                    presentation.Push("/config\r")
+
+                                    do!
+                                        presentation.WaitForFocusedMetric(
+                                            "settings:list:settings-fields",
+                                            cancellation
+                                        )
+
+                                    // Up once from Row 0 (Scope) reaches Filter input; typing filters live.
+                                    presentation.Push("\u001b[A")
+                                    do! presentation.WaitForFocusedMetric("settings:entry:Filter", cancellation)
+                                    presentation.Push("effort")
+
+                                    do!
+                                        eventually
+                                            presentation
+                                            cancellation
+                                            "Config filter narrows setting rows"
+                                            (fun () ->
+                                                presentation.ScreenContains "Reasoning effort"
+                                                && not (presentation.ScreenContains "Working directory"))
+
+                                    // Esc clears non-empty Filter first (1-level step-back) without closing Config.
+                                    presentation.Push("\u001b")
+
+                                    do!
+                                        eventually
+                                            presentation
+                                            cancellation
+                                            "Esc clears Config filter first"
+                                            (fun () ->
+                                                presentation.ScreenContains "Working directory"
+                                                && presentation.FocusedRegion = Some "panel")
+
+                                    // Down once returns to Row 0 (Session · Model) on the flat Scope-free list; contextual description explains the focused option, and Enter opens inline Edit · Model dock without extra Apply/Save buttons.
+                                    presentation.Push("\u001b[B")
+
+                                    do! presentation.WaitFor("takes effect on the next turn", cancellation) |> waitUnit
+
+                                    Expect.isFalse
+                                        (presentation.ScreenContains "Save defaults"
+                                         || presentation.ScreenContains "Discard default edits")
+                                        "Config omits redundant Save defaults and Discard default edits buttons"
+
+                                    // Down + Right on Session · Reasoning effort directly sends ControlRequest.Bind and displays ✓ header feedback on confirmation!
+                                    presentation.Push("\u001b[B\u001b[C")
+
+                                    do!
+                                        presentation.WaitFor("Thinking depth for this Session", cancellation)
+                                        |> waitUnit
+
+                                    do!
+                                        send
+                                            writer
+                                            (Notification.Session
+                                                { rootSession with
+                                                    revision = rootSession.revision + 1L
+                                                    binding =
+                                                        { rootSession.binding with
+                                                            reasoning_effort = None } })
+                                            cancellation
+
+                                    do! presentation.WaitFor("◂ default ▸", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("✓ Reasoning effort: default.", cancellation) |> waitUnit
+
+                                    // Up returns to Session · Model; Enter opens boxed inline Edit · Model dock while keeping the table visible.
+                                    presentation.Push("\u001b[A\r")
+                                    do! presentation.WaitFor("╭─ Filter ─", cancellation) |> waitUnit
+                                    do! presentation.WaitFor("╭─ Edit · Model · Session ─", cancellation) |> waitUnit
+                                    do! presentation.WaitForFocusedMetric("settings:entry:model", cancellation)
+
+                                    Expect.isTrue
+                                        (presentation.ScreenContains "Global · Provider")
+                                        "Session and Global settings stay on one flat screen without Scope submenu"
+
+                                    // Ctrl+C inside inline Edit · Model cancels the inline strip and returns focus to the Config list.
+                                    presentation.Push("\u0003")
+
+                                    do!
+                                        presentation.WaitForFocusedMetric(
+                                            "settings:list:settings-fields",
+                                            cancellation
+                                        )
+
+                                    Expect.equal
+                                        presentation.FocusedRegion
+                                        (Some "panel")
+                                        "Ctrl+C stepped back 1 level to Config"
+
+                                    // Up twice reaches active tab [◂Config▸]; Right immediately switches submenu to Tools without needing Enter!
+                                    presentation.Push("\u001b[A\u001b[A")
+                                    do! presentation.WaitForFocusedMetric("settings:button:Config", cancellation)
+                                    presentation.Push("\u001b[C")
+                                    do! presentation.WaitForFocusedMetric("tools:button:Tools", cancellation)
+
+                                    Expect.isTrue
+                                        (presentation.ScreenContains "╭─ Allowed tools ─"
+                                         && presentation.ScreenContains "╭─ Search capabilities ─")
+                                        "Right arrow on submenu tab switches directly to Tools with in-place Allowed tools box"
+
+                                    // Left twice switches directly to Status; clicking Copy full status shows ✓ Copied. inside Status!
+                                    presentation.Push("\u001b[D\u001b[D")
+                                    do! presentation.WaitForFocusedMetric("status:button:Status", cancellation)
+                                    clickText presentation "Copy full status"
+                                    do! presentation.WaitFor("✓ Copied.", cancellation) |> waitUnit
+
+                                    // Top-level Status: Ctrl+C closes back to composer.
+                                    presentation.Push("\u0003")
+                                    do! presentation.WaitForFocusedRegion("composer", cancellation)
+
+                                    Expect.isNone
+                                        (presentation.Bounds "status:button:Status")
+                                        "Top-level Status closed to composer"
+                                })
+                    }
+                testCaseTask "in-place rewind keeps timeline visible and Down+Enter forks before the selected prompt"
+                <| fun () ->
+                    task {
+                        do!
+                            withClient (fun presentation reader writer _ _ cancellation ->
+                                task {
+                                    let session =
+                                        { session = "sess-rewind"
+                                          selector = "main"
+                                          title = Some "Rewind check"
+                                          preview = ""
+                                          parent = None
+                                          state = SessionRunState.Idle
+                                          goal = None
+                                          binding =
+                                            { model = "echo"
+                                              reasoning_effort = Some "high"
+                                              workdir = Path.GetTempPath()
+                                              tools = [] }
+                                          question = None
+                                          budget_owner = "sess-rewind"
+                                          budget_limit = None
+                                          balance = None
+                                          instance = "fixture"
+                                          revision = 1L
+                                          history_position = 2L
+                                          path_position = 2L
+                                          active_calls = []
+                                          tokens_charged = 0L
+                                          blocked_calls = []
+                                          running_calls = 0
+                                          context =
+                                            { estimated_tokens = None
+                                              window_tokens = 10000L } }
+
+                                    let historyPage: HistoryPage =
+                                        { snapshot = Some 2L
+                                          entries =
+                                            [ { id = "out-1"
+                                                record = Some(RecordId.create "rec-2")
+                                                session = "sess-rewind"
+                                                sequence = 2L
+                                                recorded_at_ms = 2L
+                                                kind = ItemKind.Assistant
+                                                label = "Assistant"
+                                                tool = None
+                                                text = Some "first answer"
+                                                state = Some ItemState.Complete
+                                                call = None
+                                                turn = None
+                                                source = Some "assistant"
+                                                parts = []
+                                                part_count = 0
+                                                arguments = None
+                                                summary = None
+                                                metadata = None
+                                                availability = ContentAvailability.Exact }
+                                              { id = "in-1"
+                                                record = Some(RecordId.create "rec-1")
+                                                session = "sess-rewind"
+                                                sequence = 1L
+                                                recorded_at_ms = 1L
+                                                kind = ItemKind.User
+                                                label = "You"
+                                                tool = None
+                                                text = Some "first prompt"
+                                                state = Some ItemState.Complete
+                                                call = None
+                                                turn = None
+                                                source = Some "user"
+                                                parts = []
+                                                part_count = 0
+                                                arguments = None
+                                                summary = None
+                                                metadata =
+                                                  Some
+                                                      { ItemMetadata.empty with
+                                                          starts_turn = Some true }
+                                                availability = ContentAvailability.Exact } ]
+                                          cursor = None }
+
+                                    do! send writer (Notification.Session session) cancellation
+                                    let! histReq = read reader cancellation
+
+                                    match histReq with
+                                    | HistoryRequest(id, _) ->
+                                        do!
+                                            send
+                                                writer
+                                                (Notification.History(id, HistoryReply.Conversation historyPage))
+                                                cancellation
+                                    | other -> failtestf "Expected initial history read, got %A" other
+
+                                    do! presentation.WaitFor("first answer", cancellation) |> waitUnit
+                                    presentation.Push("/Edit previous prompt\r")
+
+                                    do!
+                                        presentation.WaitFor("workspace files are not reverted", cancellation)
+                                        |> waitUnit
+
+                                    do! presentation.WaitForFocusedMetric("rewind:list", cancellation)
+
+                                    Expect.isTrue
+                                        (presentation.ScreenContains "first answer")
+                                        "in-place Rewind keeps conversation timeline visible"
+
+                                    presentation.Push("\u001b[B\r")
+                                    let! forkReq = read reader cancellation
+
+                                    match forkReq with
+                                    | Request.Control(_, ControlRequest.Fork("sess-rewind", _, Some "rec-1")) -> ()
+                                    | other -> failtestf "Expected Fork before rec-1, got %A" other
+                                })
                     } ]
           testList
               "unit"

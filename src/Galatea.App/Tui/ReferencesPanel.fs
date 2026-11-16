@@ -29,8 +29,10 @@ module internal ReferencesPanel =
                     let size = reference.byte_length
 
                     reference.token,
-                    sprintf "%s · %s · %d bytes" reference.label media size,
+                    formatMenuRow frame.width reference.label (sprintf "%s · %d bytes" media size),
                     fun () -> dispatch (ClientAction.InspectReference reference.token))
             ))
                 .FixedHeight(min 8 (max 2 references.Length))
         )
+
+        rows.Add(renderMenuHint frame "Enter inspect · Esc back")

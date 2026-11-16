@@ -686,7 +686,7 @@ let tests =
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! presentation.WaitFor("Title:", cancellation.Token)
+                                        do! presentation.WaitFor("╭─ Title ─", cancellation.Token)
 
                                         let isEditor () =
                                             presentation.FocusedNode
@@ -794,13 +794,11 @@ let tests =
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        do! presentation.WaitFor("Current model: current", cancellation.Token)
+                                        do! presentation.WaitFor("Current model", cancellation.Token)
+                                        do! presentation.WaitFor("current", cancellation.Token)
 
-
-                                        Expect.stringContains
-                                            presentation.Screen
-                                            "Saved default: saved"
-                                            "scope is visible"
+                                        Expect.stringContains presentation.Screen "Saved default" "scope is visible"
+                                        Expect.stringContains presentation.Screen "saved" "saved model is visible"
 
                                         let focus metric =
                                             task {
@@ -824,7 +822,19 @@ let tests =
                                         presentation.Push "\u001b[B"
                                         presentation.Push "\r"
 
-                                        do! presentation.WaitFor("Candidate: candidate", cancellation.Token)
+                                        do!
+                                            Galatea.TestSupport.TestWait.Until(
+                                                (fun () ->
+                                                    presentation.Screen.Split('\n')
+                                                    |> Array.exists (fun row ->
+                                                        row.Contains "Candidate" && row.Contains "candidate")),
+                                                TimeSpan.FromSeconds 2.
+                                            )
+                                            |> fun t ->
+                                                task {
+                                                    let! ok = t
+                                                    Expect.isTrue ok "Candidate row shows candidate"
+                                                }
 
 
                                         Expect.equal
@@ -876,16 +886,15 @@ let tests =
                         do!
                             withSessionPanel entries (fun presentation _ _ _ cancellation ->
                                 task {
-                                    do! (presentation.WaitFor("Excerpt: investigate startup timing", cancellation))
+                                    do! presentation.WaitFor("investigate startup timing", cancellation)
 
                                     do! focusSessionList presentation cancellation
                                     presentation.Push "\u001b[B"
 
-                                    do! (presentation.WaitFor("Excerpt: compare retry behavior", cancellation))
-
+                                    do! presentation.WaitFor("compare retry behavior", cancellation)
 
                                     Expect.isFalse
-                                        (presentation.ScreenContains "Excerpt: investigate startup timing")
+                                        (presentation.ScreenContains "investigate startup timing")
                                         "the detail follows the focused Session"
 
                                     presentation.Resize(40, 12)

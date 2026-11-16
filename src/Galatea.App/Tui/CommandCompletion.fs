@@ -12,12 +12,32 @@ type CommandSuggestion =
 type CommandCompletion private (query: string option, selected: int, matches: CommandSuggestion array) =
     new() = CommandCompletion(None, 0, [||])
 
+    static member private Aliases(name: string) =
+        match name with
+        | "Settings" -> [ "config"; "defaults" ]
+        | "Warnings" -> [ "alerts"; "notices" ]
+        | "Changes" -> [ "diff"; "git" ]
+        | "Files" -> [ "tree" ]
+        | "Tools" -> [ "access"; "permissions"; "mcp" ]
+        | "Quit" -> [ "exit" ]
+        | _ -> []
+
     static member private ScoreMatch(query: string, item: CommandSuggestion) =
         if String.IsNullOrEmpty query then
             Some 0
         elif item.name.Equals(query, StringComparison.OrdinalIgnoreCase) then
             Some 0
+        elif
+            CommandCompletion.Aliases item.name
+            |> List.exists (fun alias -> alias.Equals(query, StringComparison.OrdinalIgnoreCase))
+        then
+            Some 0
         elif item.name.StartsWith(query, StringComparison.OrdinalIgnoreCase) then
+            Some 1
+        elif
+            CommandCompletion.Aliases item.name
+            |> List.exists (fun alias -> alias.StartsWith(query, StringComparison.OrdinalIgnoreCase))
+        then
             Some 1
         elif item.name.Contains(query, StringComparison.OrdinalIgnoreCase) then
             Some 2

@@ -86,12 +86,10 @@ module internal ClientReads =
 
         let view = state.conversations[target]
 
-        match tryItem displayId view with
+        match tryItem displayId view |> Option.map (fun item -> item, item.retained) with
         | None -> state, []
-        | Some item when item.fullText.ContainsKey field -> state, []
-        | Some item when item.retained.IsSome ->
-            let source = item.retained.Value
-
+        | Some(item, _) when item.fullText.ContainsKey field -> state, []
+        | Some(_, Some source) ->
             let offset =
                 state.recordProgress.TryFind(target, source, field)
                 |> Option.map fst
@@ -104,7 +102,7 @@ module internal ClientReads =
                   field = field
                   offset = offset }
                 state
-        | Some _ ->
+        | Some(_, None) ->
             { state with
                 feedback = localFeedback ClientOperation.RecordText "This item has no retained record identity." state },
             []
@@ -184,8 +182,8 @@ module internal ClientReads =
                     else
                         None))
 
-        match content, item with
-        | Some text, Some source ->
+        match content, item, item |> Option.bind _.retained with
+        | Some text, Some source, _ ->
             match copyFieldText source field text with
             | Ok copied -> { state with pendingCopy = None }, [ ClientEffect.Copy copied ]
             | Error problem ->
@@ -193,17 +191,13 @@ module internal ClientReads =
                     pendingCopy = None
                     feedback = localFeedback ClientOperation.Copy problem state },
                 []
-        | None, Some item when
-            item.retained.IsSome
-            && item.availability <> Some ContentAvailability.Unavailable
-            && state.connected
-            ->
+        | None, Some item, Some source when item.availability <> Some ContentAvailability.Unavailable && state.connected ->
             let loading =
                 { state with
                     pendingCopy =
                         Some
                             { target = state.selected
-                              source = item.retained.Value
+                              source = source
                               field = field }
                     feedback = ClientFeedback.progress "Loading text to copy…" state.feedback }
 

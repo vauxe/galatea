@@ -197,6 +197,23 @@ module ClientPresentation =
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
+    let private compactionHeaderPrefix = "Conversation summary through position "
+
+    let private tryParseCompactionSummary (text: string) =
+        if text.StartsWith(compactionHeaderPrefix, StringComparison.Ordinal) then
+            let rest = text.Substring compactionHeaderPrefix.Length
+            let dot = rest.IndexOf('.', StringComparison.Ordinal)
+
+            let positionLabel =
+                if dot > 0 then
+                    "Context compacted · through #" + rest.Substring(0, dot)
+                else
+                    "Context compacted"
+
+            Some positionLabel
+        else
+            None
+
     let private projectLabel
         (calls: Map<string, Galatea.Protocol.CallSnapshot>)
         (item: ClientItem)
@@ -212,6 +229,14 @@ module ClientPresentation =
                     | None -> TranscriptPresentation.label item.label item.state
 
             TranscriptPresentation.withApproval (toolApproval calls item) label
+        elif kind = TranscriptKind.Compacted then
+            match tryParseCompactionSummary item.text with
+            | Some seamLabel -> TranscriptSummary.plain seamLabel
+            | None ->
+                if String.IsNullOrWhiteSpace item.label then
+                    TranscriptSummary.plain "Context compacted"
+                else
+                    TranscriptPresentation.label item.label item.state
         elif kind = TranscriptKind.Shell then
             let shell = item.metadata |> Option.bind _.shell
             let command = shell |> Option.bind _.command
@@ -261,6 +286,7 @@ module ClientPresentation =
         | ItemKind.Tool -> TranscriptKind.Tool
         | ItemKind.Shell -> TranscriptKind.Shell
         | ItemKind.Context when ClientItem.isShell item -> TranscriptKind.Shell
+        | ItemKind.Input when (tryParseCompactionSummary item.text).IsSome -> TranscriptKind.Compacted
         | ItemKind.Reasoning -> TranscriptKind.Reasoning
         | ItemKind.Notice -> TranscriptKind.Notice
         | ItemKind.User -> TranscriptKind.UserMessage
@@ -464,7 +490,6 @@ module ClientPresentation =
 
     let private presentConversation
         previous
-        (preferences: ClientPreferences)
         (state: ClientSnapshot)
         hidden
         affectedByCalls
@@ -475,13 +500,12 @@ module ClientPresentation =
         let before =
             readers.TryFind(ReaderKey.Conversation target)
             |> Option.defaultWith (fun () -> TranscriptState())
-            |> fun reader -> reader.SetSimpleSymbols(preferences.simpleSymbols)
+            |> fun reader -> reader.SetSimpleSymbols false
 
         let unchanged =
             previous
             |> Option.exists (fun (old: ClientSnapshot) ->
-                old.interaction.preferences.simpleSymbols = preferences.simpleSymbols
-                && not (affectedByCalls conversation.items)
+                not (affectedByCalls conversation.items)
                 && (old.conversations.TryFind target
                     |> Option.exists (fun prior ->
                         obj.ReferenceEquals(prior.items, conversation.items)
@@ -529,21 +553,10 @@ module ClientPresentation =
 
     /// Consume the targets reported by conversation owners in this transition.
     let present targets previous columns lines (state: ClientSnapshot) =
-        let preferences = state.interaction.preferences
         let layout = ClientComposer.layout columns lines state
 
         let hidden =
             TerminalLayout.coversConversation layout (state.panel |> Option.map _.name)
-
-        let targets =
-            if
-                previous
-                |> Option.exists (fun (old: ClientSnapshot) ->
-                    old.interaction.preferences.simpleSymbols <> preferences.simpleSymbols)
-            then
-                state.conversations |> Map.keys |> Set.ofSeq
-            else
-                targets
 
         let affectedByCalls items =
             match previous with
@@ -591,7 +604,6 @@ module ClientPresentation =
                     let readers, unread =
                         presentConversation
                             previous
-                            preferences
                             state
                             hidden
                             affectedByCalls
@@ -626,7 +638,7 @@ module ClientPresentation =
     let internal prepareReaderLayouts targets (bounds: string -> Rect option) (state: ClientSnapshot) =
         let conversationKey = ReaderKey.Conversation state.selected
 
-        let simpleSymbols = state.interaction.preferences.simpleSymbols
+        let simpleSymbols = false
 
         let readers =
             (state.interaction.readers, targets)
@@ -640,11 +652,7 @@ module ClientPresentation =
                         else
                             match key with
                             | ReaderKey.Panel(owner, panel, slot) when owner = state.selected ->
-                                Some(
-                                    panel.key
-                                    + (slot |> Option.map (fun slot -> ":" + slot.key) |> Option.defaultValue "")
-                                    + ":display"
-                                )
+                                Some(PanelControlKey.display panel slot)
                             | _ -> None
 
                     match canvas |> Option.bind bounds with

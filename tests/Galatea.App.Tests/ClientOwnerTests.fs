@@ -92,17 +92,23 @@ type private ClientOwner(copy, save) =
 let private completion () =
     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-let private first =
-    { ClientPreferences.defaults with
-        appearance = HighContrastDark }
+let private avatarPrefs fps =
+    { avatar =
+        Some
+            { Galatea.Avatar.AvatarOptions.Model = "/model.pmx"
+              Toons = None
+              Materials = None
+              Motion = None
+              Gpu = None
+              Lighting = Galatea.Avatar.AvatarLighting.Studio
+              RenderFps = fps
+              OutputFps = fps } }
 
-let private second =
-    { ClientPreferences.defaults with
-        appearance = HighContrastLight }
+let private first = avatarPrefs 30.
 
-let private latest =
-    { ClientPreferences.defaults with
-        simpleSymbols = true }
+let private second = avatarPrefs 45.
+
+let private latest = avatarPrefs 60.
 
 let private settled (client: ClientOwner) =
     waitUntil

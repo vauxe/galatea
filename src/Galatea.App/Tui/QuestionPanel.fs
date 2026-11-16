@@ -55,11 +55,43 @@ module internal QuestionPanel =
                 |> Option.bind _.question
                 |> Option.exists (fun current -> current.id = question.id)
 
+            let approvalCall = ClientState.userApprovalCall question.id state
+
             let choices =
                 question.options
                 |> List.mapi (fun index option -> sprintf "%d. %s" (index + 1) option)
 
-            let bodyText = String.concat "\n\n" (question.text :: choices)
+            let includeChoicesInBody =
+                not active
+                || (choices
+                    |> List.exists (fun choice -> TextWidth.measure choice > max 1 (frame.width - 4)))
+
+            let bodyText =
+                if includeChoicesInBody && not choices.IsEmpty then
+                    String.concat "\n\n" (question.text :: choices)
+                else
+                    question.text
+
+            match approvalCall with
+            | Some call ->
+                let detail =
+                    call.summary
+                    |> Option.bind (fun s -> s.subject |> Option.orElse s.detail)
+                    |> Option.map (fun d -> " · " + safeDisplay d)
+                    |> Option.defaultValue ""
+
+                rows.Add(
+                    Ui.spans
+                        Ellipsis
+                        [ [ Ui.span
+                                ("✦ Approval required · " + safeDisplay call.target.name)
+                                (TerminalTheme.foreground frame.palette.SecondaryAccent
+                                 |> Style.withAttributes TextAttributes.Bold)
+                            if detail <> "" then
+                                Ui.span detail (TerminalTheme.foreground frame.palette.Foreground) ] ]
+                    |> Ui.fixedHeight 1
+                )
+            | None -> ()
 
             rows.Add(display ReaderSlot.Body ("Question " + question.id) bodyText)
 
@@ -75,34 +107,28 @@ module internal QuestionPanel =
                 if ClientState.selectedSession state |> Option.bind _.question |> Option.isSome then
                     rows.Add(button "Next question" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Question)))
             else
-                let keys action =
-                    ClientKeys.keysFor action |> String.concat "/"
-
                 let hintText =
-                    if frame.height |> Option.exists (fun h -> h <= 12) then
-                        "Up/Down choose · "
-                        + keys KeyActionId.PanelAccept
-                        + " submit · "
-                        + keys KeyActionId.PanelNextControl
-                        + " next · "
-                        + keys KeyActionId.PanelDismiss
-                        + " back"
+                    if approvalCall.IsSome then
+                        "↑↓ select · Enter confirm"
+                    elif question.options.IsEmpty then
+                        "Enter submit · Esc close"
                     else
-                        "Up/Down selects; "
-                        + keys KeyActionId.PanelAccept
-                        + " submits. "
-                        + keys KeyActionId.PanelNextControl
-                        + " moves between controls; PageUp/Down reads full text. "
-                        + keys KeyActionId.PanelDismiss
-                        + " returns without answering."
+                        "↑↓ + Enter choose · or type custom answer below"
 
-                rows.Add(Ui.wrapped hintText)
+                rows.Add(Ui.spans Wrap [ [ Ui.span hintText (TerminalTheme.foreground frame.palette.Muted) ] ])
 
                 if not state.connected then
                     rows.Add(text "Disconnected. Reconnect before submitting; your answer stays here.")
 
+                let field = PanelField.QuestionAnswer question.id
+                let setDraft = renderSetDraft frame
+
+                let appendToAnswer (typed: string) =
+                    let existing = fieldText field ""
+                    setDraft field (existing + typed)
+
                 if not question.options.IsEmpty then
-                    rows.Add(
+                    let listElement =
                         listNamed
                             PanelListSlot.Main
                             (choices
@@ -110,11 +136,26 @@ module internal QuestionPanel =
                                  question.id + ":" + string<int> index,
                                  option,
                                  (fun () -> submit question.options[index])))
-                    )
+                        |> Ui.bind (fun bindings ->
+                            if approvalCall.IsNone then
+                                bindings.Text <-
+                                    Some(fun part ->
+                                        if
+                                            not (String.IsNullOrEmpty part) && not (part |> Seq.exists Char.IsControl)
+                                        then
+                                            appendToAnswer part
+                                            bindings.Focus.FocusNext()
+                                            true
+                                        else
+                                            false))
 
-                let field = PanelField.QuestionAnswer question.id
+                    rows.Add listElement
+
                 let submitAnswer () = submit (fieldText field "")
-                rows.Add(renderEntryAccept frame "Your answer" field (draftFor field) submitAnswer)
-                rows.Add(button "Submit answer" submitAnswer)
+
+                let entryElement =
+                    renderEntryAccept frame "Your answer" field (draftFor field) submitAnswer
+
+                rows.Add entryElement
         | _ when pending.IsEmpty -> rows.Add(text "There is no unanswered question in this Session.")
         | _ -> ()

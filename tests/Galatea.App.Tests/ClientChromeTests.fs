@@ -172,11 +172,7 @@ let tests =
                     let current = state ()
 
                     let palette =
-                        TerminalTheme.createForPreferences
-                            { ClientPreferences.defaults with
-                                appearance = HighContrastDark }
-                            TrueColor
-                            None
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
 
                     let ribbon = ClientChrome.topRibbonSpans palette 100 current
                     let horizon = ClientChrome.horizonSpans palette 100 0 true current
@@ -229,11 +225,7 @@ let tests =
                                 ) }
 
                     let palette =
-                        TerminalTheme.createForPreferences
-                            { ClientPreferences.defaults with
-                                appearance = HighContrastDark }
-                            TrueColor
-                            None
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
 
                     let horizon = ClientChrome.horizonSpans palette 180 0 false current
                     let ribbon = ClientChrome.topRibbonSpans palette 180 current
@@ -277,11 +269,7 @@ let tests =
                     let original = state ()
 
                     let palette =
-                        TerminalTheme.createForPreferences
-                            { ClientPreferences.defaults with
-                                appearance = HighContrastDark }
-                            TrueColor
-                            None
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
 
                     for estimated, displayed, color in
                         [ 690L, "69%", palette.Muted
@@ -308,11 +296,7 @@ let tests =
                     let original = state ()
 
                     let palette =
-                        TerminalTheme.createForPreferences
-                            { ClientPreferences.defaults with
-                                appearance = HighContrastDark }
-                            TrueColor
-                            None
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
 
                     let waiting =
                         { revision = 1L
@@ -350,40 +334,6 @@ let tests =
                         let pct = horizon |> List.find (fun span -> span.Text = "96%")
                         Expect.equal badge.Style.Foreground color (label + " keeps its color")
                         Expect.equal pct.Style.Foreground palette.Error "critical context stays red independently"
-
-                    let mono =
-                        { original.interaction.preferences with
-                            colorEnabled = false }
-                        |> fun preferences -> TerminalTheme.createForPreferences preferences TrueColor None
-
-                    let snapshot =
-                        { original.sessions["abcd-one"] with
-                            state = SessionRunState.Failed
-                            context =
-                                { estimated_tokens = Some 960L
-                                  window_tokens = 1000L } }
-
-                    let current =
-                        { original with
-                            sessions = original.sessions.Add("abcd-one", snapshot) }
-
-                    let monoRibbon = ClientChrome.topRibbonSpans mono 120 current
-                    let monoHorizon = ClientChrome.horizonSpans mono 120 0 false current
-
-                    let failedSpan = monoRibbon |> List.find (fun span -> span.Text = "Failed")
-                    let pctSpan = monoHorizon |> List.find (fun span -> span.Text = "96%")
-                    Expect.equal failedSpan.Style.Foreground Default "monochrome state uses terminal foreground"
-                    Expect.equal pctSpan.Style.Foreground Default "monochrome context uses terminal foreground"
-
-                    Expect.equal
-                        failedSpan.Style.Attributes
-                        TextAttributes.None
-                        "state text remains unbolded when color is disabled"
-
-                    Expect.equal
-                        pctSpan.Style.Attributes
-                        TextAttributes.None
-                        "critical context stays unbolded when color is disabled"
                 testCase "top ribbon and details expose failure details and root budget owner"
                 <| fun _ ->
                     let original = state ()
@@ -392,30 +342,24 @@ let tests =
                         TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
 
                     for connected in [ true; false ] do
-                        for simple in [ true; false ] do
-                            let current =
-                                { original with
-                                    connected = connected
-                                    attention = Set.ofList [ "abcd-one"; "abcd-two" ]
-                                    interaction =
-                                        { original.interaction with
-                                            preferences =
-                                                { original.interaction.preferences with
-                                                    simpleSymbols = simple } } }
+                        let current =
+                            { original with
+                                connected = connected
+                                attention = Set.ofList [ "abcd-one"; "abcd-two" ] }
 
-                            for width in [ 38; 78; 118 ] do
-                                let line = ClientChrome.topRibbonSpans palette width current |> spanText
-                                Expect.isLessThanOrEqual (TextWidth.measure line) width "fits terminal cells"
+                        for width in [ 38; 78; 118 ] do
+                            let line = ClientChrome.topRibbonSpans palette width current |> spanText
+                            Expect.isLessThanOrEqual (TextWidth.measure line) width "fits terminal cells"
 
-                            Expect.stringContains
-                                (ClientChrome.details current)
-                                "fixture"
-                                "Status is independent of footer preferences"
+                        Expect.stringContains
+                            (ClientChrome.details current)
+                            "fixture"
+                            "Status is independent of footer preferences"
 
-                            Expect.stringContains
-                                (ClientChrome.details current)
-                                "Budget owner: abcd-one"
-                                "root ownership is explicit"
+                        Expect.stringContains
+                            (ClientChrome.details current)
+                            "Budget owner: abcd-one"
+                            "root ownership is explicit"
                 testCase "uncached retained Session is never described as an unadmitted draft"
                 <| fun _ ->
                     let initial = ClientState.create "/client" "draft"

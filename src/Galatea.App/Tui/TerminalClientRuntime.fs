@@ -118,6 +118,8 @@ module internal TerminalClientRuntime =
 
         let pulseWake = new SemaphoreSlim(0, 1)
         let mutable pulseTick = 0
+        let mutable pulsePending = 0
+        let mutable pulseActive = 0
         let invalidate () = app |> Option.iter _.Invalidate()
 
         let mutable reconciledSize = device.Size
@@ -564,19 +566,26 @@ module internal TerminalClientRuntime =
 
         let avatarStage columns lines =
             match avatar with
-            | Some value when not value.Failed && state.panel.IsNone ->
+            | Some value when not value.Failed ->
                 let layout = ClientComposer.layout columns lines state
                 let conversationRows = TerminalLayout.minimumConversationRows lines layout
-                TerminalLayout.avatarStageLayout columns lines conversationRows true
+
+                TerminalLayout.avatarStageLayoutForPanel
+                    columns
+                    lines
+                    conversationRows
+                    true
+                    (state.panel |> Option.map _.name)
             | _ -> AvatarLayout.Hidden
 
-        let avatarHeight columns lines =
-            match avatarStage columns lines with
-            | AvatarLayout.LeftStage _ -> lines
-            | AvatarLayout.TopCameo stageRows -> stageRows
-            | AvatarLayout.Hidden -> 0
-
         let loadConfiguration () = act (ClientAction.QueryConfiguration)
+
+        let syncPulseActivity () =
+            let active = (ClientChrome.activity state).IsSome
+            Volatile.Write(&pulseActive, if active then 1 else 0)
+
+            if active && pulseWake.CurrentCount = 0 then
+                pulseWake.Release() |> ignore
 
 
         member _.Start() =
@@ -586,10 +595,7 @@ module internal TerminalClientRuntime =
                         pendingChanged.Release() |> ignore
 
                     publishAvatar ()
-
-                    if (ClientChrome.activity state).IsSome && pulseWake.CurrentCount = 0 then
-                        pulseWake.Release() |> ignore
-
+                    syncPulseActivity ()
                     invalidate ())
 
             sender <- Some(createSender connection)
@@ -620,10 +626,16 @@ module internal TerminalClientRuntime =
 
                     avatar
                     |> Option.iter (fun value ->
+                        let coReading =
+                            state.panel
+                            |> Option.exists (fun panel -> TerminalLayout.isRightDrawer panel.name)
+
                         match avatarStage columns lines with
-                        | AvatarLayout.LeftStage stageCols -> value.Publish(stageCols, lines, state)
-                        | AvatarLayout.TopCameo stageRows -> value.Publish(columns, stageRows, state)
-                        | AvatarLayout.Hidden -> value.Publish(columns, 0, state))
+                        | AvatarLayout.LeftStage stageCols ->
+                            value.Publish(stageCols, lines, state, coReading = coReading)
+                        | AvatarLayout.TopCameo stageRows ->
+                            value.Publish(columns, stageRows, state, coReading = false)
+                        | AvatarLayout.Hidden -> value.Publish(columns, 0, state, coReading = false))
 
 
         member _.LoadConfiguration() = loadConfiguration ()
@@ -717,7 +729,7 @@ module internal TerminalClientRuntime =
                         (fun capabilities ->
                             palette <- TerminalTheme.createForCapabilities state.interaction.preferences capabilities
 
-                            TerminalTheme.theme state.interaction.preferences.simpleSymbols palette),
+                            TerminalTheme.theme false palette),
                     frameInterval =
                         (match avatar with
                          | Some value when value.Options.OutputFps = 0. -> TimeSpan.Zero
@@ -739,6 +751,9 @@ module internal TerminalClientRuntime =
 
             ui.BeforeFrame <-
                 fun () ->
+                    if Interlocked.Exchange(&pulsePending, 0) = 1 then
+                        pulseTick <- pulseTick + 1
+
                     publishAvatar ()
 
                     avatar
@@ -769,6 +784,7 @@ module internal TerminalClientRuntime =
             reconcile ()
             app <- Some ui
             attach ui
+            syncPulseActivity ()
             act ClientAction.RefreshGitBranch
 
 
@@ -798,9 +814,9 @@ module internal TerminalClientRuntime =
                 task {
                     try
                         while not lifetime.IsCancellationRequested do
-                            if (ClientChrome.activity state).IsSome then
+                            if Volatile.Read(&pulseActive) = 1 then
                                 do! Task.Delay(100, cancellation)
-                                pulseTick <- pulseTick + 1
+                                Interlocked.Exchange(&pulsePending, 1) |> ignore
                                 invalidate ()
                             else
                                 do! pulseWake.WaitAsync cancellation
@@ -863,7 +879,6 @@ module internal TerminalClientRuntime =
         member _.Palette = palette
         member _.App = app
         member _.Avatar = avatar
-        member _.PreferencesPath = preferencesPath
         member _.Reconnect = reconnect
         member _.Act action = act action
         member _.Panels() = panels ()
@@ -876,9 +891,7 @@ module internal TerminalClientRuntime =
         member _.OpenLink target = openLink target
         member _.Copy text = copy text
         member _.AvatarStage(columns, lines) = avatarStage columns lines
-        member _.AvatarHeight columns lines = avatarHeight columns lines
         member _.PulseTick = pulseTick
-        member _.Invalidate() = invalidate ()
 
         member _.PrepareReader key reader =
             preparedReaders <- preparedReaders.Add(key, reader)

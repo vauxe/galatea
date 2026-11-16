@@ -3,22 +3,25 @@ namespace Galatea.Tui
 open System
 open Galatea.Terminal
 
-/// Shared color roles. Auto preserves the terminal canvas; explicit appearances
-/// provide a known background and foreground pair.
+/// Shared color roles on the native terminal canvas, adapting foregrounds to
+/// OSC 11 background luminance when reported or named ANSI 16 roles otherwise.
 type TerminalPalette =
     {
-        /// Default in Auto; explicit appearances paint the application canvas.
+        /// Always `Color.Default` so the native terminal background shows through.
         Background: Color
         Foreground: Color
         /// Sunken surface for code wells and the dockable 3D stage.
         RecessedWell: Color
         /// Raised surface for input, user cards, and drawers.
         Surface: Color
-        /// Floating surface for centered scrim modals and the omni-palette.
+        /// Floating surface for overlays and the omni-palette.
         FloatingSurface: Color
         /// Backdrop scrim target color used when dimming underlying layers.
         Scrim: Color
+        /// Primary phosphor carrier accent (Miku cyan on dark, studio teal on light).
         Accent: Color
+        /// Secondary modulation accent (01 electric magenta) for user beams, compaction threshold, and interlocks.
+        SecondaryAccent: Color
         /// Subtle structural rule foreground used for 1-cell borders and dividers.
         Hairline: Color
         Muted: Color
@@ -87,187 +90,107 @@ module TerminalTheme =
 
         Rgb(mix r1 r2, mix g1 g2, mix b1 b2)
 
-    let private reduced depth color =
-        match color with
-        | Rgb(r, g, b) ->
-            match depth with
-            | TrueColor -> color
-            | Palette256 -> Indexed(ColorPalette.to256 (r, g, b))
-            | Palette16 -> Indexed(ColorPalette.to16 (r, g, b))
-        | _ -> color
-
-    let private legibleAt depth ratio foreground background =
-        contrast (reduced depth foreground) (reduced depth background) >= ratio
-
-    let private defaultPalette =
-        { Background = Default
-          Foreground = Default
-          RecessedWell = Default
-          Surface = Default
-          FloatingSurface = Default
-          Scrim = Default
-          Accent = Default
-          Hairline = Default
-          Muted = Default
-          Attention = Default
-          Error = Default
-          Selection = Default
-          SelectedText = Default
-          SelectionTint = Default
-          Hover = Default
-          Keyword = Default
-          Literal = Default
-          Comment = Default
-          Number = Default
-          TypeName = Default
-          Function = Default
-          Link = Default
-          Added = Default
-          Removed = Default
-          AddedBackground = Default
-          RemovedBackground = Default
-          Hunk = Default }
-
-    /// Explicit appearances ignore terminal color reports. Auto retains the
-    /// terminal canvas; an unknown background uses named ANSI colors for
-    /// semantic text without painting over an unknown terminal background.
+    /// Native terminal canvas with semantic foreground roles. When the terminal
+    /// reports its background via OSC 11, roles adapt to dark or light luminance;
+    /// otherwise named ANSI 16 colors adapt to the terminal's own color scheme.
     let private createPalette
-        legible
-        appearance
         (reportedBackground: (byte * byte * byte) option)
         (reportedForeground: (byte * byte * byte) option)
         =
-        match appearance, reportedBackground with
-        | Auto, None ->
-            { defaultPalette with
-                Accent = Indexed 6uy
-                Attention = Indexed 3uy
-                Error = Indexed 1uy
-                Link = Indexed 6uy }
-        | _ ->
+        match reportedBackground with
+        | None ->
+            { Background = Default
+              Foreground = Default
+              RecessedWell = Default
+              Surface = Default
+              FloatingSurface = Default
+              Scrim = Default
+              Accent = Indexed 6uy
+              SecondaryAccent = Indexed 5uy
+              Hairline = Indexed 8uy
+              Muted = Indexed 8uy
+              Attention = Indexed 3uy
+              Error = Indexed 1uy
+              Selection = Default
+              SelectedText = Indexed 6uy
+              SelectionTint = Default
+              Hover = Default
+              Keyword = Indexed 5uy
+              Literal = Indexed 2uy
+              Comment = Indexed 8uy
+              Number = Indexed 3uy
+              TypeName = Indexed 6uy
+              Function = Indexed 4uy
+              Link = Indexed 6uy
+              Added = Indexed 2uy
+              Removed = Indexed 1uy
+              AddedBackground = Default
+              RemovedBackground = Default
+              Hunk = Indexed 6uy }
+        | Some bgTuple ->
             let black, white = Rgb(0uy, 0uy, 0uy), Rgb(255uy, 255uy, 255uy)
-
-            let background =
-                match appearance with
-                | HighContrastDark -> black
-                | HighContrastLight -> white
-                | Auto -> reportedBackground |> Option.map rgb |> Option.get
-
-            let canvas = if appearance = Auto then Default else background
+            let background = rgb bgTuple
             let light = contrast black background > contrast white background
             let ink = if light then black else white
 
             let preferred =
                 match reportedForeground with
-                | Some fg when appearance = Auto && legible 7. (rgb fg) background -> rgb fg
-                | _ -> hex (if light then 0x20252b else 0xe6edf3)
+                | Some fg when contrast (rgb fg) background >= 4.5 -> rgb fg
+                | _ -> hex (if light then 0x10181B else 0xE8F6F5)
 
             let foreground =
-                if appearance <> Auto then ink
-                elif legible 7. preferred background then preferred
-                else ink
-
-            let shaded amount =
-                let candidate = blend background foreground amount
-
-                if legible 4.5 foreground candidate then
-                    candidate
+                if contrast preferred background >= 4.5 then
+                    preferred
                 else
-                    background
+                    ink
+
+            let shaded amount = blend background foreground amount
 
             let recessedWell =
                 if not light && luminance background > 0.015 then
-                    let candidate = blend background black 0.25
-
-                    if legible 4.5 foreground candidate then
-                        candidate
-                    else
-                        background
+                    blend background black 0.25
                 else
                     shaded 0.04
 
-            let surface = shaded (if appearance = Auto then 0.07 else 0.10)
-
-            let floatingSurface =
-                if light && appearance = Auto then
-                    let candidate = blend background white 0.55
-
-                    if legible 4.5 foreground candidate then
-                        candidate
-                    else
-                        shaded 0.14
-                else
-                    shaded (if appearance = Auto then 0.13 else 0.14)
-
-            let readable candidate =
-                [ background; recessedWell; surface; floatingSurface ]
-                |> List.forall (fun s -> legible 4.5 candidate s)
-                |> fun ok -> if ok then candidate else foreground
-
-            let muted = readable (blend background foreground 0.75)
-
-            let hairline =
-                let candidate = blend background foreground 0.24
-
-                if contrast candidate background >= 1.25 then
-                    candidate
-                else
-                    muted
-
-            let readableOn surface candidate =
-                if legible 4.5 candidate surface then
-                    candidate
-                else
-                    foreground
-
-            let code value = readable (hex value)
+            let surface = shaded 0.07
+            let floatingSurface = shaded 0.14
+            let muted = hex (if light then 0x4A6570 else 0x8AAEC4)
+            let hairline = blend background foreground 0.22
+            let accent = hex (if light then 0x007A72 else 0x63E0C8)
+            let secondaryAccent = hex (if light then 0xC81460 else 0xFF5CA2)
+            let selectionTint = blend background accent (if light then 0.18 else 0.22)
+            let selection = hex (if light then 0x289089 else 0x1C6B65)
+            let selectedText = if light then white else hex 0xF4FFFD
             let addedBackground = blend background (hex 0x22c55e) (if light then 0.12 else 0.16)
 
             let removedBackground =
                 blend background (hex 0xef4444) (if light then 0.12 else 0.16)
 
-            let added = readableOn addedBackground (hex (if light then 0x15803d else 0xa6d189))
+            let added = hex (if light then 0x0F764A else 0x5CE0B8)
+            let removed = hex (if light then 0xB91C1C else 0xFF758F)
 
-            let removed =
-                readableOn removedBackground (hex (if light then 0xb91c1c else 0xe78284))
-
-            let accent = readable (hex (if light then 0x005b8f else 0x7dd3fc))
-            let focus = if legible 3. accent surface then accent else foreground
-
-            let selectionTint =
-                let primary = blend background accent (if light then 0.20 else 0.24)
-                let secondary = blend background accent (if light then 0.12 else 0.16)
-
-                if legible 4.5 foreground primary && legible 3. ink primary then
-                    primary
-                elif legible 4.5 foreground secondary then
-                    secondary
-                else
-                    ink
-
-            // The opposite high-contrast ink makes a selected range distinct
-            // from every known canvas, including after 16-color reduction.
-            { Background = canvas
+            { Background = Default
               Foreground = foreground
               RecessedWell = recessedWell
               Surface = surface
               FloatingSurface = floatingSurface
               Scrim = background
-              Accent = focus
+              Accent = accent
+              SecondaryAccent = secondaryAccent
               Hairline = hairline
               Muted = muted
-              Attention = readable (hex (if light then 0x805000 else 0xf0be6e))
-              Error = readable (hex (if light then 0xc30000 else 0xff6666))
-              Selection = ink
-              SelectedText = if light then white else black
+              Attention = hex (if light then 0x9A5B00 else 0xFFC857)
+              Error = hex (if light then 0xC91C1C else 0xFF6B7A)
+              Selection = selection
+              SelectedText = selectedText
               SelectionTint = selectionTint
               Hover = shaded 0.14
-              Keyword = code (if light then 0x7c3aed else 0xca9ee6)
-              Literal = code (if light then 0x15803d else 0xa6d189)
+              Keyword = hex (if light then 0x7C3AED else 0xD29BF0)
+              Literal = hex (if light then 0x0F764A else 0x6BE6B9)
               Comment = muted
-              Number = code (if light then 0xb45309 else 0xef9f76)
-              TypeName = code (if light then 0x0f766e else 0x81c8be)
-              Function = code (if light then 0x1d4ed8 else 0x8caaee)
+              Number = hex (if light then 0xB45309 else 0xFFAB70)
+              TypeName = accent
+              Function = hex (if light then 0x1D4ED8 else 0x82B8FF)
               Link = accent
               Added = added
               Removed = removed
@@ -275,23 +198,11 @@ module TerminalTheme =
               RemovedBackground = removedBackground
               Hunk = accent }
 
-    /// The active terminal depth determines which role colors survive output reduction.
-    let createForCapabilities (preferences: ClientPreferences) (capabilities: TerminalCapabilities) =
-        if preferences.colorEnabled then
-            createPalette
-                (legibleAt capabilities.Output.ColorDepth)
-                preferences.appearance
-                capabilities.Background
-                capabilities.Foreground
-        else
-            defaultPalette
+    let createForCapabilities (_: ClientPreferences) (capabilities: TerminalCapabilities) =
+        createPalette capabilities.Background capabilities.Foreground
 
-    /// The active terminal depth determines which role colors survive output reduction.
-    let createForPreferences (preferences: ClientPreferences) depth reportedBackground =
-        if preferences.colorEnabled then
-            createPalette (legibleAt depth) preferences.appearance reportedBackground None
-        else
-            defaultPalette
+    let createForPreferences (_: ClientPreferences) (_: ColorDepth) reportedBackground =
+        createPalette reportedBackground None
 
     let foreground color = Style.foreground color
 
@@ -324,7 +235,7 @@ module TerminalTheme =
     /// Control styles for the runtime.
     let theme (simpleSymbols: bool) (palette: TerminalPalette) =
         let unknown = palette.Foreground = Default && palette.Background = Default
-        let noColor = unknown && palette.Muted = Default
+        let noColor = unknown && palette.Accent = Default && palette.Muted = Default
 
         { Text = foreground palette.Foreground
           Muted =
@@ -334,6 +245,9 @@ module TerminalTheme =
                 foreground palette.Muted
           Accent =
             foreground palette.Accent
+            |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
+          SecondaryAccent =
+            foreground palette.SecondaryAccent
             |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
           Attention =
             foreground palette.Attention
@@ -349,7 +263,7 @@ module TerminalTheme =
                     if unknown then
                         TextAttributes.Reverse
                     else
-                        TextAttributes.None }
+                        TextAttributes.Bold }
           Hover =
             { Style.Default with
                 Foreground = palette.Foreground
@@ -359,11 +273,16 @@ module TerminalTheme =
                         TextAttributes.Underline
                     else
                         TextAttributes.None }
-          Border = foreground palette.Hairline
+          Border =
+            if noColor then
+                Style.Default |> Style.withAttributes TextAttributes.Dim
+            else
+                foreground palette.Hairline
           FocusedBorder =
             foreground palette.Accent
             |> Style.withAttributes (if unknown then TextAttributes.Bold else TextAttributes.None)
           Surface = palette.Surface
+          FloatingSurface = palette.FloatingSurface
           Scrim = palette.Scrim
           Placeholder =
             if noColor then
@@ -383,16 +302,6 @@ module TerminalTheme =
                 foreground palette.Muted
 
         Ui.span text style
-
-    /// One row of styled text, sized to its content.
-    let line (parts: Span list) =
-        Ui.spans Clip [ parts ]
-        |> Ui.fixedWidth (parts |> List.sumBy (fun part -> TextWidth.measure part.Text))
-        |> Ui.fixedHeight 1
-
-    /// A sunken surface for code wells and the dockable 3D stage.
-    let recessed palette child =
-        Ui.paint (Style.Default |> Style.withBackground palette.RecessedWell) child
 
     /// A subtly shaded surface for input, cards, and drawers.
     let raised palette child =

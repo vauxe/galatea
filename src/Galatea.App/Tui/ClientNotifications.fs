@@ -248,12 +248,14 @@ module internal ClientNotifications =
             applyCall call state
 
     let private applySession (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        let previousOpt = state.sessions.TryFind snapshot.session
+
         let pathChanged =
-            state.sessions.TryFind snapshot.session
+            previousOpt
             |> Option.exists (fun previous -> previous.path_position <> snapshot.path_position)
 
         let bindingChanged =
-            state.sessions.TryFind snapshot.session
+            previousOpt
             |> Option.exists (fun previous -> previous.binding <> snapshot.binding)
 
         let key =
@@ -265,7 +267,62 @@ module internal ClientNotifications =
                 else
                     snapshot.session)
 
+        let stateChangeFeedback =
+            match previousOpt with
+            | Some previous when key = state.selected ->
+                if previous.binding.model <> snapshot.binding.model then
+                    Some(sprintf "Session model: %s." snapshot.binding.model)
+                elif previous.binding.reasoning_effort <> snapshot.binding.reasoning_effort then
+                    Some(sprintf "Reasoning effort: %s." (defaultArg snapshot.binding.reasoning_effort "default"))
+                elif previous.binding.workdir <> snapshot.binding.workdir then
+                    Some(sprintf "Working directory: %s." snapshot.binding.workdir)
+                elif previous.binding.tools <> snapshot.binding.tools then
+                    Some(
+                        if snapshot.binding.tools.IsEmpty then
+                            "Allowed tools cleared."
+                        else
+                            sprintf "Allowed tools: %s." (String.concat ", " snapshot.binding.tools)
+                    )
+                elif previous.budget_limit <> snapshot.budget_limit then
+                    Some(
+                        match snapshot.budget_limit with
+                        | Some lim -> sprintf "Token budget: %d." lim
+                        | None -> "Token budget cleared."
+                    )
+                elif previous.goal <> snapshot.goal then
+                    match previous.goal, snapshot.goal with
+                    | None, Some g -> Some(sprintf "Goal set: %s" g.objective)
+                    | Some g1, Some g2 when g1.objective <> g2.objective ->
+                        Some(sprintf "Goal updated: %s" g2.objective)
+                    | Some _, None -> Some "Goal cleared."
+                    | _ -> None
+                elif previous.state <> snapshot.state then
+                    if snapshot.state = SessionRunState.Paused then
+                        Some "Session paused."
+                    elif
+                        previous.state = SessionRunState.Paused
+                        && snapshot.state <> SessionRunState.Ended
+                    then
+                        Some "Session resumed."
+                    elif snapshot.state = SessionRunState.Stopped then
+                        Some "Execution stopped."
+                    elif snapshot.state = SessionRunState.Ended then
+                        Some "Session closed."
+                    else
+                        None
+                else
+                    None
+            | _ -> None
+
         let next = applySessionFacts key snapshot state
+
+        let next =
+            match stateChangeFeedback with
+            | Some msg ->
+                { next with
+                    feedback = ClientFeedback.progress msg next.feedback }
+            | None -> next
+
         let next = if pathChanged then resetSessionHistory key next else next
 
         let attention =
@@ -552,8 +609,8 @@ module internal ClientNotifications =
                     |> Option.map (fun id -> state.messageOrder |> List.filter ((<>) id))
                     |> Option.defaultValue state.messageOrder }
 
-        match pending with
-        | Some request ->
+        match pending, problem.id with
+        | Some request, Some problemId ->
             let applies =
                 if request.context = RequestContext.Configuration then
                     currentDefaults request initialState
@@ -562,8 +619,7 @@ module internal ClientNotifications =
                      | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) -> true
                      | _ -> false)
                 then
-                    problem.id
-                    |> Option.exists (fun id -> ClientPanels.pending request.target id initialState |> Option.isSome)
+                    ClientPanels.pending request.target problemId initialState |> Option.isSome
                 else
                     true
 
@@ -573,7 +629,7 @@ module internal ClientNotifications =
                         feedback =
                             ClientFeedback.report
                                 (requestOwner request)
-                                problem.id.Value
+                                problemId
                                 (Some request.target)
                                 problem.text
                                 next.feedback }
@@ -672,21 +728,19 @@ module internal ClientNotifications =
                     | Request.ReadHistory(_, { view = HistoryReadView.Conversation _ }) -> true
                     | _ -> false)
                 ->
-                let id = problem.id.Value
-
                 let next =
                     change
                         request.target
                         (fun view ->
                             match view.historyRequest with
-                            | Some(current, around) when current = id && view.reveal = around ->
+                            | Some(current, around) when current = problemId && view.reveal = around ->
                                 { view with reveal = None }
                             | _ -> view)
                         next
 
-                finishHistory request.target id next
+                finishHistory request.target problemId next
             | _ -> next, []
-        | None when problem.id.IsNone ->
+        | None, None ->
             let target = problem.session |> Option.map (fun session -> keyFor session next)
             let owner = FeedbackOwner.Server problem.session
 
@@ -699,7 +753,7 @@ module internal ClientNotifications =
                         problem.text
                         next.feedback },
             []
-        | None -> next, []
+        | _ -> next, []
 
     let private receivedSettings id (settings: SettingsSnapshot) (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -741,8 +795,12 @@ module internal ClientNotifications =
 
                     { next with
                         feedback =
-                            if (settings.effective.kind = ProviderKind.Stub) && pending.target = next.selected then
-                                ClientFeedback.progress "Demo echo · Ctrl+P Settings" next.feedback
+                            if
+                                (settings.effective.kind = ProviderKind.Stub)
+                                && pending.target = next.selected
+                                && next.feedback.transient.IsNone
+                            then
+                                ClientFeedback.progress ClientFeedback.demoEchoNotice next.feedback
                             else
                                 next.feedback },
                     []
@@ -972,6 +1030,13 @@ module internal ClientNotifications =
                                  || (entry.metadata
                                      |> Option.bind _.withdrawn_input
                                      |> Option.exists (fun id -> id <> ""))))
+                            || (kind = ItemKind.Input
+                                && entry.text
+                                   |> Option.exists (fun value ->
+                                       value.StartsWith(
+                                           "Conversation summary through position ",
+                                           StringComparison.Ordinal
+                                       )))
                             || not (
                                 List.contains
                                     kind
@@ -1143,13 +1208,19 @@ module internal ClientNotifications =
                 let updated, feedback =
                     match page with
                     | Ok page ->
+                        let refreshedFeedback =
+                            if next.feedback.transient = Some "Refreshing capabilities..." then
+                                ClientFeedback.progress "Capabilities refreshed." next.feedback
+                            else
+                                next.feedback
+
                         { view with
                             entries = (view.entries @ page.entries) |> List.distinctBy _.id
                             cursor = page.cursor
                             version = page.version
                             status = CapabilityStatus.Ready
                             notice = None },
-                        next.feedback
+                        refreshedFeedback
                     | Error reason ->
                         { view with
                             status = CapabilityStatus.Failed

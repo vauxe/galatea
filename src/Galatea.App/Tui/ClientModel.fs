@@ -73,15 +73,13 @@ module ClientText =
             match previous, current with
             | ClientText.Complete before, ClientText.Complete after when obj.ReferenceEquals(before, after) -> Some ""
             | _, ClientText.Segmented(chunks, total, _) when total >= length previous ->
-                let mutable remaining = chunks
-                let mutable added = total - length previous
-                let mutable suffix = []
+                let rec takeAdded (remaining: string list) added suffix =
+                    match remaining with
+                    | chunk :: tail when added > 0 && chunk.Length <= added ->
+                        takeAdded tail (added - chunk.Length) (chunk :: suffix)
+                    | _ -> remaining, added, suffix
 
-                while added > 0 && not remaining.IsEmpty && remaining.Head.Length <= added do
-                    let chunk = remaining.Head
-                    suffix <- chunk :: suffix
-                    added <- added - chunk.Length
-                    remaining <- remaining.Tail
+                let remaining, added, suffix = takeAdded chunks (total - length previous) []
 
                 let shared =
                     match previous, remaining with
@@ -459,7 +457,6 @@ type PanelState =
     | Diagnostics
     | Help
     | Notice
-    | Preferences
     | Rename
     | Close
 
@@ -486,7 +483,6 @@ type PanelState =
         | PanelState.Diagnostics -> PanelKind.Diagnostics
         | PanelState.Help -> PanelKind.Help
         | PanelState.Notice -> PanelKind.Notice
-        | PanelState.Preferences -> PanelKind.Preferences
         | PanelState.Rename -> PanelKind.Rename
         | PanelState.Close -> PanelKind.Close
 
@@ -514,7 +510,6 @@ module PanelState =
         | PanelKind.Diagnostics -> PanelState.Diagnostics
         | PanelKind.Help -> PanelState.Help
         | PanelKind.Notice -> PanelState.Notice
-        | PanelKind.Preferences -> PanelState.Preferences
         | PanelKind.Rename -> PanelState.Rename
         | PanelKind.Close -> PanelState.Close
 
@@ -838,12 +833,20 @@ module ItemInspectionState =
 type SettingsPanelDraftState =
     { defaultsDraft: ConfigurationDraft option
       scope: SettingsScope
+      editingSessionBudget: bool
       selectedSessionField: SettingField option }
+
+    member this.ActiveField =
+        if this.scope = SettingsScope.Defaults then
+            this.defaultsDraft |> Option.bind _.selectedField
+        else
+            this.selectedSessionField
 
 module SettingsPanelDraftState =
     let empty =
         { defaultsDraft = None
           scope = SettingsScope.Session
+          editingSessionBudget = false
           selectedSessionField = None }
 
 type SavedBrowserCache =
@@ -889,9 +892,10 @@ type PanelAction =
     | ReviewDefaults of version: string
     | DiscardDefaults
     | SetPart of int option
-    | SetCall of string
     | SetSettingsScope of SettingsScope
+    | SelectSessionBudget of string
     | SelectSessionField of SettingField * string
+    | ClearSelectedField
     | CancelGoalEdit
     | SelectList of PanelListKey * string
     | SetAttentionOnly of bool
@@ -1110,6 +1114,8 @@ type TerminalInteractionState =
       editors: Map<EditorKey, TextEditor>
       omniPalette: OmniPaletteState option
       omniOrigin: ClientFocus option
+      slashIndex: int
+      slashDismissed: string option
       readers: Map<ReaderKey, TranscriptState>
       historyPositions: Map<EditorKey, string array * int>
       shellHistory: Map<string, string list>
@@ -1134,6 +1140,8 @@ module TerminalInteractionState =
           editors = Map.empty
           omniPalette = None
           omniOrigin = None
+          slashIndex = 0
+          slashDismissed = None
           readers = Map.empty
           historyPositions = Map.empty
           shellHistory = Map.empty
@@ -1202,6 +1210,7 @@ type ClientAction =
     | SelectSession of string
     | VisitSession of session: string * destination: ClientAction
     | OpenPanel of PanelKind
+    | SwitchPanel of PanelKind
     | OpenAttention
     | OpenCall of string
     | OpenEvidence of RecordId
@@ -1225,8 +1234,9 @@ type ClientAction =
     | OpenOmniPalette
     | SetOmniPalette of OmniPaletteState
     | CloseOmniPalette
+    | MoveSlash of int
+    | DismissSlash of string
     | LoadPreferences of Result<ClientPreferences, string>
-    | EditPreferences of ClientPreferences option
     | RevealSearchResult of HistoryTarget
     | ReturnToSearch
     | InsertComposerText of string
@@ -1546,89 +1556,86 @@ type ClientCommand =
 module ClientCommands =
     let registry =
         [ { name = "New session"
-            purpose = "Start a new conversation; keep history and running work"
+            purpose = "New conversation"
             action = ClientAction.NewSession "" }
           { name = "Sessions"
-            purpose = "Find a root or child conversation"
+            purpose = "Switch Session"
             action = ClientAction.OpenPanel PanelKind.Sessions }
-          { name = "Rename session"
-            purpose = "Give the current Session a title"
-            action = ClientAction.OpenPanel PanelKind.Rename }
-          { name = "Workspace"
-            purpose = "Open the last inspected file or browse files"
-            action = ClientAction.OpenWorkspace }
-          { name = "Files"
-            purpose = "Browse workspace files"
-            action = ClientAction.OpenPanel PanelKind.Files }
-          { name = "Changes"
-            purpose = "Review Git changes and diffs"
-            action = ClientAction.OpenPanel PanelKind.Changes }
-          { name = "Status"
-            purpose = "Inspect current Session, connection, model, and usage"
-            action = ClientAction.OpenPanel PanelKind.Status }
-          { name = "Answer question"
-            purpose = "Choose an answer or enter your own text"
-            action = ClientAction.OpenPanel PanelKind.Question }
-          { name = "Tools and access"
-            purpose = "Inspect selected tools, availability, and access"
-            action = ClientAction.OpenPanel PanelKind.Tools }
-          { name = "Warnings"
-            purpose = "Inspect unresolved notices and failures"
-            action = ClientAction.OpenPanel PanelKind.Notice }
-          { name = "Search"
-            purpose = "Find messages in this conversation"
-            action = ClientAction.OpenPanel PanelKind.Search }
           { name = "Model"
-            purpose = "Choose model and reasoning effort"
+            purpose = "Model & reasoning"
             action = ClientAction.OpenPanel PanelKind.Model }
           { name = "Settings"
-            purpose = "Session, defaults, and interface preferences"
+            purpose = "Session & global configuration"
             action = ClientAction.OpenPanel PanelKind.Settings }
+          { name = "Files"
+            purpose = "Workspace files"
+            action = ClientAction.OpenPanel PanelKind.Files }
+          { name = "Changes"
+            purpose = "Git changes & diffs"
+            action = ClientAction.OpenPanel PanelKind.Changes }
+          { name = "Workspace"
+            purpose = "Workspace files & diffs"
+            action = ClientAction.OpenWorkspace }
+          { name = "Goal"
+            purpose = "Autonomous continuation goal"
+            action = ClientAction.OpenPanel PanelKind.Goal }
+          { name = "Tools"
+            purpose = "Allowed tools & host capabilities"
+            action = ClientAction.OpenPanel PanelKind.Tools }
+          { name = "Status"
+            purpose = "Session, connection & usage"
+            action = ClientAction.OpenPanel PanelKind.Status }
+          { name = "Search"
+            purpose = "Find messages in conversation"
+            action = ClientAction.OpenPanel PanelKind.Search }
+          { name = "Edit previous prompt"
+            purpose = "Rewind & edit prompt"
+            action = ClientAction.OpenPanel PanelKind.Rewind }
+          { name = "Fork conversation"
+            purpose = "Branch into new Session"
+            action = ClientAction.ForkConversation }
+          { name = "Compact context"
+            purpose = "Compact model context"
+            action = ClientAction.CompactContext }
           { name = "Copy reply"
             purpose = "Copy last reply"
             action = ClientAction.CopyLatest }
           { name = "Shell"
-            purpose = "Run your own local command"
+            purpose = "Local shell mode"
             action = ClientAction.SetShellMode true }
           { name = "Message"
-            purpose = "Return to agent messages"
+            purpose = "Agent message mode"
             action = ClientAction.SetShellMode false }
+          { name = "Answer question"
+            purpose = "Pending question or approval"
+            action = ClientAction.OpenPanel PanelKind.Question }
+          { name = "Warnings"
+            purpose = "Notices & failures"
+            action = ClientAction.OpenPanel PanelKind.Notice }
+          { name = "Rename session"
+            purpose = "Session title"
+            action = ClientAction.OpenPanel PanelKind.Rename }
           { name = "Pause"
-            purpose = "Stop starting new agent work"
+            purpose = "Pause new turns"
             action = ClientAction.PauseAgent }
           { name = "Resume"
-            purpose = "Continue paused agent work"
+            purpose = "Resume turns"
             action = ClientAction.ResumeAgent }
           { name = "Stop"
-            purpose = "Cancel agent execution"
+            purpose = "Stop execution"
             action = ClientAction.StopAgent }
           { name = "Close session"
-            purpose = "End this Session"
+            purpose = "End Session"
             action = ClientAction.OpenPanel PanelKind.Close }
-          { name = "Goal"
-            purpose = "Set or clear automatic continuation"
-            action = ClientAction.OpenPanel PanelKind.Goal }
-          { name = "Budget"
-            purpose = "Set the Session token budget"
-            action = ClientAction.OpenPanel PanelKind.Budget }
-          { name = "Edit previous prompt"
-            purpose = "Choose a turn to rewind and edit"
-            action = ClientAction.OpenPanel PanelKind.Rewind }
-          { name = "Fork conversation"
-            purpose = "Continue in a new Session, keeping this one"
-            action = ClientAction.ForkConversation }
-          { name = "Compact context"
-            purpose = "Summarize model context"
-            action = ClientAction.CompactContext }
           { name = "Help"
-            purpose = "Keys and interaction guidance"
+            purpose = "Keyboard shortcuts"
             action = ClientAction.OpenPanel PanelKind.Help }
-          { name = "Quit agent"
-            purpose = "Stop this agent and all its Sessions"
-            action = ClientAction.QuitAgent }
           { name = "Quit"
-            purpose = "Leave this client; host lifetime depends on launch mode"
-            action = ClientAction.Quit } ]
+            purpose = "Leave client"
+            action = ClientAction.Quit }
+          { name = "Quit agent"
+            purpose = "Stop agent & all Sessions"
+            action = ClientAction.QuitAgent } ]
 
     let forState (state: ClientSnapshot) =
         registry
@@ -1641,4 +1648,4 @@ module ClientCommands =
                         match state.host |> Option.map _.mode with
                         | Some HostMode.Standalone -> "Stop this agent and all its Sessions"
                         | Some HostMode.Shared -> "Disconnect; shared agent work continues"
-                        | None -> "Leave this client; host lifetime is unavailable" })
+                        | None -> "Leave client" })

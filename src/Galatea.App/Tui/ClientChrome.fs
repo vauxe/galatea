@@ -67,7 +67,7 @@ module ClientChrome =
         id.Substring(0, length)
 
     let identity columns (state: ClientSnapshot) =
-        let abbreviate = abbreviateWithSymbols state.interaction.preferences.simpleSymbols
+        let abbreviate = abbreviateWithSymbols false
         let conversation = ClientState.conversation state
 
         match conversation.session with
@@ -209,16 +209,16 @@ module ClientChrome =
         let stale = if state.connected then "" else "Last known "
 
         [ "Conversation: " + identity 160 state
-          match session with
-          | Some session ->
+          match session, conversation.session with
+          | Some session, _ ->
               "Session: " + singleLine session.session
 
               "Parent: "
               + (session.parent
                  |> Option.map singleLine
                  |> Option.defaultValue "None (root Session)")
-          | None when conversation.session.IsSome ->
-              "Session: " + singleLine conversation.session.Value
+          | None, Some sessionId ->
+              "Session: " + singleLine sessionId
 
               if ClientState.hasPendingMetadata (Some state.selected) state then
                   "Session details: loading"
@@ -227,7 +227,7 @@ module ClientChrome =
                   + (ClientState.metadataFailure state.selected state
                      |> Option.map (fun reason -> " · " + singleLine reason)
                      |> Option.defaultValue "")
-          | None -> "Local draft: not yet admitted"
+          | None, None -> "Local draft: not yet admitted"
           "Directory: "
           + (if conversation.workdir = "" then
                  "Unavailable"
@@ -423,17 +423,33 @@ module ClientChrome =
         | StatusRole.Attention -> palette.Attention
         | StatusRole.Error -> palette.Error
 
+    /// Active or retained child Sessions belonging to the selected Session, ordered deterministically.
+    let childSessions (state: ClientSnapshot) =
+        let conversation = ClientState.conversation state
+
+        match conversation.session with
+        | Some currentId ->
+            state.sessions
+            |> Map.toList
+            |> List.map snd
+            |> List.filter (fun s -> s.parent = Some currentId && s.state <> SessionRunState.Ended)
+            |> List.sortBy (fun s -> s.selector, s.session)
+        | None -> []
+
     let topRibbonSpans (palette: TerminalPalette) columns (state: ClientSnapshot) =
         let columns = max 1 columns
-        let simple = state.interaction.preferences.simpleSymbols
-        let abbreviate = abbreviateWithSymbols simple
-        let sep = if simple then "; " else " · "
-        let arrow = if simple then " > " else " › "
+        let abbreviate = abbreviateWithSymbols false
+        let sep = " · "
+        let arrow = " › "
         let conversation = ClientState.conversation state
         let session = selected state
+        let showEmblem = columns >= 28
+        let emblem = "◇ "
+        let emblemWidth = if showEmblem then TextWidth.measure emblem else 0
+        let contentColumns = max 1 (columns - emblemWidth)
 
         let breadcrumb =
-            let selfLabel = identity (max 8 (min 28 (columns / 4))) state
+            let selfLabel = identity (max 8 (min 28 (contentColumns / 4))) state
 
             match session |> Option.bind _.parent with
             | Some parentId ->
@@ -445,17 +461,10 @@ module ClientChrome =
                     |> Option.map (abbreviate 14)
                     |> Option.defaultValue ("#" + shortId state parentId)
 
-                abbreviate (max 12 (min 36 (columns / 3))) (parentLabel + arrow + selfLabel)
+                abbreviate (max 12 (min 36 (contentColumns / 3))) (parentLabel + arrow + selfLabel)
             | None -> selfLabel
 
-        let childCount =
-            match conversation.session with
-            | Some currentId ->
-                state.sessions
-                |> Map.toSeq
-                |> Seq.filter (fun (_, s) -> s.parent = Some currentId && s.state <> SessionRunState.Ended)
-                |> Seq.length
-            | None -> 0
+        let childCount = (childSessions state).Length
 
         let exceptionBadge =
             if not state.connected then
@@ -475,8 +484,6 @@ module ClientChrome =
             session
             |> Option.bind _.goal
             |> Option.map (fun goal ->
-                let glyph = if simple then "+" else "◎"
-
                 let role =
                     match goal.state with
                     | GoalRunState.Active
@@ -487,39 +494,42 @@ module ClientChrome =
                     | GoalRunState.Cancelled
                     | GoalRunState.Other _ -> StatusRole.Secondary
 
-                role,
-                glyph
-                + " "
-                + abbreviate (max 10 (min 36 (columns / 3))) (singleLine goal.objective))
+                role, "◎ " + abbreviate (max 10 (min 36 (columns / 3))) (singleLine goal.objective))
 
         let childrenBadge =
             if childCount > 0 then
-                let glyph = if simple then "*" else "◈"
-                Some(StatusRole.Accent, glyph + " " + string<int> childCount)
+                let suffix =
+                    if contentColumns >= 88 then
+                        if childCount = 1 then " subagent" else " subagents"
+                    else
+                        ""
+
+                Some(StatusRole.Accent, "◈ " + string<int> childCount + suffix)
             else
                 None
 
         let gitText =
             ClientState.gitBranch state
-            |> Option.map (fun branch ->
-                (if simple then "git:" else "⌥ ")
-                + abbreviate (min 18 (max 6 (columns / 6))) (singleLine branch))
+            |> Option.map (fun branch -> "⌥ " + abbreviate (min 18 (max 6 (contentColumns / 6))) (singleLine branch))
 
-        let dirLimit = min 24 (max 8 (columns / 5))
-        let dirText = directory simple dirLimit conversation.workdir
+        let dirLimit = min 24 (max 8 (contentColumns / 5))
+        let dirText = directory false dirLimit conversation.workdir
 
-        let rightSegments =
+        let hostText =
+            state.host
+            |> Option.map (fun host ->
+                match host.mode with
+                | HostMode.Standalone -> "Standalone"
+                | HostMode.Shared -> "Shared")
+
+        let rightCandidates =
             [ if dirText <> "" then
-                  StatusRole.Secondary, dirText
-              match gitText with
-              | Some branch -> StatusRole.Secondary, branch
+                  0, (StatusRole.Secondary, dirText)
+              match hostText with
+              | Some mode -> 2, (StatusRole.Secondary, mode)
               | None -> ()
-              match state.host with
-              | Some host ->
-                  StatusRole.Secondary,
-                  (match host.mode with
-                   | HostMode.Standalone -> "Standalone"
-                   | HostMode.Shared -> "Shared")
+              match gitText with
+              | Some branch -> 1, (StatusRole.Secondary, branch)
               | None -> () ]
 
         let historyBadge =
@@ -552,7 +562,7 @@ module ClientChrome =
 
             for role, text in segments do
                 let sepWidth = if used = 0 then 0 else TextWidth.measure sep
-                let room = columns - used - sepWidth
+                let room = contentColumns - used - sepWidth
                 let width = TextWidth.measure text
 
                 if room >= 3 then
@@ -570,51 +580,65 @@ module ClientChrome =
 
         let leftOut, leftUsed = renderList leftSegments
 
-        let rightRoom = columns - leftUsed - 2
+        let rightRoom = contentColumns - leftUsed - 2
 
         let rightOut, rightUsed =
-            if rightRoom < 6 || rightSegments.IsEmpty then
+            if rightRoom < 6 || rightCandidates.IsEmpty then
                 [], 0
             else
                 let mutable used = 0
-                let chosen = ResizeArray<StatusRole * string>()
+                let chosen = ResizeArray<int * (StatusRole * string)>()
 
-                for role, text in rightSegments do
-                    let sepWidth = if used = 0 then 0 else TextWidth.measure sep
+                for order, (role, text) in rightCandidates do
+                    let sepWidth = if chosen.Count = 0 then 0 else TextWidth.measure sep
                     let w = TextWidth.measure text
 
                     if used + sepWidth + w <= rightRoom then
-                        if used > 0 then
-                            chosen.Add(StatusRole.Secondary, sep)
-                            used <- used + sepWidth
-
-                        chosen.Add(role, text)
-                        used <- used + w
+                        used <- used + sepWidth + w
+                        chosen.Add(order, (role, text))
 
                 if chosen.Count = 0 then
-                    let role, text = rightSegments.Head
-                    let fitted = abbreviate rightRoom text
+                    match rightCandidates with
+                    | (order, (role, text)) :: _ ->
+                        let fitted = abbreviate rightRoom text
 
-                    if fitted <> "" then
-                        chosen.Add(role, fitted)
-                        used <- TextWidth.measure fitted
+                        if fitted <> "" then
+                            chosen.Add(order, (role, fitted))
+                            used <- TextWidth.measure fitted
+                    | [] -> ()
 
-                List.ofSeq chosen, used
+                let ordered = chosen |> Seq.sortBy fst |> Seq.map snd |> Seq.toList
+
+                let withSeparators =
+                    ordered
+                    |> List.mapi (fun idx item ->
+                        if idx = 0 then
+                            [ item ]
+                        else
+                            [ StatusRole.Secondary, sep; item ])
+                    |> List.concat
+
+                withSeparators, used
 
         let combined =
-            if rightUsed > 0 then
-                let gap = max 1 (columns - leftUsed - rightUsed)
-                leftOut @ [ StatusRole.Secondary, String(' ', gap) ] @ rightOut
+            let core =
+                if rightUsed > 0 then
+                    let gap = max 1 (contentColumns - leftUsed - rightUsed)
+                    leftOut @ [ StatusRole.Secondary, String(' ', gap) ] @ rightOut
+                else
+                    leftOut
+
+            if showEmblem then
+                (StatusRole.Accent, emblem) :: core
             else
-                leftOut
+                core
 
         combined
         |> List.map (fun (role, text) -> Ui.span text (TerminalTheme.foreground (roleColor palette role)))
 
     let horizonSpans (palette: TerminalPalette) columns (pulseFrame: int) (showActivity: bool) (state: ClientSnapshot) =
         let columns = max 1 columns
-        let simple = state.interaction.preferences.simpleSymbols
-        let sep = if simple then "; " else " · "
+        let sep = " · "
         let conversation = ClientState.conversation state
         let session = selected state
 
@@ -633,14 +657,12 @@ module ClientChrome =
             | Some r when r >= 0.70 -> StatusRole.Accent
             | _ -> StatusRole.Secondary
 
-        let gaugeColor = roleColor palette gaugeRole
-
         let pctText = ratioOpt |> Option.map (fun r -> sprintf "%.0f%%" (r * 100.0))
 
         let tokText =
             match session with
-            | Some value when value.budget_limit.IsSome ->
-                Some(sprintf "%s/%s tok" (formatTokens value.tokens_charged) (formatTokens value.budget_limit.Value))
+            | Some({ budget_limit = Some limit } as value) ->
+                Some(sprintf "%s/%s tok" (formatTokens value.tokens_charged) (formatTokens limit))
             | Some value when value.tokens_charged > 0L -> Some(sprintf "%s tok" (formatTokens value.tokens_charged))
             | _ -> None
 
@@ -652,7 +674,7 @@ module ClientChrome =
                 | Some value -> Some value.binding.model
                 | None when conversation.session.IsNone -> conversation.model
                 | None -> None
-                |> Option.map (singleLine >> abbreviateWithSymbols simple maxModelWidth)
+                |> Option.map (singleLine >> abbreviateWithSymbols false maxModelWidth)
             else
                 None
 
@@ -662,7 +684,7 @@ module ClientChrome =
                 | Some value -> value.binding.reasoning_effort
                 | None when conversation.session.IsNone -> conversation.effort
                 | None -> None
-                |> Option.map (fun r -> "effort " + singleLine r |> abbreviateWithSymbols simple 16)
+                |> Option.map (fun r -> "effort " + singleLine r |> abbreviateWithSymbols false 16)
             else
                 None
 
@@ -719,14 +741,13 @@ module ClientChrome =
         let prefixSpans, prefixWidth =
             match liveActivity with
             | Some desc when showActivity && state.connected && columns - suffixWidth >= 12 ->
-                let glyph = pulseGlyph simple pulseFrame
+                let glyph = pulseGlyph false pulseFrame
                 let maxDesc = min 24 (columns - suffixWidth - 8)
 
                 if maxDesc >= 4 then
                     let prefixPad = if columns >= 12 then " " else ""
 
-                    let label =
-                        prefixPad + glyph + " " + abbreviateWithSymbols simple maxDesc desc + " "
+                    let label = prefixPad + glyph + " " + abbreviateWithSymbols false maxDesc desc + " "
 
                     [ Ui.span label (TerminalTheme.foreground palette.Accent) ], TextWidth.measure label
                 else
@@ -737,29 +758,57 @@ module ClientChrome =
 
         let trackSpans =
             if trackWidth >= 4 then
-                let filled =
-                    match ratioOpt with
-                    | Some r -> max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
-                    | None -> 0
+                let emptyChar = "─"
 
-                let fillChar = if simple then "=" else "━"
-                let headChar = if simple then ">" else "╸"
-                let emptyChar = if simple then "-" else "─"
+                match ratioOpt with
+                | None ->
+                    [ Ui.span (String.replicate trackWidth emptyChar) (TerminalTheme.foreground palette.Hairline) ]
+                | Some r ->
+                    let filled = max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
+                    let fillChar = "▰"
+                    let thresholdChar = "╫"
 
-                [ if filled = 0 then
-                      Ui.span (String.replicate trackWidth emptyChar) (TerminalTheme.foreground palette.Hairline)
-                  elif filled >= trackWidth then
-                      Ui.span (String.replicate trackWidth fillChar) (TerminalTheme.foreground gaugeColor)
-                  else
-                      if filled > 1 then
-                          Ui.span (String.replicate (filled - 1) fillChar) (TerminalTheme.foreground gaugeColor)
+                    let thresholdIndex =
+                        if trackWidth >= 8 then
+                            Some(Math.Clamp(int (Math.Round(0.75 * float trackWidth)) - 1, 0, trackWidth - 1))
+                        else
+                            None
 
-                      Ui.span headChar (TerminalTheme.foreground gaugeColor)
+                    let thresholdColor =
+                        if r >= 0.95 then palette.Error
+                        elif r >= 0.85 then palette.Attention
+                        elif r >= 0.70 then palette.SecondaryAccent
+                        else palette.Muted
 
-                      let remaining = trackWidth - filled
+                    let fillColor idx =
+                        if r >= 0.95 then
+                            palette.Error
+                        elif r >= 0.85 then
+                            palette.Attention
+                        elif thresholdIndex |> Option.exists (fun t -> idx >= t) then
+                            palette.SecondaryAccent
+                        else
+                            palette.Accent
 
-                      if remaining > 0 then
-                          Ui.span (String.replicate remaining emptyChar) (TerminalTheme.foreground palette.Hairline) ]
+                    let acc = ResizeArray<Color * StringBuilder>()
+
+                    let appendCell color (glyph: string) =
+                        if acc.Count > 0 && fst acc[acc.Count - 1] = color then
+                            (snd acc[acc.Count - 1]).Append(glyph) |> ignore
+                        else
+                            acc.Add(color, StringBuilder(glyph))
+
+                    for idx = 0 to trackWidth - 1 do
+                        if thresholdIndex = Some idx then
+                            appendCell thresholdColor thresholdChar
+                        elif idx < filled then
+                            appendCell (fillColor idx) fillChar
+                        else
+                            appendCell palette.Hairline emptyChar
+
+                    acc
+                    |> Seq.map (fun (color, sb) -> Ui.span (sb.ToString()) (TerminalTheme.foreground color))
+                    |> Seq.toList
             elif trackWidth > 0 then
                 [ Ui.span (String(' ', trackWidth)) (TerminalTheme.foreground palette.Hairline) ]
             else

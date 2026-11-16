@@ -17,3 +17,4 @@ module internal HelpPanel =
         let display = renderDisplay frame
 
         rows.Add(display ReaderSlot.Help "Keyboard and commands" TerminalHelp.content)
+        rows.Add(renderMenuHint frame "Up/Down scroll · Esc back")
