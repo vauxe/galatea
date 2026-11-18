@@ -97,16 +97,12 @@ module internal MessagesCodec =
     // and neutral history. Record the retained chain so a dropped block cannot
     // silently invalidate later signatures, including on a subsequent turn.
     let private thinkingHistory configuration (request: TurnRequest) prefixDigest =
-        let wanted = reasoningReplay configuration request
+        let matches = matchesNativeEnvelope configuration request.conversation.Length
         let retained = ResizeArray<int * JsonElement>()
         let mutable chain = ""
 
         for envelope in request.envelopes |> List.sortBy _.startIndex do
-            if
-                wanted envelope
-                && envelope.prefixDigest = request.prefixDigest
-                && not envelope.predecessorsRemoved
-            then
+            if matches envelope && hasIntactPrefix request.prefixDigest envelope then
                 use document = JsonDocument.Parse(ExactText.value envelope.content)
                 let entries = document.RootElement.EnumerateArray() |> Seq.toList
 

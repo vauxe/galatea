@@ -176,7 +176,7 @@ module ToolApprovalStore =
         =
         let fits items =
             int64 (Utf8.byteCount (payload items)) <= maximumBytes
-            && Context.estimate (makeRequest items) + maxOutputTokens <= windowTokens
+            && Context.fits windowTokens (Context.estimate (makeRequest items)) maxOutputTokens
 
         if not (fits []) then
             Error "Original authorization exceeds the configured review context capacity. Use user approval."
@@ -187,12 +187,12 @@ module ToolApprovalStore =
                 | _ -> selected
 
             let request = makeRequest (recent [] (List.rev transcript))
-            let tokenReservation = Context.estimate request + maxOutputTokens
+            let estimated = Context.estimate request
 
-            if tokenReservation > remainingTokens then
-                Error "Review incomplete: token reservation budget exhausted."
+            if Context.fits remainingTokens estimated maxOutputTokens then
+                Ok(request, estimated + maxOutputTokens)
             else
-                Ok(request, tokenReservation)
+                Error "Review incomplete: token reservation budget exhausted."
 
     let private beginReviewIn transaction approval round (parent: Call) (request: TurnRequest) now =
         let call =
@@ -210,7 +210,7 @@ module ToolApprovalStore =
               binding = request.binding
               resources = CallResources.subscription }
 
-        beginModelIn transaction call request now |> ignore
+        beginModelIn transaction None call request now |> ignore
 
         execute
             transaction

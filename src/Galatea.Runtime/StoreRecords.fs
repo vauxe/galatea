@@ -153,12 +153,23 @@ module internal StoreRecords =
         |> Result.mapError _.Message
         |> Stored.corruptOnError
 
-    let budgetUsageIn transaction session =
-        scalar
-            transaction
-            "SELECT COALESCE(SUM(a.charge), 0) FROM observations a JOIN calls c ON c.id = a.id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
-            [ "@session", box (SessionId.toText (rootSessionIn transaction session)) ]
-        |> unbox<int64>
+    let budgetUsageIn (transaction: StoreTransaction) session =
+        let root = rootSessionIn transaction session
+
+        use command =
+            Database.command
+                transaction.connection
+                transaction.transaction
+                "SELECT a.charge FROM observations a JOIN calls c ON c.id = a.id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session AND a.charge > 0;"
+                [ "@session", box (SessionId.toText root) ]
+
+        use reader = command.ExecuteReader()
+        let mutable charged = 0L
+
+        while charged < Int64.MaxValue && reader.Read() do
+            charged <- Context.addTokens charged (reader.GetInt64 0)
+
+        charged
 
     let rec dispatchControlsIn transaction id =
         let own = controlsIn transaction id
@@ -796,7 +807,7 @@ module internal StoreRecords =
 
         Set.union reserved transaction.providerCalls |> Set.count < transaction.limits.maxProviderTurns
 
-    let beginModelIn transaction (call: Call) (request: TurnRequest) now =
+    let beginModelIn transaction (anchor: ContextAnchor option) (call: Call) (request: TurnRequest) now =
         if call.target <> CallTarget.Model then
             Dispatch.reject "Expected a model step."
 
@@ -813,13 +824,14 @@ module internal StoreRecords =
         if not (providerCapacityIn transaction) then
             Dispatch.reject "Provider capacity is full."
 
-        let breakdown = Context.breakdown request
-        let estimate = breakdown.total + transaction.limits.maxOutputTokens
-        let charged = budgetUsageIn transaction call.session
+        let usedAnchor, breakdown = Context.breakdownWith anchor request
+        let output = transaction.limits.maxOutputTokens
 
         if
             controls.budget
-            |> Option.exists (fun budget -> estimate > budget - min budget charged)
+            |> Option.exists (fun budget ->
+                let charged = budgetUsageIn transaction call.session
+                not (Context.fits (budget - min budget charged) breakdown.total output))
         then
             raise (DispatchException DispatchError.BudgetInsufficient)
 
@@ -832,13 +844,19 @@ module internal StoreRecords =
                 [ "@call", box (CallId.toText call.id); "@input", box (EntryId.toText input) ]
             |> ignore
 
+        let reservation = Context.addTokens breakdown.total output
+
         let observation =
-            recordStart transaction call (Some(ModelRequestRecord.ofRequest request)) estimate now
+            recordStart transaction call (Some(ModelRequestRecord.ofRequest request)) reservation now
 
         let details: RequestDiagnostics =
-            { estimator = "utf8-conservative-v1"
+            { estimator =
+                if usedAnchor then
+                    Context.anchoredEstimatorName
+                else
+                    Context.estimatorName
               input = breakdown
-              output_allowance = transaction.limits.maxOutputTokens
+              output_allowance = output
               conversation_items = request.conversation.Length
               native_envelopes = request.envelopes.Length }
 
@@ -895,11 +913,7 @@ module internal StoreRecords =
             let input = usage.inputTokens |> Option.defaultValue 0L
             let output = usage.outputTokens |> Option.defaultValue 0L
 
-            let lowerBound =
-                if input > Int64.MaxValue - output then
-                    Int64.MaxValue
-                else
-                    input + output
+            let lowerBound = Context.addTokens input output
 
             execute
                 transaction
@@ -952,11 +966,12 @@ module internal StoreRecords =
         match outcome with
         | CallOutcome.Returned(InvocationOutput.Model _) ->
             match completed.usage.inputTokens, completed.usage.outputTokens with
-            | Some input, Some output when input >= 0L && output >= 0L && input <= System.Int64.MaxValue - output ->
+            | Some input, Some output ->
                 execute
                     transaction
                     "UPDATE observations SET charge = @charge WHERE id = @id;"
-                    [ "@id", box (CallId.toText completed.id); "@charge", box (input + output) ]
+                    [ "@id", box (CallId.toText completed.id)
+                      "@charge", box (Context.addTokens input output) ]
                 |> ignore
             | _ -> ()
         | CallOutcome.Refused problem

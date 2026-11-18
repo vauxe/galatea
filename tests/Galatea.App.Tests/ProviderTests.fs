@@ -2945,11 +2945,80 @@ let tests =
                             (wire.Contains("second-secret", StringComparison.Ordinal))
                             "no tool state leaks into the next completed turn"
 
+                        let preserves (previous: TurnRequest) current =
+                            ProviderFactory.preservesReplay config current previous.conversation.Length
+
+                        let stillRunning =
+                            append following "third-call" (raw.Replace("native-call", "third-call"))
+
+                        Expect.isTrue (preserves following stillRunning) "a continuing loop keeps the measured prefix"
+
+                        Expect.equal
+                            (preserves following finished)
+                            (dialect = "messages")
+                            "closing the loop changes measured replay only where the codec drops reasoning"
+
+                        let followup =
+                            { finished with
+                                conversation =
+                                    finished.conversation
+                                    @ [ TranscriptItem.AssistantText(body "answered")
+                                        TranscriptItem.Input(source, body "follow up") ] }
+
+                        Expect.isTrue (preserves finished followup) "a fresh measurement covers the closed loop"
+
                         let wire = render { config with model = "other" } noMedia following
 
                         Expect.isFalse
                             (wire.Contains("secret", StringComparison.Ordinal))
                             "mandatory state stays with its model"
+                testCase "Responses tool loops preserve the measurement when the rendered prefix stays the same"
+                <| fun () ->
+                    let toolOnly =
+                        """{"status":"completed","output":[{"type":"function_call","id":"tool-only","call_id":"native-call","name":"sum","arguments":"{\"value\":42}","status":"completed"}]}"""
+
+                    for kind, payload, marker in
+                        [ "openai-responses", toolOnly, "tool-only"
+                          "deepseek-responses", responseJson, "cipher" ] do
+                        let config = configuration kind
+                        let first = request "responses"
+                        let response = ResponsesCodec.decode limits config first (json payload)
+                        let running = next first response
+
+                        let measured =
+                            { running with
+                                facts =
+                                    { running.facts with
+                                        prefix = body "updated instructions"
+                                        prefixDigest = "updated" } }
+
+                        let finished =
+                            { measured with
+                                conversation =
+                                    measured.conversation
+                                    @ [ TranscriptItem.AssistantText(body "done")
+                                        TranscriptItem.Input(source, body "new task") ] }
+
+                        let input turn =
+                            (ResponsesCodec.render config noMedia turn |> json).GetProperty("input").EnumerateArray()
+                            |> Seq.map _.GetRawText()
+                            |> Seq.toList
+
+                        let prefix = input measured
+
+                        Expect.isTrue
+                            (prefix
+                             |> List.exists (fun item -> item.Contains(marker, StringComparison.Ordinal)))
+                            (kind + " includes its native data in the measured prefix")
+
+                        Expect.equal
+                            (input finished |> List.take prefix.Length)
+                            prefix
+                            (kind + " sends the same prefix after the loop closes")
+
+                        Expect.isTrue
+                            (ProviderFactory.preservesReplay config finished measured.conversation.Length)
+                            (kind + " can still use the measured prefix")
                 testCase "Messages caches only cacheable blocks and never modifies signed thinking"
                 <| fun () ->
                     let config = configuration "anthropic"

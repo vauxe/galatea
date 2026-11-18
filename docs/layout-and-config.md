@@ -279,40 +279,12 @@ Select a DeepSeek kind explicitly when replacing an OpenAI endpoint; changing on
 ## Context and compaction
 
 `model.context_window` bounds the request and reserved output.
-For a retained response from the same model and dialect, Runtime estimates replay from reported output tokens plus framing.
-Runtime counts the native and neutral representations once.
+Automatic compaction triggers when estimated input exceeds `min(floor(0.75 × C), C − O)`, where `C` is `model.context_window` and `O` is `model.max_tokens`.
+Use `compact` to request it manually.
 
-Unmeasured content uses one token per original UTF-8 byte.
-Framing adds 128 tokens per request, declaration, transcript item, and content part.
-The estimate excludes database wrappers and storage escaping.
-Image allowances follow [Context and memory](memory.md#content).
-
-These estimates do not give exact input tokenization.
-Reported input usage replaces the reservation.
-
-Automatic compaction starts at `min(floor(0.75 × C), C − O)` input tokens.
-Here, `C` is `model.context_window`, and `O` is `model.max_tokens`.
-Summaries use the Session model, its request settings, and the model output and content limits.
-[Request fit](memory.md#request-fit) defines summary bounds and original-message retention.
-
-Runtime summarizes the latest complete history prefix before unconsumed guidance and tool results.
-After generating the summary, Runtime retains complete original user messages from that prefix within the remaining retention target.
-These messages retain their existing identities and contents.
-Pending results and their native calls remain outside the summarized prefix.
-The summary request must fit the model window.
-The candidate must reduce input and leave room for reserved output.
-Optional original messages cannot refill the request above the trigger threshold.
-
-When a batch is too large, fitting messages wait for successive turns.
-If an accepted message cannot fit alone, the Session pauses and identifies that message.
-The message and subsequent guidance remain pending until explicit user action.
-Runtime does not cut instructions, presentations, or native tool pairs to make room.
-
-`compact` also requests compaction.
-Without an eligible prefix, a manual request reports unchanged context.
-A failed summary preserves the previous context and pauses execution.
-Interrupted summaries require explicit resume; Runtime does not replay them automatically.
-See [Context and memory](memory.md#compaction) for the lifecycle.
+[Request fit](memory.md#request-fit) defines token estimates, message batching, and summary limits.
+[Compaction](memory.md#compaction) explains retained context and recovery after a failure.
+[Provider usage](providers.md#turn) explains how reported usage settles budget reservations.
 
 ## Docker Sandbox and local tools
 

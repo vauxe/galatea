@@ -9,6 +9,19 @@ open Galatea.Runtime
 open ProviderJson
 
 module internal ProviderFactory =
+    let preservesReplay (configuration: ProviderConfiguration) (request: TurnRequest) coveredItems =
+        let configuration =
+            { configuration with
+                model = request.binding.model }
+
+        match ProviderKind.dialect configuration.kind with
+        | ProviderDialect.Responses -> ResponsesCodec.preservesReplay configuration request coveredItems
+        | ProviderDialect.Chat when ProviderKind.isDeepSeek configuration.kind ->
+            ChatCodec.preservesReplay configuration request coveredItems
+        | ProviderDialect.Chat
+        | ProviderDialect.Messages
+        | ProviderDialect.Stub -> true
+
     let private createAuthorizer
         sourceFor
         (configuration: ProviderConfiguration)

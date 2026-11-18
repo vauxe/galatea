@@ -775,6 +775,39 @@ let tests =
                          |> List.exists (fun input -> input.id = replacement.entry))
                         "withdrawal never removes input from the request in flight"
 
+                storeCase "a prepared context notice cannot change controls after input replacement"
+                <| fun store root ->
+                    let first = admitAt store root [] "main" "first" "Original input."
+                    let request = sessionRequest store first.session []
+                    let cancel = store.Controls first.session |> ok |> ControlState.boundary
+
+                    control store first.session "withdraw" (SessionControl.WithdrawInput first.entry)
+                    let replacement = admitAt store root [] "main" "replacement" "Try this instead."
+                    let controls = store.Controls first.session |> ok
+                    Expect.equal (ControlState.boundary controls) cancel "withdrawal keeps the cancel boundary"
+
+                    for suspend in [ false; true ] do
+                        Expect.equal
+                            (store.RecordPlannedContextNotice(limits, request, cancel, false, "Old plan.", suspend))
+                            (Error DispatchError.StaleRequest)
+                            "an obsolete plan cannot publish a context notice"
+
+                    Expect.equal (store.Controls first.session |> ok) controls "obsolete plans preserve controls"
+
+                    Expect.equal
+                        (store.PendingInputs first.session |> ok |> List.map _.id)
+                        [ replacement.entry ]
+                        "obsolete plans leave only the replacement input pending"
+
+                    let current = sessionRequest store first.session []
+
+                    let notice =
+                        store.RecordPlannedContextNotice(limits, current, cancel, false, "Current plan.", true)
+                        |> ok
+
+                    Expect.equal notice.kind InputKind.Notice "the current plan records a notice"
+                    Expect.isTrue (store.Controls first.session |> ok).paused "the current failure pauses work"
+
                 storeCase "shutdown suspension rolls back with its history and refuses queued tools on success"
                 <| fun store root ->
                     let receipt = admit store root "first" [ "record" ]

@@ -59,10 +59,13 @@ let private seed store root = seedHistory None store root
 
 let private seedToolHistory messages (store: Store) root =
     let workDecl = declaration "work"
+    let resultBody = body (String.replicate 10_000 "r")
     let mutable session = None
 
     for index, text in List.indexed messages do
-        let receipt = admitMsg store root "tool-history" (string index) text
+        let receipt =
+            admitAt store root [ "work"; "open" ] "tool-history" ("tool-history-" + string index) text
+
         session <- Some receipt.session
         let turn = sessionRequest store receipt.session [ workDecl ]
         let _, observation = store.BeginModelStep(turn, now ()) |> ok
@@ -77,7 +80,7 @@ let private seedToolHistory messages (store: Store) root =
 
         let _, running = store.StartTool(children.Head.id, now ()) |> ok
 
-        store.CompleteTool(limits, running.id, CallOutcome.Returned(Some(body (String.replicate 10000 "r"))), now ())
+        store.CompleteTool(limits, running.id, CallOutcome.Returned(Some resultBody), now ())
         |> ok
         |> ignore
 
@@ -123,8 +126,8 @@ let private settings model =
     { execSettings [] model with
         context =
             { ContextPolicy.defaults with
-                windowTokens = 20_000L
-                thresholdTokens = 10_000L }
+                windowTokens = 5_000L
+                thresholdTokens = 2_500L }
         operationTimeout = TimeSpan.FromSeconds 3.
         inlineResultBytes = 16_384L
         limits =
@@ -427,15 +430,15 @@ let tests =
                         [ String.replicate 512 "s", 2
                           String.replicate 5000 "s", 1
                           String.replicate 9000 "s", 0
-                          String.replicate 2000 "界", 0
-                          String.replicate 1250 "😀", 1 ] do
+                          String.replicate 1800 "界", 0
+                          String.replicate 600 "😀", 1 ] do
                         withStoreSync (fun store root ->
                             let session = seedWithEnvelopes store root
                             let ordinary = req store session
                             let history, _ = store.Conversation(session, limits) |> ok
 
                             let planned =
-                                store.CompactionRequest(ordinary, history.Length, 128_000L, 11_000L, limits)
+                                store.CompactionRequest(ordinary, history.Length, 128_000L, 2_800L, limits)
                                 |> ok
                                 |> Option.get
 
@@ -453,7 +456,7 @@ let tests =
 
                             Expect.isLessThanOrEqual
                                 (Context.estimate continued)
-                                11_000L
+                                2_800L
                                 "replacement is below trigger"
 
                             Expect.isLessThan
@@ -489,7 +492,7 @@ let tests =
                     let ordinary = req store session
 
                     let planned =
-                        store.CompactionRequest(ordinary, ordinary.conversation.Length, 128_000L, 16_000L, limits)
+                        store.CompactionRequest(ordinary, ordinary.conversation.Length, 128_000L, 4_000L, limits)
                         |> ok
                         |> Option.get
 
@@ -515,7 +518,7 @@ let tests =
                     let historyLength = ordinary.conversation.Length - ordinary.inputs.Length
 
                     let planned =
-                        store.CompactionRequest(ordinary, historyLength, 20_000L, 19_000L, limits)
+                        store.CompactionRequest(ordinary, historyLength, 5_200L, 4_800L, limits)
                         |> ok
                         |> Option.get
 
@@ -533,7 +536,7 @@ let tests =
 
                     Expect.isLessThanOrEqual
                         (Context.estimate continued)
-                        19_000L
+                        4_800L
                         "instructions and guidance count toward target"
 
                     Expect.equal
@@ -547,7 +550,7 @@ let tests =
                         let ordinary = req store session
 
                         let planned =
-                            store.CompactionRequest(ordinary, ordinary.conversation.Length, 128_000L, 5000L, limits)
+                            store.CompactionRequest(ordinary, ordinary.conversation.Length, 128_000L, 1_200L, limits)
                             |> ok
                             |> Option.get
 
@@ -571,6 +574,183 @@ let tests =
                             (result.GetProperty("retained_user_count").GetInt32())
                             0
                             "no originals refill the request")
+                storeCase "an oversized summary preserves the original tool results" (fun store root ->
+                    let session = seedToolHistory [ "u1"; "u2"; "u3"; "u4"; "u5"; "u6" ] store root
+                    let before = store.Conversation(session, limits) |> ok
+                    let observations = store.Observations() |> ok
+                    let request = req store session
+
+                    let plan window =
+                        store.CompactionRequest(request, request.conversation.Length, window, 6_000L, limits)
+
+                    let completePrompt = plan 32_000L |> ok |> Option.get
+
+                    Expect.equal
+                        completePrompt.conversation
+                        (fst before)
+                        "a fitting prompt contains the original results"
+
+                    Expect.equal
+                        (plan 15_000L)
+                        (Error
+                            "The eligible history prefix exceeds the summary model context window. Previous context remains selected.")
+                        "the narrower window refuses the complete summary prompt"
+
+                    Expect.equal
+                        (store.Conversation(session, limits) |> ok)
+                        before
+                        "planning refusal preserves the original context"
+
+                    Expect.equal (store.Observations() |> ok) observations "no summary model request starts")
+                storeCase "summary shrink compares both requests without the usage anchor" (fun store root ->
+                    let session = (admit store root "anchor-input" (String.replicate 1_200 "u")).session
+                    let prefix = body (String.replicate 8_400 "h")
+
+                    let taskRequest () =
+                        let request = req store session
+
+                        { request with
+                            facts =
+                                { request.facts with
+                                    prefix = prefix
+                                    prefixDigest = "long-fixed-prefix" } }
+
+                    let _, observation = store.BeginModelStep(taskRequest (), now ()) |> ok
+
+                    store.CommitTurn(
+                        limits,
+                        observation.id,
+                        billedResponse 1_350L 10L [ ModelItem.Text(body "ack") ],
+                        noTools,
+                        now ()
+                    )
+                    |> ok
+                    |> ignore
+
+                    let ordinary = taskRequest ()
+                    let current = store.Session session |> ok |> Option.get
+                    let _, _, _, _, anchor = store.RequestContext current |> ok
+                    let usedAnchor, anchoredEstimate = Context.breakdownWith anchor ordinary
+                    Expect.isTrue usedAnchor "ordinary dispatch can reuse the previous model usage"
+
+                    let planned =
+                        store.CompactionRequest(ordinary, ordinary.conversation.Length, 128_000L, 1_200L, limits)
+                        |> ok
+                        |> Option.get
+
+                    let cut = cutOf planned
+                    let before = Context.estimate ordinary
+
+                    Expect.isLessThan
+                        anchoredEstimate.total
+                        cut.requiredTokens
+                        "the mixed estimates would refuse this summary"
+
+                    Expect.equal cut.originalTokens before "shrink uses the unanchored original estimate"
+                    Expect.equal cut.maxInputTokens (before - 1L) "replacement must be smaller on the same basis"
+
+                    let observationId = completeSummary store planned "Continue the recorded work."
+                    let result = compactionResult store session observationId
+                    let after = Context.estimate (taskRequest ())
+
+                    Expect.equal
+                        (result.GetProperty("status").GetString())
+                        "installed"
+                        "short summary replaces the history"
+
+                    Expect.equal
+                        (result.GetProperty("estimated_input_tokens_after").GetInt64())
+                        after
+                        "diagnostics match the replacement"
+
+                    Expect.isLessThan after before "the rebuilt request is smaller"
+
+                    let current = store.Session session |> ok |> Option.get
+                    let _, _, _, _, anchorAfter = store.RequestContext current |> ok
+                    Expect.isNone anchorAfter "the installed summary invalidates the previous response usage")
+                storeCase
+                    "compaction fits a 1 KiB inline content limit and keeps whole source identities"
+                    (fun store root ->
+                        let mutable session = None
+                        let sources = ResizeArray<string>()
+
+                        for index in 1..80 do
+                            let receipt = admit store root (sprintf "index-%d" index) "hi"
+                            session <- Some receipt.session
+                            let request = req store receipt.session
+                            let _, observation = store.BeginModelStep(request, now ()) |> ok
+
+                            let input = List.exactlyOne request.inputs
+                            sources.Add(sprintf "item %d: %s" sources.Count (EntryId.toText input))
+                            sources.Add(sprintf "item %d: %s" sources.Count (CallId.toText observation.id))
+
+                            store.CommitTurn(limits, observation.id, reply "yo", noTools, now ())
+                            |> ok
+                            |> ignore
+
+                        let session = session.Value
+                        let request = req store session
+
+                        let inlineLimits inlineBytes =
+                            { limits with
+                                maxInlineUtf8Bytes = inlineBytes }
+
+                        let plan inlineBytes =
+                            store.CompactionRequest(
+                                request,
+                                request.conversation.Length,
+                                128_000L,
+                                96_000L,
+                                inlineLimits inlineBytes
+                            )
+                            |> ok
+                            |> Option.get
+
+                        let inlineLimit = 1_024L
+                        let planned = plan inlineLimit
+                        let prompt = Content.preview planned.prefix
+
+                        let retained =
+                            prompt.Split('\n')
+                            |> Array.filter (fun line -> line.StartsWith("item ", StringComparison.Ordinal))
+
+                        Expect.isNonEmpty retained "the index contains source identities"
+                        Expect.isLessThan retained.Length sources.Count "the byte limit removes entries"
+
+                        let newest = sources[sources.Count - 1]
+
+                        Expect.equal retained[retained.Length - 1] newest "the newest identity is retained"
+
+                        Expect.isTrue
+                            (retained |> Array.forall sources.Contains)
+                            "each retained index line is complete"
+
+                        Expect.isLessThanOrEqual
+                            (int64 (Utf8.byteCount prompt))
+                            inlineLimit
+                            "the full prompt stays within the byte limit even with many sources"
+
+                        let indexStart = prompt.IndexOf(retained[0], StringComparison.Ordinal)
+                        let exactPrompt = prompt.Substring(0, indexStart) + newest
+
+                        Expect.equal
+                            (Content.preview (plan (int64 (Utf8.byteCount exactPrompt))).prefix)
+                            exactPrompt
+                            "the latest identity stays when the instruction and one line fit exactly"
+
+                        let _, observation = store.BeginCompaction(planned, now ()) |> ok
+
+                        store.CompleteCompaction(
+                            inlineLimits inlineLimit,
+                            observation.id,
+                            CallOutcome.Returned(reply "Earlier work."),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let result = compactionResult store session observation.id
+                        Expect.equal (result.GetProperty("status").GetString()) "installed" "the summary fits")
                 storeCase "oversized summary instructions refuse compaction without a store failure" (fun store root ->
                     let session = seed store root
                     let ordinary = req store session
@@ -882,7 +1062,7 @@ let tests =
                     let observations = store.Observations() |> ok
 
                     Expect.isError
-                        (store.CompactionRequest(ordinary, (fst before).Length, 20000L, 19_872L, limits))
+                        (store.CompactionRequest(ordinary, (fst before).Length, 5000L, 4_872L, limits))
                         "no summary request can make the mandatory guidance fit"
 
                     Expect.equal (store.Conversation(session, limits) |> ok) before "context is unchanged"
@@ -1250,4 +1430,226 @@ let tests =
                             "actual failure retained"
 
                         Expect.isEmpty (store.PendingInputs good.session |> ok) "other Session remains usable"
+                    })
+                storeTest
+                    "automatic compaction summarizes the original tool results when its prompt fits"
+                    (fun store root ->
+                        task {
+                            let session = seedToolHistory [ "u1"; "u2"; "u3"; "u4"; "u5"; "u6" ] store root
+
+                            admitAt store root [ "work"; "open" ] "tool-history" "follow-up" "continue"
+                            |> ignore
+
+                            let openTool =
+                                simpleTool "open" (fun _ _ _ ->
+                                    Task.FromResult(CallOutcome.Returned(Some(body "opened"))))
+
+                            let requests = ResizeArray<TurnRequest>()
+
+                            let model =
+                                modelTurn (fun _ request _ ->
+                                    requests.Add request
+
+                                    match request.purpose with
+                                    | ModelPurpose.Compact _ ->
+                                        Task.FromResult(CallOutcome.Returned(reply "Earlier work."))
+                                    | ModelPurpose.Respond ->
+                                        Task.FromResult(CallOutcome.Returned(reply "Continued.")))
+
+                            let execution =
+                                Execution(
+                                    store,
+                                    { execSettings [ openTool ] model with
+                                        context =
+                                            { windowTokens = 32_000L
+                                              thresholdTokens = 12_000L } }
+                                )
+
+                            do! execution.RunUntilIdle(session, CancellationToken.None)
+
+                            match List.ofSeq requests with
+                            | [ compact; ordinary ] when ordinary.purpose = ModelPurpose.Respond ->
+                                cutOf compact |> ignore
+
+                                let results =
+                                    compact.conversation
+                                    |> List.choose (function
+                                        | TranscriptItem.ToolResult(_, content) -> Some(Content.preview content)
+                                        | _ -> None)
+
+                                Expect.equal
+                                    results
+                                    (List.replicate 6 (String.replicate 10_000 "r"))
+                                    "the summary receives all six original tool results"
+                            | other ->
+                                failtestf
+                                    "Expected one summary followed by one response, got %A"
+                                    (List.map (fun (request: TurnRequest) -> request.purpose) other)
+                        })
+                storeTest
+                    "withdrawing the sole pending input during prefix preparation preserves the context"
+                    (fun store root ->
+                        task {
+                            let raceSession = seedToolHistory [ "r1"; "r2"; "r3"; "r4"; "r5"; "r6" ] store root
+
+                            let raceBefore = store.Conversation(raceSession, limits) |> ok
+
+                            let racePending =
+                                admitAt store root [ "work"; "open" ] "tool-history" "race-msg" "go"
+
+                            let prefixEntered =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let releasePrefix =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let raceCalls = ResizeArray<TurnRequest>()
+
+                            let raceExec =
+                                Execution(
+                                    store,
+                                    { execSettings
+                                          []
+                                          (modelTurn (fun _ r _ ->
+                                              raceCalls.Add r
+                                              Task.FromResult(CallOutcome.Returned(reply "unexpected")))) with
+                                        context =
+                                            { windowTokens = 25_000L
+                                              thresholdTokens = 2_000L }
+                                        prefix =
+                                            fun _ ->
+                                                prefixEntered.TrySetResult() |> ignore
+                                                releasePrefix.Task.GetAwaiter().GetResult()
+                                                Ok(body "instructions") }
+                                )
+
+                            let runningIdle = raceExec.RunUntilIdle(raceSession, CancellationToken.None)
+                            do! prefixEntered.Task
+                            control store raceSession "withdraw-async" (SessionControl.WithdrawInput racePending.entry)
+                            releasePrefix.TrySetResult() |> ignore
+                            do! runningIdle
+
+                            Expect.isEmpty raceCalls "no model call runs after withdrawing the sole pending message"
+
+                            Expect.equal
+                                (store.Conversation(raceSession, limits) |> ok)
+                                raceBefore
+                                "withdrawing the message preserves the active context"
+
+                        })
+                storeTest "a stale summary refusal does not pause replacement input" (fun store root ->
+                    task {
+                        let first = admit store root "seed" "small seed"
+                        let _, observation = store.BeginModelStep(req store first.session, now ()) |> ok
+
+                        store.CommitTurn(limits, observation.id, reply "noted", noTools, now ())
+                        |> ok
+                        |> ignore
+
+                        let oversized = admit store root "oversized" (String.replicate 12_000 "x")
+                        let mutable replacement = None
+                        let dispatched = ResizeArray<TurnRequest>()
+                        let notices = ResizeArray<Input>()
+
+                        let model =
+                            modelTurn (fun _ request _ ->
+                                dispatched.Add request
+                                Task.FromResult(CallOutcome.Returned(reply "continued")))
+
+                        let execution =
+                            Execution(
+                                store,
+                                { settings model with
+                                    context =
+                                        { windowTokens = 1_500L
+                                          thresholdTokens = 1_000L }
+                                    model =
+                                        fun _ ->
+                                            // Request composition has already read pending inputs when it asks for image policy.
+                                            if replacement.IsNone then
+                                                control
+                                                    store
+                                                    first.session
+                                                    "withdraw"
+                                                    (SessionControl.WithdrawInput oversized.entry)
+
+                                                replacement <-
+                                                    Some((admit store root "replacement" "small replacement").entry)
+
+                                            model
+                                    notify =
+                                        function
+                                        | RuntimeEvent.Notice notice -> notices.Add notice
+                                        | _ -> () }
+                            )
+
+                        do! execution.RunUntilIdle(first.session, CancellationToken.None)
+
+                        let request = Seq.exactlyOne dispatched
+
+                        Expect.equal
+                            request.inputs
+                            [ replacement.Value ]
+                            "the current request dispatches without manual resume"
+
+                        Expect.isFalse
+                            (store.Controls first.session |> ok).paused
+                            "the old plan does not pause the Session"
+
+                        Expect.isEmpty notices "the old refusal does not become a retained notice"
+                    })
+                storeTest "automatic summary planning failure suspends dispatch" (fun store root ->
+                    task {
+                        let autoFailFirst = admit store root "af-1" (String.replicate 2_400 "x")
+                        let afTurn1 = req store autoFailFirst.session
+                        let _, afObs1 = store.BeginModelStep(afTurn1, now ()) |> ok
+
+                        store.CommitTurn(limits, afObs1.id, reply (String.replicate 2_400 "y"), noTools, now ())
+                        |> ok
+                        |> ignore
+
+                        admit store root "af-2" "next step" |> ignore
+                        let dispatched = ResizeArray<TurnRequest>()
+                        let notices = ResizeArray<Input>()
+
+                        let executionSettings =
+                            { settings (
+                                  modelTurn (fun _ r _ ->
+                                      dispatched.Add r
+                                      Task.FromResult(CallOutcome.Returned(reply "should not send")))
+                              ) with
+                                context =
+                                    { windowTokens = 1_500L
+                                      thresholdTokens = 1_000L }
+                                notify =
+                                    function
+                                    | RuntimeEvent.Notice notice -> notices.Add notice
+                                    | _ -> () }
+
+                        let ordinary = Context.estimate (req store autoFailFirst.session)
+
+                        Expect.isTrue
+                            (Context.fits
+                                executionSettings.context.windowTokens
+                                ordinary
+                                executionSettings.limits.maxOutputTokens)
+                            "the ordinary request would fit"
+
+                        let autoFailExec = Execution(store, executionSettings)
+                        do! autoFailExec.RunUntilIdle(autoFailFirst.session, CancellationToken.None)
+
+                        Expect.isEmpty
+                            dispatched
+                            "failed automatic summary planning must suspend dispatch instead of sending ordinary turn"
+
+                        Expect.isTrue
+                            (store.Controls autoFailFirst.session |> ok).paused
+                            "Session pauses when automatic summary planning fails with an eligible cut"
+
+                        let notice = Seq.exactlyOne notices
+
+                        Expect.stringContains
+                            (Content.preview notice.content)
+                            "exceeds the summary model context window"
+                            "blocking summary planning reason is recorded"
                     }) ] ]

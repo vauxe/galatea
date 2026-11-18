@@ -275,12 +275,12 @@ type private ChildCleanup =
       operation: OwnedOperation<Result<unit, string>> }
 
 /// Owns asynchronous instruction reads and the estimates valid for their preparation scope.
-type private RequestPreparation(store: Store, settings: ExecutionSettings, wake: unit -> unit) =
+type private RequestPreparation(store: Store, settings: ExecutionSettings, preservesReplay, wake: unit -> unit) =
     let preparations = ConcurrentDictionary<SessionId, PendingPreparation>()
     let estimates = ConcurrentDictionary<SessionId, PreparedEstimate>()
 
     let composeRequest (session: Session) prefix =
-        let inputs, history, envelopes, hasGoal =
+        let inputs, history, envelopes, hasGoal, anchor =
             store.RequestContext session |> Dispatch.propagate
 
         let declarations = ToolAdapter.offered hasGoal session settings.tools
@@ -300,7 +300,9 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
               tools = declarations
               inputs = inputs |> List.map (fun (input: Input) -> input.id) }
           conversation = Transcript.appendInputs history inputs
-          envelopes = envelopes }
+          envelopes = envelopes },
+        anchor,
+        inputs
 
     let preparationKey (session: Session) =
         { binding = session.binding
@@ -334,16 +336,17 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                 |> Dispatch.propagate
             | None -> ()
 
-            let request = composeRequest session sources
+            let request, anchor, inputs = composeRequest session sources
+            let anchor = Context.replayAnchor preservesReplay request anchor
 
             let estimateKey = preparationKey session
-            let estimated = Context.estimate request
+            let estimated = Context.estimateWith anchor request
 
             estimates[session.id] <-
                 { key = estimateKey
                   tokens = estimated }
 
-            Some(request, estimated, key.cancel)
+            Some(request, anchor, estimated, key.cancel, inputs)
         | _ ->
             let work =
                 Task.Run(fun () ->
@@ -424,7 +427,8 @@ type Execution
         settings: ExecutionSettings,
         ?historyBytes: int64,
         ?shutdownTimeout: TimeSpan,
-        ?closeChild: SessionId -> CancellationToken -> Task<Result<unit, string>>
+        ?closeChild: SessionId -> CancellationToken -> Task<Result<unit, string>>,
+        ?preservesReplay: TurnRequest -> int -> bool
     ) =
 
     let shutdownTimeout = defaultArg shutdownTimeout (TimeSpan.FromSeconds 5.)
@@ -465,7 +469,8 @@ type Execution
         with :? SemaphoreFullException ->
             ()
 
-    let preparation = RequestPreparation(store, settings, wake)
+    let preservesReplay = defaultArg preservesReplay (fun _ _ -> true)
+    let preparation = RequestPreparation(store, settings, preservesReplay, wake)
 
     let goalTool =
         { declaration = GoalTool.declaration
@@ -1003,28 +1008,32 @@ type Execution
             else
                 false)
 
-    let fitPending (session: Session) (request: TurnRequest) cancel =
-        let included = Set.ofList request.inputs
-
-        let pending =
-            store.PendingInputs session.id
-            |> Stored.corruptOnError
-            |> List.filter (fun input -> Set.contains input.id included)
-
-        match Context.fitPending settings.context.windowTokens settings.limits.maxOutputTokens request pending with
-        | Error reason -> Failed(DispatchError.Rejected reason)
-        | Ok fitted ->
-            if fitted.inputs.IsEmpty then
-                Idle false
-            else
-                Ready(fitted, cancel)
-
     let planTurn (session: Session) (controls: ControlState) rejected =
         try
             match preparation.TryRequest session with
             | None -> Idle true
-            | Some(request, estimated, cancel) ->
+            | Some(request, anchor, estimated, cancel, inputs) ->
                 let maxOutput = settings.limits.maxOutputTokens
+                let window = settings.context.windowTokens
+
+                let notice detail suspend =
+                    match
+                        store.RecordPlannedContextNotice(
+                            settings.contentLimits,
+                            request,
+                            cancel,
+                            controls.compactRequested,
+                            detail,
+                            suspend
+                        )
+                    with
+                    | Ok input ->
+                        notify (RuntimeEvent.Notice input)
+                        Idle(not suspend)
+                    | Error DispatchError.StaleRequest -> Idle true
+                    | Error reason ->
+                        reportDispatch session.id reason
+                        Idle false
 
                 let compaction =
                     if
@@ -1033,46 +1042,38 @@ type Execution
                         store.CompactionRequest(
                             request,
                             request.conversation.Length - request.inputs.Length,
-                            settings.context.windowTokens,
+                            window,
                             settings.context.thresholdTokens,
                             settings.contentLimits
                         )
-                        |> Stored.corruptOnError
                     else
-                        None
+                        Ok None
 
-                match
-                    Context.turnPlan
-                        settings.context
-                        maxOutput
-                        controls.compactRequested
-                        rejected
-                        estimated
-                        compaction.IsSome
-                with
-                | TurnPlan.Send -> Ready(request, cancel)
-                | TurnPlan.Compact ->
-                    let compact = compaction.Value
-
-                    Ready(compact, cancel)
-                | TurnPlan.FitPending -> fitPending session request cancel
-                | TurnPlan.Unchanged ->
-                    store.RecordContextNotice(
-                        settings.contentLimits,
-                        session.id,
-                        "Context unchanged: no complete history prefix is eligible for compaction.",
-                        false
-                    )
-                    |> Stored.corruptOnError
-                    |> RuntimeEvent.Notice
-                    |> notify
-
-                    Idle true
-                | TurnPlan.Refuse ->
-                    Failed(
-                        DispatchError.Rejected
+                match compaction with
+                | Error reason -> notice reason true
+                | Ok candidate ->
+                    match
+                        Context.turnPlan
+                            settings.context
+                            maxOutput
+                            controls.compactRequested
+                            rejected
+                            estimated
+                            candidate.IsSome
+                    with
+                    | TurnPlan.Send -> Ready(request, cancel)
+                    | TurnPlan.Compact -> Ready(candidate.Value, cancel)
+                    | TurnPlan.FitPending ->
+                        match Context.fitPendingWith anchor window maxOutput request inputs with
+                        | Error reason -> notice reason true
+                        | Ok fitted when fitted.inputs.IsEmpty -> Idle false
+                        | Ok fitted -> Ready(fitted, cancel)
+                    | TurnPlan.Unchanged ->
+                        notice "Context unchanged: no complete history prefix is eligible for compaction." false
+                    | TurnPlan.Refuse ->
+                        notice
                             "The request cannot fit the context window without dropping input or splitting a tool round. Reduce the input or increase the configured context window."
-                    )
+                            true
         with
         | :? DispatchException as failure when failure.Error = DispatchError.StaleRequest -> Idle true
         | :? DispatchException as failure -> Failed failure.Error
@@ -1090,7 +1091,13 @@ type Execution
 
             let claimed =
                 match request.purpose with
-                | ModelPurpose.Respond -> store.BeginModelStep(request, settings.clock (), expectedCancel = cancel)
+                | ModelPurpose.Respond ->
+                    store.BeginModelStep(
+                        request,
+                        settings.clock (),
+                        expectedCancel = cancel,
+                        preservesReplay = preservesReplay
+                    )
                 | ModelPurpose.Compact _ ->
                     store.BeginCompaction(
                         request,

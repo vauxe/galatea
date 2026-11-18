@@ -409,16 +409,26 @@ module internal ProviderJson =
                         @ [ ModelItem.Invalid
                                 "Provider continuity exceeds the retained envelope limit; native replay data was not retained." ] }
 
-    // A client-tool loop can span several assistant messages. Its reasoning is
-    // protocol state until an assistant message without tool calls ends the loop.
-    let reasoningReplay (configuration: ProviderConfiguration) (request: TurnRequest) =
+    let hasIntactPrefix prefixDigest (envelope: NativeEnvelope) =
+        envelope.prefixDigest = prefixDigest && not envelope.predecessorsRemoved
+
+    let matchesNativeEnvelope configuration length =
+        let key = dialect configuration
+
+        fun (envelope: NativeEnvelope) ->
+            envelope.dialect = key
+            && envelope.model = configuration.model
+            && envelope.startIndex <= length
+
+    // A client-tool loop ends at an assistant message without tool calls.
+    let private toolLoopIndices conversation =
         let assistant =
             function
             | TranscriptItem.AssistantText _
             | TranscriptItem.ToolCall _ -> true
             | _ -> false
 
-        let rec toolLoop remaining indices =
+        let rec collect remaining indices =
             let remaining = List.skipWhile (snd >> assistant >> not) remaining
             let group = List.takeWhile (snd >> assistant) remaining
 
@@ -428,19 +438,44 @@ module internal ProviderJson =
                     | _, TranscriptItem.ToolCall _ -> true
                     | _ -> false)
             then
-                toolLoop (List.skip group.Length remaining) (Set.union indices (group |> List.map fst |> Set.ofList))
+                collect
+                    (List.skip group.Length remaining)
+                    (List.fold (fun found (index, _) -> Set.add index found) indices group)
             else
                 indices
 
-        let required = toolLoop (request.conversation |> List.indexed |> List.rev) Set.empty
-        let length = request.conversation.Length
+        collect (conversation |> List.indexed |> List.rev) Set.empty
 
-        fun (envelope: NativeEnvelope) ->
-            configuration.kind <> ProviderKind.Chat
-            && configuration.kind <> ProviderKind.Stub
-            && envelope.dialect = dialect configuration
-            && envelope.model = configuration.model
-            && envelope.startIndex <= length
-            && ((envelope.prefixDigest = request.prefixDigest && not envelope.predecessorsRemoved)
-                || Set.contains envelope.startIndex required
-                || (ProviderKind.isDeepSeek configuration.kind && not request.tools.IsEmpty))
+    let reasoningReplay configuration (request: TurnRequest) coveredItems =
+        let matches =
+            coveredItems
+            |> Option.defaultWith (fun () -> request.conversation.Length)
+            |> matchesNativeEnvelope configuration
+
+        let required =
+            lazy
+                (let conversation =
+                    match coveredItems with
+                    | Some count -> List.take count request.conversation
+                    | None -> request.conversation
+
+                 toolLoopIndices conversation)
+
+        let keepsReasoning =
+            ProviderKind.isDeepSeek configuration.kind && not request.tools.IsEmpty
+
+        fun envelope ->
+            matches envelope
+            && (keepsReasoning
+                || hasIntactPrefix request.prefixDigest envelope
+                || required.Value.Contains envelope.startIndex)
+
+    let preservesReasoning hasReasoning configuration (request: TurnRequest) coveredItems =
+        let current = reasoningReplay configuration request None
+        let measured = reasoningReplay configuration request (Some coveredItems)
+
+        request.envelopes
+        |> List.forall (fun envelope ->
+            envelope.startIndex >= coveredItems
+            || measured envelope = current envelope
+            || not (hasReasoning envelope))

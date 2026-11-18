@@ -140,21 +140,108 @@ let tests =
                                             plan
                                             (if fits then TurnPlan.Send else TurnPlan.FitPending)
                                             "without a cut, fitting requests send and others defer messages"
-                testCase "context estimates count original UTF-8 rather than storage escapes"
+                testCase "pending fit preserves required inputs and the largest anchored message prefix"
+                <| fun () ->
+                    let template = request "/tmp"
+
+                    let history =
+                        [ TranscriptItem.Input(InputSource.User, body "previous request")
+                          TranscriptItem.ToolCall
+                              { providerCallId = "work-1"
+                                name = "work"
+                                arguments = exact "{}" } ]
+
+                    let inputs =
+                        [ for position in 1L .. 128L do
+                              let kind, content =
+                                  match position with
+                                  | 63L -> InputKind.ToolResult "work-1", body "required result"
+                                  | 128L -> InputKind.Presentation, body "required presentation"
+                                  | _ -> InputKind.Message, body (String.replicate 256 "abcd")
+
+                              { id = EntryId.derive [ "pending-fit"; string<int64> position ] |> ok
+                                session = template.session
+                                position = position
+                                source = InputSource.User
+                                kind = kind
+                                content = content } ]
+
+                    let compose (selected: Input list) =
+                        { template with
+                            facts =
+                                { template.facts with
+                                    inputs = selected |> List.map _.id }
+                            conversation = Transcript.appendInputs history selected
+                            envelopes =
+                                [ { startIndex = 1
+                                    itemCount = 1
+                                    outputTokens = Some 128L
+                                    dialect = template.binding.dialect
+                                    model = template.binding.model
+                                    prefixDigest = template.prefixDigest
+                                    predecessorsRemoved = false
+                                    content = exact "native tool call" } ] }
+
+                    let anchor =
+                        Some
+                            { prefix = template.prefix
+                              prefixDigest = template.prefixDigest
+                              model = template.binding.model
+                              dialect = template.binding.dialect
+                              imageDetailPolicy = template.imageDetailPolicy
+                              tools = template.tools
+                              coveredItems = 1
+                              inputTokens = 1_000L }
+
+                    let output = 128L
+                    let full = compose inputs
+
+                    let expected =
+                        inputs |> List.filter (fun input -> input.position <> 127L) |> compose
+
+                    let usedAnchor, estimate = Context.breakdownWith anchor expected
+                    let window = estimate.total + output
+
+                    Expect.isTrue usedAnchor "the retained prefix is measured by the provider"
+                    Expect.equal (Context.fitPendingWith anchor window output full inputs |> ok) expected "exact fit"
+
+                    let oneTokenLess =
+                        inputs
+                        |> List.filter (fun input -> input.position <> 126L && input.position <> 127L)
+                        |> compose
+
+                    Expect.equal
+                        (Context.fitPendingWith anchor (window - 1L) output full inputs |> ok)
+                        oneTokenLess
+                        "the next message waits and required inputs remain in provider order"
+                testCase "context estimates calibrate character classes without charging storage escapes"
                 <| fun () ->
                     let plain =
                         { request "/tmp" with
                             conversation = [ TranscriptItem.Input(owner, body (String.replicate 400 "aaaaaa")) ] }
 
+                    let punctuated =
+                        { plain with
+                            conversation = [ TranscriptItem.Input(owner, body (String.replicate 400 "\"\"\"\"\"\"")) ] }
+
+                    let cjk =
+                        { plain with
+                            conversation = [ TranscriptItem.Input(owner, body (String.replicate 400 "你好")) ] }
+
+                    Expect.isGreaterThan
+                        (Context.estimate punctuated)
+                        (Context.estimate plain)
+                        "structural ASCII punctuation reserves denser token weight than prose letters"
+
+                    Expect.isLessThan
+                        (Context.estimate cjk)
+                        (int64 (Utf8.byteCount (String.replicate 400 "你好")))
+                        "multibyte text does not charge one token per UTF-8 byte"
+
                     for value in [ "你好"; "\"\"\"\"\"\""; "\n\n\n\n\n\n" ] do
                         let escaped =
                             { plain with
                                 conversation = [ TranscriptItem.Input(owner, body (String.replicate 400 value)) ] }
-
-                        Expect.equal
-                            (Context.estimate escaped)
-                            (Context.estimate plain)
-                            "equal visible UTF-8 byte lengths have equal estimates"
 
                         let encoded =
                             Serialization.encode (
@@ -529,14 +616,14 @@ let tests =
                 storeCase "compaction blocks a summary that grows the model request despite shrinking storage bytes"
                 <| fun store path ->
                     let session, history, reply, compact =
-                        compactionFixture store path "escaped-history" (String.replicate 2000 "\"")
+                        compactionFixture store path "escaped-history" (String.replicate 2500 "\n")
 
                     let cut =
                         match compact.purpose with
                         | ModelPurpose.Compact value -> value
                         | _ -> failtest "expected compaction"
 
-                    let summary = String.replicate 3000 "a"
+                    let summary = String.replicate 3600 "a"
                     let call, observation = store.BeginCompaction(compact, Instant 3L) |> ok
 
                     let header =
@@ -573,6 +660,370 @@ let tests =
                     Expect.equal (store.CallState call.id |> ok) CallState.Settled "summary failure is recorded"
                     Expect.isTrue (store.Controls session |> ok).paused "compaction refuses growth"
                     Expect.equal (store.Conversation(session, limits) |> ok |> fst) history "history remains"
+                storeCase
+                    "provider input usage anchors subsequent turn estimates and invalidates on prefix or model change"
+                <| fun store path ->
+                    let template = request path
+
+                    let firstMsg =
+                        admitBody store template.binding "turn-1" (body (String.replicate 1600 "abcd"))
+
+                    let firstTurn =
+                        { (template
+                           |> withFacts (fun f ->
+                               { f with
+                                   session = firstMsg.session
+                                   inputs = [ firstMsg.entry ] })) with
+                            conversation = store.PendingInputs firstMsg.session |> ok |> Transcript.appendInputs [] }
+
+                    let firstHeuristic = Context.estimate firstTurn
+                    // Report actual provider input usage 30% above the heuristic baseline.
+                    let actualProviderInput = (firstHeuristic * 130L) / 100L
+                    let firstCall, firstObs = store.BeginModelStep(firstTurn, Instant 10L) |> ok
+
+                    let firstDiag =
+                        (store.ModelDiagnostics(firstMsg.session, Some firstCall.id) |> ok).dispatch_estimate
+                        |> Option.get
+
+                    Expect.equal
+                        (firstDiag.GetProperty("estimator").GetString())
+                        Context.estimatorName
+                        "first turn uses calibrated heuristic"
+
+                    store.CommitTurn(
+                        limits,
+                        firstObs.id,
+                        billedResponse actualProviderInput 25L [ ModelItem.Text(body "Acknowledged.") ],
+                        noTools,
+                        Instant 11L
+                    )
+                    |> ok
+                    |> ignore
+
+                    admitBody store template.binding "turn-2" (body "next question") |> ignore
+                    let currentSession = store.Session firstMsg.session |> ok |> Option.get
+
+                    let inputs, history, envelopes, _, anchor =
+                        store.RequestContext currentSession |> ok
+
+                    Expect.isSome anchor "committed respond turn with plausible usage establishes an anchor"
+
+                    let secondTurn =
+                        { (template
+                           |> withFacts (fun f ->
+                               { f with
+                                   session = firstMsg.session
+                                   inputs = inputs |> List.map _.id })) with
+                            conversation = Transcript.appendInputs history inputs
+                            envelopes = envelopes }
+
+                    let usedAnchor, anchoredBreakdown = Context.breakdownWith anchor secondTurn
+                    Expect.isTrue usedAnchor "matching prefix and model apply the usage anchor"
+
+                    let unanchoredTotal = Context.estimate secondTurn
+
+                    Expect.isGreaterThan
+                        anchoredBreakdown.total
+                        unanchoredTotal
+                        "upward provider tokenization delta propagates into the next turn estimate"
+
+                    let changedPrefix =
+                        secondTurn
+                        |> withFacts (fun f ->
+                            { f with
+                                prefixDigest = "changed-prefix" })
+
+                    Expect.isFalse
+                        (fst (Context.breakdownWith anchor changedPrefix))
+                        "prefix change invalidates the anchor"
+
+                    let changedModel =
+                        secondTurn
+                        |> withFacts (fun f ->
+                            { f with
+                                binding = { f.binding with model = "other-model" } })
+
+                    Expect.isFalse
+                        (fst (Context.breakdownWith anchor changedModel))
+                        "model change invalidates the anchor"
+
+                    let secondCall, _ = store.BeginModelStep(secondTurn, Instant 12L) |> ok
+
+                    let secondDiag =
+                        (store.ModelDiagnostics(firstMsg.session, Some secondCall.id) |> ok).dispatch_estimate
+                        |> Option.get
+
+                    Expect.equal
+                        (secondDiag.GetProperty("estimator").GetString())
+                        Context.anchoredEstimatorName
+                        "dispatch diagnostics record anchored estimation"
+
+                    Expect.equal
+                        (secondDiag.GetProperty("input").GetProperty("total").GetInt64())
+                        anchoredBreakdown.total
+                        "dispatch reservation matches the anchored breakdown"
+                testCase "reopening the store resets provider usage anchoring"
+                <| fun () ->
+                    temporarySync (fun path ->
+                        let anchor (store: Store) session =
+                            let current = store.Session session |> ok |> Option.get
+                            let _, _, _, _, anchor = store.RequestContext current |> ok
+                            anchor
+
+                        let session =
+                            use store = Store.openDirectory path |> ok
+                            let receipt = admit store path "before-reopen" "first turn"
+                            let first = sessionRequest store receipt.session []
+                            let _, observation = store.BeginModelStep(first, Instant 1L) |> ok
+
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                billedResponse 1_024L 10L [ ModelItem.Text(body "First provider reply.") ],
+                                noTools,
+                                Instant 2L
+                            )
+                            |> ok
+                            |> ignore
+
+                            admit store path "across-reopen" "second turn" |> ignore
+
+                            Expect.isSome (anchor store receipt.session) "the old provider had a usable anchor"
+                            receipt.session
+
+                        use store = Store.openDirectory path |> ok
+                        Expect.isNone (anchor store session) "the old usage does not anchor the restarted scheduler"
+
+                        let second = sessionRequest store session []
+                        let call, observation = store.BeginModelStep(second, Instant 3L) |> ok
+                        Expect.equal call.position store.StartupPosition "the first call can take the startup position"
+
+                        let estimator callId =
+                            (store.ModelDiagnostics(session, Some callId) |> ok).dispatch_estimate
+                            |> Option.get
+                            |> fun details -> details.GetProperty("estimator").GetString()
+
+                        Expect.equal
+                            (estimator call.id)
+                            Context.estimatorName
+                            "the first dispatch uses a fresh estimate"
+
+                        store.CommitTurn(
+                            limits,
+                            observation.id,
+                            billedResponse 512L 10L [ ModelItem.Text(body "Replacement provider reply.") ],
+                            noTools,
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        admit store path "after-reopen" "third turn" |> ignore
+                        let current = anchor store session |> Option.get
+                        Expect.equal current.inputTokens 512L "the replacement provider supplies the anchor"
+
+                        let third = sessionRequest store session []
+                        let call, _ = store.BeginModelStep(third, Instant 5L) |> ok
+
+                        Expect.equal
+                            (estimator call.id)
+                            Context.anchoredEstimatorName
+                            "the next dispatch uses new usage")
+                storeCase
+                    "usage anchor invalidates on image detail policy switch and saturates safely at Int64.MaxValue"
+                <| fun store path ->
+                    let imageBytes = Utf8.encode "fake-png-payload"
+
+                    let imageRef = store.RetainContent(1024L, "image/png", None, imageBytes) |> ok
+
+                    let imageContent =
+                        AgentContent.tryCreate limits [ ContentPart.Image(imageRef, ImageDetail.Original) ]
+                        |> Result.defaultWith (fun err -> failtest err.Message)
+
+                    let highTemplate =
+                        request path
+                        |> withFacts (fun f ->
+                            { f with
+                                imageDetailPolicy = ImageDetailPolicy.HighOnly })
+
+                    let imgMsg = admitBody store highTemplate.binding "img-1" imageContent
+
+                    let highTurn =
+                        { (highTemplate
+                           |> withFacts (fun f ->
+                               { f with
+                                   session = imgMsg.session
+                                   inputs = [ imgMsg.entry ] })) with
+                            conversation = store.PendingInputs imgMsg.session |> ok |> Transcript.appendInputs [] }
+
+                    let _, highObs = store.BeginModelStep(highTurn, Instant 20L) |> ok
+
+                    store.CommitTurn(
+                        limits,
+                        highObs.id,
+                        billedResponse 25_000L 20L [ ModelItem.Text(body "inspected high") ],
+                        noTools,
+                        Instant 21L
+                    )
+                    |> ok
+                    |> ignore
+
+                    admitBody store highTemplate.binding "img-2" (body "re-check with original detail")
+                    |> ignore
+
+                    let imgSession = store.Session imgMsg.session |> ok |> Option.get
+
+                    let nextInputs, nextHistory, nextEnvelopes, _, imgAnchor =
+                        store.RequestContext imgSession |> ok
+
+                    let switchedToOriginal =
+                        { (highTemplate
+                           |> withFacts (fun f ->
+                               { f with
+                                   session = imgMsg.session
+                                   imageDetailPolicy = ImageDetailPolicy.Original
+                                   inputs = nextInputs |> List.map _.id })) with
+                            conversation = Transcript.appendInputs nextHistory nextInputs
+                            envelopes = nextEnvelopes }
+
+                    let usedOnOriginal, originalBreakdown =
+                        Context.breakdownWith imgAnchor switchedToOriginal
+
+                    Expect.isFalse
+                        usedOnOriginal
+                        "switching HighOnly to Original invalidates the stale HighOnly image usage anchor"
+
+                    Expect.isGreaterThan
+                        originalBreakdown.total
+                        32_768L
+                        "re-estimation applies Original 32,768-token image allowance instead of stale 25,000 usage"
+                storeCase "Int64.MaxValue usage anchor saturates safely without bypassing window checks or StoreFailure"
+                <| fun store path ->
+                    let highTemplate =
+                        request path
+                        |> withFacts (fun f ->
+                            { f with
+                                imageDetailPolicy = ImageDetailPolicy.HighOnly })
+
+                    let maxMsg = admitBody store highTemplate.binding "max-1" (body "overflow probe")
+
+                    let maxTurn1 =
+                        { (highTemplate
+                           |> withFacts (fun f ->
+                               { f with
+                                   session = maxMsg.session
+                                   inputs = [ maxMsg.entry ] })) with
+                            conversation = store.PendingInputs maxMsg.session |> ok |> Transcript.appendInputs [] }
+
+                    let _, maxObs1 = store.BeginModelStep(maxTurn1, Instant 30L) |> ok
+
+                    store.CommitTurn(
+                        limits,
+                        maxObs1.id,
+                        billedResponse Int64.MaxValue 10L [ ModelItem.Text(body "huge usage") ],
+                        noTools,
+                        Instant 31L
+                    )
+                    |> ok
+                    |> ignore
+
+                    Expect.equal
+                        (store.BudgetUsage maxMsg.session |> ok)
+                        Int64.MaxValue
+                        "reported usage saturates even when it arrives only on completion"
+
+                    let tailMsg = admitBody store highTemplate.binding "max-2" (body "additional tail")
+                    let maxSession = store.Session maxMsg.session |> ok |> Option.get
+
+                    let maxInputs, maxHistory, maxEnvelopes, _, maxAnchor =
+                        store.RequestContext maxSession |> ok
+
+                    let maxTurn2 =
+                        { (highTemplate
+                           |> withFacts (fun f ->
+                               { f with
+                                   session = maxMsg.session
+                                   inputs = maxInputs |> List.map _.id })) with
+                            conversation = Transcript.appendInputs maxHistory maxInputs
+                            envelopes = maxEnvelopes }
+
+                    let maxUsed, maxBreakdown = Context.breakdownWith maxAnchor maxTurn2
+                    Expect.isTrue maxUsed "Int64.MaxValue usage anchor is recognized"
+                    Expect.equal maxBreakdown.total Int64.MaxValue "anchored total saturates at Int64.MaxValue"
+
+                    Expect.isError
+                        (Context.fitPendingWith maxAnchor Int64.MaxValue 1024L maxTurn2 maxInputs)
+                        "saturated usage fails window fit instead of wrapping negative"
+
+                    let largestWindow =
+                        { windowTokens = Int64.MaxValue
+                          thresholdTokens = Int64.MaxValue - 1024L }
+
+                    Expect.equal
+                        (Context.turnPlan largestWindow 1024L false false maxBreakdown.total false)
+                        TurnPlan.FitPending
+                        "even the largest window cannot fit a saturated input and a positive output reservation"
+
+                    Expect.equal
+                        (Context.turnPlan largestWindow 1024L false false (Int64.MaxValue - 1024L) false)
+                        TurnPlan.Send
+                        "an input and output totaling exactly the window still fit"
+
+                    // Direct BeginModelStep saturates reservation cleanly without throwing StoreFailure,
+                    // and a subsequent BeginModelStep after completion does not overflow SQLite SUM(charge).
+                    let maxCall2, maxObs2 = store.BeginModelStep(maxTurn2, Instant 32L) |> ok
+                    Expect.equal maxObs2.id maxCall2.id "saturated reservation commits cleanly without StoreFailure"
+
+                    store.CommitTurn(
+                        limits,
+                        maxObs2.id,
+                        billedResponse Int64.MaxValue 10L [ ModelItem.Text(body "still huge") ],
+                        noTools,
+                        Instant 33L
+                    )
+                    |> ok
+                    |> ignore
+
+                    let tailMsg2 = admitBody store highTemplate.binding "max-3" (body "third turn")
+                    let maxSession3 = store.Session maxMsg.session |> ok |> Option.get
+
+                    let inputs3, history3, envelopes3, _, _ = store.RequestContext maxSession3 |> ok
+
+                    let maxTurn3 =
+                        { (highTemplate
+                           |> withFacts (fun f ->
+                               { f with
+                                   session = maxMsg.session
+                                   inputs = inputs3 |> List.map _.id })) with
+                            conversation = Transcript.appendInputs history3 inputs3
+                            envelopes = envelopes3 }
+
+                    let maxCall3, maxObs3 = store.BeginModelStep(maxTurn3, Instant 34L) |> ok
+                    Expect.equal maxObs3.id maxCall3.id "saturated history does not block uncapped admission"
+
+                    Expect.equal
+                        (store.BudgetUsage maxMsg.session |> ok)
+                        Int64.MaxValue
+                        "multiple Int64.MaxValue charges saturate without overflowing SQLite SUM(charge)"
+
+                    Expect.isNotEmpty (EntryId.toText tailMsg.entry) "tail input tracked"
+                    Expect.isNotEmpty (EntryId.toText tailMsg2.entry) "second tail input tracked"
+                storeCase "a saturated reservation cannot use the largest token budget"
+                <| fun store path ->
+                    store.Configure
+                        { ExecutionLimits.defaults with
+                            maxOutputTokens = Int64.MaxValue - 1L }
+
+                    let receipt = admit store path "budget-overflow" "work"
+                    let turn = sessionRequest store receipt.session []
+                    applyBudget store receipt.session "largest-budget" 1L Int64.MaxValue
+
+                    Expect.equal
+                        (store.BeginModelStep(turn, Instant 2L))
+                        (Error DispatchError.BudgetInsufficient)
+                        "input and output above the budget cannot be reserved"
+
+                    Expect.isEmpty (store.Observations() |> ok) "a refused reservation leaves no observation"
                 storeCase "compaction commits a summary that reduces the model request"
                 <| fun store path ->
                     let session, _, reply, compact =

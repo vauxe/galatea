@@ -295,16 +295,11 @@ module HistoryStore =
             this.TransactDispatch(fun transaction ->
                 validateBinding transaction session.id session.binding
 
-                let inputs =
-                    query
-                        transaction
-                        "SELECT payload FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 ORDER BY position;"
-                        [ "@session", box (SessionId.toText session.id) ]
-                        (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
-
+                let inputs = pendingInputsIn transaction session.id
                 let history, envelopes = SessionContext.read transaction session.id
                 let hasGoal = GoalRecords.read transaction session.id |> Option.exists Goal.isOpen
-                inputs, history, envelopes, hasGoal)
+                let anchor = SessionContext.anchorIn transaction this.StartupPosition session.id
+                inputs, history, envelopes, hasGoal, anchor)
 
         /// Read an editable user input from the selected path, including shared fork prefixes.
         member this.RewindInput(session: SessionId, input: EntryId) =

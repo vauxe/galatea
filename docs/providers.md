@@ -24,6 +24,8 @@ The provider kind remains in App.
 Runtime receives a provider-independent model operation.
 Its input contains request parts, a request identity, a deadline, cancellation, and bounded stream and usage sinks.
 Its output contains neutral items, optional native continuity data, stop reason, observed usage, and a typed failure when applicable.
+An adapter supplies a pure [replay check](memory.md#request-fit) when appending transcript items can change the measured native prefix.
+Runtime assumes stable replay when the check is absent.
 A provider request is not a tool invocation or a generic durable Call.
 
 `TurnRequest` carries the parts defined under [Request](memory.md#request).
@@ -264,10 +266,7 @@ The envelope contains these values:
 
 Each envelope records its dialect, model, prefix digest, and neutral item span.
 `startIndex` and `itemCount` define that span.
-The envelope also records reported output-token usage.
-When replay uses the same model, Runtime counts this measurement once in its estimate.
-It does not count both native and neutral representations as separate responses.
-If usage is unknown, Runtime uses a conservative content estimate.
+The envelope also records reported output-token usage for [request estimation](memory.md#request-fit).
 
 When compaction retains a complete envelope span, Runtime adjusts its index.
 It also records whether compaction removed earlier items.

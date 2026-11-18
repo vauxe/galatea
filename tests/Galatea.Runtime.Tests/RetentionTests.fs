@@ -636,7 +636,7 @@ let tests =
                         turn store first.session [] [] |> ignore
                         admit "third" (body (String.replicate 4000 "recent")) |> ignore
                         turn store first.session [] [] |> ignore
-                        compactAt 32_000L store first.session
+                        compactAt 8_000L store first.session
                         store.CleanHistory(0L, 1024) |> ok |> ignore
 
                         Expect.isTrue

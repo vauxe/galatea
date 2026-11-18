@@ -57,11 +57,12 @@ module CompactionStore =
             | [] -> selected, used
             | index :: rest ->
                 let cost = Context.estimateItem compact.imageDetailPolicy history[index]
+                let nextUsed = Context.addTokens used cost
 
-                if used + cost > targetTokens then
+                if nextUsed > targetTokens then
                     selected, used
                 else
-                    retainUsers (used + cost) (index :: selected) rest
+                    retainUsers nextUsed (index :: selected) rest
 
         indices |> List.rev |> retainUsers requiredWithSummaryTokens []
 
@@ -178,7 +179,7 @@ module CompactionStore =
                     let sources =
                         query
                             transaction
-                            "SELECT ordinal, input_id, observation_id FROM session_context WHERE session_id = @session AND ordinal < @count ORDER BY ordinal;"
+                            "SELECT ordinal, input_id, observation_id FROM session_context WHERE session_id = @session AND ordinal < @count ORDER BY ordinal DESC;"
                             [ "@session", box (SessionId.toText request.session); "@count", box count ]
                             (fun reader ->
                                 let identity =
@@ -187,15 +188,24 @@ module CompactionStore =
                                     else
                                         reader.GetString 1
 
-                                sprintf "item %d: %s" (reader.GetInt32 0) identity)
-                        |> String.concat "\n"
+                                sprintf "\nitem %d: %s" (reader.GetInt32 0) identity)
 
-                    let prefix =
-                        summaryContent
-                            limits
-                            (Context.instruction
-                             + " Preserve relevant source identities from this zero-based item index for later open(entry_id) reads.\n"
-                             + sources)
+                    let instructionPrefix =
+                        Context.instruction
+                        + " Preserve relevant source identities from the available zero-based index for later inspection."
+
+                    let mutable sourceBudget =
+                        limits.maxInlineUtf8Bytes - int64 (Utf8.byteCount instructionPrefix)
+
+                    let sourceIndex =
+                        sources
+                        |> List.takeWhile (fun source ->
+                            sourceBudget <- sourceBudget - int64 (Utf8.byteCount source)
+                            sourceBudget >= 0L)
+                        |> List.rev
+                        |> String.concat ""
+
+                    let prefix = summaryContent limits (instructionPrefix + sourceIndex)
 
                     let cut =
                         { position = position
@@ -220,7 +230,7 @@ module CompactionStore =
                     if not (Context.closed covered) then
                         Dispatch.reject "The compaction boundary splits a native tool exchange."
 
-                    if Context.estimate compact + transaction.limits.maxOutputTokens > window then
+                    if not (Context.fits window (Context.estimate compact) transaction.limits.maxOutputTokens) then
                         Dispatch.reject
                             "The eligible history prefix exceeds the summary model context window. Previous context remains selected."
 
@@ -233,11 +243,11 @@ module CompactionStore =
                 validateCancellation transaction request.session expectedCancel
                 validateBinding transaction request.session (defaultArg expectedBinding request.binding)
 
-                SessionContext.validateRequest transaction request
-
                 match request.purpose with
                 | ModelPurpose.Compact _ -> ()
                 | _ -> Dispatch.reject "Expected a compaction request."
+
+                SessionContext.validateRequest transaction request
 
                 if hasUnobservedToolResults transaction request.session then
                     Dispatch.reject "Tools still require initial results before compaction."
@@ -268,7 +278,7 @@ module CompactionStore =
                       binding = request.binding
                       resources = CallResources.execution None }
 
-                call, beginModelIn transaction call request now)
+                call, beginModelIn transaction None call request now)
 
         member this.CompleteCompaction(limits, observationId, outcome: CallOutcome<TurnResponse>, now) =
             this.Transact(fun transaction ->
@@ -345,7 +355,7 @@ module CompactionStore =
                         let header = summaryContent limits (Context.summaryHeader cut.position)
 
                         let requiredWithSummaryTokens =
-                            cut.requiredTokens + estimateSummary body - estimateSummary header
+                            Context.addTokens cut.requiredTokens (estimateSummary body - estimateSummary header)
 
                         if requiredWithSummaryTokens > cut.maxInputTokens then
                             fail "The summarized request does not shrink within the model input allowance."

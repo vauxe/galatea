@@ -15,6 +15,16 @@ module internal ChatCodec =
         |> Option.map items
         |> Option.defaultValue []
 
+    let private savedReasoning (envelope: NativeEnvelope) =
+        let saved = parse (ExactText.value envelope.content)
+
+        if stringField saved "field" = "reasoning_content" then
+            Some(stringField saved "value")
+        else
+            None
+
+    let preservesReplay = preservesReasoning (savedReasoning >> Option.isSome)
+
     let private renderMessages (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
         let deepSeek = configuration.kind = ProviderKind.DeepSeekChat
@@ -29,13 +39,12 @@ module internal ChatCodec =
             if not deepSeek then
                 fun _ -> []
             else
-                request.envelopes
-                |> List.filter (reasoningReplay configuration request)
-                |> List.choose (fun envelope ->
-                    let saved = parse (ExactText.value envelope.content)
+                let replay = reasoningReplay configuration request None
 
-                    if stringField saved "field" = "reasoning_content" then
-                        Some(envelope.startIndex, stringField saved "value")
+                request.envelopes
+                |> List.choose (fun envelope ->
+                    if replay envelope then
+                        savedReasoning envelope |> Option.map (fun value -> envelope.startIndex, value)
                     else
                         None)
                 |> groupByIndex

@@ -712,6 +712,39 @@ module SessionStore =
 
         ordered
 
+    let internal pendingInputsIn transaction session =
+        query
+            transaction
+            "SELECT payload FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 ORDER BY position;"
+            [ "@session", box (SessionId.toText session) ]
+            (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+
+    let private recordContextNoticeIn transaction limits session detail suspend =
+        let controls = controlsIn transaction session
+
+        saveControls
+            transaction
+            session
+            { controls with
+                paused = controls.paused || suspend
+                compactRequested = false }
+
+        let position = nextPosition transaction
+
+        let input =
+            { id =
+                EntryId.derive [ "context-problem"; SessionId.toText session; string<int64> position ]
+                |> Result.mapError _.Message
+                |> Stored.corruptOnError
+              session = session
+              position = position
+              source = InputSource.Runtime "context"
+              kind = InputKind.Notice
+              content = notice limits detail }
+
+        appendInput transaction input "runtime"
+        input
+
     type Store with
         member private this.AdmitPreparedMessage
             (
@@ -1087,32 +1120,27 @@ module SessionStore =
                 saveControls transaction session { controls with budgetPaused = true })
 
         member this.RecordContextNotice(limits, session, detail, suspend) =
-            this.Transact(fun transaction ->
-                let controls = controlsIn transaction session
+            this.Transact(fun transaction -> recordContextNoticeIn transaction limits session detail suspend)
 
-                saveControls
-                    transaction
-                    session
-                    { controls with
-                        paused = controls.paused || suspend
-                        compactRequested = false }
+        member internal this.RecordPlannedContextNotice
+            (limits, request: TurnRequest, expectedCancel, compactRequested, detail, suspend)
+            =
+            this.TransactDispatch(fun transaction ->
+                requireAdmission transaction
+                validateBinding transaction request.session request.binding
+                let controls = dispatchControlsIn transaction request.session
 
-                let position = nextPosition transaction
-                let body = notice limits detail
+                if
+                    ControlState.boundary controls <> expectedCancel
+                    || not (ControlState.permitsDispatch controls)
+                    || controls.compactRequested <> compactRequested
+                    || (pendingInputsIn transaction request.session |> List.map _.id) <> request.inputs
+                then
+                    raise (DispatchException DispatchError.StaleRequest)
 
-                let input =
-                    { id =
-                        EntryId.derive [ "context-problem"; SessionId.toText session; string<int64> position ]
-                        |> Result.mapError _.Message
-                        |> Stored.corruptOnError
-                      session = session
-                      position = position
-                      source = InputSource.Runtime "context"
-                      kind = InputKind.Notice
-                      content = body }
-
-                appendInput transaction input "runtime"
-                input)
+                validatePresentation transaction request.session
+                SessionContext.validateRequest transaction request
+                recordContextNoticeIn transaction limits request.session detail suspend)
 
         member this.Controls(session) =
             this.Transact(fun transaction -> dispatchControlsIn transaction session)
@@ -1121,12 +1149,7 @@ module SessionStore =
             this.Transact(fun transaction -> let state, _, _ = sessionActivityIn transaction session in state)
 
         member this.PendingInputs(session) =
-            this.Transact(fun transaction ->
-                query
-                    transaction
-                    "SELECT payload FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 ORDER BY position;"
-                    [ "@session", box (SessionId.toText session) ]
-                    (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0)))
+            this.Transact(fun transaction -> pendingInputsIn transaction session)
 
         member this.HasUsefulInput(session) =
             this.Transact(fun transaction ->

@@ -16,6 +16,17 @@ module internal ResponsesCodec =
            | None -> true
            | Some id -> id.ValueKind = JsonValueKind.String || id.ValueKind = JsonValueKind.Null
 
+    let private isReasoning item = stringField item "type" = "reasoning"
+
+    let preservesReplay =
+        preservesReasoning (fun (envelope: NativeEnvelope) ->
+            use document = JsonDocument.Parse(ExactText.value envelope.content)
+
+            document.RootElement.EnumerateArray()
+            |> Seq.exists (fun entry ->
+                let item = entry.GetProperty("item")
+                replayable item && isReasoning item))
+
     /// Only completed responses can establish a WebSocket continuation.
     let continuation (response: JsonElement) =
         if optionalString response "status" = Some "completed" then
@@ -35,15 +46,12 @@ module internal ResponsesCodec =
 
     let private renderTranscript (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let transcript = JsonArray()
-        let replayReasoning = reasoningReplay configuration request
+        let replayReasoning = reasoningReplay configuration request None
         let length = request.conversation.Length
 
         let native =
             request.envelopes
-            |> List.filter (fun saved ->
-                saved.dialect = dialect configuration
-                && saved.startIndex <= length
-                && saved.model = configuration.model)
+            |> List.filter (matchesNativeEnvelope configuration length)
             |> List.collect (fun envelope ->
                 use document = JsonDocument.Parse(ExactText.value envelope.content)
 
@@ -51,8 +59,7 @@ module internal ResponsesCodec =
                 |> Seq.filter (fun entry ->
                     let item = entry.GetProperty("item")
 
-                    replayable item
-                    && (stringField item "type" <> "reasoning" || replayReasoning envelope))
+                    replayable item && (not (isReasoning item) || replayReasoning envelope))
                 |> Seq.map (fun entry ->
                     envelope.startIndex + entry.GetProperty("offset").GetInt32(),
                     (entry.GetProperty("item").Clone(), int (count entry "length" |> Option.defaultValue 0L)))

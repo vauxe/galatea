@@ -81,9 +81,8 @@ Work queries check in-memory work before and after the storage read.
 Tool selection and transactional start use the same readiness rules.
 These distinguish ready, running, blocked, and settled tool invocations.
 
-Request preparation owns instruction reads, preparation keys, and cached estimates.
-It reads pending inputs, active history, and Goal availability in one transaction.
-Dispatch still validates the composed request inside its admission transaction.
+Request preparation reads instructions, caches estimates, and takes one snapshot of pending inputs, active history, Goal availability, and the input-usage anchor.
+Dispatch validates the composed request inside its admission transaction.
 Owned operations share worker launch, cancellation, wakeup, and resource-release handling.
 Their physical tasks remain tracked after logical completion when necessary.
 
@@ -129,10 +128,10 @@ Context helpers use the same records.
 | [RecoveryStore.fs](RecoveryStore.fs) | Saves interrupted outcomes and suspends unfinished Sessions. Requires explicit resume without external replay. |
 | [ChildBinding.fs](ChildBinding.fs) | Intersects inherited tool selections. Validates child bindings. |
 | [ConversationPath.fs](ConversationPath.fs) | Tracks user-turn boundaries and switches Session path pointers for rewind and fork. |
-| [SessionContext.fs](SessionContext.fs) | Builds, installs, and validates working context and native replay spans. Selects safe prefixes and replaces covered references during compaction. |
+| [SessionContext.fs](SessionContext.fs) | Manages active context, native replay spans, and usage anchors. |
 | [HistoryStore.fs](HistoryStore.fs) | Reads the current conversation. Queries Calls, invocation observations, budgets, and resource state. |
-| [Context.fs](Context.fs) | Estimates request size and fits pending inputs. Checks tool/result pairing and supplies compaction instructions. |
-| [CompactionStore.fs](CompactionStore.fs) | Selects history to summarize. Starts and completes compaction, including shrink checks, fit checks, and failure suspension. |
+| [Context.fs](Context.fs) | Estimates request size, fits pending inputs, checks tool pairing, and supplies compaction instructions. |
+| [CompactionStore.fs](CompactionStore.fs) | Plans compaction and installs validated summaries within the saved token bounds. |
 | [PresentationStore.fs](PresentationStore.fs) | Records Goal, brief, and unfinished-operation inputs for the model when needed. |
 | [ContentStore.fs](ContentStore.fs) | Saves and verifies content files. Enforces integrity and byte limits. Replaces large inline content with references. |
 | [ContentPreview.fs](ContentPreview.fs) | Creates bounded text previews without splitting UTF-8 characters. |

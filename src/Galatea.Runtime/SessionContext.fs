@@ -121,6 +121,54 @@ module internal SessionContext =
 
         history, envelopes
 
+    // The startup position is the first position allocated under this store owner.
+    let anchorIn transaction startupPosition session : ContextAnchor option =
+        // Model calls run one at a time per Session, so call order also gives completion order.
+        // Check the purpose after selecting the latest commit so compaction invalidates the anchor.
+        let latest =
+            query transaction """
+                SELECT id, payload FROM (
+                    SELECT a.id, a.purpose, a.payload
+                    FROM observations a
+                    JOIN calls c ON c.id = a.id
+                    JOIN sessions s ON s.id = c.session_id
+                    WHERE c.session_id = @session AND c.position > s.path_position
+                      AND c.position >= @startup
+                      AND a.context_committed = 1 AND a.completed = 1
+                    ORDER BY c.position DESC LIMIT 1
+                )
+                WHERE purpose = 'respond' AND payload IS NOT NULL;
+                """ [ "@session", box (SessionId.toText session); "@startup", box startupPosition ] (fun reader ->
+                reader.GetString 0, Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 1))
+            |> List.tryHead
+
+        match latest with
+        | Some(observationId, observation) ->
+            match observation.request, observation.usage.inputTokens with
+            | Some record, Some inputTokens when inputTokens > 0L ->
+                let covered =
+                    scalar
+                        transaction
+                        """
+                        SELECT COUNT(*) - COALESCE(SUM(CASE WHEN observation_id = @id THEN 1 ELSE 0 END), 0)
+                        FROM session_context WHERE session_id = @session;
+                        """
+                        [ "@session", box (SessionId.toText session); "@id", box observationId ]
+                    |> unbox<int64>
+                    |> int
+
+                Some
+                    { prefix = record.prefix
+                      prefixDigest = record.prefixDigest
+                      model = record.binding.model
+                      dialect = record.binding.dialect
+                      imageDetailPolicy = record.imageDetailPolicy
+                      tools = record.tools
+                      coveredItems = covered
+                      inputTokens = inputTokens }
+            | _ -> None
+        | None -> None
+
     let orderedInputs transaction session ids =
         readInputs transaction session ids |> Transcript.orderedInputs
 

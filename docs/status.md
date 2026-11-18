@@ -34,8 +34,8 @@ Retain the matching build for old history, or select a fresh data directory.
 
 - Dispatch and work queries read execution facts in single transactions, independently of display labels.
   Session notifications are coalesced before snapshot construction; unchanged scheduler visits emit no update.
-  Context-estimation fixtures compare native replay costs with an independent pairwise span oracle.
-  End-to-end latency and allocation improvements remain unmeasured.
+  Fixtures cover calibrated estimates, usage anchoring, and native replay costs. The replay tests use an independent pairwise span oracle.
+  Live-provider tokenizer agreement and end-to-end gains in latency and allocations remain unmeasured.
 - Operations can outlive their deadlines. Runtime tracks occupied capacity but cannot guarantee that external work stops.
   Bounded shutdown waits report unfinished work; they do not prove cancellation completed.
 - Real Docker command termination is unqualified.
@@ -44,10 +44,8 @@ Retain the matching build for old history, or select a fresh data directory.
   macOS and Windows shell execution terminates the process tree without descendant containment and remains unqualified.
 - Backups preserve history, content, and notes, not workspace contents or external process state.
   Shell commands end with the backend, so backups hold no shell state.
-- Compaction uses actual summary size to retain complete user originals within the retention target at the latest eligible complete boundary.
-  Summaries use model output and content limits.
-  Diagnostics expose planned sizes, installed retention counts, completion status, and invocation duration.
-  Scripted fixtures check budget accounting and preservation; real-model task quality and cost improvements remain unqualified.
+- Compaction fixtures cover budget accounting, replacement estimates, retention of original messages, oversized requests, and stale context notices.
+  Real-model handoff quality and cost improvements remain unqualified.
 - Goal completion records model judgment. Checks and reviews do not lock shared files or certify their future state.
 - Content collection waits for active preparation and unsettled work to finish.
   The optional content capacity limit refuses new bytes while protected objects occupy that capacity.

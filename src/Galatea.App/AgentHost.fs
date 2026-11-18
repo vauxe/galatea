@@ -490,6 +490,7 @@ module internal AgentHost =
 
                   limits = config.limits },
                 ?historyBytes = config.historyBytes,
+                preservesReplay = ProviderFactory.preservesReplay config.model,
                 closeChild =
                     (match shellMount with
                      | Some(mount, _) -> mount.closeOwner

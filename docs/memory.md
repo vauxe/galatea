@@ -83,63 +83,61 @@ Missing bytes remain unavailable; a current workspace file cannot replace a reta
 
 ### Request fit
 
-Estimate the complete request, including instructions, tools, native continuity data, and output allowance.
-Request fitting and compaction use the same context estimator for token costs.
-Model admission reuses one estimate breakdown for budget reservation and request diagnostics.
-Native replay estimation checks span overlaps with a sorted scan, including spans from other models.
+Runtime estimates complete input and reserves the output allowance. Budget admission and diagnostics share the same estimate breakdown.
+The `utf8-calibrated-v2` heuristic estimates one token per four ASCII prose characters, one per two structural ASCII punctuation characters, 1.25 per BMP non-ASCII character, and two per supplementary rune.
+Framing adds 32 tokens per request, 16 per transcript item or tool declaration, and 8 per content part.
+The estimate excludes storage wrappers and escaping. UTF-8 byte counts bound content size.
+See [Content](#content) for image allowances.
 
-Measure summary growth by comparing the complete summary item with its header-only item.
-UTF-8 byte counts bound content size; they do not enter token arithmetic outside the estimator.
-Provider-reported token usage remains separate from these estimates.
+For an eligible native envelope, positive reported output usage plus item framing covers both the envelope and its neutral items.
+Eligibility requires a matching model and dialect and a bounded span of assistant items disjoint from every other bounded span, including those from other models.
+Otherwise, estimate the envelope content and uncovered neutral items.
 
-Trigger compaction before the remaining space becomes insufficient for another model step and bounded tool observations.
-The estimate reserves working space; unknown future output can still exceed it.
-Reported usage can improve estimates but cannot guarantee provider acceptance.
-Explicit user requests can also trigger compaction.
+The `usage-anchored-v2` estimate uses reported `inputTokens` for the measured prefix and the heuristic for newer items.
+The latest context commit must be a `Respond` call dispatched by the current backend on the intact conversation path.
+Reuse its measurement under these conditions.
 
-The baseline uses the Session model for both task requests and summaries.
-Let `C` be its effective context window, `O` its output allowance, and `P` the estimated complete input.
-The default input threshold is `min(floor(0.75 * C), C - O)`.
-Automatic compaction is requested when `P` exceeds that threshold.
-The threshold is an early trigger; `P + O <= C` remains the hard fit condition.
+- The model, dialect, `imageDetailPolicy`, `prefixDigest`, prefix content, and tool declarations match.
+- Every native span lies on one side of the measured prefix boundary, and the adapter confirms stable replay.
+- Reported usage reaches half the heuristic prefix estimate rounded down.
+
+After a restart or replay change, use the heuristic until a compatible measurement is available.
+Provider acceptance depends on actual tokenization and available output space.
+
+Let `C` be the effective context window, `O` the output allowance, and `P` the complete input estimate.
+The hard fit condition is `P + O <= C`.
+Runtime plans compaction if the request fails that condition or exceeds the [automatic threshold](layout-and-config.md#context-and-compaction).
+A manual request or a provider context rejection also triggers planning.
 
 Summaries use the model output allowance and the content limits, without a separate summary-length setting.
 The returned text and its summary header must fit the inline content limit together.
 Reject oversized text without truncation.
 
-The planner uses the latest eligible complete boundary.
-It measures the complete task request, including instructions, tools, pending input, and retained native data.
-Replace the covered history with an empty summary header to measure required context.
-The hard replacement limit is the minimum of `C - O` and `P - 1`.
-The retention target is the minimum of that limit and the trigger threshold.
-If required context leaves no positive space below the hard limit, refuse compaction before model execution.
-Record the required estimate, hard limit, and retention target with the compaction request.
+Compare the original and replacement with the calibrated heuristic, including instructions, tools, pending input, and retained native data.
+The planner uses the latest eligible complete boundary and estimates required context with a header in place of the covered history.
+The replacement's hard input limit is `min(C - O, P - 1)` using the heuristic for `P`.
+The retention target is the lesser of that limit and the trigger threshold. Save both limits and the required estimate with the compaction request.
+Refuse compaction before dispatch if required context leaves no room for summary text or the summary request itself cannot fit with its output allowance.
+Keep the current context on refusal.
 
-After summary generation, measure the actual summary and subtract it from the retention target, together with required context.
-Use the remaining space for original user messages from the covered prefix, without a separate retention ceiling.
-Select these messages newest first, stopping when the next complete message cannot fit.
-Do not truncate a message or skip it to retain older corrections alone.
-Only original inputs with user attribution and message kind qualify; generated summaries and tool output cannot qualify.
-Count their complete content, including attachments, with the destination request estimator.
-History after the eligible boundary remains exact, including calls whose results await their first task-model request.
-Limiting the eligible cutoff does not exclude the remaining committed history or its native data from budget estimates.
+Measure summary growth by comparing the complete summary item with its header-only item.
+Install a valid summary only when the composed request fits the saved hard limit.
+Subtract the complete required context and summary cost from the retention target to find room for original user messages from the covered prefix.
+Select complete messages newest first, including attachments, and stop at the first that cannot fit.
+Only user-attributed inputs of message kind qualify.
+If the summary and required context exceed the retention target, retain no optional originals.
 
-The summary request must also fit its own model window and output allowance.
-If required input cannot fit, preserve the previous context and report the refusal before dispatching a summary request.
-Before replacement, require valid summary content and a composed request within the saved hard limit.
-A candidate must reduce the composed input and fit the output allowance within the model window.
-Optional originals cannot refill the request above the trigger threshold.
-If the summary and required context already exceed that threshold, retain no optional originals.
-The trigger threshold does not block a smaller request that fits the hard limit.
+Before saving a notice or suspension based on a prepared request, validate its binding, cancellation boundary, controls, active context, and pending inputs.
+Replan when any of these change.
 
-Request fit concerns model context, not transport byte limits or storage capacity.
-[Application interfaces](client.md#inbound-objects) defines those other boundaries.
+See [Application interfaces](client.md#inbound-objects) for transport and storage limits.
 Output bounds and retained references prevent one tool result from consuming unlimited context.
 [Tool results](tool-interface.md#results-by-reference) defines capture, truncation, and subsequent reads.
 
-Never silently drop the current Goal, accepted guidance, required result identities, or authority instructions.
-If one accepted message cannot fit after compaction, suspend with its identity and reason.
-Keep that message inspectable and pending until the user withdraws it or changes settings so it fits.
+Preserve the current Goal, accepted guidance, required tool calls and results, authority instructions, and recorded presentations.
+When the pending batch is too large, send ordinary messages that fit in order and defer the rest to later turns.
+If one accepted message cannot fit with required context, suspend with its identity and reason.
+Keep that message and later guidance inspectable and pending until the user withdraws the blocking input or changes settings so it fits.
 
 [Input withdrawal](client.md#input-withdrawal) removes only unconsumed user input from pending context, while preserving its history.
 After withdrawal, recheck request fit; explicit resume permits dispatch under the remaining controls.
@@ -149,7 +147,7 @@ Do not repeatedly submit the same oversized request.
 
 ### Request diagnostics
 
-Model dispatch saves the `utf8-conservative-v1` estimate before provider execution.
+Model dispatch saves the estimator name and estimate before provider execution.
 It separates framing, prefix, tools, conversation, native continuity, and output allowance.
 Usage updates and completion preserve this estimate.
 Provider-reported usage remains separate from estimated input size.
@@ -192,9 +190,9 @@ Summarize the selected prefix without a fixed count of recent turns or a separat
 If automatic compaction has no eligible prefix, proceed only when the unchanged request still satisfies the hard fit condition.
 A manual request with no eligible prefix reports unchanged context without starting a summary request.
 
-Include the previous summary and the selected transcript in a bounded summary request.
-Portable compaction uses neutral items without tool execution or native envelopes.
-The summary request itself must fit the selected model.
+Run a structured handoff summary with the Session model and request settings.
+Send the complete selected prefix, including any previous summary, as neutral items without tools or native envelopes.
+The source index keeps the newest complete entries that fit the inline content limit.
 
 Ask the model to preserve current intent, accepted corrections, constraints, decisions, relevant evidence, and unfinished work.
 Ask it to identify uncertain outcomes, known omissions, and source references needed for further inspection.

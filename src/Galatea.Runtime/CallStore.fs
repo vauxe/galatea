@@ -165,7 +165,9 @@ module CallStore =
             |> ignore
 
     type Store with
-        member internal this.BeginModelStep(request: TurnRequest, now, ?expectedCancel: CancelBoundary) =
+        member internal this.BeginModelStep
+            (request: TurnRequest, now, ?expectedCancel: CancelBoundary, ?preservesReplay: TurnRequest -> int -> bool)
+            =
             this.TransactDispatch(fun transaction ->
                 validateCancellation transaction request.session expectedCancel
 
@@ -206,7 +208,11 @@ module CallStore =
                       binding = request.binding
                       resources = CallResources.execution None }
 
-                let observation = beginModelIn transaction call request now
+                let anchor =
+                    SessionContext.anchorIn transaction this.StartupPosition request.session
+                    |> Context.replayAnchor (defaultArg preservesReplay (fun _ _ -> true)) request
+
+                let observation = beginModelIn transaction anchor call request now
 
                 ConversationPath.beginRequest transaction request
                 GoalRecords.resume transaction call.session
