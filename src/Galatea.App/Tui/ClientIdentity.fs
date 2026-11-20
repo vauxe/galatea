@@ -274,6 +274,14 @@ type FocusRegion =
         | value -> FocusRegion.Other value
 
 [<RequireQualifiedAccess>]
+type AvatarControl =
+    | Stage
+
+    member this.key =
+        match this with
+        | AvatarControl.Stage -> "avatar-stage"
+
+[<RequireQualifiedAccess>]
 type ComposerControl =
     | Editor
     | References

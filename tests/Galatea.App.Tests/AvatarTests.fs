@@ -19,6 +19,10 @@ let private options =
       Toons = None
       Materials = None
       Motion = None
+      Font = None
+      Graphics = AvatarGraphics.Off
+      Glyphs = AvatarGlyphMode.Full
+      Layout = AvatarStageMode.Split
       Gpu = None
       Lighting = AvatarLighting.Studio
       RenderFps = 60.
@@ -31,7 +35,8 @@ let private model =
           UV = Vector2.Zero
           Bones = [| 0 |]
           Weights = [| 1.f |]
-          Sdef = None }
+          Sdef = None
+          EdgeScale = 1.f }
 
     { Name = "synthetic"
       SourceSha256 = None
@@ -41,14 +46,11 @@ let private model =
       Materials = [||]
       Bones = [||]
       Morphs = [||]
+      RigidBodies = [||]
+      Joints = [||]
       Height = 10.f }
 
-let private bone name position parent =
-    { Name = name
-      Position = position
-      Parent = parent
-      RotationSource = -1
-      RotationWeight = 0.f }
+let private bone name position parent = Bone.simple name position parent
 
 let private waitFor description condition =
     task {
@@ -160,11 +162,12 @@ let private writePmxWithSdef
 let private writePmx path ranges morphs texture =
     writePmxWithSdef None path ranges morphs texture
 
-type private FakeRenderer(?fail: bool) =
+type private FakeRenderer(?fail: bool, ?graphicsPng: string) =
     let mutable disposed = false
     let mutable speaking = false
     let mutable count = 0
     let gate = obj ()
+    let sixelEncoder = SixelCodec.Encoder()
     let mutable lastRequest: FrameRequest option = None
     member _.Disposed = Volatile.Read(&disposed)
     member _.Speaking = Volatile.Read(&speaking)
@@ -182,11 +185,44 @@ type private FakeRenderer(?fail: bool) =
             Volatile.Write(&speaking, request.State.SpeakingUntil > request.State.Time)
             lock gate (fun () -> lastRequest <- Some request)
             Interlocked.Increment(&count) |> ignore
-            let frame = new CellFrame(request.Columns, request.Rows)
+
+            let frame =
+                if request.State.Mode = AvatarRenderMode.Graphics then
+                    let png =
+                        graphicsPng
+                        |> Option.defaultWith (fun () ->
+                            Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]))
+
+                    new CellFrame(request.Columns, request.Rows, png, graphicsFormat = GraphicsFormat.KittyPng)
+                elif request.State.Mode = AvatarRenderMode.Sixel then
+                    let srcW = request.Columns * 8
+                    let srcH = request.Rows * 16
+                    let samples = Array.create (srcW * srcH * 2) 0x00c8e063u
+
+                    let struct (utf8Buf, utf8Len) =
+                        lock gate (fun () ->
+                            sixelEncoder.EncodeUtf8 request.CellPixelWidth request.CellPixelHeight srcW srcH samples)
+
+                    new CellFrame(
+                        request.Columns,
+                        request.Rows,
+                        pooledPngBase64Utf8 = utf8Buf,
+                        pooledPngBase64Utf8Length = utf8Len,
+                        graphicsFormat = GraphicsFormat.SixelDcs
+                    )
+                else
+                    new CellFrame(request.Columns, request.Rows)
+
             let data = frame.Buffer
 
+            let glyph =
+                if request.State.Mode = AvatarRenderMode.Braille then
+                    0x28ffu
+                else
+                    uint32 'A'
+
             for i in 0 .. request.Columns * request.Rows - 1 do
-                data[i * 5] <- uint32 'A'
+                data[i * 5] <- glyph
                 data[i * 5 + 1] <- 0xffffffu
                 data[i * 5 + 2] <- 0u
                 data[i * 5 + 3] <- if i % request.Columns < 10 then 0u else 1u
@@ -202,25 +238,37 @@ type private FakeRenderer(?fail: bool) =
 
         member _.Dispose() = Volatile.Write(&disposed, true)
 
-let private withClientAttached attach preferences enabled fail check =
+let private withClientTerminalFull kitty sixel cellPixels attach preferences enabled fail check =
     task {
         return!
             temporary (fun root ->
                 task {
                     let path = Path.Combine(root, "tui.json")
 
+                    let resolvedAvatar =
+                        if enabled then
+                            Some(defaultArg preferences.avatar options)
+                        else
+                            None
+
                     ClientPreferences.save
                         path
                         { preferences with
-                            avatar =
-                                if enabled then
-                                    Some(defaultArg preferences.avatar options)
-                                else
-                                    None }
+                            avatar = resolvedAvatar }
                     |> Result.defaultWith failtest
 
-                    let device = TestTerminalDevice(100, 45)
-                    use renderer = new FakeRenderer(fail = fail)
+                    let fakePng =
+                        resolvedAvatar
+                        |> Option.bind (fun value ->
+                            if value.Graphics <> AvatarGraphics.Off then
+                                Some(Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]))
+                            else
+                                None)
+
+                    let device =
+                        TestTerminalDevice(100, 45, ?kitty = kitty, ?sixel = sixel, ?cellPixels = cellPixels)
+
+                    use renderer = new FakeRenderer(fail = fail, ?graphicsPng = fakePng)
                     let mutable created = 0
 
                     let factory config invalidate =
@@ -261,6 +309,12 @@ let private withClientAttached attach preferences enabled fail check =
                 })
 
     }
+
+let private withClientTerminal sixel cellPixels attach preferences enabled fail check =
+    task { return! withClientTerminalFull None sixel cellPixels attach preferences enabled fail check }
+
+let private withClientAttached attach preferences enabled fail check =
+    task { return! withClientTerminal None None attach preferences enabled fail check }
 
 let private withClientPreferences preferences enabled fail check =
     task { return! withClientAttached ignore preferences enabled fail check }
@@ -389,9 +443,79 @@ let tests =
                     let defaults = AvatarOptions.parse minimal.RootElement |> Option.get
 
                     Expect.equal
-                        (defaults.RenderFps, defaults.OutputFps, defaults.Lighting)
-                        (60., 60., AvatarLighting.Studio)
-                        "rate and lighting defaults"
+                        (defaults.RenderFps, defaults.OutputFps, defaults.Lighting, defaults.Glyphs)
+                        (60., 60., AvatarLighting.Studio, AvatarGlyphMode.Full)
+                        "rate lighting and glyph defaults"
+
+                    let braille =
+                        { options with
+                            Glyphs = AvatarGlyphMode.Braille }
+
+                    Expect.equal
+                        (AvatarOptions.toJson (Some braille) |> AvatarOptions.parse)
+                        (Some braille)
+                        "braille glyph mode round-trips"
+
+                    Expect.throws
+                        (fun () ->
+                            AvatarOptions.validate
+                                { braille with
+                                    Graphics = AvatarGraphics.Auto }
+                            |> ignore)
+                        "braille and graphics modes are mutually exclusive"
+
+                    Expect.throws
+                        (fun () ->
+                            AvatarOptions.validate
+                                { braille with
+                                    Graphics = AvatarGraphics.Sixel }
+                            |> ignore)
+                        "braille and sixel graphics modes are mutually exclusive"
+
+                    for gfxMode, expectedJson in
+                        [ AvatarGraphics.Auto, "true"
+                          AvatarGraphics.Kitty, "\"kitty\""
+                          AvatarGraphics.Sixel, "\"sixel\"" ] do
+                        let configured = { options with Graphics = gfxMode }
+                        let json = AvatarOptions.toJson (Some configured)
+
+                        Expect.equal
+                            (json.GetProperty("graphics").GetRawText())
+                            expectedJson
+                            "graphics option wire format"
+
+                        Expect.equal (AvatarOptions.parse json) (Some configured) "graphics option round-trips"
+
+                    use invalidGraphics =
+                        JsonDocument.Parse(
+                            JsonSerializer.Serialize
+                                {| model = options.Model
+                                   graphics = "iterm2" |}
+                        )
+
+                    Expect.throws
+                        (fun () -> AvatarOptions.parse invalidGraphics.RootElement |> ignore)
+                        "unknown graphics protocol rejected"
+
+                    for stageLayout, expectedWire in
+                        [ AvatarStageMode.Cinema, "\"cinema\""; AvatarStageMode.Full, "\"full\"" ] do
+                        let configured = { options with Layout = stageLayout }
+                        let json = AvatarOptions.toJson (Some configured)
+
+                        Expect.equal (json.GetProperty("layout").GetRawText()) expectedWire "stage layout wire format"
+
+                        Expect.equal (AvatarOptions.parse json) (Some configured) "stage layout round-trips"
+
+                    use invalidGlyphs =
+                        JsonDocument.Parse(
+                            JsonSerializer.Serialize
+                                {| model = options.Model
+                                   glyphs = "sextant" |}
+                        )
+
+                    Expect.throws
+                        (fun () -> AvatarOptions.parse invalidGlyphs.RootElement |> ignore)
+                        "unknown glyph mode rejected"
 
                     let uncapped =
                         { options with
@@ -405,8 +529,8 @@ let tests =
                 testCase "texture budget admits the exact total and rejects additional maps"
                 <| fun () ->
                     let budget = TextureBudget()
-                    budget.Reserve 33554432L
-                    budget.Reserve 33554432L
+                    budget.Reserve 134217728L
+                    budget.Reserve 134217728L
                     Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve 1L) "combined pixel budget"
                     Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve -1L) "negative allocation"
                     budget.Reserve 0L
@@ -651,8 +775,7 @@ let tests =
                         { model with
                             Bones = [| bone "root" Vector3.Zero -1 |]
                             Morphs =
-                                [| for name in [ "まばたき"; "びっくり"; "なごみ"; "お"; "ω"; "あ" ] ->
-                                       { Name = name; Offsets = [||] } |] }
+                                [| for name in [ "まばたき"; "びっくり"; "なごみ"; "お"; "ω"; "あ" ] -> Morph.vertex name [||] |] }
 
                     let e = Animator.Evaluator source
 
@@ -686,7 +809,7 @@ let tests =
                                 [| bone "root" Vector3.Zero -1
                                    bone "ツインテ" Vector3.UnitY 0
                                    bone "右人指１" Vector3.One 0 |]
-                            Morphs = [| { Name = "あ"; Offsets = [||] }; { Name = "custom"; Offsets = [||] } |] }
+                            Morphs = [| Morph.vertex "あ" [||]; Morph.vertex "custom" [||] |] }
 
                     let animator = Animator.Evaluator source
 
@@ -720,10 +843,13 @@ let tests =
                         { State = Scene.initial
                           Columns = 80
                           Rows = 20
+                          CellPixelWidth = 8
+                          CellPixelHeight = 16
                           Animating = false
                           InputChangedAt = 0L }
 
                     Expect.isFalse (FrameAcceptance.accepts request { request with Columns = 81 }) "resize"
+                    Expect.isFalse (FrameAcceptance.accepts request { request with CellPixelWidth = 10 }) "cell pixels"
 
                     Expect.isFalse
                         (FrameAcceptance.accepts
@@ -754,7 +880,442 @@ let tests =
                     Expect.equal (AvatarView.Height(160, 60, 12)) 48 "remaining stage height"
                     Expect.equal (AvatarView.Height(40, 60, 12)) 0 "minimum render width"
                     Expect.equal (AvatarView.Height(100, 45, 15)) 30 "multiline composer retains space"
-                    Expect.equal (AvatarView.Height(80, 27, 15)) 0 "hide before shrinking the composer" ]
+                    Expect.equal (AvatarView.Height(80, 27, 15)) 0 "hide before shrinking the composer"
+                testCase "group morphs bone morphs translation grants and bounded CCD IK evaluate deterministically"
+                <| fun () ->
+                    let ikChain =
+                        { Target = 2
+                          LoopCount = 40
+                          LimitAngle = 0.5f
+                          Links =
+                            [| { Bone = 1
+                                 HasLimits = true
+                                 MinimumAngle = Vector3(-2.2f, 0.f, 0.f)
+                                 MaximumAngle = Vector3(0.f, 0.f, 0.f) }
+                               { Bone = 0
+                                 HasLimits = false
+                                 MinimumAngle = Vector3.Zero
+                                 MaximumAngle = Vector3.Zero } |] }
+
+                    let bones =
+                        [| Bone.simple "hip" Vector3.Zero -1
+                           Bone.simple "knee" (Vector3(0.f, 1.f, 0.f)) 0
+                           Bone.simple "ankle" (Vector3(0.f, 2.f, 0.f)) 1
+                           { Bone.simple "ikTarget" (Vector3(0.f, 2.f, 0.f)) -1 with
+                               Ik = Some ikChain }
+                           { Bone.simple "follower" (Vector3(1.f, 0.f, 0.f)) -1 with
+                               TranslationSource = 3
+                               TranslationWeight = 0.5f } |]
+
+                    let moveTargetMorph =
+                        { Morph.vertex "pullIk" [||] with
+                            BoneOffsets =
+                                [| { Bone = 3
+                                     Translation = Vector3(0.f, -0.5f, 0.4f)
+                                     Rotation = Quaternion.Identity } |] }
+
+                    let groupMorph =
+                        { Morph.vertex "笑い" [||] with
+                            GroupOffsets = [| 0, 1.f |] }
+
+                    let source =
+                        { model with
+                            Bones = bones
+                            Morphs = [| moveTargetMorph; groupMorph |] }
+
+                    let evaluator = Animator.Evaluator source
+                    let restPose = evaluator.Evaluate Scene.initial
+                    Expect.equal restPose.MorphWeights[0] 0.f "group morph inactive in neutral state"
+
+                    let happyPose =
+                        evaluator.Evaluate
+                            { Scene.initial with
+                                Time = 1.0
+                                Expression = Expression.Happy }
+
+                    Expect.isGreaterThan happyPose.MorphWeights[0] 0.5f "group morph expands child bone morph weight"
+                    let kneeWorld = Vector3.Transform(Vector3(0.f, 1.f, 0.f), happyPose.Matrices[1])
+                    let ankleWorld = Vector3.Transform(Vector3(0.f, 2.f, 0.f), happyPose.Matrices[2])
+                    let targetWorld = Vector3.Transform(Vector3(0.f, 2.f, 0.f), happyPose.Matrices[3])
+
+                    Expect.isLessThan
+                        (Vector3.Distance(ankleWorld, targetWorld))
+                        0.05f
+                        "CCD IK pulls effector to displaced goal"
+
+                    Expect.isGreaterThan kneeWorld.Z 0.05f "knee joint limit bends knee forward while hip compensates"
+
+                    let followerWorld = Vector3.Transform(Vector3(1.f, 0.f, 0.f), happyPose.Matrices[4])
+                    Expect.isGreaterThan followerWorld.Z 0.1f "translation grant propagates partial displacement"
+                testCase "secondary motion resolves mid-segment capsule penetration and multi-link authored chains"
+                <| fun () ->
+                    // A long link from (0,0,0) to (2,0,0) swinging across a sphere at (1.0, -0.25, 0):
+                    // its tip is far past the sphere, so tip-only collision would miss the mid-segment intersection.
+                    let source =
+                        { model with
+                            Height = 4.f
+                            Bones =
+                                [| bone "root" Vector3.Zero -1
+                                   bone "upperStrand" Vector3.Zero 0
+                                   bone "lowerStrand" (Vector3(1.5f, 0.f, 0.f)) 1 |]
+                            RigidBodies =
+                                [| { Name = "shoulderCollider"
+                                     Bone = 0
+                                     Group = 0uy
+                                     CollisionMask = 0xffffus
+                                     Shape = 0uy
+                                     Size = Vector3(0.35f, 0.f, 0.f)
+                                     Position = Vector3(0.85f, -0.32f, 0.f)
+                                     Rotation = Vector3.Zero
+                                     Mass = 0.f
+                                     LinearDamping = 0.f
+                                     AngularDamping = 0.f
+                                     Mode = 0uy }
+                                   { Name = "strand1"
+                                     Bone = 1
+                                     Group = 1uy
+                                     CollisionMask = 0xffffus
+                                     Shape = 2uy
+                                     Size = Vector3(0.06f, 1.2f, 0.f)
+                                     Position = Vector3(0.75f, 0.f, 0.f)
+                                     Rotation = Vector3.Zero
+                                     Mass = 1.f
+                                     LinearDamping = 0.5f
+                                     AngularDamping = 0.5f
+                                     Mode = 1uy }
+                                   { Name = "strand2"
+                                     Bone = 2
+                                     Group = 1uy
+                                     CollisionMask = 0xffffus
+                                     Shape = 0uy
+                                     Size = Vector3(0.05f, 0.f, 0.f)
+                                     Position = Vector3(2.2f, 0.f, 0.f)
+                                     Rotation = Vector3.Zero
+                                     Mass = 1.f
+                                     LinearDamping = 0.5f
+                                     AngularDamping = 0.5f
+                                     Mode = 1uy } |]
+                            Joints =
+                                [| { Name = "j1"
+                                     BodyA = 0
+                                     BodyB = 1
+                                     Position = Vector3.Zero
+                                     Rotation = Vector3.Zero
+                                     RotationMin = Vector3(-0.7f, -0.7f, -0.7f)
+                                     RotationMax = Vector3(0.7f, 0.7f, 0.7f)
+                                     SpringRotation = Vector3(30.f, 30.f, 30.f) }
+                                   { Name = "j2"
+                                     BodyA = 1
+                                     BodyB = 2
+                                     Position = Vector3(1.5f, 0.f, 0.f)
+                                     Rotation = Vector3.Zero
+                                     RotationMin = Vector3(-0.8f, -0.8f, -0.8f)
+                                     RotationMax = Vector3(0.8f, 0.8f, 0.8f)
+                                     SpringRotation = Vector3(25.f, 25.f, 25.f) } |] }
+
+                    let authored = SecondaryMotion.load source "authored"
+                    Expect.equal authored.Springs.Length 2 "two chained dynamic rigid bodies converted"
+                    Expect.equal authored.Colliders.Length 1 "kinematic rigid body converted to collider"
+                    let evaluator = Animator.Evaluator(source, motion = authored)
+                    let sphereCenter = Vector3(0.85f, -0.32f, 0.f)
+
+                    for step in 0..240 do
+                        let pose =
+                            evaluator.Evaluate
+                                { Scene.initial with
+                                    Time = float step / 120. }
+
+                        let midPoint = Vector3.Transform(Vector3(0.85f, 0.f, 0.f), pose.Matrices[1])
+
+                        Expect.isGreaterThan
+                            (Vector3.Distance(midPoint, sphereCenter))
+                            0.38f
+                            "mid-link segment stays outside shoulder sphere"
+
+                    let authoredOptions =
+                        { options with
+                            Motion = Some "authored" }
+
+                    Expect.equal
+                        (AvatarOptions.toJson (Some authoredOptions) |> AvatarOptions.parse)
+                        (Some authoredOptions)
+                        "authored motion keyword round-trips"
+
+                    Expect.throws
+                        (fun () ->
+                            AvatarOptions.validate
+                                { options with
+                                    Motion = Some "relative-motion.json" }
+                            |> ignore)
+                        "non-authored relative motion path is rejected"
+                testCase "Kitty graphics frames round-trip over worker protocol and clear under modal scrims"
+                <| fun () ->
+                    let payload =
+                        Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 1uy; 2uy; 3uy; 4uy |])
+
+                    use frame = new CellFrame(2, 1, payload)
+
+                    for i in 0..1 do
+                        frame.Buffer[i * 5] <- 0x2580u
+                        frame.Buffer[i * 5 + 1] <- 0x112233u
+                        frame.Buffer[i * 5 + 2] <- 0x070b10u
+                        frame.Buffer[i * 5 + 3] <- uint32 (i + 1)
+                        frame.Buffer[i * 5 + 4] <- BitConverter.SingleToUInt32Bits 1.5f
+
+                    let encoded = WorkerProtocol.encodeFrame frame
+
+                    use decoded =
+                        WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 encoded
+
+                    Expect.equal decoded.GraphicsPngBase64 (Some payload) "PNG base64 payload preserved"
+                    let image = TerminalFrame.Image decoded
+                    let struct (hitMat, hitY) = image.Hit(1, 0)
+                    Expect.equal (hitMat, hitY) (1, 1.5f) "cell hit-testing survives alongside Kitty graphics"
+
+                    let corrupted = Array.copy encoded
+                    corrupted[corrupted.Length - 1] <- byte '!'
+
+                    Expect.throwsT<InvalidDataException>
+                        (fun () ->
+                            use _bad =
+                                WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 corrupted
+
+                            ())
+                        "non-base64 bytes rejected before terminal emission"
+
+                    let buf1 = CellBuffer(10, 4)
+
+                    let painter1 =
+                        Painter(buf1, { X = 2; Y = 1; Width = 2; Height = 1 }, { X = 0; Y = 0; Width = 10; Height = 4 })
+
+                    image.Draw(painter1, enableGraphics = true)
+                    let frame1 = { Cells = buf1; Cursor = ValueNone }
+                    let rendered1 = FrameOutput.render OutputOptions.Conservative ValueNone frame1
+
+                    Expect.stringContains
+                        rendered1
+                        "\u001b_Ga=T,f=100,i=42,p=1,c=2,r=1,C=1,q=2,m=0;"
+                        "Kitty APC placement emitted"
+
+                    // Multi-chunk Kitty streams (> 2048 bytes) keep q=2 on every continuation chunk and stay outside ?2026h.
+                    let bigBase64 = String('A', 5000)
+                    let bigBuf = CellBuffer(10, 4)
+                    bigBuf.Write(0, 0, "UI", Style.Default) |> ignore
+
+                    let bigPainter =
+                        Painter(
+                            bigBuf,
+                            { X = 2; Y = 1; Width = 4; Height = 2 },
+                            { X = 0; Y = 0; Width = 10; Height = 4 }
+                        )
+
+                    bigPainter.PlaceGraphics(42, 0, 0, 4, 2, bigBase64, GraphicsFormat.KittyPng)
+
+                    let syncOpts =
+                        { OutputOptions.Conservative with
+                            SynchronizedOutput = true }
+
+                    let bigRendered =
+                        FrameOutput.render
+                            syncOpts
+                            ValueNone
+                            { Cells = bigBuf
+                              Cursor = ValueSome(struct (1, 0)) }
+
+                    let syncCloseIdx = bigRendered.IndexOf("\u001b[?2026l", StringComparison.Ordinal)
+                    let kittyFirstIdx = bigRendered.IndexOf("\u001b_Ga=T", StringComparison.Ordinal)
+
+                    Expect.isTrue
+                        (syncCloseIdx > 0 && kittyFirstIdx > syncCloseIdx)
+                        "Synchronized text update closes before streaming large graphics chunks"
+
+                    Expect.stringContains
+                        bigRendered
+                        "\u001b_Gq=2,m=1;"
+                        "middle continuation chunk retains quiet flag q=2"
+
+                    Expect.stringContains
+                        bigRendered
+                        "\u001b_Gq=2,m=0;"
+                        "final continuation chunk retains quiet flag q=2"
+
+                    // Unchanged graphics placement is not re-transmitted on subsequent diffs.
+                    let renderedUnchanged =
+                        FrameOutput.render OutputOptions.Conservative (ValueSome frame1) frame1
+
+                    Expect.equal renderedUnchanged "" "unchanged Kitty placement emits empty diff"
+
+                    // Dimming for a modal scrim clears the graphics overlay and emits a delete command on diff.
+                    let buf2 = CellBuffer(10, 4)
+
+                    let painter2 =
+                        Painter(buf2, { X = 2; Y = 1; Width = 2; Height = 1 }, { X = 0; Y = 0; Width = 10; Height = 4 })
+
+                    image.Draw(painter2, enableGraphics = true)
+                    buf2.Dim(Rgb(0uy, 0uy, 0uy), 0.5)
+                    let frame2 = { Cells = buf2; Cursor = ValueNone }
+
+                    let rendered2 =
+                        FrameOutput.render OutputOptions.Conservative (ValueSome frame1) frame2
+
+                    Expect.stringContains
+                        rendered2
+                        "\u001b_Ga=d,d=i,i=42,q=2\u001b\\"
+                        "modal scrim deletes hardware overlay"
+
+                    // Resizing the terminal (changing dimensions without active graphics) also deletes stale Kitty overlays.
+                    let resizedBuf = CellBuffer(8, 3)
+
+                    let resizedFrame =
+                        { Cells = resizedBuf
+                          Cursor = ValueNone }
+
+                    let renderedResize =
+                        FrameOutput.render OutputOptions.Conservative (ValueSome frame1) resizedFrame
+
+                    Expect.stringContains
+                        renderedResize
+                        "\u001b_Ga=d,d=i,i=42,q=2\u001b\\"
+                        "terminal resize deletes lingering Kitty placement"
+                testCase
+                    "Sixel adaptive 64-color encoder resamples cell pixels RLE-compresses and erases without Kitty APC"
+                <| fun () ->
+                    // 4x2 cells (32x32 source pixels) resampled to Windows Terminal 10x20 cell pixels (40x40 output).
+                    let cols, rows = 4, 2
+                    let srcW, srcH = cols * 8, rows * 16
+                    let samples = Array.zeroCreate<uint32> (srcW * srcH * 2)
+
+                    // Populate > 300 distinct gradient colors plus a bright cyan eye highlight to exercise 256-box median cut.
+                    for y = 0 to srcH - 1 do
+                        for x = 0 to srcW - 1 do
+                            let r, g, b =
+                                if x >= 12 && x <= 19 && y >= 10 && y <= 21 then
+                                    99, 224, 200
+                                else
+                                    (x * 7) &&& 255, (y * 8) &&& 255, ((x + y) * 4) &&& 255
+
+                            samples[(y * srcW + x) * 2] <- uint32 r ||| (uint32 g <<< 8) ||| (uint32 b <<< 16)
+
+                    let encoder = SixelCodec.Encoder()
+                    let struct (utf8Buf, utf8Len) = encoder.EncodeUtf8 10 20 srcW srcH samples
+
+                    use frame =
+                        new CellFrame(
+                            cols,
+                            rows,
+                            pooledPngBase64Utf8 = utf8Buf,
+                            pooledPngBase64Utf8Length = utf8Len,
+                            graphicsFormat = GraphicsFormat.SixelDcs
+                        )
+
+                    for i in 0 .. cols * rows - 1 do
+                        frame.Buffer[i * 5] <- 0x2580u
+                        frame.Buffer[i * 5 + 1] <- 0x99aabbu
+                        frame.Buffer[i * 5 + 2] <- 0x070b10u
+                        frame.Buffer[i * 5 + 3] <- 2u
+                        frame.Buffer[i * 5 + 4] <- BitConverter.SingleToUInt32Bits 4.25f
+
+                    Expect.equal frame.GraphicsPngBase64 None "Sixel frame does not masquerade as Kitty PNG"
+                    let sixelText = frame.GraphicsPayload.Value
+
+                    Expect.stringStarts
+                        sixelText
+                        "\u001bP0;1;0q\"1;1;40;40#"
+                        "DCS header specifies P2=1 and resampled 40x40 raster attributes"
+
+                    Expect.isTrue (sixelText.EndsWith("\u001b\\", StringComparison.Ordinal)) "Sixel ends with ST"
+                    Expect.isFalse (sixelText.EndsWith("-\u001b\\", StringComparison.Ordinal)) "no trailing graphics LF"
+                    Expect.stringContains sixelText "!" "RLE compression active"
+
+                    let struct (decW, decH, rgb) = SixelCodec.decode sixelText
+                    Expect.equal (decW, decH) (40, 40) "decoded raster matches 4x2 cells at 10x20 px"
+                    let centerIdx = (20 * decW + 20) * 3
+
+                    Expect.isTrue
+                        (abs (int rgb[centerIdx] - 99) <= 8
+                         && abs (int rgb[centerIdx + 1] - 224) <= 8
+                         && abs (int rgb[centerIdx + 2] - 200) <= 8)
+                        "median-cut preserves saturated cyan feature accurately"
+
+                    // WorkerProtocol round-trip & untrusted control-byte rejection.
+                    let wire = WorkerProtocol.encodeFrame frame
+
+                    use decoded =
+                        WorkerProtocol.decodeFrameWithKind WorkerProtocol.sixelFrame cols rows wire
+
+                    Expect.equal decoded.GraphicsFormat GraphicsFormat.SixelDcs "Sixel format preserved across IPC"
+                    Expect.equal decoded.GraphicsPayload (Some sixelText) "Sixel payload preserved across IPC"
+                    let image = TerminalFrame.Image decoded
+                    let struct (hitMat, hitY) = image.Hit(2, 1)
+                    Expect.equal (hitMat, hitY) (1, 4.25f) "cell hit-testing survives alongside Sixel graphics"
+
+                    let injected = Array.copy wire
+                    injected[injected.Length - 4] <- 0x1buy
+
+                    Expect.throwsT<InvalidDataException>
+                        (fun () ->
+                            use _bad =
+                                WorkerProtocol.decodeFrameWithKind WorkerProtocol.sixelFrame cols rows injected
+
+                            ())
+                        "interior ESC breakout rejected at worker boundary"
+
+                    // Bottom-touching placement (Row = 2, Rows = 2 on Height = 4) wraps DCS in ?8452h/?8452l and erases cleanly via cell repaint.
+                    let buf1 = CellBuffer(10, 4)
+
+                    let painter1 =
+                        Painter(
+                            buf1,
+                            { X = 1
+                              Y = 2
+                              Width = cols
+                              Height = rows },
+                            { X = 0; Y = 0; Width = 10; Height = 4 }
+                        )
+
+                    image.Draw(painter1, enableGraphics = true)
+                    let frame1 = { Cells = buf1; Cursor = ValueNone }
+                    let rendered1 = FrameOutput.render OutputOptions.Conservative ValueNone frame1
+
+                    Expect.stringContains
+                        rendered1
+                        "\u001b[?8452h"
+                        "bottom-edge Sixel enables XTSIXELSCROLL cursor-right guard"
+
+                    Expect.stringContains rendered1 sixelText "Sixel DCS emitted"
+
+                    Expect.isFalse
+                        (rendered1.Contains("\u001b_G", StringComparison.Ordinal))
+                        "no Kitty APC in Sixel output"
+
+                    Expect.isFalse
+                        (rendered1.Contains("▀", StringComparison.Ordinal))
+                        "underlying cells skipped while covered"
+
+                    let buf2 = CellBuffer(10, 4)
+
+                    let painter2 =
+                        Painter(
+                            buf2,
+                            { X = 1
+                              Y = 2
+                              Width = cols
+                              Height = rows },
+                            { X = 0; Y = 0; Width = 10; Height = 4 }
+                        )
+
+                    image.Draw(painter2, enableGraphics = true)
+                    buf2.Dim(Rgb(0uy, 0uy, 0uy), 0.5)
+                    let frame2 = { Cells = buf2; Cursor = ValueNone }
+
+                    let rendered2 =
+                        FrameOutput.render OutputOptions.Conservative (ValueSome frame1) frame2
+
+                    Expect.isFalse
+                        (rendered2.Contains("\u001b_G", StringComparison.Ordinal))
+                        "scrim removal emits no Kitty APC"
+
+                    Expect.stringContains rendered2 "▀▀▀▀" "uncovered cells repaint to erase Sixel bitmap" ]
           testList
               "integration"
               [ testCaseTask "PMX retains SDEF control points and rejects nonfinite controls"
@@ -1088,7 +1649,7 @@ let tests =
                                         (fun () -> TextureImage.load budget 1 path |> ignore)
                                         "dimension admission"
 
-                                    budget.Reserve(67108864L - 2L)
+                                    budget.Reserve(268435456L - 2L)
 
                                     Expect.throwsT<InvalidOperationException>
                                         (fun () -> TextureImage.load budget 8192 path |> ignore)
@@ -1140,7 +1701,7 @@ let tests =
                                         "opaque Toon"
 
                                     let budget = Model.textureBudget loaded
-                                    budget.Reserve(67108864L - 2L)
+                                    budget.Reserve(268435456L - 2L)
 
                                     return
                                         Expect.throwsT<InvalidOperationException>
@@ -1296,7 +1857,7 @@ let tests =
 
                                         do!
                                             waitFor "compact cameo" (fun () ->
-                                                renderer.Request.Rows = 14
+                                                renderer.Request.Rows = 13
                                                 && (app.Value.Bounds "footer.padding"
                                                     |> Option.exists (fun b -> b.Y = 28)))
 
@@ -1330,6 +1891,7 @@ let tests =
                                                 && List.forall device.Contains lines)
 
                                         device.Resize(100, 45)
+                                        let tallRows = 21
 
                                         do!
                                             waitFor "avatar and draft restored" (fun () ->
@@ -1340,7 +1902,7 @@ let tests =
                                         do!
                                             waitFor "draft cleared" (fun () ->
                                                 editorHeight () = Some 1
-                                                && renderer.Request.Rows = initialRows
+                                                && renderer.Request.Rows = tallRows
                                                 && not (device.Contains "draft-line-1"))
 
                                         paste (String.replicate 500 "x")
@@ -1353,7 +1915,7 @@ let tests =
 
                                         return!
                                             waitFor "stage regains space after clearing" (fun () ->
-                                                editorHeight () = Some 1 && renderer.Request.Rows = initialRows)
+                                                editorHeight () = Some 1 && renderer.Request.Rows = tallRows)
 
                                     })
 
@@ -1410,8 +1972,8 @@ let tests =
 
                                     Expect.equal
                                         renderer.Request.Rows
-                                        14
-                                        "TopCameo caps height to preserve conversation space"
+                                        21
+                                        "TopCameo expands proportionally while reserving 1 row for the visible stage bar"
 
                                     device.Push "retained draft"
                                     do! waitFor "draft" (fun () -> device.Contains "retained draft")
@@ -1429,55 +1991,50 @@ let tests =
                                                     "avatar controls preserve the draft"
                                         }
 
-                                    do! key "\u001bOP" (fun state -> state.Composition = Composition.Close)
-
-                                    do! key "\u001bOQ" (fun state -> state.Composition = Composition.Full)
-
-                                    do! key "\u001bOR" (fun state -> state.Action = Galatea.Avatar.Action.Wave)
-
-                                    do! key "\u001bOS" (fun state -> state.Expression = Expression.Happy)
-
-                                    do! key "\u001b[15~" (fun state -> state.Action = Galatea.Avatar.Action.Dance)
-
-                                    do! key "\u001b[17~" (fun state -> state.Light = 1)
-                                    device.Push "\u001b[18~"
-                                    do! waitFor "paused clock" (fun () -> not renderer.Request.Animating)
-                                    device.Push "\u001b[18~"
-                                    do! waitFor "resumed clock" (fun () -> renderer.Request.Animating)
-
-                                    do! key "\u001b[19~" (fun state -> state.Composition = Composition.UpperBody)
-
-                                    device.Push "\u001b[20~"
-
-                                    do! waitFor "renderer help" (fun () -> device.Contains "Renderer: Synthetic GPU")
-
-                                    device.Push "\u001b[20~"
-
-                                    do!
-                                        waitFor "help closed" (fun () ->
-                                            not (device.Contains "Renderer: Synthetic GPU"))
-
-
+                                    // Click character head -> happy nod + gaze; click body -> wave.
                                     do!
                                         key "\u001b[<0;21;4M\u001b[<0;21;4m" (fun state ->
                                             state.Action = Galatea.Avatar.Action.Nod && state.Gaze <> Vector2.Zero)
 
-
                                     do!
-                                        key "\u001b[<0;25;11M\u001b[<0;25;11m" (fun state ->
+                                        key "\u001b[<0;25;15M\u001b[<0;25;15m" (fun state ->
                                             state.Action = Galatea.Avatar.Action.Wave)
 
-                                    device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\u001b[1;3C"
+                                    // Clicking stage focuses it: Tab cycles framing, Space pauses/resumes, Shift+Right pans.
+                                    do! key "\t" (fun state -> state.Composition = Composition.Close)
+                                    do! key "\t" (fun state -> state.Composition = Composition.Full)
 
+                                    device.Push " "
+                                    do! waitFor "paused clock" (fun () -> not renderer.Request.Animating)
+                                    device.Push " "
+                                    do! waitFor "resumed clock" (fun () -> renderer.Request.Animating)
+
+                                    device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\u001b[1;2C"
                                     do! waitFor "focused keyboard pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
-
 
                                     Expect.equal
                                         renderer.Request.State.Action
                                         Galatea.Avatar.Action.Wave
                                         "background does not trigger a greeting"
 
-                                    device.Push "\r appended"
+                                    // Double-clicking the character resets camera framing and pan.
+                                    do!
+                                        key
+                                            "\u001b[<0;21;4M\u001b[<0;21;4m\u001b[<0;21;4M\u001b[<0;21;4m"
+                                            (fun state ->
+                                                state.Composition = Composition.UpperBody && state.Pan = Vector3.Zero)
+
+                                    // Omni-palette toggles diagnostics without dedicated shortcut clutter while preserving draft.
+                                    device.Push "\u0010Avatar: Diagnostics\r"
+                                    do! waitFor "renderer help" (fun () -> device.Contains "Renderer: Synthetic GPU")
+                                    device.Push "\u0010Avatar: Diagnostics\r"
+
+                                    do!
+                                        waitFor "help closed" (fun () ->
+                                            not (device.Contains "Renderer: Synthetic GPU"))
+
+                                    // Return focus from stage to composer via click/Enter and continue typing draft.
+                                    device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\r appended"
 
                                     return!
                                         waitFor "return to composer" (fun () ->
@@ -1504,6 +2061,306 @@ let tests =
                                 })
 
                     }
+                testCaseTask
+                    "slash command Render mode cycles Full Braille and Kitty Graphics live and cleans up Kitty overlay"
+                <| fun () ->
+                    task {
+                        do!
+                            withClientPreferences ClientPreferences.defaults true false (fun device _ renderer _ _ ->
+                                task {
+                                    device.Resize(136, 38)
+
+                                    do!
+                                        waitFor "initial Full mode frame" (fun () ->
+                                            renderer.Count > 0
+                                            && renderer.Request.State.Mode = AvatarRenderMode.Full
+                                            && device.Contains "AAAAAAAA")
+
+                                    // Slash menu /Render mode: Full -> Braille
+                                    device.Push "/Render mode\r"
+
+                                    do!
+                                        waitFor "live Braille mode frame" (fun () ->
+                                            renderer.Request.State.Mode = AvatarRenderMode.Braille
+                                            && device.Contains "⣿⣿⣿⣿")
+
+                                    // Slash menu /Render mode: Braille -> Graphics
+                                    device.Push "/Render mode\r"
+
+                                    do!
+                                        waitFor "live Kitty Graphics placement" (fun () ->
+                                            renderer.Request.State.Mode = AvatarRenderMode.Graphics
+                                            && device.Output.Contains(
+                                                "\u001b_Ga=T,f=100,i=42,p=1,c=59,r=37",
+                                                StringComparison.Ordinal
+                                            ))
+
+                                    // Slash menu /Render mode: Graphics -> Full (must delete Kitty image 42 and restore cells)
+                                    device.Push "/Render mode\r"
+
+                                    return!
+                                        waitFor "live return to Full deletes Kitty placement" (fun () ->
+                                            renderer.Request.State.Mode = AvatarRenderMode.Full
+                                            && device.Contains "AAAAAAAA"
+                                            && device.Output.Contains(
+                                                "\u001b_Ga=d,d=i,i=42,q=2\u001b\\",
+                                                StringComparison.Ordinal
+                                            ))
+                                })
+                    }
+                testCaseTask
+                    "wide LeftStage probes Kitty graphics deletes on modal scrim and outside-clicking dimmed stage closes modal"
+                <| fun () ->
+                    task {
+                        let autoPrefs =
+                            { ClientPreferences.defaults with
+                                avatar =
+                                    Some
+                                        { options with
+                                            Graphics = AvatarGraphics.Auto } }
+
+                        // 1. In a plain/multiplexed terminal with neither Kitty nor Sixel replies, Auto falls back cleanly to Full cells.
+                        do!
+                            withClientPreferences autoPrefs true false (fun device _ renderer _ _ ->
+                                task {
+                                    device.Resize(136, 38)
+
+                                    return!
+                                        waitFor
+                                            "non-graphics terminal falls back to Full cells without blank stage"
+                                            (fun () ->
+                                                renderer.Count > 0
+                                                && renderer.Request.State.Mode = AvatarRenderMode.Full
+                                                && device.Contains "AAAAAAAA"
+                                                && not (
+                                                    device.Output.Contains("\u001b_Ga=T", StringComparison.Ordinal)
+                                                ))
+                                })
+
+                        // 2. When terminal answers Kitty a=q probe, Auto activates Kitty PNG and root modal scrim blocks/closes on stage click.
+                        do!
+                            withClientTerminalFull
+                                (Some true)
+                                None
+                                None
+                                ignore
+                                autoPrefs
+                                true
+                                false
+                                (fun device _ renderer _ _ ->
+                                    task {
+                                        device.Resize(136, 38)
+
+                                        do!
+                                            waitFor "wide LeftStage Kitty placement" (fun () ->
+                                                renderer.Count > 0
+                                                && renderer.Request.Columns = 59
+                                                && renderer.Request.Rows = 37
+                                                && device.Output.Contains(
+                                                    "\u001b_Ga=T,f=100,i=42,p=1,c=59,r=37",
+                                                    StringComparison.Ordinal
+                                                ))
+
+                                        device.Push "\u0010"
+
+                                        do!
+                                            waitFor "modal scrim deletes Kitty placement" (fun () ->
+                                                device.Output.Contains(
+                                                    "\u001b_Ga=d,d=i,i=42,q=2\u001b\\",
+                                                    StringComparison.Ordinal
+                                                ))
+
+                                        // Clicking outside the OmniPalette onto the dimmed left avatar stage (col 10, row 10) closes the modal!
+                                        device.Push "\u001b[<0;10;10M\u001b[<0;10;10m"
+
+                                        return!
+                                            waitFor
+                                                "clicking dimmed avatar stage closes modal and restores Kitty placement"
+                                                (fun () ->
+                                                    let lastTx =
+                                                        device.Output.LastIndexOf(
+                                                            "\u001b_Ga=T,f=100,i=42,p=1,c=59,r=37",
+                                                            StringComparison.Ordinal
+                                                        )
+
+                                                    let lastDel =
+                                                        device.Output.LastIndexOf(
+                                                            "\u001b_Ga=d,d=i,i=42,q=2\u001b\\",
+                                                            StringComparison.Ordinal
+                                                        )
+
+                                                    lastTx > lastDel)
+                                    })
+                    }
+                testCaseTask
+                    "Sixel terminal auto-selects 10x20 cell-pixel Sixel graphics and Render mode cycles Full Braille Sixel"
+                <| fun () ->
+                    task {
+                        let autoPrefs =
+                            { ClientPreferences.defaults with
+                                avatar =
+                                    Some
+                                        { options with
+                                            Graphics = AvatarGraphics.Auto } }
+
+                        do!
+                            withClientTerminal
+                                (Some true)
+                                (Some(10, 20))
+                                ignore
+                                autoPrefs
+                                true
+                                false
+                                (fun device _ renderer _ _ ->
+                                    task {
+                                        device.Resize(136, 38)
+
+                                        do!
+                                            waitFor "auto Sixel 590x740 placement on Sixel terminal" (fun () ->
+                                                renderer.Count > 0
+                                                && renderer.Request.State.Mode = AvatarRenderMode.Sixel
+                                                && renderer.Request.CellPixelWidth = 10
+                                                && renderer.Request.CellPixelHeight = 20
+                                                && device.Output.Contains(
+                                                    "\u001bP0;1;0q\"1;1;590;740#",
+                                                    StringComparison.Ordinal
+                                                )
+                                                && not (
+                                                    device.Output.Contains("\u001b_Ga=T", StringComparison.Ordinal)
+                                                ))
+
+                                        // Slash menu /Render mode: Sixel -> Full (repaints character cells without Kitty APC)
+                                        device.Push "/Render mode\r"
+
+                                        do!
+                                            waitFor "Sixel to Full repaints stage cells" (fun () ->
+                                                renderer.Request.State.Mode = AvatarRenderMode.Full
+                                                && device.Contains "AAAAAAAA"
+                                                && not (
+                                                    device.Output.Contains("\u001b_Ga=T", StringComparison.Ordinal)
+                                                ))
+
+                                        // Slash menu /Render mode: Full -> Braille
+                                        device.Push "/Render mode\r"
+
+                                        do!
+                                            waitFor "Full to Braille" (fun () ->
+                                                renderer.Request.State.Mode = AvatarRenderMode.Braille
+                                                && device.Contains "⣿⣿⣿⣿")
+
+                                        // Slash menu /Render mode: Braille -> Sixel
+                                        device.Push "/Render mode\r"
+
+                                        return!
+                                            waitFor "Braille back to Sixel" (fun () ->
+                                                renderer.Request.State.Mode = AvatarRenderMode.Sixel)
+                                    })
+                    }
+                testCaseTask "visible stage control bar pills switch layouts and Full mode supports direct Type-to-Chat"
+                <| fun () ->
+                    task {
+                        do!
+                            withClientPreferences ClientPreferences.defaults true false (fun device _ renderer _ _ ->
+                                task {
+                                    device.Resize(136, 38)
+
+                                    do!
+                                        waitFor
+                                            "initial Split LeftStage (59x37) with visible discoverable strip"
+                                            (fun () ->
+                                                renderer.Count > 0
+                                                && renderer.Request.Columns = 59
+                                                && renderer.Request.Rows = 37
+                                                && device.Contains "Drag orbit"
+                                                && device.Contains " Chars "
+                                                && device.Contains " Split "
+                                                && device.Contains "Message Galatea"
+                                                && not (device.Contains "G A L A T E A"))
+
+                                    // Rapidly clicking [ Chars ] pill twice within 450ms (col 46, row 38) advances two steps (Chars -> Braille -> Graphics) without dropping the second click
+                                    device.Push "\u001b[<0;46;38M\u001b[<0;46;38m\u001b[<0;46;38M\u001b[<0;46;38m"
+
+                                    do!
+                                        waitFor
+                                            "rapid double-click on mode pill advances two steps to Graphics"
+                                            (fun () ->
+                                                renderer.Request.State.Mode = AvatarRenderMode.Graphics
+                                                && device.Contains " Graphics ")
+
+                                    // Third click on [ Graphics ] pill (col 44, row 38) returns to Chars
+                                    device.Push "\u001b[<0;44;38M\u001b[<0;44;38m"
+
+                                    do!
+                                        waitFor "third click on mode pill returns to Chars" (fun () ->
+                                            renderer.Request.State.Mode = AvatarRenderMode.Full
+                                            && device.Contains " Chars ")
+
+                                    // Clicking visible [ Split ] pill (1-based SGR col 55, row 38) switches Split -> Cinema
+                                    device.Push "\u001b[<0;55;38M\u001b[<0;55;38m"
+
+                                    do!
+                                        waitFor "Cinema TopCameo stage (136x25) with [ Cinema ] pill" (fun () ->
+                                            renderer.Request.Columns = 136
+                                            && renderer.Request.Rows = 25
+                                            && device.Contains " Cinema "
+                                            && device.Contains "Message Galatea")
+
+                                    // Clicking visible [ Cinema ] pill (1-based SGR col 131, row 26) switches Cinema -> Full
+                                    device.Push "\u001b[<0;131;26M\u001b[<0;131;26m"
+
+                                    do!
+                                        waitFor "Full immersive stage (136x37) with Type-to-Chat prompt" (fun () ->
+                                            renderer.Request.Columns = 136
+                                            && renderer.Request.Rows = 37
+                                            && device.Contains " Full "
+                                            && device.Contains "Type anywhere or click here")
+
+                                    // Pressing Enter in Full stage opens empty composer; Esc collapses it back to Full without exiting app
+                                    device.Push "\r"
+
+                                    do!
+                                        waitFor "Enter opens Full-mode composer" (fun () ->
+                                            renderer.Request.Rows = 25 && device.Contains "Message Galatea")
+
+                                    device.Push "\u001b"
+
+                                    do!
+                                        waitFor
+                                            "Esc on empty Full composer collapses back to Full stage without quitting"
+                                            (fun () ->
+                                                renderer.Request.Columns = 136
+                                                && renderer.Request.Rows = 37
+                                                && device.Contains " Full ")
+
+                                    // Typing directly in Full stage opens compact bottom composer with the typed text intact
+                                    device.Push "hello from full stage"
+
+                                    do!
+                                        waitFor "direct Type-to-Chat opens bottom composer in Full mode" (fun () ->
+                                            renderer.Request.Columns = 136
+                                            && renderer.Request.Rows = 25
+                                            && device.Contains "hello from full stage")
+
+                                    // Submitting with Enter sends message and automatically collapses back to Full 136x37 stage
+                                    device.Push "\r"
+
+                                    do!
+                                        waitFor "submitting message returns automatically to Full stage" (fun () ->
+                                            renderer.Request.Columns = 136
+                                            && renderer.Request.Rows = 37
+                                            && device.Contains " Full ")
+
+                                    // Pressing Esc from Full stage returns to Split workspace
+                                    device.Push "\u001b"
+
+                                    return!
+                                        waitFor "Esc exits Full stage back to Split" (fun () ->
+                                            renderer.Request.Columns = 59
+                                            && renderer.Request.Rows = 37
+                                            && device.Contains " Split "
+                                            && device.Contains "Message Galatea")
+                                })
+                    }
                 testCaseTask "frame metrics count written avatar frames and omit hidden or repeated frames"
                 <| fun () ->
                     task {
@@ -1519,6 +2376,8 @@ let tests =
                                             { State = Scene.initial
                                               Columns = 1
                                               Rows = 1
+                                              CellPixelWidth = 8
+                                              CellPixelHeight = 16
                                               Animating = true
                                               InputChangedAt = now }
                                           Cells = cells
@@ -1616,4 +2475,506 @@ let tests =
                                             "cancellation occurred inside layout before focus notification"
                                 })
 
+                    }
+                testCaseTask "anime material profile extensions and runtime font calibration validate strictly"
+                <| fun () ->
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let modelPath = Path.Combine(root, "fixture.pmx")
+                                    writePmx modelPath [ 3 ] [] None
+                                    let loaded = Model.load modelPath
+                                    let digest = loaded.SourceSha256.Value
+
+                                    // Minimal 1x1 BMP for normalMap and sdfMap tests.
+                                    let bmpPath = Path.Combine(root, "map.bmp")
+
+                                    do
+                                        use output = File.Create bmpPath
+                                        use writer = new BinaryWriter(output)
+                                        writer.Write([| byte 'B'; byte 'M' |])
+                                        writer.Write 58
+                                        writer.Write 0
+                                        writer.Write 54
+                                        writer.Write 40
+                                        writer.Write 1
+                                        writer.Write 1
+                                        writer.Write 1s
+                                        writer.Write 24s
+
+                                        for v in [ 0; 4; 0; 0; 0; 0 ] do
+                                            writer.Write v
+
+                                        writer.Write([| 255uy; 128uy; 128uy; 0uy |])
+
+                                    let profilePath = Path.Combine(root, "anime.json")
+
+                                    let validJson =
+                                        JsonSerializer.Serialize
+                                            {| version = 2
+                                               model = loaded.Name
+                                               modelSha256 = digest
+                                               lighting =
+                                                {| direction = [| -0.3f; 0.5f; -0.8f |]
+                                                   key = 1.1f
+                                                   fill = 0.3f
+                                                   rim = 0.1f
+                                                   shadow = 0.6f
+                                                   exposure = 1.f
+                                                   ao = 0.4f
+                                                   bloom = 0.25f
+                                                   hairShadow = 0.35f
+                                                   tonemap = "agx" |}
+                                               materials =
+                                                [| {| index = 0
+                                                      name = "material"
+                                                      role = "face"
+                                                      normalMap = "map.bmp"
+                                                      normalStrength = 0.8f
+                                                      sdfMap = "map.bmp"
+                                                      normalSmooth = 0.6f
+                                                      selfShadow = 0.2f
+                                                      subsurface = 0.35f
+                                                      subsurfaceColor = [| 0.95f; 0.32f; 0.26f |]
+                                                      sheen = 0.15f
+                                                      sheenColor = [| 0.9f; 0.95f; 1.0f |]
+                                                      hairSpecular = 0.7f
+                                                      hairShift = 0.15f
+                                                      irisDepth = 0.12f
+                                                      outlineTint = 0.5f |} |] |}
+
+                                    File.WriteAllText(profilePath, validJson)
+
+                                    let parsed =
+                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+
+                                    Expect.equal parsed.Post [| 0.4f; 0.25f; 0.35f; 1.f |] "post-processing parsed"
+                                    Expect.isTrue parsed.Materials[0].Normal.IsSome "normalMap loaded"
+                                    Expect.isTrue parsed.Materials[0].Sdf.IsSome "sdfMap loaded"
+
+                                    // Orphan normalStrength without normalMap and invalid tonemap must fail.
+                                    let orphanNormal = validJson.Replace("\"normalMap\":\"map.bmp\",", "")
+                                    File.WriteAllText(profilePath, orphanNormal)
+
+                                    Expect.throws
+                                        (fun () ->
+                                            MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
+                                        "normalStrength requires normalMap"
+
+                                    let badTonemap = validJson.Replace("\"agx\"", "\"reinhard\"")
+                                    File.WriteAllText(profilePath, badTonemap)
+
+                                    Expect.throws
+                                        (fun () ->
+                                            MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
+                                        "invalid tonemap rejected"
+
+                                    // Runtime font calibration check when a host TTF is available.
+                                    let defaultAtlas =
+                                        Path.Combine(
+                                            Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../..")),
+                                            "src/Galatea.App/Avatar/Assets/shaders/glyphs.bin"
+                                        )
+
+                                    Expect.throws
+                                        (fun () -> FontAtlas.loadBytes defaultAtlas (Some "relative.ttf") |> ignore)
+                                        "relative font path rejected"
+
+                                    let candidateDirs =
+                                        [ "/usr/share/fonts"; "/System/Library/Fonts"; "C:\\Windows\\Fonts" ]
+
+                                    let hostTtf =
+                                        candidateDirs
+                                        |> List.filter Directory.Exists
+                                        |> Seq.collect (fun dir ->
+                                            Directory.EnumerateFiles(dir, "*.ttf", SearchOption.AllDirectories))
+                                        |> Seq.tryFind (fun f ->
+                                            let fi = FileInfo f
+
+                                            if fi.Length <= 1024L || fi.Length >= 32L * 1024L * 1024L then
+                                                false
+                                            else
+                                                use tf = SkiaSharp.SKTypeface.FromFile f
+
+                                                not (isNull tf)
+                                                && (use fn = new SkiaSharp.SKFont(tf, 16.f)
+                                                    fn.ContainsGlyph(int 'A')))
+
+                                    match hostTtf with
+                                    | Some ttf ->
+                                        let baselineGlyphs = GlyphAtlas.read defaultAtlas
+                                        let bytes = FontAtlas.loadBytes defaultAtlas (Some ttf)
+                                        let glyphs = GlyphAtlas.decode bytes
+                                        Expect.equal glyphs[0].Codepoint 32 "calibrated atlas starts at U+0020 space"
+
+                                        Expect.isTrue
+                                            (glyphs.Length >= 2 && glyphs.Length <= baselineGlyphs.Length)
+                                            "calibrated atlas includes only supported font glyphs without .notdef fallbacks"
+                                    | None -> ()
+                                })
+                    }
+                testCaseTask
+                    "topological studio optics infer roles without name heuristics and VMD plus cross-joints evaluate cleanly"
+                <| fun () ->
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    // 1. Topological Studio inference on unnamed materials ("m0".."m5") of a humanoid rig.
+                                    let bones =
+                                        [| bone "下半身" (Vector3(0.f, 8.f, 0.f)) -1
+                                           bone "上半身" (Vector3(0.f, 10.f, 0.f)) 0
+                                           bone "頭" (Vector3(0.f, 13.5f, 0.f)) 1
+                                           bone "左目" (Vector3(0.32f, 14.2f, -0.55f)) 2
+                                           bone "右目" (Vector3(-0.32f, 14.2f, -0.55f)) 2
+                                           bone "前髪" (Vector3(0.f, 14.9f, -0.45f)) 2 |]
+
+                                    let hairRb: RigidBody =
+                                        { Name = "hair"
+                                          Bone = 5
+                                          Group = 2uy
+                                          CollisionMask = 0xFFFFus
+                                          Shape = 0uy
+                                          Size = Vector3(0.15f, 0.15f, 0.15f)
+                                          Position = Vector3(0.f, 14.6f, -0.5f)
+                                          Rotation = Vector3.Zero
+                                          Mass = 1.f
+                                          LinearDamping = 0.5f
+                                          AngularDamping = 0.5f
+                                          Mode = 1uy }
+
+                                    let mkQuad boneIdx (yLo: float32) (yHi: float32) (zLo: float32) (zHi: float32) =
+                                        [| for x, y, z in
+                                               [ -0.35f, yLo, zLo; -0.35f, yHi, zHi; 0.35f, yHi, zHi; 0.35f, yLo, zLo ] ->
+                                               { Position = Vector3(x, y, z)
+                                                 Normal = -Vector3.UnitZ
+                                                 UV = Vector2(0.5f, 0.5f)
+                                                 Bones = [| boneIdx |]
+                                                 Weights = [| 1.f |]
+                                                 Sdef = None
+                                                 EdgeScale = 1.f } |]
+
+                                    let eyeVerts = mkQuad 3 14.08f 14.32f -0.62f -0.60f
+                                    let hairVerts = mkQuad 5 13.8f 15.3f -0.70f 0.45f
+                                    let browVerts = mkQuad 2 14.36f 14.48f -0.64f -0.62f
+                                    let faceVerts = mkQuad 2 13.4f 14.6f -0.58f -0.10f
+                                    let skinVerts = mkQuad 1 10.2f 12.8f -0.35f 0.15f
+                                    let clothVerts = mkQuad 0 5.0f 9.8f -0.45f 0.35f
+
+                                    let allVerts =
+                                        Array.concat
+                                            [ eyeVerts; hairVerts; browVerts; faceVerts; skinVerts; clothVerts ]
+
+                                    let quadIdx baseV =
+                                        [| baseV; baseV + 1; baseV + 2; baseV; baseV + 2; baseV + 3 |]
+
+                                    let eyeIndices = Array.concat (List.replicate 6 (quadIdx 0))
+
+                                    let allIndices =
+                                        Array.concat
+                                            [ eyeIndices; quadIdx 4; quadIdx 8; quadIdx 12; quadIdx 16; quadIdx 20 ]
+
+                                    let mkMat name (diffuse: Vector4) first count =
+                                        { Name = name
+                                          Diffuse = diffuse
+                                          Texture = -1
+                                          Specular = Vector3.Zero
+                                          Shininess = 5.f
+                                          Ambient = Vector3.Zero
+                                          SphereTexture = -1
+                                          SphereMode = 0
+                                          ToonTexture = -1
+                                          First = first
+                                          Count = count
+                                          DoubleSided = false
+                                          EdgeEnabled = true
+                                          EdgeSize = 1.f
+                                          EdgeColor = Vector4(0.1f, 0.1f, 0.1f, 1.f) }
+
+                                    let humanoid: Model =
+                                        { model with
+                                            Name = "humanoid-topo"
+                                            SourceSha256 = Some(String.replicate 64 "F")
+                                            Bones = bones
+                                            Vertices = allVerts
+                                            Indices = allIndices
+                                            Materials =
+                                                [| mkMat "m0" (Vector4(0.15f, 0.65f, 0.88f, 1.f)) 0 36
+                                                   mkMat "m1" (Vector4(0.18f, 0.78f, 0.76f, 1.f)) 36 6
+                                                   mkMat "m2" (Vector4(0.12f, 0.14f, 0.18f, 1.f)) 42 6
+                                                   mkMat "m3" (Vector4(0.96f, 0.84f, 0.79f, 1.f)) 48 6
+                                                   mkMat "m4" (Vector4(0.95f, 0.82f, 0.77f, 1.f)) 54 6
+                                                   mkMat "m5" (Vector4(0.22f, 0.26f, 0.36f, 1.f)) 60 6 |]
+                                            Morphs =
+                                                [| Morph.vertex
+                                                       "blink"
+                                                       [| 8, Vector3(0.f, -0.04f, 0.f); 9, Vector3(0.f, -0.04f, 0.f) |] |]
+                                            RigidBodies = [| hairRb |]
+                                            Joints = [||]
+                                            Height = 15.8f }
+
+                                    let inferred = MaterialProfile.load humanoid (Some true) None |> Option.get
+                                    Expect.equal inferred.Materials.Length 6 "all humanoid materials classified"
+                                    Expect.equal inferred.Materials[0].Role MaterialProfile.Role.Eye "eye inferred"
+                                    Expect.isGreaterThan inferred.Materials[0].Anime[3] 0.1f "iris parallax enabled"
+                                    Expect.equal inferred.Materials[1].Role MaterialProfile.Role.Hair "hair inferred"
+                                    Expect.isGreaterThan inferred.Materials[1].Anime[12] 0.5f "Kajiya-Kay enabled"
+
+                                    Expect.isGreaterThan
+                                        inferred.Materials[2].SeeThrough
+                                        0.2f
+                                        "brow seeThrough enabled"
+
+                                    Expect.equal inferred.Materials[3].Role MaterialProfile.Role.Face "face inferred"
+
+                                    Expect.isGreaterThan
+                                        inferred.Materials[3].Anime[0]
+                                        0.8f
+                                        "face normalSmooth enabled"
+
+                                    Expect.equal
+                                        inferred.Materials[4].Role
+                                        MaterialProfile.Role.Skin
+                                        "body skin inferred"
+
+                                    Expect.equal inferred.Materials[5].Role MaterialProfile.Role.Cloth "cloth inferred"
+                                    Expect.isGreaterThan inferred.Materials[5].Anime[8] 0.2f "cloth sheen enabled"
+
+                                    // Explicit v2 seeThrough validation (bool and float accepted, out-of-range rejected).
+                                    let seeThroughPath = Path.Combine(root, "seethrough.json")
+
+                                    let v2WithSeeThrough (rawVal: string) =
+                                        sprintf
+                                            """{"version":2,"model":"fixture","modelSha256":"%s","lighting":{"direction":[0,0,-1],"key":1,"fill":0.2,"rim":0,"shadow":0,"exposure":1},"materials":[{"index":0,"name":"material","role":"generic","seeThrough":%s}]}"""
+                                            (String.replicate 64 "D")
+                                            rawVal
+
+                                    let singleModel =
+                                        { model with
+                                            Name = "fixture"
+                                            SourceSha256 = Some(String.replicate 64 "D")
+                                            Materials = [| mkMat "material" Vector4.One 0 3 |] }
+
+                                    File.WriteAllText(seeThroughPath, v2WithSeeThrough "true")
+
+                                    let parsedBool =
+                                        MaterialProfile.load singleModel (Some true) (Some seeThroughPath)
+                                        |> Option.get
+
+                                    Expect.isGreaterThan parsedBool.Materials[0].SeeThrough 0.2f "bool seeThrough"
+
+                                    File.WriteAllText(seeThroughPath, v2WithSeeThrough "0.42")
+
+                                    let parsedNum =
+                                        MaterialProfile.load singleModel (Some true) (Some seeThroughPath)
+                                        |> Option.get
+
+                                    Expect.floatClose
+                                        Accuracy.medium
+                                        (float parsedNum.Materials[0].SeeThrough)
+                                        0.42
+                                        "numeric seeThrough"
+
+                                    File.WriteAllText(seeThroughPath, v2WithSeeThrough "1.5")
+
+                                    Expect.throws
+                                        (fun () ->
+                                            MaterialProfile.load singleModel (Some true) (Some seeThroughPath)
+                                            |> ignore)
+                                        "out-of-range seeThrough rejected"
+
+                                    // 2. Horizontal skirt cross-joint (横ジョイント) bounds lateral pleat separation.
+                                    let skirtBones =
+                                        [| bone "腰" (Vector3(0.f, 8.f, 0.f)) -1
+                                           bone "裙L" (Vector3(-0.25f, 8.f, 0.f)) 0
+                                           bone "裙R" (Vector3(0.25f, 8.f, 0.f)) 0 |]
+
+                                    let rbHip: RigidBody =
+                                        { hairRb with
+                                            Bone = 0
+                                            Mode = 0uy
+                                            Position = Vector3(0.f, 8.f, 0.f) }
+
+                                    let rbL =
+                                        { hairRb with
+                                            Bone = 1
+                                            Mode = 1uy
+                                            Position = Vector3(-0.25f, 7.5f, 0.f) }
+
+                                    let rbR =
+                                        { hairRb with
+                                            Bone = 2
+                                            Mode = 1uy
+                                            Position = Vector3(0.25f, 7.5f, 0.f) }
+
+                                    let vertJoint targetRb : RigidJoint =
+                                        { Name = "vert"
+                                          BodyA = 0
+                                          BodyB = targetRb
+                                          Position = Vector3.Zero
+                                          Rotation = Vector3.Zero
+                                          RotationMin = Vector3(-0.7f, -0.7f, -0.7f)
+                                          RotationMax = Vector3(0.7f, 0.7f, 0.7f)
+                                          SpringRotation = Vector3(6.f, 6.f, 6.f) }
+
+                                    let horizJoint: RigidJoint =
+                                        { Name = "horiz"
+                                          BodyA = 1
+                                          BodyB = 2
+                                          Position = Vector3.Zero
+                                          Rotation = Vector3.Zero
+                                          RotationMin = Vector3(-0.1f, -0.1f, -0.1f)
+                                          RotationMax = Vector3(0.1f, 0.1f, 0.1f)
+                                          SpringRotation = Vector3(20.f, 20.f, 20.f) }
+
+                                    let skirtProfile: SecondaryMotion.Profile =
+                                        { Springs =
+                                            [| { Bone = 1
+                                                 Tip = Vector3(0.f, -1.f, 0.f)
+                                                 Stiffness = 5.f
+                                                 Damping = 4.f
+                                                 Gravity = Vector3(-6.f, -2.f, 0.f)
+                                                 Radius = 0.04f
+                                                 MaxAngle = 0.9f }
+                                               { Bone = 2
+                                                 Tip = Vector3(0.f, -1.f, 0.f)
+                                                 Stiffness = 5.f
+                                                 Damping = 4.f
+                                                 Gravity = Vector3(6.f, -2.f, 0.f)
+                                                 Radius = 0.04f
+                                                 MaxAngle = 0.9f } |]
+                                          Colliders = [||] }
+
+                                    let runSkirt joints =
+                                        let m =
+                                            { model with
+                                                Bones = skirtBones
+                                                RigidBodies = [| rbHip; rbL; rbR |]
+                                                Joints = joints
+                                                Height = 10.f }
+
+                                        let eval = Animator.Evaluator(m, motion = skirtProfile)
+
+                                        for step in 0..60 do
+                                            eval.Evaluate
+                                                { Scene.initial with
+                                                    Time = float step / 60. }
+                                            |> ignore
+
+                                        let finalPose = eval.Evaluate { Scene.initial with Time = 1. }
+                                        let tipL = Vector3.Transform(Vector3(-0.25f, 7.f, 0.f), finalPose.Matrices[1])
+                                        let tipR = Vector3.Transform(Vector3(0.25f, 7.f, 0.f), finalPose.Matrices[2])
+                                        Vector3.Distance(tipL, tipR)
+
+                                    let uncoupledDist = runSkirt [| vertJoint 1; vertJoint 2 |]
+                                    let coupledDist = runSkirt [| horizJoint; vertJoint 1; vertJoint 2 |]
+                                    Expect.isLessThan coupledDist uncoupledDist "cross-joint restrains lateral tearing"
+
+                                    Expect.isLessThanOrEqual
+                                        coupledDist
+                                        0.56f
+                                        "bounded within ~1.10x rest pleat spacing"
+
+                                    // 3. Binary VMD v2 Shift-JIS bone + Morph tracks with cubic Bezier easing.
+                                    let sjis =
+                                        Text.Encoding.RegisterProvider(Text.CodePagesEncodingProvider.Instance)
+                                        Text.Encoding.GetEncoding 932
+
+                                    let writeFixedSjis (w: BinaryWriter) width (text: string) =
+                                        let raw = sjis.GetBytes text
+                                        let buf = Array.zeroCreate<byte> width
+                                        Array.Copy(raw, 0, buf, 0, min width raw.Length)
+                                        w.Write buf
+
+                                    let vmdPath = Path.Combine(root, "dance.vmd")
+
+                                    do
+                                        use fs = File.Create vmdPath
+                                        use bw = new BinaryWriter(fs)
+                                        let hdr = Array.zeroCreate<byte> 30
+                                        let magicBytes = Text.Encoding.ASCII.GetBytes "Vocaloid Motion Data 0002"
+                                        Array.Copy(magicBytes, hdr, magicBytes.Length)
+                                        bw.Write hdr
+                                        writeFixedSjis bw 20 "初音ミク"
+                                        bw.Write 2
+
+                                        let writeBoneKey
+                                            name
+                                            (frame: int)
+                                            (pos: Vector3)
+                                            (rot: Quaternion)
+                                            (x1: byte)
+                                            (y1: byte)
+                                            (x2: byte)
+                                            (y2: byte)
+                                            =
+                                            writeFixedSjis bw 15 name
+                                            bw.Write frame
+                                            bw.Write pos.X
+                                            bw.Write pos.Y
+                                            bw.Write pos.Z
+                                            bw.Write rot.X
+                                            bw.Write rot.Y
+                                            bw.Write rot.Z
+                                            bw.Write rot.W
+                                            let interp = Array.create 64 20uy
+
+                                            for c in 0..3 do
+                                                interp[c] <- x1
+                                                interp[4 + c] <- y1
+                                                interp[8 + c] <- x2
+                                                interp[12 + c] <- y2
+
+                                            bw.Write interp
+
+                                        let qEnd = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 0.8f)
+                                        writeBoneKey "頭" 0 Vector3.Zero Quaternion.Identity 20uy 20uy 107uy 107uy
+                                        writeBoneKey "頭" 30 (Vector3(1.f, 0.f, 0.f)) qEnd 110uy 5uy 15uy 122uy
+                                        bw.Write 2
+                                        writeFixedSjis bw 15 "blink"
+                                        bw.Write 0
+                                        bw.Write 0.f
+                                        writeFixedSjis bw 15 "blink"
+                                        bw.Write 30
+                                        bw.Write 0.9f
+
+                                    let clip = Vmd.load humanoid vmdPath
+                                    Expect.equal clip.MaxFrame 30 "30-frame 1-second clip"
+                                    Expect.equal clip.BoneTracks.Length 1 "bound head bone track"
+                                    Expect.equal clip.MorphTracks.Length 1 "bound blink morph track"
+
+                                    let vmdEval = Animator.Evaluator(humanoid, vmd = clip)
+                                    let headRest = Vector3(0.f, 13.5f, 0.f)
+                                    let pQuarter = vmdEval.Evaluate { Scene.initial with Time = 0.25 }
+                                    let headQuarterX = Vector3.Transform(headRest, pQuarter.Matrices[2]).X
+                                    let blinkQuarter = pQuarter.MorphWeights[0]
+                                    let pThreeQ = vmdEval.Evaluate { Scene.initial with Time = 0.75 }
+                                    let headThreeQX = Vector3.Transform(headRest, pThreeQ.Matrices[2]).X
+                                    Expect.isLessThan headQuarterX 0.16f "cubic Bezier ease-in at 25%"
+                                    Expect.isGreaterThan headThreeQX 0.84f "cubic Bezier ease-out at 75%"
+
+                                    Expect.floatClose
+                                        Accuracy.medium
+                                        (float blinkQuarter)
+                                        0.225
+                                        "linear VMD morph weight"
+
+                                    let pLooped = vmdEval.Evaluate { Scene.initial with Time = 1.25 }
+                                    let headLoopedX = Vector3.Transform(headRest, pLooped.Matrices[2]).X
+
+                                    Expect.floatClose
+                                        Accuracy.medium
+                                        (float headLoopedX)
+                                        (float headQuarterX)
+                                        "30 FPS VMD clip loops cleanly"
+
+                                    let badVmd = Path.Combine(root, "bad.vmd")
+                                    File.WriteAllBytes(badVmd, Array.create 48 65uy)
+
+                                    return
+                                        Expect.throws
+                                            (fun () -> Vmd.load humanoid badVmd |> ignore)
+                                            "invalid VMD magic rejected"
+                                })
                     } ] ]

@@ -124,6 +124,15 @@ module ClientBottomPane =
         | Some notice, _, _ ->
             { text = singleLine notice
               action = Some FooterAction.Details }
+        | None, _, _ when state.interaction.terminal.FocusedKey = AvatarControl.Stage.key ->
+            fit
+                defaultAction
+                [ Some "Arrows orbit"
+                  Some "Shift+Arrows pan"
+                  Some "+/- zoom"
+                  Some "Tab framing"
+                  Some "Space pause"
+                  hint KeyActionId.PanelDismiss "Chat" ]
         | None, _, _ when region <> FocusRegion.Composer -> fit defaultAction [ hint KeyActionId.PanelDismiss "Back" ]
         | None, _, _ when not (ClientComposer.focused state) ->
             let label =

@@ -19,7 +19,8 @@ type Vertex =
       UV: Vector2
       Bones: int array
       Weights: float32 array
-      Sdef: Sdef option }
+      Sdef: Sdef option
+      EdgeScale: float32 }
 
 type Texture =
     { Width: int
@@ -43,16 +44,84 @@ type Material =
       EdgeSize: float32
       EdgeColor: Vector4 }
 
+[<Struct>]
+type IkLink =
+    { Bone: int
+      HasLimits: bool
+      MinimumAngle: Vector3
+      MaximumAngle: Vector3 }
+
+type IkChain =
+    { Target: int
+      LoopCount: int
+      LimitAngle: float32
+      Links: IkLink array }
+
 type Bone =
     { Name: string
       Position: Vector3
       Parent: int
+      DeformLayer: int
+      AfterPhysics: bool
       RotationSource: int
-      RotationWeight: float32 }
+      RotationWeight: float32
+      TranslationSource: int
+      TranslationWeight: float32
+      TailOffset: Vector3
+      TailBone: int
+      Ik: IkChain option }
+
+[<Struct>]
+type BoneMorphOffset =
+    { Bone: int
+      Translation: Vector3
+      Rotation: Quaternion }
+
+[<Struct>]
+type MaterialMorphOffset =
+    { Material: int
+      IsAdditive: bool
+      Diffuse: Vector4
+      Specular: Vector3
+      Shininess: float32
+      Ambient: Vector3
+      EdgeColor: Vector4
+      EdgeSize: float32
+      TextureTint: Vector4 }
 
 type Morph =
     { Name: string
-      Offsets: (int * Vector3) array }
+      Offsets: (int * Vector3) array
+      UvOffsets: (int * Vector2) array
+      BoneOffsets: BoneMorphOffset array
+      GroupOffsets: (int * float32) array
+      MaterialOffsets: MaterialMorphOffset array }
+
+[<Struct>]
+type RigidBody =
+    { Name: string
+      Bone: int
+      Group: byte
+      CollisionMask: uint16
+      Shape: byte
+      Size: Vector3
+      Position: Vector3
+      Rotation: Vector3
+      Mass: float32
+      LinearDamping: float32
+      AngularDamping: float32
+      Mode: byte }
+
+[<Struct>]
+type RigidJoint =
+    { Name: string
+      BodyA: int
+      BodyB: int
+      Position: Vector3
+      Rotation: Vector3
+      RotationMin: Vector3
+      RotationMax: Vector3
+      SpringRotation: Vector3 }
 
 type Model =
     { Name: string
@@ -63,11 +132,46 @@ type Model =
       Materials: Material array
       Bones: Bone array
       Morphs: Morph array
+      RigidBodies: RigidBody array
+      Joints: RigidJoint array
       Height: float32 }
+
+module Bone =
+    let simple name position parent =
+        { Name = name
+          Position = position
+          Parent = parent
+          DeformLayer = 0
+          AfterPhysics = false
+          RotationSource = -1
+          RotationWeight = 0.f
+          TranslationSource = -1
+          TranslationWeight = 0.f
+          TailOffset = Vector3.Zero
+          TailBone = -1
+          Ik = None }
+
+module Morph =
+    let vertex name offsets =
+        { Name = name
+          Offsets = offsets
+          UvOffsets = [||]
+          BoneOffsets = [||]
+          GroupOffsets = [||]
+          MaterialOffsets = [||] }
 
 module Model =
     // Picking stores material + 1 in one byte; zero identifies the background.
     let maximumMaterials = int Byte.MaxValue
+
+    let private finiteVec3 (v: Vector3) =
+        Single.IsFinite v.X && Single.IsFinite v.Y && Single.IsFinite v.Z
+
+    let private finiteVec4 (v: Vector4) =
+        Single.IsFinite v.X
+        && Single.IsFinite v.Y
+        && Single.IsFinite v.Z
+        && Single.IsFinite v.W
 
     let textureBudget (model: Model) =
         let budget = TextureBudget()
@@ -78,13 +182,18 @@ module Model =
         budget
 
     let loadWithAssets (path: string) toons =
-        use stream = File.OpenRead path
+        let fileBytes =
+            use input = File.OpenRead path
 
-        if stream.Length > 128L * 1024L * 1024L then
-            invalidOp "PMX file exceeds 128 MiB."
+            if input.Length > 128L * 1024L * 1024L then
+                invalidOp "PMX file exceeds 128 MiB."
 
-        let sourceSha256 = Convert.ToHexString(SHA256.HashData stream)
-        stream.Position <- 0L
+            let buf = Array.zeroCreate<byte> (int input.Length)
+            input.ReadExactly buf
+            buf
+
+        let sourceSha256 = Convert.ToHexString(SHA256.HashData fileBytes)
+        use stream = new MemoryStream(fileBytes, false)
         use r = new BinaryReader(stream)
 
         let count limit =
@@ -147,8 +256,19 @@ module Model =
         str () |> ignore
         str () |> ignore
 
+        let unitWeights = [| 1.f |]
+        let singleBoneCache = Collections.Generic.Dictionary<int, int array>(256)
+
+        let singleBone b =
+            match singleBoneCache.TryGetValue b with
+            | true, existing -> existing
+            | _ ->
+                let arr = [| b |]
+                singleBoneCache[b] <- arr
+                arr
+
         let vertices =
-            Array.init (count 500000) (fun _ ->
+            Array.init (count 1000000) (fun _ ->
                 let position, normal, uv = v3 (), v3 (), v2 ()
                 skip (16 * int globals[1])
                 let kind = r.ReadByte()
@@ -156,7 +276,7 @@ module Model =
 
                 let bones, weights =
                     match kind with
-                    | 0uy -> [| index 5 false |], [| 1.f |]
+                    | 0uy -> singleBone (index 5 false), unitWeights
                     | 1uy
                     | 3uy ->
                         let a, b = index 5 false, index 5 false
@@ -165,9 +285,8 @@ module Model =
                         if kind = 3uy then
                             let center, r0, r1 = v3 (), v3 (), v3 ()
 
-                            for value in [ center.X; center.Y; center.Z; r0.X; r0.Y; r0.Z; r1.X; r1.Y; r1.Z; weight ] do
-                                if not (Single.IsFinite value) then
-                                    failwith "Non-finite SDEF input."
+                            if not (finiteVec3 center && finiteVec3 r0 && finiteVec3 r1 && Single.IsFinite weight) then
+                                failwith "Non-finite SDEF input."
 
                             if weight < 0.f || weight > 1.f then
                                 failwith "Invalid SDEF weight."
@@ -179,25 +298,42 @@ module Model =
                                       Radius1 = r1 }
 
                         [| a; b |], [| weight; 1.f - weight |]
-                    | 2uy -> Array.init 4 (fun _ -> index 5 false), Array.init 4 (fun _ -> r.ReadSingle())
+                    | 2uy ->
+                        [| index 5 false; index 5 false; index 5 false; index 5 false |],
+                        [| r.ReadSingle(); r.ReadSingle(); r.ReadSingle(); r.ReadSingle() |]
                     | _ -> failwithf "Unsupported skinning type %d" kind
 
-                r.ReadSingle() |> ignore
+                let rawEdgeScale = r.ReadSingle()
+
+                let edgeScale =
+                    if Single.IsFinite rawEdgeScale then
+                        Math.Clamp(rawEdgeScale, 0.f, 4.f)
+                    else
+                        1.f
 
                 { Position = position
                   Normal = normal
                   UV = uv
                   Bones = bones
                   Weights = weights
-                  Sdef = sdef })
+                  Sdef = sdef
+                  EdgeScale = edgeScale })
 
-        let indices = Array.init (count 3000000) (fun _ -> index 2 true)
+        let indexCount = count 4000000
 
-        if
-            indices.Length % 3 <> 0
-            || indices |> Array.exists (fun i -> i < 0 || i >= vertices.Length)
-        then
+        if indexCount % 3 <> 0 then
             failwith "Invalid PMX triangle indices."
+
+        let indices = Array.zeroCreate<int> indexCount
+        let vLen = vertices.Length
+
+        for k in 0 .. indexCount - 1 do
+            let idx = index 2 true
+
+            if idx < 0 || idx >= vLen then
+                failwith "Invalid PMX triangle indices."
+
+            indices[k] <- idx
 
         let root =
             Path.GetFullPath(
@@ -305,17 +441,21 @@ module Model =
                 str () |> ignore
                 let position = v3 ()
                 let parent = index 5 false
-                skip 4
+                let deformLayer = r.ReadInt32()
                 let flags = int (r.ReadUInt16())
 
-                if flags &&& 1 <> 0 then
-                    index 5 false |> ignore
-                else
-                    skip 12
+                let tailBone, tailOffset =
+                    if flags &&& 1 <> 0 then
+                        index 5 false, Vector3.Zero
+                    else
+                        let offset = v3 ()
+                        -1, (if finiteVec3 offset then offset else Vector3.Zero)
 
                 let source, weight =
                     if flags &&& 768 <> 0 then
-                        index 5 false, r.ReadSingle()
+                        let src = index 5 false
+                        let w = r.ReadSingle()
+                        src, (if Single.IsFinite w then Math.Clamp(w, -4.f, 4.f) else 0.f)
                     else
                         -1, 0.f
 
@@ -328,22 +468,57 @@ module Model =
                 if flags &&& 8192 <> 0 then
                     skip 4
 
-                if flags &&& 32 <> 0 then
-                    index 5 false |> ignore
-                    skip 8
-                    let links = count 1000
+                let ik =
+                    if flags &&& 32 <> 0 then
+                        let target = index 5 false
+                        let loops = r.ReadInt32()
+                        let limitAngle = r.ReadSingle()
+                        let linkCount = count 1000
 
-                    for _ in 1..links do
-                        index 5 false |> ignore
+                        let links =
+                            Array.init linkCount (fun _ ->
+                                let linkBone = index 5 false
+                                let hasLimits = r.ReadByte() <> 0uy
 
-                        if r.ReadByte() <> 0uy then
-                            skip 24
+                                let lo, hi =
+                                    if hasLimits then
+                                        let a, b = v3 (), v3 ()
+
+                                        if finiteVec3 a && finiteVec3 b then
+                                            Vector3.Min(a, b), Vector3.Max(a, b)
+                                        else
+                                            Vector3.Zero, Vector3.Zero
+                                    else
+                                        Vector3.Zero, Vector3.Zero
+
+                                { Bone = linkBone
+                                  HasLimits = hasLimits && (lo <> Vector3.Zero || hi <> Vector3.Zero)
+                                  MinimumAngle = lo
+                                  MaximumAngle = hi })
+
+                        if target >= 0 && loops > 0 && Single.IsFinite limitAngle && limitAngle > 0.f then
+                            Some
+                                { Target = target
+                                  LoopCount = min 40 loops
+                                  LimitAngle = Math.Clamp(limitAngle, 0.001f, MathF.PI)
+                                  Links = links }
+                        else
+                            None
+                    else
+                        None
 
                 { Name = name
                   Position = position
                   Parent = parent
+                  DeformLayer = deformLayer
+                  AfterPhysics = flags &&& 4096 <> 0
                   RotationSource = (if flags &&& 256 <> 0 then source else -1)
-                  RotationWeight = weight })
+                  RotationWeight = (if flags &&& 256 <> 0 then weight else 0.f)
+                  TranslationSource = (if flags &&& 512 <> 0 then source else -1)
+                  TranslationWeight = (if flags &&& 512 <> 0 then weight else 0.f)
+                  TailOffset = tailOffset
+                  TailBone = tailBone
+                  Ik = ik })
 
         let mutable remainingMorphEntries = 1000000
 
@@ -356,12 +531,19 @@ module Model =
                 let n = count remainingMorphEntries
                 remainingMorphEntries <- remainingMorphEntries - n
                 let offsets = ResizeArray<int * Vector3>()
+                let uvOffsets = ResizeArray<int * Vector2>()
+                let boneOffsets = ResizeArray<BoneMorphOffset>()
+                let groupOffsets = ResizeArray<int * float32>()
+                let materialOffsets = ResizeArray<MaterialMorphOffset>()
 
                 for _ in 1..n do
                     match kind with
                     | 0uy ->
-                        index 6 false |> ignore
-                        skip 4
+                        let target = index 6 false
+                        let factor = r.ReadSingle()
+
+                        if target >= 0 && Single.IsFinite factor && factor <> 0.f then
+                            groupOffsets.Add(target, Math.Clamp(factor, -4.f, 4.f))
                     | 1uy ->
                         let i = index 2 true
                         let delta = v3 ()
@@ -371,9 +553,37 @@ module Model =
 
                         offsets.Add(i, delta)
                     | 2uy ->
-                        index 5 false |> ignore
-                        skip 28
-                    | 3uy
+                        let b = index 5 false
+                        let translation = v3 ()
+                        let rawQ = v4 ()
+
+                        if b >= 0 && b < bones.Length && finiteVec3 translation && finiteVec4 rawQ then
+                            let q = Quaternion(rawQ.X, rawQ.Y, rawQ.Z, rawQ.W)
+                            let lenSq = q.LengthSquared()
+
+                            let normQ =
+                                if lenSq > 1e-8f then
+                                    Quaternion.Normalize q
+                                else
+                                    Quaternion.Identity
+
+                            boneOffsets.Add
+                                { Bone = b
+                                  Translation = translation
+                                  Rotation = normQ }
+                    | 3uy ->
+                        let i = index 2 true
+                        let delta = v4 ()
+
+                        if i < 0 || i >= vertices.Length then
+                            failwith "Invalid UV morph vertex."
+
+                        if
+                            Single.IsFinite delta.X
+                            && Single.IsFinite delta.Y
+                            && (delta.X <> 0.f || delta.Y <> 0.f)
+                        then
+                            uvOffsets.Add(i, Vector2(delta.X, delta.Y))
                     | 4uy
                     | 5uy
                     | 6uy
@@ -381,12 +591,131 @@ module Model =
                         index 2 true |> ignore
                         skip 16
                     | 8uy ->
-                        index 4 false |> ignore
-                        skip 113
+                        let targetMaterial = index 4 false
+                        let op = r.ReadByte()
+                        let diffuse = v4 ()
+                        let specular = v3 ()
+                        let shininess = r.ReadSingle()
+                        let ambient = v3 ()
+                        let edgeColor = v4 ()
+                        let edgeSize = r.ReadSingle()
+                        let textureTint = v4 ()
+                        let _sphereTint = v4 ()
+                        let _toonTint = v4 ()
+
+                        if
+                            targetMaterial >= -1
+                            && targetMaterial < materials.Length
+                            && (op = 0uy || op = 1uy)
+                            && finiteVec4 diffuse
+                            && finiteVec3 specular
+                            && Single.IsFinite shininess
+                            && finiteVec3 ambient
+                            && finiteVec4 edgeColor
+                            && Single.IsFinite edgeSize
+                            && finiteVec4 textureTint
+                        then
+                            materialOffsets.Add
+                                { Material = targetMaterial
+                                  IsAdditive = (op = 1uy)
+                                  Diffuse = diffuse
+                                  Specular = specular
+                                  Shininess = shininess
+                                  Ambient = ambient
+                                  EdgeColor = edgeColor
+                                  EdgeSize = edgeSize
+                                  TextureTint = textureTint }
                     | _ -> failwithf "Unsupported morph type %d" kind
 
                 { Name = name
-                  Offsets = offsets.ToArray() })
+                  Offsets = offsets.ToArray()
+                  UvOffsets = uvOffsets.ToArray()
+                  BoneOffsets = boneOffsets.ToArray()
+                  GroupOffsets = groupOffsets.ToArray()
+                  MaterialOffsets = materialOffsets.ToArray() })
+
+        // Optional trailing PMX sections: DisplayFrames, RigidBodies, Joints.
+        if stream.Position < stream.Length then
+            let displayFrames = count 10000
+
+            for _ in 1..displayFrames do
+                str () |> ignore
+                str () |> ignore
+                r.ReadByte() |> ignore
+                let elements = count 100000
+
+                for _ in 1..elements do
+                    match r.ReadByte() with
+                    | 0uy -> index 5 false |> ignore
+                    | 1uy -> index 6 false |> ignore
+                    | kind -> failwithf "Unsupported PMX display element %d" kind
+
+        let rigidBodies =
+            if stream.Position < stream.Length then
+                Array.init (count 10000) (fun _ ->
+                    let bodyName = str ()
+                    str () |> ignore
+                    let bone = index 5 false
+                    let group = r.ReadByte()
+                    let mask = r.ReadUInt16()
+                    let shape = r.ReadByte()
+                    let size = v3 ()
+                    let pos = v3 ()
+                    let rot = v3 ()
+                    let mass = r.ReadSingle()
+                    let linDamp = r.ReadSingle()
+                    let angDamp = r.ReadSingle()
+                    let _restitution = r.ReadSingle()
+                    let _friction = r.ReadSingle()
+                    let mode = r.ReadByte()
+
+                    { Name = bodyName
+                      Bone = bone
+                      Group = group
+                      CollisionMask = mask
+                      Shape = shape
+                      Size = size
+                      Position = pos
+                      Rotation = rot
+                      Mass = mass
+                      LinearDamping = linDamp
+                      AngularDamping = angDamp
+                      Mode = mode })
+            else
+                [||]
+
+        let joints =
+            if stream.Position < stream.Length then
+                Array.init (count 10000) (fun _ ->
+                    let jointName = str ()
+                    str () |> ignore
+                    let kind = r.ReadByte()
+
+                    if kind <> 0uy then
+                        // PMX 2.0 defines only 6DOF spring joints; skip unknown extensions safely if bounded.
+                        failwithf "Unsupported PMX joint kind %d" kind
+
+                    let bodyA = index 7 false
+                    let bodyB = index 7 false
+                    let pos = v3 ()
+                    let rot = v3 ()
+                    let _transMin = v3 ()
+                    let _transMax = v3 ()
+                    let rotMin = v3 ()
+                    let rotMax = v3 ()
+                    let _springTrans = v3 ()
+                    let springRot = v3 ()
+
+                    { Name = jointName
+                      BodyA = bodyA
+                      BodyB = bodyB
+                      Position = pos
+                      Rotation = rot
+                      RotationMin = rotMin
+                      RotationMax = rotMax
+                      SpringRotation = springRot })
+            else
+                [||]
 
         for i in 0 .. bones.Length - 1 do
             let mutable parent = bones[i].Parent
@@ -406,14 +735,7 @@ module Model =
 
         let budget = TextureBudget()
 
-        let loadTexture (path: string) =
-            let image = TextureImage.load budget 8192 path
-
-            { Width = image.Width
-              Height = image.Height
-              Pixels = image.Pixels }
-
-        let localTextures =
+        let localPaths =
             texturePaths
             |> Array.map (fun relative ->
                 let path = Path.GetFullPath(Path.Combine(root, relative.Replace('\\', '/')))
@@ -427,30 +749,27 @@ module Model =
                 then
                     failwith "Texture escapes model directory."
 
-                let path =
-                    if File.Exists path then
-                        path
-                    else
-                        let directory =
-                            Path.GetDirectoryName path |> Option.ofObj |> Option.defaultValue root
+                if File.Exists path then
+                    path
+                else
+                    let directory =
+                        Path.GetDirectoryName path |> Option.ofObj |> Option.defaultValue root
 
-                        let matches =
-                            Directory.GetFiles(directory)
-                            |> Array.filter (fun p ->
-                                String.Equals(
-                                    Path.GetFileName p,
-                                    Path.GetFileName path,
-                                    StringComparison.OrdinalIgnoreCase
-                                ))
+                    let matches =
+                        Directory.GetFiles(directory)
+                        |> Array.filter (fun p ->
+                            String.Equals(
+                                Path.GetFileName p,
+                                Path.GetFileName path,
+                                StringComparison.OrdinalIgnoreCase
+                            ))
 
-                        if matches.Length <> 1 then
-                            failwithf "Missing or ambiguous texture: %s" relative
+                    if matches.Length <> 1 then
+                        failwithf "Missing or ambiguous texture: %s" relative
 
-                        matches[0]
+                    matches[0])
 
-                loadTexture path)
-
-        let sharedTextures =
+        let sharedPaths =
             sharedToons
             |> Seq.map (fun index ->
                 let directory =
@@ -465,11 +784,64 @@ module Model =
                         "Missing shared Toon texture: %s. Configure avatar.toons with the MMD Data directory."
                         path
 
-                loadTexture path)
+                path)
             |> Seq.toArray
+
+        let allPaths = Array.append localPaths sharedPaths
+
+        let uniquePathIndex =
+            Collections.Generic.Dictionary<string, int>(allPaths.Length, StringComparer.Ordinal)
+
+        let uniqueList = ResizeArray<struct (string * int * int)>(allPaths.Length)
+        let slotToUnique = Array.zeroCreate<int> allPaths.Length
+
+        for i = 0 to allPaths.Length - 1 do
+            let p = allPaths[i]
+            let struct (w, h) = TextureImage.inspectAndReserve budget 8192 p
+
+            match uniquePathIndex.TryGetValue p with
+            | true, uIdx -> slotToUnique[i] <- uIdx
+            | _ ->
+                let uIdx = uniqueList.Count
+                uniquePathIndex[p] <- uIdx
+                uniqueList.Add(struct (p, w, h))
+                slotToUnique[i] <- uIdx
+
+        let decodedUnique = Array.zeroCreate<Texture> uniqueList.Count
+
+        if uniqueList.Count = 1 then
+            let struct (p, w, h) = uniqueList[0]
+            let img = TextureImage.decodeUnchecked w h p
+
+            decodedUnique[0] <-
+                { Width = img.Width
+                  Height = img.Height
+                  Pixels = img.Pixels }
+        elif uniqueList.Count > 1 then
+            try
+                Threading.Tasks.Parallel.For(
+                    0,
+                    uniqueList.Count,
+                    fun uIdx ->
+                        let struct (p, w, h) = uniqueList[uIdx]
+                        let img = TextureImage.decodeUnchecked w h p
+
+                        decodedUnique[uIdx] <-
+                            { Width = img.Width
+                              Height = img.Height
+                              Pixels = img.Pixels }
+                )
+                |> ignore
+            with :? AggregateException as agg ->
+                Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(agg.Flatten().InnerExceptions[0]).Throw()
+
         // Color maps ignore alpha. Duplicate only textures also used as albedo,
         // so their transparent base-color coverage remains unchanged.
-        let textures = ResizeArray<Texture>(Array.append localTextures sharedTextures)
+        let textures = ResizeArray<Texture>(allPaths.Length + 4)
+
+        for i = 0 to allPaths.Length - 1 do
+            textures.Add decodedUnique[slotToUnique[i]]
+
         let baseTextures = materials |> Array.map (fun m -> m.Texture) |> Set.ofArray
 
         let colorMaps =
@@ -481,12 +853,24 @@ module Model =
                        yield m.SphereTexture |])
             |> Array.distinct
 
+        let isAllOpaque (pixels: Rgba32 array) =
+            let mutable opaque = true
+            let mutable idx = 0
+
+            while opaque && idx < pixels.Length do
+                if pixels[idx].A <> 255uy then
+                    opaque <- false
+
+                idx <- idx + 1
+
+            opaque
+
         let replacements =
             colorMaps
             |> Array.map (fun i ->
                 let original = textures[i]
 
-                if original.Pixels |> Array.forall (fun p -> p.A = 255uy) then
+                if isAllOpaque original.Pixels then
                     i, i
                 else
                     let duplicate = baseTextures.Contains i
@@ -494,9 +878,13 @@ module Model =
                     if duplicate then
                         budget.Reserve(int64 original.Width * int64 original.Height)
 
-                    let opaque =
-                        { original with
-                            Pixels = original.Pixels |> Array.map (fun p -> Rgba32(p.R, p.G, p.B, 255uy)) }
+                    let forced = Array.copy original.Pixels
+
+                    for pIdx = 0 to forced.Length - 1 do
+                        let p = forced[pIdx]
+                        forced[pIdx] <- Rgba32(p.R, p.G, p.B, 255uy)
+
+                    let opaque = { original with Pixels = forced }
 
                     if duplicate then
                         let index = textures.Count
@@ -517,6 +905,14 @@ module Model =
                     ToonTexture = mapIndex m.ToonTexture
                     SphereTexture = mapIndex m.SphereTexture })
 
+        let mutable maxY = Single.NegativeInfinity
+
+        for i = 0 to vertices.Length - 1 do
+            let y = vertices[i].Position.Y
+
+            if y > maxY then
+                maxY <- y
+
         { Name = name
           SourceSha256 = Some sourceSha256
           Vertices = vertices
@@ -525,6 +921,8 @@ module Model =
           Materials = materials
           Bones = bones
           Morphs = morphs
-          Height = (vertices |> Array.maxBy (fun v -> v.Position.Y) |> (fun v -> v.Position.Y)) }
+          RigidBodies = rigidBodies
+          Joints = joints
+          Height = (if vertices.Length = 0 then 0.f else maxY) }
 
     let load path = loadWithAssets path None

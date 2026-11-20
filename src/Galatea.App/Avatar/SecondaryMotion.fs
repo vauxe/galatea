@@ -6,7 +6,7 @@ open System.Numerics
 open System.Text.Json
 open System.Collections.Generic
 
-/// Explicit bone springs for secondary motion; independent of lighting and material names.
+/// Explicit and authored bone springs for secondary motion; independent of lighting and material names.
 module SecondaryMotion =
     type Spring =
         { Bone: int
@@ -27,15 +27,20 @@ module SecondaryMotion =
         { Springs: Spring array
           Colliders: Collider array }
 
+    let private explicitJsonProfiles =
+        Runtime.CompilerServices.ConditionalWeakTable<Profile, obj>()
+
     let private finite (v: Vector3) =
         Single.IsFinite v.X && Single.IsFinite v.Y && Single.IsFinite v.Z
 
-    let validate (model: Model) (profile: Profile) =
+    let private validateLimits maxSprings maxColliders allowChains (model: Model) (profile: Profile) =
         if not (Single.IsFinite model.Height) || model.Height <= 0.f then
             invalidArg "motion" "Secondary motion requires positive finite model height."
 
-        if profile.Springs.Length > 64 || profile.Colliders.Length > 32 then
-            invalidArg "motion" "Secondary motion permits at most 64 springs and 32 capsules."
+        if profile.Springs.Length > maxSprings || profile.Colliders.Length > maxColliders then
+            invalidArg
+                "motion"
+                (sprintf "Secondary motion permits at most %d springs and %d capsules." maxSprings maxColliders)
 
         let seen = HashSet<int>()
 
@@ -43,10 +48,15 @@ module SecondaryMotion =
             if i < 0 || i >= model.Bones.Length then
                 invalidArg "motion" "Invalid secondary-motion bone."
 
+        let maxAngleLimit = if allowChains then 1.55f else 1.2f
+
         for s in profile.Springs do
             bone s.Bone
 
-            if not (seen.Add s.Bone) || model.Bones[s.Bone].RotationSource >= 0 then
+            if
+                not (seen.Add s.Bone)
+                || (not allowChains && model.Bones[s.Bone].RotationSource >= 0)
+            then
                 invalidArg "motion" "Spring bones must be unique and cannot inherit another bone's rotation."
 
             if
@@ -57,7 +67,7 @@ module SecondaryMotion =
                 || not (Single.IsFinite s.Stiffness && s.Stiffness >= 0.f && s.Stiffness <= 400.f)
                 || not (Single.IsFinite s.Damping && s.Damping >= 0.f && s.Damping <= 50.f)
                 || not (Single.IsFinite s.Radius && s.Radius >= 0.f && s.Radius <= model.Height * 0.2f)
-                || not (Single.IsFinite s.MaxAngle && s.MaxAngle > 0.f && s.MaxAngle <= 1.2f)
+                || not (Single.IsFinite s.MaxAngle && s.MaxAngle > 0.f && s.MaxAngle <= maxAngleLimit)
             then
                 invalidArg "motion" "Invalid spring length, force, radius, damping, or angular limit."
 
@@ -89,111 +99,453 @@ module SecondaryMotion =
 
         profile
 
-    let load (model: Model) path =
-        use stream = File.OpenRead path
+    let validate (model: Model) (profile: Profile) =
+        validateLimits 64 32 false model profile
 
-        if stream.Length > 128L * 1024L then
-            invalidArg "motion" "Motion profiles cannot exceed 128 KiB."
+    /// Converts authored PMX rigid bodies and spring joints into a bounded spring-and-capsule profile.
+    let fromModel (model: Model) : Profile =
+        if not (Single.IsFinite model.Height) || model.Height <= 0.f then
+            { Springs = [||]; Colliders = [||] }
+        else
+            let h = model.Height
 
-        use document = JsonDocument.Parse stream
+            let isBoneAncestorOrEqual ancestor candidate =
+                if ancestor < 0 || candidate < 0 || candidate >= model.Bones.Length then
+                    false
+                elif ancestor = candidate then
+                    true
+                else
+                    let mutable p = model.Bones[candidate].Parent
+                    let mutable steps = 0
+                    let mutable found = false
 
-        let fields allowed (element: JsonElement) =
-            if element.ValueKind <> JsonValueKind.Object then
-                invalidArg "motion" "Motion entries must be objects."
+                    while p <> -1 && steps <= model.Bones.Length && not found do
+                        if p = ancestor then
+                            found <- true
+                        else
+                            steps <- steps + 1
+                            p <- model.Bones[p].Parent
 
-            let seen = HashSet<string>()
+                    found
 
-            for p in element.EnumerateObject() do
-                if not (List.contains p.Name allowed) || not (seen.Add p.Name) then
-                    invalidArg "motion" ("Unknown or duplicate motion field: " + p.Name)
+            // Build joint lookup keyed by target rigid body B, preferring vertical parent/anchor joints over lateral skirt cross-joints.
+            let jointByBody = Dictionary<int, RigidJoint>()
+            let jointIsVertical = Dictionary<int, bool>()
 
-        let root = document.RootElement
-        fields [ "version"; "modelSha256"; "springs"; "colliders" ] root
+            for j in model.Joints do
+                if j.BodyB >= 0 && j.BodyB < model.RigidBodies.Length then
+                    let rbB = model.RigidBodies[j.BodyB]
 
-        if root.GetProperty("version").GetInt32() <> 1 then
-            invalidArg "motion" "Unsupported motion profile version."
+                    let isVert =
+                        if j.BodyA >= 0 && j.BodyA < model.RigidBodies.Length then
+                            let rbA = model.RigidBodies[j.BodyA]
+                            rbA.Mode = 0uy || isBoneAncestorOrEqual rbA.Bone rbB.Bone
+                        else
+                            false
 
-        let digest =
-            root.GetProperty("modelSha256").GetString()
-            |> Option.ofObj
-            |> Option.defaultValue ""
+                    let shouldTake =
+                        match jointIsVertical.TryGetValue j.BodyB with
+                        | false, _ -> true
+                        | true, prevVert -> isVert && not prevVert
 
-        if
-            digest.Length <> 64
-            || not (digest |> Seq.forall Uri.IsHexDigit)
-            || model.SourceSha256 <> Some(digest.ToUpperInvariant())
-        then
-            invalidArg "motion" "The motion profile targets different PMX bytes."
+                    if shouldTake then
+                        jointByBody[j.BodyB] <- j
+                        jointIsVertical[j.BodyB] <- isVert
 
-        let binding (e: JsonElement) =
-            let i = e.GetProperty("bone").GetInt32()
+            // First child lookup to infer bone tip vector and maximum rest-pose vertical drop per bone subtree.
+            let firstChild = Array.create model.Bones.Length -1
 
-            if
-                i < 0
-                || i >= model.Bones.Length
-                || e.GetProperty("name").GetString() <> model.Bones[i].Name
-            then
-                invalidArg "motion" "The indexed motion bone does not match the model."
+            let lowestDescendantY =
+                Array.init model.Bones.Length (fun i -> model.Bones[i].Position.Y)
 
-            i
+            for i in 0 .. model.Bones.Length - 1 do
+                let p = model.Bones[i].Parent
 
-        let vector name (e: JsonElement) =
-            let a =
-                e.GetProperty(name: string).EnumerateArray()
-                |> Seq.map _.GetSingle()
+                if p >= 0 && p < model.Bones.Length && firstChild[p] = -1 then
+                    firstChild[p] <- i
+
+                let y = model.Bones[i].Position.Y
+                let mutable anc = p
+                let mutable steps = 0
+
+                while anc >= 0 && anc < model.Bones.Length && steps <= model.Bones.Length do
+                    if y < lowestDescendantY[anc] then
+                        lowestDescendantY[anc] <- y
+
+                    anc <- model.Bones[anc].Parent
+                    steps <- steps + 1
+
+            let springs = ResizeArray<Spring>()
+            let addedSpringBones = HashSet<int>()
+
+            for bodyIdx in 0 .. model.RigidBodies.Length - 1 do
+                let rb = model.RigidBodies[bodyIdx]
+
+                if
+                    springs.Count < 256
+                    && (rb.Mode = 1uy || rb.Mode = 2uy)
+                    && rb.Bone >= 0
+                    && rb.Bone < model.Bones.Length
+                    && model.Bones[rb.Bone].RotationSource < 0
+                    && System.Numerics.BitOperations.PopCount(uint32 rb.CollisionMask) >= 2
+                then
+                    let jointOpt =
+                        match jointByBody.TryGetValue bodyIdx with
+                        | true, j -> Some j
+                        | _ -> None
+
+                    let jointSpan =
+                        match jointOpt with
+                        | Some j ->
+                            max
+                                (abs (j.RotationMax.X - j.RotationMin.X))
+                                (max (abs (j.RotationMax.Y - j.RotationMin.Y)) (abs (j.RotationMax.Z - j.RotationMin.Z)))
+                            * 0.5f
+                        | None -> 0.45f
+
+                    let kAvgOpt =
+                        jointOpt
+                        |> Option.map (fun j ->
+                            (abs j.SpringRotation.X + abs j.SpringRotation.Y + abs j.SpringRotation.Z) / 3.f)
+
+                    let isSpringChainLink =
+                        match kAvgOpt with
+                        | Some kAvg ->
+                            Single.IsFinite jointSpan
+                            && jointSpan > 0.f
+                            && Single.IsFinite kAvg
+                            && kAvg > 0.5f
+                        | None -> false
+
+                    // Skip rigid mounting brackets whose 6DOF rotation limits are locked (< ~3 degrees without active spring chain).
+                    if
+                        (not (Single.IsFinite jointSpan) || jointSpan >= 0.05f || isSpringChainLink)
+                        && addedSpringBones.Add rb.Bone
+                    then
+                        let b = model.Bones[rb.Bone]
+
+                        let rawTip =
+                            if b.TailBone >= 0 && b.TailBone < model.Bones.Length then
+                                model.Bones[b.TailBone].Position - b.Position
+                            elif b.TailOffset.LengthSquared() > 1e-6f then
+                                b.TailOffset
+                            elif firstChild[rb.Bone] >= 0 then
+                                model.Bones[firstChild[rb.Bone]].Position - b.Position
+                            elif finite rb.Position && (rb.Position - b.Position).LengthSquared() > 1e-5f then
+                                (rb.Position - b.Position) * 2.f
+                            else
+                                Vector3(0.f, -h * 0.05f, 0.f)
+
+                        let tipLen = Math.Clamp(rawTip.Length(), h * 0.01f, h * 0.45f)
+
+                        let tipDir =
+                            if rawTip.LengthSquared() > 1e-8f then
+                                Vector3.Normalize rawTip
+                            else
+                                -Vector3.UnitY
+
+                        let radius =
+                            let r =
+                                match rb.Shape with
+                                | 0uy
+                                | 2uy -> rb.Size.X
+                                | _ -> min rb.Size.X (min rb.Size.Y rb.Size.Z)
+
+                            if Single.IsFinite r then
+                                Math.Clamp(r, h * 0.004f, h * 0.12f)
+                            else
+                                h * 0.015f
+
+                        let subtreeDrop = b.Position.Y - lowestDescendantY[rb.Bone]
+                        let alreadyDraped = tipDir.Y <= -0.35f || subtreeDrop > h * 0.12f
+
+                        let stiffness, maxAngle, gravityMag =
+                            match jointOpt with
+                            | Some j ->
+                                let kAvg =
+                                    (abs j.SpringRotation.X + abs j.SpringRotation.Y + abs j.SpringRotation.Z) / 3.f
+
+                                if Single.IsFinite kAvg && kAvg > 0.1f then
+                                    if Single.IsFinite jointSpan && jointSpan < 0.05f then
+                                        // PmxEditor curved-hair chain links use tiny non-zero limit markers with per-link rotational springs.
+                                        let k = Math.Clamp(kAvg * 0.85f, 4.f, 48.f)
+                                        let g = if alreadyDraped then k * tipLen * 0.015f else h * 2.8f
+                                        k, 0.28f, g
+                                    else
+                                        let k = Math.Clamp(kAvg * 1.6f, 18.f, 240.f)
+
+                                        let lim =
+                                            if Single.IsFinite jointSpan then
+                                                Math.Clamp(jointSpan, 0.08f, 1.15f)
+                                            else
+                                                0.45f
+
+                                        let g = if alreadyDraped then k * tipLen * 0.018f else h * 2.6f
+                                        k, lim, g
+                                elif abs tipDir.Y < 0.55f then
+                                    // Horizontal T-pose hair/ribbon joints with zero spring stiffness hang freely under gravity.
+                                    let lim =
+                                        if Single.IsFinite jointSpan then
+                                            Math.Clamp(jointSpan, 0.08f, 1.48f)
+                                        else
+                                            1.25f
+
+                                    1.8f, lim, h * 4.8f
+                                else
+                                    // Already-draped A-line garments and vertical strands retain sculpted rest flare under gentle link-scaled gravity.
+                                    let lim =
+                                        if Single.IsFinite jointSpan then
+                                            Math.Clamp(jointSpan, 0.08f, 1.15f)
+                                        else
+                                            0.45f
+
+                                    let k = 32.f
+                                    k, lim, k * tipLen * 0.018f
+                            | None ->
+                                let k = 18.f
+                                k, 0.45f, (if alreadyDraped then k * tipLen * 0.018f else h * 2.6f)
+
+                        let damping =
+                            let d =
+                                if Single.IsFinite rb.AngularDamping && Single.IsFinite rb.LinearDamping then
+                                    7.f + (rb.AngularDamping + rb.LinearDamping) * 7.f
+                                else
+                                    12.f
+
+                            Math.Clamp(d, 5.f, 36.f)
+
+                        springs.Add
+                            { Bone = rb.Bone
+                              Tip = tipDir * tipLen
+                              Stiffness = stiffness
+                              Damping = damping
+                              Gravity = Vector3(0.f, -gravityMag, 0.f)
+                              Radius = radius
+                              MaxAngle = maxAngle }
+
+            let isUnderSimulated startBone =
+                let mutable p = startBone
+                let mutable steps = 0
+                let mutable hit = false
+
+                while p <> -1 && steps <= model.Bones.Length && not hit do
+                    if addedSpringBones.Contains p then
+                        hit <- true
+                    else
+                        steps <- steps + 1
+                        p <- model.Bones[p].Parent
+
+                hit
+
+            let isAncestor ancestor candidate =
+                let mutable p = model.Bones[candidate].Parent
+                let mutable steps = 0
+                let mutable found = false
+
+                while p <> -1 && steps <= model.Bones.Length && not found do
+                    if p = ancestor then
+                        found <- true
+                    else
+                        steps <- steps + 1
+                        p <- model.Bones[p].Parent
+
+                found
+
+            let colliders = ResizeArray<Collider>()
+
+            for rb in model.RigidBodies do
+                // Exclude group-specific planar Bullet guard walls and internal hair-root anchor bodies masked out by their own child chains.
+                let isMaskedHairAnchor =
+                    rb.Mode = 0uy
+                    && rb.Bone >= 0
+                    && rb.Bone < model.Bones.Length
+                    && rb.Group < 16uy
+                    && model.RigidBodies
+                       |> Array.exists (fun childRb ->
+                           (childRb.Mode = 1uy || childRb.Mode = 2uy)
+                           && childRb.Bone >= 0
+                           && childRb.Bone < model.Bones.Length
+                           && isAncestor rb.Bone childRb.Bone
+                           && (childRb.CollisionMask &&& (1us <<< int rb.Group)) = 0us)
+
+                let isNonSimulatedCollider =
+                    rb.Mode = 0uy
+                    || ((rb.Mode = 1uy || rb.Mode = 2uy) && not (addedSpringBones.Contains rb.Bone))
+
+                if
+                    isNonSimulatedCollider
+                    && not isMaskedHairAnchor
+                    && rb.Bone >= 0
+                    && rb.Bone < model.Bones.Length
+                    && not (isUnderSimulated rb.Bone)
+                    && System.Numerics.BitOperations.PopCount(uint32 rb.CollisionMask) >= 8
+                    && finite rb.Position
+                    && finite rb.Rotation
+                    && finite rb.Size
+                then
+                    let bPos = model.Bones[rb.Bone].Position
+                    let center = rb.Position - bPos
+
+                    if center.Length() <= h * 0.75f then
+                        let rot =
+                            Quaternion.CreateFromYawPitchRoll(rb.Rotation.Y, rb.Rotation.X, rb.Rotation.Z)
+
+                        let radius, localAxis, halfSpan =
+                            match rb.Shape with
+                            | 0uy -> rb.Size.X, Vector3.UnitY, 0.f
+                            | 2uy -> rb.Size.X, Vector3.UnitY, rb.Size.Y * 0.5f
+                            | _ ->
+                                let r = min rb.Size.X (min rb.Size.Y rb.Size.Z)
+
+                                if rb.Size.X >= rb.Size.Y && rb.Size.X >= rb.Size.Z then
+                                    r, Vector3.UnitX, max 0.f (rb.Size.X - r)
+                                elif rb.Size.Y >= rb.Size.Z then
+                                    r, Vector3.UnitY, max 0.f (rb.Size.Y - r)
+                                else
+                                    r, Vector3.UnitZ, max 0.f (rb.Size.Z - r)
+
+                        if
+                            Single.IsFinite radius
+                            && radius > h * 0.003f
+                            && radius <= h * 0.14f
+                            && halfSpan <= h * 0.20f
+                        then
+                            let axis = Vector3.Transform(localAxis, rot) * halfSpan
+                            let p0, p1 = center - axis, center + axis
+
+                            if p0.Length() <= h * 0.90f && p1.Length() <= h * 0.90f then
+                                colliders.Add
+                                    { Bone = rb.Bone
+                                      Start = p0
+                                      End = p1
+                                      Radius = radius }
+
+            let selectedColliders =
+                colliders
+                |> Seq.sortByDescending (fun c -> c.Radius * (1.f + (c.End - c.Start).Length()))
+                |> Seq.truncate 96
                 |> Seq.toArray
 
-            if a.Length <> 3 then
-                invalidArg "motion" "Motion vectors require three components."
+            validateLimits
+                256
+                96
+                true
+                model
+                { Springs = springs.ToArray()
+                  Colliders = selectedColliders }
 
-            Vector3(a[0], a[1], a[2])
+    let load (model: Model) path =
+        if path = "authored" then
+            fromModel model
+        else
+            use stream = File.OpenRead path
 
-        let number name (e: JsonElement) = e.GetProperty(name: string).GetSingle()
+            if stream.Length > 128L * 1024L then
+                invalidArg "motion" "Motion profiles cannot exceed 128 KiB."
 
-        let array name maximum =
-            let a = root.GetProperty(name: string)
+            use document = JsonDocument.Parse stream
 
-            if a.ValueKind <> JsonValueKind.Array || a.GetArrayLength() > maximum then
-                invalidArg "motion" "Invalid motion array or entry limit."
+            let fields allowed (element: JsonElement) =
+                if element.ValueKind <> JsonValueKind.Object then
+                    invalidArg "motion" "Motion entries must be objects."
 
-            a.EnumerateArray() |> Seq.toArray
+                let seen = HashSet<string>()
 
-        let springs =
-            array "springs" 64
-            |> Array.map (fun e ->
-                fields
-                    [ "bone"
-                      "name"
-                      "tip"
-                      "stiffness"
-                      "damping"
-                      "gravity"
-                      "radius"
-                      "maxAngle" ]
-                    e
+                for p in element.EnumerateObject() do
+                    if not (List.contains p.Name allowed) || not (seen.Add p.Name) then
+                        invalidArg "motion" ("Unknown or duplicate motion field: " + p.Name)
 
-                { Bone = binding e
-                  Tip = vector "tip" e
-                  Stiffness = number "stiffness" e
-                  Damping = number "damping" e
-                  Gravity = vector "gravity" e
-                  Radius = number "radius" e
-                  MaxAngle = number "maxAngle" e })
+            let root = document.RootElement
+            fields [ "version"; "modelSha256"; "springs"; "colliders" ] root
 
-        let colliders =
-            array "colliders" 32
-            |> Array.map (fun e ->
-                fields [ "bone"; "name"; "start"; "end"; "radius" ] e
+            if root.GetProperty("version").GetInt32() <> 1 then
+                invalidArg "motion" "Unsupported motion profile version."
 
-                { Bone = binding e
-                  Start = vector "start" e
-                  End = vector "end" e
-                  Radius = number "radius" e })
+            let digest =
+                root.GetProperty("modelSha256").GetString()
+                |> Option.ofObj
+                |> Option.defaultValue ""
 
-        validate
-            model
-            { Springs = springs
-              Colliders = colliders }
+            if
+                digest.Length <> 64
+                || not (digest |> Seq.forall Uri.IsHexDigit)
+                || model.SourceSha256 <> Some(digest.ToUpperInvariant())
+            then
+                invalidArg "motion" "The motion profile targets different PMX bytes."
+
+            let binding (e: JsonElement) =
+                let i = e.GetProperty("bone").GetInt32()
+
+                if
+                    i < 0
+                    || i >= model.Bones.Length
+                    || e.GetProperty("name").GetString() <> model.Bones[i].Name
+                then
+                    invalidArg "motion" "The indexed motion bone does not match the model."
+
+                i
+
+            let vector name (e: JsonElement) =
+                let a =
+                    e.GetProperty(name: string).EnumerateArray()
+                    |> Seq.map _.GetSingle()
+                    |> Seq.toArray
+
+                if a.Length <> 3 then
+                    invalidArg "motion" "Motion vectors require three components."
+
+                Vector3(a[0], a[1], a[2])
+
+            let number name (e: JsonElement) = e.GetProperty(name: string).GetSingle()
+
+            let array name maximum =
+                let a = root.GetProperty(name: string)
+
+                if a.ValueKind <> JsonValueKind.Array || a.GetArrayLength() > maximum then
+                    invalidArg "motion" "Invalid motion array or entry limit."
+
+                a.EnumerateArray() |> Seq.toArray
+
+            let springs =
+                array "springs" 64
+                |> Array.map (fun e ->
+                    fields
+                        [ "bone"
+                          "name"
+                          "tip"
+                          "stiffness"
+                          "damping"
+                          "gravity"
+                          "radius"
+                          "maxAngle" ]
+                        e
+
+                    { Bone = binding e
+                      Tip = vector "tip" e
+                      Stiffness = number "stiffness" e
+                      Damping = number "damping" e
+                      Gravity = vector "gravity" e
+                      Radius = number "radius" e
+                      MaxAngle = number "maxAngle" e })
+
+            let colliders =
+                array "colliders" 32
+                |> Array.map (fun e ->
+                    fields [ "bone"; "name"; "start"; "end"; "radius" ] e
+
+                    { Bone = binding e
+                      Start = vector "start" e
+                      End = vector "end" e
+                      Radius = number "radius" e })
+
+            let loaded =
+                validate
+                    model
+                    { Springs = springs
+                      Colliders = colliders }
+
+            explicitJsonProfiles.AddOrUpdate(loaded, obj ())
+            loaded
 
     let private direction fallback (v: Vector3) =
         if v.LengthSquared() > 1e-12f then
@@ -210,32 +562,167 @@ module SecondaryMotion =
         else
             Quaternion.Normalize(Quaternion(Vector3.Cross(a, b), 1.f + dot))
 
+    /// Closest parameter pair (s in [minS, 1], t in [0, 1]) between segment P(s)=p0+s*(p1-p0) and Q(t)=q0+t*(q1-q0).
+    let private closestSegmentParams minS (p0: Vector3) (p1: Vector3) (q0: Vector3) (q1: Vector3) =
+        let d1 = p1 - p0
+        let d2 = q1 - q0
+        let r = p0 - q0
+        let a = d1.LengthSquared()
+        let e = d2.LengthSquared()
+        let f = Vector3.Dot(d2, r)
+
+        if a <= 1e-12f && e <= 1e-12f then
+            struct (1.f, 0.f)
+        elif a <= 1e-12f then
+            struct (1.f, Math.Clamp(f / e, 0.f, 1.f))
+        else
+            let c = Vector3.Dot(d1, r)
+
+            if e <= 1e-12f then
+                struct (Math.Clamp(-c / a, minS, 1.f), 0.f)
+            else
+                let b = Vector3.Dot(d1, d2)
+                let denom = a * e - b * b
+
+                let mutable s =
+                    if denom > 1e-12f then
+                        Math.Clamp((b * f - c * e) / denom, minS, 1.f)
+                    else
+                        1.f
+
+                let mutable t = (b * s + f) / e
+
+                if t < 0.f then
+                    t <- 0.f
+                    s <- Math.Clamp(-c / a, minS, 1.f)
+                elif t > 1.f then
+                    t <- 1.f
+                    s <- Math.Clamp((b - c) / a, minS, 1.f)
+
+                struct (s, t)
+
     /// One animator owns the solver. Time is in seconds; all lengths use model units.
     type Solver(model: Model, profile: Profile, order: int array) =
-        let profile = validate model profile
+        let isExplicitJson = explicitJsonProfiles.TryGetValue profile |> fst
+
+        let profile = validateLimits 256 96 true model profile
         let springs = profile.Springs
         let byBone = Array.create model.Bones.Length -1
         let tips = Array.zeroCreate<Vector3> springs.Length
         let previous = Array.zeroCreate<Vector3> springs.Length
-        let baseWorld = Array.zeroCreate<Matrix4x4> model.Bones.Length
         let world = Array.zeroCreate<Matrix4x4> model.Bones.Length
 
-        let capsules =
-            Array.zeroCreate<Vector3 * Vector3 * float32> profile.Colliders.Length
+        let capCount = profile.Colliders.Length
+        let capA = Array.zeroCreate<Vector3> capCount
+        let capB = Array.zeroCreate<Vector3> capCount
+        let capMid = Array.zeroCreate<Vector3> capCount
+        let capRadius = Array.init capCount (fun ci -> profile.Colliders[ci].Radius)
+        let capBoundRadius = Array.zeroCreate<float32> capCount
+        let springLengths = springs |> Array.map (fun s -> s.Tip.Length())
+        let springCosMax = springs |> Array.map (fun s -> cos s.MaxAngle)
+        let springSinMax = springs |> Array.map (fun s -> sin s.MaxAngle)
+
+        let springGroupAndMask =
+            if isExplicitJson then
+                Array.create springs.Length (struct (0xFFFFus, 0xFFFFus))
+            else
+                springs
+                |> Array.map (fun s ->
+                    match
+                        model.RigidBodies
+                        |> Array.tryFind (fun rb -> rb.Bone = s.Bone && (rb.Mode = 1uy || rb.Mode = 2uy))
+                    with
+                    | Some rb when rb.Group < 16uy -> struct (1us <<< int rb.Group, rb.CollisionMask)
+                    | _ -> struct (0xFFFFus, 0xFFFFus))
+
+        let colliderGroupAndMask =
+            if isExplicitJson then
+                Array.create capCount (struct (0xFFFFus, 0xFFFFus))
+            else
+                profile.Colliders
+                |> Array.map (fun c ->
+                    let mid = (c.Start + c.End) * 0.5f
+                    let bPos = model.Bones[c.Bone].Position
+                    let mutable best: RigidBody option = None
+                    let mutable bestDist = Single.PositiveInfinity
+
+                    for rb in model.RigidBodies do
+                        if rb.Bone = c.Bone && rb.Group < 16uy then
+                            let d = ((rb.Position - bPos) - mid).LengthSquared()
+
+                            if d < bestDist then
+                                bestDist <- d
+                                best <- Some rb
+
+                    match best with
+                    | Some rb -> struct (1us <<< int rb.Group, rb.CollisionMask)
+                    | None -> struct (0xFFFFus, 0xFFFFus))
 
         let mutable tick: float option = None
         let mutable lastTime = 0.
         let step = 1. / 120.
         do springs |> Array.iteri (fun i s -> byBone[s.Bone] <- i)
 
-        let constrain (spring: Spring) root rest candidate =
-            let length = spring.Tip.Length()
+        let roots = Array.zeroCreate<Vector3> springs.Length
+        let rests = Array.zeroCreate<Vector3> springs.Length
+
+        let crossPairs =
+            if isExplicitJson then
+                [||]
+            else
+                let isAnc anc candidate =
+                    let mutable p = model.Bones[candidate].Parent
+                    let mutable steps = 0
+                    let mutable hit = false
+
+                    while p <> -1 && steps <= model.Bones.Length && not hit do
+                        if p = anc then
+                            hit <- true
+                        else
+                            steps <- steps + 1
+                            p <- model.Bones[p].Parent
+
+                    hit
+
+                let seenPairs = HashSet<uint64>()
+                let pairs = ResizeArray<struct (int * int)>()
+
+                for j in model.Joints do
+                    if
+                        pairs.Count < 256
+                        && j.BodyA >= 0
+                        && j.BodyA < model.RigidBodies.Length
+                        && j.BodyB >= 0
+                        && j.BodyB < model.RigidBodies.Length
+                    then
+                        let bA = model.RigidBodies[j.BodyA].Bone
+                        let bB = model.RigidBodies[j.BodyB].Bone
+
+                        if bA >= 0 && bA < byBone.Length && bB >= 0 && bB < byBone.Length then
+                            let iA = byBone[bA]
+                            let iB = byBone[bB]
+
+                            if iA >= 0 && iB >= 0 && iA <> iB && not (isAnc bA bB) && not (isAnc bB bA) then
+                                let lo = min iA iB
+                                let hi = max iA iB
+                                let key = (uint64 lo <<< 32) ||| uint64 hi
+
+                                if seenPairs.Add key then
+                                    pairs.Add(struct (lo, hi))
+
+                pairs.ToArray()
+
+        let crossRestDist = Array.zeroCreate<float32> crossPairs.Length
+
+        let constrainIdx idx root rest candidate =
+            let length = springLengths[idx]
+            let cosMax = springCosMax[idx]
             let axis = direction -Vector3.UnitY (rest - root)
             let vector = direction axis (candidate - root)
             let cosine = Math.Clamp(Vector3.Dot(axis, vector), -1.f, 1.f)
 
             let limited =
-                if cosine >= cos spring.MaxAngle then
+                if cosine >= cosMax then
                     vector
                 else
                     let reference = if abs axis.Y < 0.9f then Vector3.UnitY else Vector3.UnitX
@@ -243,33 +730,35 @@ module SecondaryMotion =
                     let tangent =
                         direction (Vector3.Normalize(Vector3.Cross(axis, reference))) (vector - axis * cosine)
 
-                    axis * cos spring.MaxAngle + tangent * sin spring.MaxAngle
+                    axis * cosMax + tangent * springSinMax[idx]
 
             root + limited * length
 
-        let apply (skin: Matrix4x4 array) initialize simulate =
-            for i in 0 .. model.Bones.Length - 1 do
-                baseWorld[i] <- Matrix4x4.CreateTranslation(model.Bones[i].Position) * skin[i]
-
-            for i in 0 .. profile.Colliders.Length - 1 do
+        let apply
+            (localTransforms: Matrix4x4 array)
+            (primaryWorld: Matrix4x4 array)
+            (skin: Matrix4x4 array)
+            initialize
+            simulate
+            =
+            for i = 0 to capCount - 1 do
                 let c = profile.Colliders[i]
+                let a = Vector3.Transform(c.Start, primaryWorld[c.Bone])
+                let b = Vector3.Transform(c.End, primaryWorld[c.Bone])
+                capA[i] <- a
+                capB[i] <- b
+                capMid[i] <- (a + b) * 0.5f
+                capBoundRadius[i] <- capRadius[i] + (b - a).Length() * 0.5f
 
-                capsules[i] <-
-                    Vector3.Transform(c.Start, baseWorld[c.Bone]), Vector3.Transform(c.End, baseWorld[c.Bone]), c.Radius
-
-            for bone in order do
+            for idx = 0 to order.Length - 1 do
+                let bone = order[idx]
                 let parent = model.Bones[bone].Parent
 
                 let posed =
                     if parent < 0 then
-                        baseWorld[bone]
+                        localTransforms[bone]
                     else
-                        let ok, inverse = Matrix4x4.Invert(baseWorld[parent])
-
-                        if not ok then
-                            invalidOp "Secondary motion requires invertible bone transforms."
-
-                        baseWorld[bone] * inverse * world[parent]
+                        localTransforms[bone] * world[parent]
 
                 let i = byBone[bone]
                 world[bone] <- posed
@@ -278,6 +767,8 @@ module SecondaryMotion =
                     let s = springs[i]
                     let root = posed.Translation
                     let rest = Vector3.Transform(s.Tip, posed)
+                    roots[i] <- root
+                    rests[i] <- rest
 
                     let candidate =
                         if initialize then
@@ -291,28 +782,46 @@ module SecondaryMotion =
                         else
                             tips[i]
 
-                    let mutable point = constrain s root rest candidate
-                    // Alternating length/cone and capsule projections bound collision work.
-                    for _ in 1..6 do
-                        for a, b, radius in capsules do
-                            let segment = b - a
+                    let mutable point = constrainIdx i root rest candidate
+                    let struct (sBit, sMask) = springGroupAndMask[i]
+                    let springHalfReach = springLengths[i] * 0.5f + s.Radius
+                    let mutable springMid = (root + point) * 0.5f
+                    let mutable pass = 0
+                    let mutable hitAny = capCount > 0
 
-                            let t =
-                                Math.Clamp(
-                                    Vector3.Dot(point - a, segment) / max 1e-12f (segment.LengthSquared()),
-                                    0.f,
-                                    1.f
-                                )
+                    // Alternating length/cone and segment-to-capsule projections; early-out immediately when contact-free.
+                    while pass < 6 && hitAny do
+                        hitAny <- false
 
-                            let center = a + segment * t
-                            let offset = point - center
-                            let separation = radius + s.Radius
+                        for ci = 0 to capCount - 1 do
+                            let struct (cBit, cMask) = colliderGroupAndMask[ci]
 
-                            if offset.LengthSquared() < separation * separation then
-                                point <-
-                                    center + direction (direction Vector3.UnitZ (rest - center)) offset * separation
+                            if (sMask &&& cBit) <> 0us && (cMask &&& sBit) <> 0us then
+                                let maxReach = springHalfReach + capBoundRadius[ci]
 
-                        point <- constrain s root rest point
+                                if Vector3.DistanceSquared(springMid, capMid[ci]) < maxReach * maxReach then
+                                    let a = capA[ci]
+                                    let b = capB[ci]
+                                    let separation = capRadius[ci] + s.Radius
+                                    let struct (segS, capT) = closestSegmentParams 0.35f root point a b
+                                    let segPoint = root + (point - root) * segS
+                                    let capPoint = a + (b - a) * capT
+                                    let offset = segPoint - capPoint
+                                    let distSq = offset.LengthSquared()
+
+                                    if distSq < separation * separation then
+                                        let dist = sqrt (max 0.f distSq)
+                                        let pushDir = direction (direction Vector3.UnitZ (rest - capPoint)) offset
+                                        let penetration = (separation - dist) / max 0.35f segS
+                                        point <- point + pushDir * penetration
+                                        springMid <- (root + point) * 0.5f
+                                        hitAny <- true
+
+                        if hitAny then
+                            point <- constrainIdx i root rest point
+                            springMid <- (root + point) * 0.5f
+
+                        pass <- pass + 1
 
                     if not (finite point) then
                         invalidOp "Secondary motion produced a non-finite tip."
@@ -335,27 +844,99 @@ module SecondaryMotion =
 
                 skin[bone] <- Matrix4x4.CreateTranslation(-model.Bones[bone].Position) * world[bone]
 
+            // Horizontal skirt/cloth cross-joints (横ジョイント): couple sibling pleat tips with PBD distance bounds.
+            if crossPairs.Length > 0 then
+                if initialize then
+                    for k = 0 to crossPairs.Length - 1 do
+                        let struct (iA, iB) = crossPairs[k]
+                        crossRestDist[k] <- Vector3.Distance(tips[iA], tips[iB])
+                elif simulate then
+                    let mutable anyCrossMoved = false
+
+                    for _ = 1 to 2 do
+                        for k = 0 to crossPairs.Length - 1 do
+                            let d0 = crossRestDist[k]
+
+                            if d0 > 1e-4f then
+                                let struct (iA, iB) = crossPairs[k]
+                                let diff = tips[iB] - tips[iA]
+                                let dist = diff.Length()
+                                let target = Math.Clamp(dist, d0 * 0.82f, d0 * 1.10f)
+
+                                if abs (dist - target) > 1e-5f then
+                                    let corr = direction Vector3.UnitX diff * ((dist - target) * 0.38f)
+                                    tips[iA] <- constrainIdx iA roots[iA] rests[iA] (tips[iA] + corr)
+                                    tips[iB] <- constrainIdx iB roots[iB] rests[iB] (tips[iB] - corr)
+                                    anyCrossMoved <- true
+
+                    if anyCrossMoved then
+                        for idx = 0 to order.Length - 1 do
+                            let bone = order[idx]
+                            let parent = model.Bones[bone].Parent
+
+                            let posed =
+                                if parent < 0 then
+                                    localTransforms[bone]
+                                else
+                                    localTransforms[bone] * world[parent]
+
+                            let i = byBone[bone]
+                            world[bone] <- posed
+
+                            if i >= 0 then
+                                let s = springs[i]
+                                let root = posed.Translation
+                                let rest = Vector3.Transform(s.Tip, posed)
+                                let point = constrainIdx i root rest tips[i]
+                                tips[i] <- point
+
+                                let delta =
+                                    rotation
+                                        (direction -Vector3.UnitY (rest - root))
+                                        (direction -Vector3.UnitY (point - root))
+
+                                world[bone] <-
+                                    posed
+                                    * Matrix4x4.CreateTranslation(-root)
+                                    * Matrix4x4.CreateFromQuaternion(delta)
+                                    * Matrix4x4.CreateTranslation(root)
+
+                            skin[bone] <- Matrix4x4.CreateTranslation(-model.Bones[bone].Position) * world[bone]
+
+        member _.HasSprings = springs.Length > 0
         member _.Reset() = tick <- None
 
-        member _.Evaluate(state: SceneState, primary: SceneState -> Matrix4x4 array) =
+        member _.Evaluate
+            (state: SceneState, primary: SceneState -> struct (Matrix4x4 array * Matrix4x4 array * Matrix4x4 array))
+            =
             if not (Double.IsFinite state.Time) then
                 invalidArg "state" "Secondary-motion time must be finite."
 
-            match tick with
-            | None ->
-                apply (primary state) true false
-                tick <- Some state.Time
-            | Some _ when state.Time < lastTime || state.Time - lastTime > 0.25 ->
-                apply (primary state) true false
-                tick <- Some state.Time
-            | Some previousTick ->
-                let count = min 30 (int (floor ((state.Time - previousTick + 1e-9) / step)))
+            if springs.Length = 0 then
+                primary state |> ignore
+            else
+                let runStep s init sim =
+                    let struct (locals, baseWorld, skin) = primary s
+                    apply locals baseWorld skin init sim
 
-                for i in 1..count do
-                    let time = previousTick + float i * step
-                    apply (primary { state with Time = time }) false true
+                match tick with
+                | None ->
+                    runStep state true false
+                    tick <- Some state.Time
+                | Some _ when state.Time < lastTime || state.Time - lastTime > 0.25 ->
+                    runStep state true false
+                    tick <- Some state.Time
+                | Some previousTick ->
+                    let count = min 30 (int (floor ((state.Time - previousTick + 1e-9) / step)))
 
-                tick <- Some(previousTick + float count * step)
-                apply (primary state) false false
+                    for i = 1 to count do
+                        let time = previousTick + float i * step
+                        runStep { state with Time = time } false true
 
-            lastTime <- state.Time
+                    let nextTick = previousTick + float count * step
+                    tick <- Some nextTick
+
+                    if count = 0 || abs (state.Time - nextTick) > 1e-7 then
+                        runStep state false false
+
+                lastTime <- state.Time

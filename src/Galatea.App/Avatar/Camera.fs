@@ -21,9 +21,7 @@ module Camera =
 
     /// Stable neutral-pose bounds avoid camera pumping during animation.
     let fullBounds model =
-        let positions = Scene.positions model Scene.initial
-        let low = positions |> Array.reduce (fun a b -> Vector3.Min(a, b))
-        let high = positions |> Array.reduce (fun a b -> Vector3.Max(a, b))
+        let struct (low, high) = Scene.positionBounds model Scene.initial
 
         [| for x in [ low.X; high.X ] do
                for y in [ low.Y; high.Y ] do

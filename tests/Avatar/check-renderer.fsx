@@ -18,7 +18,8 @@ let model doubleSided alpha reverse =
           UV = Vector2.Zero
           Bones = [| 0 |]
           Weights = [| 1.f |]
-          Sdef = None }
+          Sdef = None
+          EdgeScale = 1.f }
 
     { Name = "clockwise PMX triangle"
       SourceSha256 = None
@@ -41,13 +42,10 @@ let model doubleSided alpha reverse =
              EdgeEnabled = false
              EdgeSize = 0.f
              EdgeColor = Vector4.Zero } |]
-      Bones =
-        [| { Name = "root"
-             Position = Vector3.Zero
-             Parent = -1
-             RotationSource = -1
-             RotationWeight = 0.f } |]
+      Bones = [| Bone.simple "root" Vector3.Zero -1 |]
       Morphs = [||]
+      RigidBodies = [||]
+      Joints = [||]
       Height = 2.f }
 
 let state = Scene.fullView Scene.initial
@@ -344,9 +342,7 @@ let checkSdef () =
                             Bones = [| 0; 1 |]
                             Weights = [| weight; 1.f - weight |]
                             Sdef = Some control })
-                Morphs =
-                    [| { Name = "test"
-                         Offsets = [| 0, Vector3(0.05f, 0.02f, 0.f) |] } |] }
+                Morphs = [| Morph.vertex "test" [| 0, Vector3(0.05f, 0.02f, 0.f) |] |] }
 
         let matrices =
             [| Matrix4x4.CreateRotationZ angle; Matrix4x4.CreateRotationZ(-angle) |]
@@ -946,3 +942,558 @@ let checkToonDiffuse () =
         IO.File.Delete path
 
 checkToonDiffuse ()
+
+// Verify ordered two-pass alpha blending, UV/Material Morphs, anime shading extensions, bloom, hair drop shadow, and AgX grading.
+let checkAnimeAndPipelineExtensions () =
+    let tempRoot =
+        IO.Path.Combine(IO.Path.GetTempPath(), "avatar-anime-gpu-" + Guid.NewGuid().ToString("N"))
+
+    IO.Directory.CreateDirectory tempRoot |> ignore
+
+    try
+        let rgbSum word =
+            [ 0; 8; 16 ] |> List.sumBy (fun shift -> int ((word >>> shift) &&& 255u))
+
+        let channel shift word = int ((word >>> shift) &&& 255u)
+
+        // 1. Ordered alpha blending: foreground red layer (z = -0.2, alpha = 0.85) over background blue layer (z = 0.2, alpha = 0.85).
+        // Under ordered Over blending, swapping draw order reverses the dominant hue; commutative WBOIT would produce identical mud.
+        let layeredModel redFirst =
+            let quad z =
+                [| for x, y in [ -1.f, 0.f; -1.f, 2.f; 1.f, 2.f; 1.f, 0.f ] ->
+                       { Position = Vector3(x, y, z)
+                         Normal = -Vector3.UnitZ
+                         UV = Vector2.Zero
+                         Bones = [| 0 |]
+                         Weights = [| 1.f |]
+                         Sdef = None
+                         EdgeScale = 1.f } |]
+
+            let backVerts = quad 0.2f
+            let frontVerts = quad -0.2f
+
+            let mat name color first =
+                { Name = name
+                  Diffuse = color
+                  Texture = -1
+                  Specular = Vector3.Zero
+                  Shininess = 0.f
+                  Ambient = Vector3.Zero
+                  SphereTexture = -1
+                  SphereMode = 0
+                  ToonTexture = -1
+                  First = first
+                  Count = 6
+                  DoubleSided = true
+                  EdgeEnabled = false
+                  EdgeSize = 0.f
+                  EdgeColor = Vector4.Zero }
+
+            let blueBack = mat "back" (Vector4(0.05f, 0.1f, 0.95f, 0.85f)) 0
+            let redFront = mat "front" (Vector4(0.95f, 0.1f, 0.05f, 0.85f)) 6
+
+            { Name = "ordered-layers"
+              SourceSha256 = None
+              Vertices = Array.append backVerts frontVerts
+              Indices = [| 0; 1; 2; 0; 2; 3; 4; 5; 6; 4; 6; 7 |]
+              Textures = [||]
+              Materials =
+                if redFirst then
+                    [| redFront; blueBack |]
+                else
+                    [| blueBack; redFront |]
+              Bones = [| Bone.simple "root" Vector3.Zero -1 |]
+              Morphs = [||]
+              RigidBodies = [||]
+              Joints = [||]
+              Height = 2.f }
+
+        let sampleCenter scene =
+            use r = new StageRenderer.Renderer(scene, studio = false)
+            use px = r.RenderPixels(state, 320, 192)
+            px.Words[(96 * 320 + 160) * 2]
+
+        let backThenFront = sampleCenter (layeredModel false)
+        let frontThenBack = sampleCenter (layeredModel true)
+
+        check
+            "ordered MSAA translucency preserves foreground dominance over background"
+            (channel 0 backThenFront > channel 16 backThenFront + 80
+             && backThenFront <> frontThenBack)
+
+        // 2. UV Morph & Material Morph on GPU.
+        let baseTri = model true 1.f false
+
+        let uvMatModel =
+            { baseTri with
+                Vertices =
+                    [| { baseTri.Vertices[0] with
+                           UV = Vector2(0.1f, 0.2f) }
+                       { baseTri.Vertices[1] with
+                           UV = Vector2(0.2f, 0.2f) }
+                       { baseTri.Vertices[2] with
+                           UV = Vector2(0.2f, 0.3f) } |]
+                Textures =
+                    [| { Width = 2
+                         Height = 2
+                         Pixels =
+                           [| Rgba32(250uy, 20uy, 20uy, 255uy)
+                              Rgba32(20uy, 250uy, 20uy, 255uy)
+                              Rgba32(20uy, 250uy, 20uy, 255uy)
+                              Rgba32(20uy, 20uy, 250uy, 255uy) |] } |]
+                Materials =
+                    [| { baseTri.Materials[0] with
+                           Texture = 0
+                           Diffuse = Vector4.One } |]
+                Morphs =
+                    [| { Morph.vertex "笑い" [||] with
+                           UvOffsets = [| 0, Vector2(0.7f, 0.6f); 1, Vector2(0.7f, 0.6f); 2, Vector2(0.7f, 0.6f) |] }
+                       { Morph.vertex "びっくり" [||] with
+                           MaterialOffsets =
+                               [| { Material = 0
+                                    IsAdditive = false
+                                    Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
+                                    Specular = Vector3.Zero
+                                    Shininess = 0.f
+                                    Ambient = Vector3.Zero
+                                    EdgeColor = Vector4.One
+                                    EdgeSize = 1.f
+                                    TextureTint = Vector4.One } |] } |] }
+
+        do
+            use r = new StageRenderer.Renderer(uvMatModel, studio = false)
+            use neutralPx = r.RenderPixels(state, 320, 192)
+
+            use uvShiftedPx =
+                r.RenderPixels(
+                    { state with
+                        Expression = Expression.Happy },
+                    320,
+                    192
+                )
+
+            use darkenedPx =
+                r.RenderPixels(
+                    { state with
+                        Expression = Expression.Surprise },
+                    320,
+                    192
+                )
+
+            use restoredPx = r.RenderPixels(state, 320, 192)
+            let a = neutralPx.Words.ToArray()
+            let b = uvShiftedPx.Words.ToArray()
+            let c = darkenedPx.Words.ToArray()
+            let d = restoredPx.Words.ToArray()
+            check "GPU UV morph shifts sampled texture coordinates" (a <> b)
+
+            let energy (words: uint32 array) =
+                [| for i in 0..2 .. words.Length - 2 do
+                       if words[i] >>> 24 = 1u then
+                           yield rgbSum words[i] |]
+                |> Array.sum
+
+            check
+                "GPU Material morph scales material diffuse energy and restores cleanly"
+                (energy c < energy a / 2 && a = d)
+
+        // Additive Material Morph reveals default-hidden (Diffuse.W = 0) decal geometry (e.g. blush / tears).
+        let hiddenDecalModel =
+            { uvMatModel with
+                Materials =
+                    [| { uvMatModel.Materials[0] with
+                           Diffuse = Vector4(1.f, 0.35f, 0.45f, 0.f) } |]
+                Morphs =
+                    [| { Morph.vertex "照れ" [||] with
+                           MaterialOffsets =
+                               [| { Material = 0
+                                    IsAdditive = true
+                                    Diffuse = Vector4(0.f, 0.f, 0.f, 1.f)
+                                    Specular = Vector3.Zero
+                                    Shininess = 0.f
+                                    Ambient = Vector3.Zero
+                                    EdgeColor = Vector4.Zero
+                                    EdgeSize = 0.f
+                                    TextureTint = Vector4.Zero } |] } |] }
+
+        do
+            use r = new StageRenderer.Renderer(hiddenDecalModel, studio = false)
+            use hiddenPx = r.RenderPixels(state, 320, 192)
+
+            use revealedPx =
+                r.RenderPixels(
+                    { state with
+                        Expression = Expression.Shy },
+                    320,
+                    192
+                )
+
+            let countHit (words: uint32 array) =
+                let mutable n = 0
+
+                for i in 0..2 .. words.Length - 2 do
+                    if (words[i] >>> 24) = 1u then
+                        n <- n + 1
+
+                n
+
+            check
+                "GPU additive Material morph reveals initially transparent (diffuse.a = 0) decal"
+                (countHit (hiddenPx.Words.ToArray()) = 0
+                 && countHit (revealedPx.Words.ToArray()) > 100)
+
+        // 3. Anime optical extensions (Kajiya-Kay hair specular, Subsurface band, Screen-space hair drop shadow, HDR bloom & AgX).
+        let fingerprint = String.replicate 64 "E"
+        let layeredHairFace = receiverScene true false false
+
+        let layeredHairFace =
+            { layeredHairFace with
+                Name = "hair-over-face"
+                SourceSha256 = Some fingerprint }
+
+        let profilePath = IO.Path.Combine(tempRoot, "anime-profile.json")
+
+        let renderHairFace hairShadow bloom sss hairSpec tonemap =
+            IO.File.WriteAllText(
+                profilePath,
+                Text.Json.JsonSerializer.Serialize
+                    {| version = 2
+                       model = layeredHairFace.Name
+                       modelSha256 = fingerprint
+                       lighting =
+                        {| direction = [| -0.35f; 0.55f; -0.75f |]
+                           key = 1.6f
+                           fill = 0.25f
+                           rim = 0.15f
+                           shadow = 0.f
+                           exposure = 1.2f
+                           reflection = 0.6f
+                           ao = 0.f
+                           bloom = bloom
+                           hairShadow = hairShadow
+                           tonemap = tonemap |}
+                       materials =
+                        [| box
+                               {| index = 0
+                                  name = layeredHairFace.Materials[0].Name
+                                  role = "hair"
+                                  hairSpecular = hairSpec
+                                  authoredBlend = 0.f |}
+                           box
+                               {| index = 1
+                                  name = layeredHairFace.Materials[1].Name
+                                  role = "face"
+                                  subsurface = sss
+                                  authoredBlend = 0.f |} |] |}
+            )
+
+            use r = new StageRenderer.Renderer(layeredHairFace, materialProfile = profilePath)
+            use px = r.RenderPixels(state, 320, 192)
+            px.Words.ToArray()
+
+        let baseNoDrop = renderHairFace 0.f 0.f 0.f 0.f "standard"
+        let withDrop = renderHairFace 0.9f 0.f 0.f 0.f "standard"
+
+        let faceShadowedPixels =
+            [| for i in 0..2 .. baseNoDrop.Length - 2 do
+                   if (baseNoDrop[i] >>> 24) = 2u && rgbSum baseNoDrop[i] - rgbSum withDrop[i] > 15 then
+                       yield i |]
+
+        check
+            "screen-space hair drop shadow casts onto underlying face receiver without shadow maps"
+            (faceShadowedPixels.Length > 25)
+
+        let withHairSpec = renderHairFace 0.f 0.f 0.f 1.5f "standard"
+
+        let hairEnergy (words: uint32 array) =
+            [| for i in 0..2 .. words.Length - 2 do
+                   if (words[i] >>> 24) = 1u then
+                       yield rgbSum words[i] |]
+            |> Array.sum
+
+        check
+            "Kajiya-Kay shifted hair specular adds visible anisotropic highlight energy"
+            (hairEnergy withHairSpec > hairEnergy baseNoDrop)
+
+        let withBloom = renderHairFace 0.f 1.2f 0.5f 1.5f "standard"
+        let withAgx = renderHairFace 0.f 1.2f 0.5f 1.5f "agx"
+        check "HDR bloom alters surface highlight radiance" (withBloom <> withHairSpec)
+        check "AgX filmic tonemapping modifies highlight gamut compression" (withAgx <> withBloom)
+
+        // 4. 4x MSAA Inverted-Hull Geometry Outline modulated by per-vertex EdgeScale without expanding picking hit mask.
+        let outlineScene edgeScale =
+            let baseM = model false 1.f false
+
+            let frontVerts =
+                baseM.Vertices
+                |> Array.mapi (fun idx v ->
+                    let radial =
+                        if idx = 0 then Vector3(-0.7f, -0.3f, -0.65f)
+                        elif idx = 1 then Vector3(0.f, 0.8f, -0.6f)
+                        else Vector3(0.7f, -0.3f, -0.65f)
+
+                    { v with
+                        Normal = Vector3.Normalize radial
+                        EdgeScale = edgeScale })
+
+            let backVerts =
+                frontVerts
+                |> Array.map (fun v ->
+                    { v with
+                        Normal = Vector3(v.Normal.X, v.Normal.Y, 0.65f) |> Vector3.Normalize })
+
+            { baseM with
+                Vertices = Array.append frontVerts backVerts
+                Indices = [| 0; 1; 2; 3; 5; 4 |]
+                Materials =
+                    [| { baseM.Materials[0] with
+                           Count = 6
+                           DoubleSided = false
+                           EdgeEnabled = true
+                           EdgeSize = 1.8f
+                           EdgeColor = Vector4(0.1f, 0.05f, 0.08f, 1.f) } |] }
+
+        let renderOutline edgeScale =
+            use r = new StageRenderer.Renderer(outlineScene edgeScale, studio = true)
+            use px = r.RenderPixels(state, 320, 192)
+            px.Words.ToArray()
+
+        let zeroScalePx = renderOutline 0.f
+        let fullScalePx = renderOutline 1.5f
+
+        let bgAlteredByHull =
+            [| for i in 0..2 .. zeroScalePx.Length - 2 do
+                   if (zeroScalePx[i] >>> 24) = 0u && zeroScalePx[i] <> fullScalePx[i] then
+                       yield i |]
+
+        let pickUnchanged =
+            [| for i in 0..2 .. zeroScalePx.Length - 2 -> (zeroScalePx[i] >>> 24) = (fullScalePx[i] >>> 24) |]
+            |> Array.forall id
+
+        check
+            "inverted-hull MSAA geometry outline extrudes per-vertex EdgeScale without altering picking mask"
+            (bgAlteredByHull.Length > 20 && pickUnchanged)
+
+        // Colored Braille mode: emits only U+0020 or U+2801..U+28FF, preserves chromatic hues, and matches picking.
+        let brailleScene =
+            let baseM = model true 1.f false
+
+            { baseM with
+                Textures =
+                    [| { Width = 2
+                         Height = 1
+                         Pixels = [| Rgba32(240uy, 70uy, 85uy, 255uy); Rgba32(60uy, 210uy, 245uy, 255uy) |] } |]
+                Materials =
+                    [| { baseM.Materials[0] with
+                           Texture = 0
+                           Diffuse = Vector4.One } |]
+                Vertices =
+                    baseM.Vertices
+                    |> Array.mapi (fun idx v ->
+                        { v with
+                            UV =
+                                Vector2(
+                                    (if v.Position.X < 0.f then 0.05f else 0.95f),
+                                    (if idx % 2 = 0 then 0.2f else 0.8f)
+                                ) }) }
+
+        use fullR =
+            new StageRenderer.Renderer(brailleScene, studio = true, glyphMode = AvatarGlyphMode.Full)
+
+        use brailleR =
+            new StageRenderer.Renderer(brailleScene, studio = true, glyphMode = AvatarGlyphMode.Braille)
+
+        use fullCells = fullR.RenderFrame(state, 40, 20)
+        use brailleCells = brailleR.RenderFrame(state, 40, 20)
+        let fw = fullCells.Words.ToArray()
+        let bw = brailleCells.Words.ToArray()
+        let mutable occupiedBraille = 0
+        let mutable warmCount = 0
+        let mutable coolCount = 0
+        let mutable validRepertoire = true
+        let mutable pickingMatches = true
+
+        for cell in 0 .. (40 * 20) - 1 do
+            let o = cell * 5
+            let cp = bw[o]
+            let fg = bw[o + 1]
+            let mat = bw[o + 3]
+
+            if cp <> 32u && (cp < 0x2801u || cp > 0x28ffu) then
+                validRepertoire <- false
+
+            if mat <> fw[o + 3] || bw[o + 4] <> fw[o + 4] then
+                pickingMatches <- false
+
+            if cp >= 0x2801u && cp <= 0x28ffu then
+                occupiedBraille <- occupiedBraille + 1
+                let r = int ((fg >>> 16) &&& 255u)
+                let b = int (fg &&& 255u)
+
+                if r > b + 40 then
+                    warmCount <- warmCount + 1
+                elif b > r + 40 then
+                    coolCount <- coolCount + 1
+
+        check
+            "colored Braille mode emits admitted U+2801..U+28FF glyphs with preserved hues and picking"
+            (validRepertoire
+             && pickingMatches
+             && occupiedBraille > 20
+             && warmCount > 5
+             && coolCount > 5)
+
+        // 5. Studio additive sphere-map (.spa, SphereMode = 2) fusion preserves luster even at authoredBlend = 0.
+        let spaFingerprint = String.replicate 64 "9"
+
+        let renderSpa sphereMode =
+            let baseM = model true 1.f false
+
+            let spaModel =
+                { baseM with
+                    Name = "spa-test"
+                    SourceSha256 = Some spaFingerprint
+                    Textures =
+                        [| { Width = 1
+                             Height = 1
+                             Pixels = [| Rgba32(25uy, 30uy, 40uy, 255uy) |] }
+                           { Width = 1
+                             Height = 1
+                             Pixels = [| Rgba32(120uy, 235uy, 250uy, 255uy) |] } |]
+                    Materials =
+                        [| { baseM.Materials[0] with
+                               Texture = 0
+                               Diffuse = Vector4.One
+                               SphereTexture = if sphereMode = 0 then -1 else 1
+                               SphereMode = sphereMode } |] }
+
+            let spaProfile = IO.Path.Combine(tempRoot, "spa-profile.json")
+
+            IO.File.WriteAllText(
+                spaProfile,
+                Text.Json.JsonSerializer.Serialize
+                    {| version = 2
+                       model = "spa-test"
+                       modelSha256 = spaFingerprint
+                       lighting =
+                        {| direction = [| -0.35f; 0.45f; -0.82f |]
+                           key = 1.0f
+                           fill = 0.2f
+                           rim = 0.f
+                           shadow = 0.f
+                           exposure = 1.f |}
+                       materials =
+                        [| {| index = 0
+                              name = spaModel.Materials[0].Name
+                              role = "generic"
+                              roughness = 0.9f
+                              authoredBlend = 0.f |} |] |}
+            )
+
+            use r = new StageRenderer.Renderer(spaModel, materialProfile = spaProfile)
+            use px = r.RenderPixels(state, 320, 192)
+            px.Words[(96 * 320 + 160) * 2]
+
+        let noSpaWord = renderSpa 0
+        let withSpaWord = renderSpa 2
+
+        check
+            "Studio mode preserves PMX .spa additive sphere-map luster at zero authoredBlend"
+            (rgbSum withSpaWord > rgbSum noSpaWord + 80)
+
+        // 6. Anime see-through bangs (brow_bleed) transmits occluded eyebrows without altering unoccluded eyebrows.
+        let bleedFingerprint = String.replicate 64 "8"
+
+        let renderBrowBleed browZ seeThrough =
+            let quad z =
+                [| for x, y in [ -0.8f, 0.2f; -0.8f, 1.8f; 0.8f, 1.8f; 0.8f, 0.2f ] ->
+                       { Position = Vector3(x, y, z)
+                         Normal = -Vector3.UnitZ
+                         UV = Vector2.Zero
+                         Bones = [| 0 |]
+                         Weights = [| 1.f |]
+                         Sdef = None
+                         EdgeScale = 1.f } |]
+
+            let bangVerts = quad -0.35f
+            let browVerts = quad browZ
+
+            let mkMat name color first =
+                { Name = name
+                  Diffuse = color
+                  Texture = -1
+                  Specular = Vector3.Zero
+                  Shininess = 0.f
+                  Ambient = Vector3.Zero
+                  SphereTexture = -1
+                  SphereMode = 0
+                  ToonTexture = -1
+                  First = first
+                  Count = 6
+                  DoubleSided = false
+                  EdgeEnabled = false
+                  EdgeSize = 0.f
+                  EdgeColor = Vector4.Zero }
+
+            let bleedModel =
+                { Name = "bleed-test"
+                  SourceSha256 = Some bleedFingerprint
+                  Vertices = Array.append bangVerts browVerts
+                  Indices = [| 0; 1; 2; 0; 2; 3; 4; 5; 6; 4; 6; 7 |]
+                  Textures = [||]
+                  Materials =
+                    [| mkMat "bang" (Vector4(0.06f, 0.08f, 0.12f, 1.f)) 0
+                       mkMat "brow" (Vector4(0.95f, 0.25f, 0.30f, 1.f)) 6 |]
+                  Bones = [| Bone.simple "root" Vector3.Zero -1 |]
+                  Morphs = [||]
+                  RigidBodies = [||]
+                  Joints = [||]
+                  Height = 2.f }
+
+            let bleedProfile = IO.Path.Combine(tempRoot, "bleed-profile.json")
+
+            IO.File.WriteAllText(
+                bleedProfile,
+                Text.Json.JsonSerializer.Serialize
+                    {| version = 2
+                       model = "bleed-test"
+                       modelSha256 = bleedFingerprint
+                       lighting =
+                        {| direction = [| -0.35f; 0.45f; -0.82f |]
+                           key = 1.1f
+                           fill = 0.3f
+                           rim = 0.f
+                           shadow = 0.f
+                           exposure = 1.f |}
+                       materials =
+                        [| box
+                               {| index = 0
+                                  name = "bang"
+                                  role = "hair"
+                                  hairSpecular = 0.f
+                                  authoredBlend = 0.f |}
+                           box
+                               {| index = 1
+                                  name = "brow"
+                                  role = "generic"
+                                  seeThrough = seeThrough
+                                  authoredBlend = 0.5f |} |] |}
+            )
+
+            use r = new StageRenderer.Renderer(bleedModel, materialProfile = bleedProfile)
+            use px = r.RenderPixels(state, 320, 192)
+            px.Words[(96 * 320 + 160) * 2]
+
+        let occludedOff = renderBrowBleed -0.10f 0.f
+        let occludedOn = renderBrowBleed -0.10f 0.45f
+        let unoccludedOff = renderBrowBleed -0.55f 0.f
+        let unoccludedOn = renderBrowBleed -0.55f 0.45f
+
+        check
+            "see-through bangs transmits occluded eyebrows while leaving unoccluded eyebrows unchanged"
+            (channel 0 occludedOn > channel 0 occludedOff + 35
+             && unoccludedOn = unoccludedOff)
+    finally
+        IO.Directory.Delete(tempRoot, true)
+
+checkAnimeAndPipelineExtensions ()

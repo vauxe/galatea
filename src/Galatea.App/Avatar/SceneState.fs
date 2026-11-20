@@ -23,6 +23,13 @@ type Expression =
     | Surprise
     | Shy
 
+[<RequireQualifiedAccess>]
+type AvatarRenderMode =
+    | Full
+    | Braille
+    | Graphics
+    | Sixel
+
 type SceneState =
     { Time: float
       Yaw: float32
@@ -35,7 +42,8 @@ type SceneState =
       Expression: Expression
       SpeakingUntil: float
       Gaze: Vector2
-      Light: int }
+      Light: int
+      Mode: AvatarRenderMode }
 
 module CameraInput =
     let private pitchLimit = 89.f * MathF.PI / 180.f

@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Text
+open System.Text.Json
 open Galatea.Avatar
 open Galatea.App.ResultWorkflow
 open Galatea.Protocol
@@ -17,39 +18,12 @@ type ClientPreferences = { avatar: AvatarOptions option }
 module ClientPreferences =
     let defaults: ClientPreferences = { avatar = None }
 
-    type AvatarFile =
-        { model: string
-          toons: string option
-          materials: string option
-          motion: string option
-          gpu: string option
-          lighting: string option
-          render_fps: float option
-          output_fps: float option }
-
     /// Wire shape of `tui.json`. Legacy presentation keys are accepted and ignored on load.
     type File =
-        { avatar: AvatarFile option
+        { avatar: JsonElement option
           appearance: string option
           color_enabled: bool option
           simple_symbols: bool option }
-
-    let private lightingWire =
-        [ AvatarLighting.Studio, "studio"; AvatarLighting.Authored, "authored" ]
-
-    let private wireName table value =
-        table
-        |> List.pick (fun (candidate, name) -> if candidate = value then Some name else None)
-
-    let private parseWire table missingValue errorMessage value =
-        match value with
-        | None -> Ok missingValue
-        | Some raw ->
-            table
-            |> List.tryPick (fun (candidate, name) -> if name = raw then Some candidate else None)
-            |> ofOption errorMessage
-
-    let private lightingName = wireName lightingWire
 
     let validate (preferences: ClientPreferences) =
         match preferences.avatar with
@@ -95,46 +69,26 @@ module ClientPreferences =
         | :? IOException as failure -> Error failure.Message
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
-    let private parseLighting =
-        parseWire lightingWire AvatarLighting.Studio "$.avatar.lighting must be studio or authored."
-
-    let private parseAvatar (file: AvatarFile) =
-        result {
-            let! lighting = parseLighting file.lighting
-
-            let options =
-                { Model = file.model
-                  Toons = file.toons
-                  Materials = file.materials
-                  Motion = file.motion
-                  Gpu = file.gpu
-                  Lighting = lighting
-                  RenderFps = defaultArg file.render_fps 60.
-                  OutputFps = defaultArg file.output_fps 60. }
-
-            return!
-                AvatarOptions.tryValidate options
-                |> Result.mapError (fun reason -> "$.avatar." + reason)
-        }
-
     let private fromFile (file: File) : Result<ClientPreferences, string> =
         result {
-            let! avatar = file.avatar |> traverseOption parseAvatar
+            let! avatar =
+                match file.avatar with
+                | None -> Ok None
+                | Some element ->
+                    AvatarOptions.tryParse element
+                    |> Result.mapError (fun reason ->
+                        if reason.StartsWith("$", StringComparison.Ordinal) then
+                            "$.avatar" + reason.Substring 1
+                        else
+                            "$.avatar." + reason)
+
             return { avatar = avatar }
         }
 
     let private toFile (preferences: ClientPreferences) : File =
         { avatar =
             preferences.avatar
-            |> Option.map (fun options ->
-                { model = options.Model
-                  toons = options.Toons
-                  materials = options.Materials
-                  motion = options.Motion
-                  gpu = options.Gpu
-                  lighting = Some(lightingName options.Lighting)
-                  render_fps = Some options.RenderFps
-                  output_fps = Some options.OutputFps })
+            |> Option.map (fun options -> AvatarOptions.toJson (Some options))
           appearance = None
           color_enabled = None
           simple_symbols = None }

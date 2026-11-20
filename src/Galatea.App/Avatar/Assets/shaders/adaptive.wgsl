@@ -1,5 +1,5 @@
-// Bounded two-color fitting with a current-frame quality bound and temporal regularization.
-struct Options { columns:u32, rows:u32, reset:u32, reserved:u32 }
+// Bounded two-color fitting with a current-frame quality bound, temporal regularization, and colored Braille mode.
+struct Options { columns:u32, rows:u32, reset:u32, mode:u32 }
 struct Cell { codepoint:u32, foreground:u32, background:u32, material:u32, worldY:u32 }
 @group(0) @binding(0) var scene:texture_2d<f32>;
 @group(0) @binding(1) var picking:texture_2d<u32>;
@@ -109,12 +109,21 @@ fn residual(fit:Fit)->f32 {
            ((partial[4]+partial[5])+(partial[6]+partial[7]));
 }
 fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.index<b.index); }
+fn braille_bit(sx:u32,sy:u32)->u32 {
+    if sy<3u { return 1u<<(sx*3u+sy); }
+    return select(0x40u,0x80u,sx==1u);
+}
+fn bayer4(x:u32,y:u32)->f32 {
+    let m0=(((x^y)&1u)<<1u)|(y&1u);
+    let m1=((((x>>1u)^(y>>1u))&1u)<<1u)|((y>>1u)&1u);
+    return 0.08+(f32((m0<<2u)|m1)+0.5)/16.0*0.74;
+}
 @compute @workgroup_size(128) fn main(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
     let cell=group.y*options.columns+group.x;
     let pos=vec2<i32>(group.xy*vec2(8u,16u)+vec2(lane%8u,lane/8u));
     let sampleIndex=u32(pos.y)*options.columns*8u+u32(pos.x);
     let pick=textureLoad(picking,pos,0);
-    let word=source[sampleIndex].x&0xffffffu;
+    let word=source[sampleIndex].x;
     let color=unpack(word);
     samples[lane]=color;
     picks[lane]=vec2(pick.x&255u,pick.y|(pick.z<<16u));
@@ -136,7 +145,11 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
         }
         historyAllowed=select(0u,1u,options.reset==0u);
         historyIndex=0u;
-        if historyAllowed!=0u {
+        if options.mode==1u {
+            if historyCodepoint!=32u && (historyCodepoint<0x2801u || historyCodepoint>0x28ffu) {
+                historyAllowed=0u;
+            }
+        } else if historyAllowed!=0u {
             var lower=0u;var upper=glyphCount();
             while lower<upper {
                 let middle=(lower+upper)/2u;
@@ -156,6 +169,127 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
         if lane==0u {
             let color=packed(mean(total,128u));
             cells[cell].codepoint=32u;cells[cell].foreground=color;cells[cell].background=color;
+        }
+        return;
+    }
+    if options.mode==1u {
+        if lane==0u {
+            var occTotal=0u;
+            var occSum=vec3(0u);
+            var subOcc:array<u32,8>;
+            var subRgb:array<vec3<f32>,8>;
+            var subLuma:array<f32,8>;
+            var minLuma=1.0;
+            var maxLuma=0.0;
+            var weightedLuma=0.0;
+            var bestSub=0u;
+            var bestWeight=-1.0;
+            for(var q=0u;q<8u;q++) {
+                let sx=q>>2u;
+                let sy=q&3u;
+                var qOcc=0u;
+                var qSum=vec3(0u);
+                for(var dy=0u;dy<4u;dy++) {
+                    let row=(sy*4u+dy)*8u+sx*4u;
+                    for(var dx=0u;dx<4u;dx++) {
+                        let idx=row+dx;
+                        if picks[idx].x!=0u {
+                            qOcc+=1u;
+                            qSum+=samples[idx];
+                        }
+                    }
+                }
+                subOcc[q]=qOcc;
+                occTotal+=qOcc;
+                occSum+=qSum;
+                if qOcc>0u {
+                    let rgb=vec3<f32>(qSum)/f32(qOcc);
+                    let luma=dot(rgb,vec3(0.299,0.587,0.114))/255.0;
+                    subRgb[q]=rgb;
+                    subLuma[q]=luma;
+                    minLuma=min(minLuma,luma);
+                    maxLuma=max(maxLuma,luma);
+                    weightedLuma+=luma*f32(qOcc);
+                    let w=f32(qOcc)*(0.25+luma);
+                    if w>bestWeight { bestWeight=w;bestSub=q; }
+                } else {
+                    subRgb[q]=vec3(0.0);
+                    subLuma[q]=0.0;
+                }
+            }
+            var stageBg=vec3(10.0,14.0,22.0);
+            if occTotal<128u {
+                stageBg=min(vec3<f32>(total-occSum)/f32(128u-occTotal),vec3(18.0,22.0,30.0));
+            }
+            let meanLuma=weightedLuma/f32(max(occTotal,1u));
+            let spread=maxLuma-minLuma;
+            let prevMask=select(0u,historyCodepoint-0x2800u,historyAllowed!=0u && historyCodepoint>=0x2801u && historyCodepoint<=0x28ffu);
+            var dotMask=0u;
+            var activeSum=vec3(0.0);
+            var activeWeight=0.0;
+            var inactiveSum=vec3(0.0);
+            var inactiveWeight=0.0;
+            for(var q=0u;q<8u;q++) {
+                let qOcc=subOcc[q];
+                if qOcc==0u { continue; }
+                let sx=q>>2u;
+                let sy=q&3u;
+                let bit=braille_bit(sx,sy);
+                var dotOn=false;
+                if qOcc>=4u {
+                    let occWeight=smoothstep(3.0,9.0,f32(qOcc));
+                    let rawDelta=subLuma[q]-meanLuma;
+                    let negGain=select(1.1,2.6,subLuma[q]<0.20);
+                    let posGain=select(1.6,2.6,spread>0.12);
+                    let localEdge=select(max(rawDelta*negGain,-0.42),rawDelta*posGain,rawDelta>=0.0);
+                    let hyst=select(0.0,select(-0.045,0.045,(prevMask&bit)!=0u),historyAllowed!=0u);
+                    let density=clamp((0.32+0.66*subLuma[q]+localEdge)*occWeight+hyst,0.0,1.0);
+                    let thresh=bayer4((group.x*2u+sx)&3u,(group.y*4u+sy)&3u);
+                    dotOn=density>=thresh;
+                } else if occTotal<8u && q==bestSub && qOcc>=2u {
+                    dotOn=true;
+                }
+                let cMax=max(subRgb[q].x,max(subRgb[q].y,subRgb[q].z));
+                let cMin=min(subRgb[q].x,min(subRgb[q].y,subRgb[q].z));
+                let sat=(cMax-cMin)/max(cMax,1.0);
+                let chromaW=f32(qOcc)*(1.0+1.65*sat);
+                if dotOn {
+                    dotMask|=bit;
+                    activeSum+=subRgb[q]*chromaW;
+                    activeWeight+=chromaW;
+                } else {
+                    inactiveSum+=subRgb[q]*f32(qOcc);
+                    inactiveWeight+=f32(qOcc);
+                }
+            }
+            if dotMask==0u && occTotal>=6u {
+                let bBit=braille_bit(bestSub>>2u,bestSub&3u);
+                dotMask=bBit;
+                activeSum=subRgb[bestSub]*f32(subOcc[bestSub]);
+                activeWeight=f32(subOcc[bestSub]);
+            }
+            if dotMask==0u {
+                let bgCode=packed(vec3<u32>(clamp(floor(stageBg+vec3(0.5)),vec3(0.0),vec3(255.0))));
+                cells[cell].codepoint=32u;
+                cells[cell].foreground=bgCode;
+                cells[cell].background=bgCode;
+            } else {
+                let rawFg=activeSum/max(activeWeight,1.0);
+                let peak=max(rawFg.x,max(rawFg.y,rawFg.z));
+                let boost=clamp(1.0-peak/285.0,0.28,1.0);
+                let liftedFg=clamp(mix(rawFg,min(rawFg*1.18+vec3(5.0),vec3(255.0)),boost),vec3(0.0),vec3(255.0));
+                var outBg=stageBg;
+                if occTotal>=116u {
+                    let interior=f32(occTotal-116u)/12.0;
+                    let darkRef=select(rawFg,min(rawFg,inactiveSum/max(inactiveWeight,1.0)),inactiveWeight>0.0);
+                    outBg=mix(stageBg,darkRef,0.13*interior);
+                }
+                let fgPacked=packed(vec3<u32>(floor(liftedFg+vec3(0.5))));
+                let bgPacked=packed(vec3<u32>(clamp(floor(outBg+vec3(0.5)),vec3(0.0),vec3(255.0))));
+                cells[cell].codepoint=0x2800u+dotMask;
+                cells[cell].foreground=fgPacked;
+                cells[cell].background=bgPacked;
+            }
         }
         return;
     }

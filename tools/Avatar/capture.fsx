@@ -30,6 +30,7 @@ let supported =
           "--motion-profile"
           "--motion-action"
           "--motion-view"
+          "--glyphs"
           "--gpu"
           "--columns"
           "--rows"
@@ -76,6 +77,13 @@ let motionComposition =
     | Some "portrait" -> Composition.UpperBody
     | Some "full" -> Composition.Full
     | _ -> invalidArg "--motion-view" "Use portrait or full."
+
+let glyphMode =
+    match optional "--glyphs" with
+    | None
+    | Some "full" -> AvatarGlyphMode.Full
+    | Some "braille" -> AvatarGlyphMode.Braille
+    | _ -> invalidArg "--glyphs" "Use full or braille."
 
 let modelPath = Path.GetFullPath(required "--model")
 let output = Path.GetFullPath(required "--output")
@@ -144,7 +152,8 @@ let renderer =
         model,
         ?gpu = optional "--gpu",
         ?materialProfile = optional "--profile",
-        ?motionProfile = optional "--motion-profile"
+        ?motionProfile = optional "--motion-profile",
+        glyphMode = glyphMode
     )
 
 let atlasPath = Path.Combine(NativeLibraries.AssetDirectory, "shaders/glyphs.bin")
@@ -202,7 +211,13 @@ writeJson
        profile = optional "--profile"
        profileSha256 = optional "--profile" |> Option.map hashFile
        motionProfile = optional "--motion-profile"
-       motionProfileSha256 = optional "--motion-profile" |> Option.map hashFile
+       motionProfileSha256 =
+        optional "--motion-profile"
+        |> Option.bind (fun p ->
+            if String.Equals(p, "authored", StringComparison.OrdinalIgnoreCase) then
+                None
+            else
+                Some(hashFile p))
        textures = textures
        sources = sources
        binaries = binaryFiles
@@ -303,7 +318,18 @@ try
           "full", Scene.fullView Scene.initial
           "warm", { Scene.initial with Light = 1 } ] do
         renderer.Reset()
-        capture name state
+
+        let settled =
+            if (optional "--motion-profile").IsSome then
+                for step in 0..36 do
+                    use _ = renderer.RenderFrame({ state with Time = float step / 30. }, 16, 8)
+                    ()
+
+                { state with Time = 1.2 }
+            else
+                state
+
+        capture name settled
 
     renderer.Reset()
 

@@ -44,6 +44,8 @@ type FrameRequest =
     { State: SceneState
       Columns: int
       Rows: int
+      CellPixelWidth: int
+      CellPixelHeight: int
       Animating: bool
       InputChangedAt: int64 }
 
@@ -53,18 +55,24 @@ type RenderInput =
       Clock: AnimationTime
       Columns: int
       Rows: int
+      CellPixelWidth: int
+      CellPixelHeight: int
       ChangedAt: int64 }
 
-type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows) =
+type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellPixelWidth: int, ?cellPixelHeight: int) =
     let mutable current =
         { State = { state with Time = 0. }
           Clock = clock
           Columns = columns
           Rows = rows
+          CellPixelWidth = defaultArg cellPixelWidth 8
+          CellPixelHeight = defaultArg cellPixelHeight 16
           ChangedAt = Stopwatch.GetTimestamp() }
 
-    member _.Publish(state: SceneState, clock, columns, rows) =
+    member _.Publish(state: SceneState, clock, columns, rows, ?cellPixelWidth: int, ?cellPixelHeight: int) =
         let state = { state with Time = 0. }
+        let cw = defaultArg cellPixelWidth 8
+        let ch = defaultArg cellPixelHeight 16
         let old = current
 
         if
@@ -72,6 +80,8 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows) =
             && old.Clock = clock
             && old.Columns = columns
             && old.Rows = rows
+            && old.CellPixelWidth = cw
+            && old.CellPixelHeight = ch
         then
             false
         else
@@ -81,6 +91,8 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows) =
                   Clock = clock
                   Columns = columns
                   Rows = rows
+                  CellPixelWidth = cw
+                  CellPixelHeight = ch
                   ChangedAt = Stopwatch.GetTimestamp() }
             )
 
@@ -100,6 +112,8 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows) =
                         input.State.Action }
           Columns = input.Columns
           Rows = input.Rows
+          CellPixelWidth = input.CellPixelWidth
+          CellPixelHeight = input.CellPixelHeight
           Animating = not input.Clock.Paused
           InputChangedAt = input.ChangedAt }
 
@@ -154,6 +168,8 @@ module FrameAcceptance =
 
         current.Columns = completed.Columns
         && current.Rows = completed.Rows
+        && current.CellPixelWidth = completed.CellPixelWidth
+        && current.CellPixelHeight = completed.CellPixelHeight
         && current.Animating = completed.Animating
         && (current.Animating || a.Time = b.Time)
         && a.Composition = b.Composition
@@ -162,6 +178,7 @@ module FrameAcceptance =
         && a.Expression = b.Expression
         && a.SpeakingUntil = b.SpeakingUntil
         && a.Light = b.Light
+        && a.Mode = b.Mode
 
 /// Runs independently from terminal output. The capture callback reads an immutable input snapshot.
 /// Zero target FPS means uncapped. Only one GPU call and one completed frame can be retained.
@@ -222,8 +239,8 @@ type FrameCoordinator
                                 let captureMs = Stopwatch.GetElapsedTime(capturedAt).TotalMilliseconds
 
                                 if
-                                    request.Columns < 60
-                                    || request.Rows < 13
+                                    request.Columns < 20
+                                    || request.Rows < 6
                                     || (not request.Animating && previous = Some request)
                                 then
                                     do! changed.WaitAsync(token)
@@ -250,8 +267,14 @@ type FrameCoordinator
                                     previous <- Some request
 
                                     if targetFps > 0. then
+                                        let modeCap =
+                                            match request.State.Mode with
+                                            | AvatarRenderMode.Sixel -> min targetFps 24.
+                                            | AvatarRenderMode.Graphics -> min targetFps 30.
+                                            | _ -> targetFps
+
                                         let remaining =
-                                            1000. / targetFps - Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
+                                            1000. / modeCap - Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
 
                                         if remaining > 0. then
                                             do! Task.Delay(TimeSpan.FromMilliseconds remaining, token)

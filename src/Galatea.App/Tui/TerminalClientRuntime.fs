@@ -558,10 +558,40 @@ module internal TerminalClientRuntime =
                     ClientEvent.Act(ClientAction.Notice "Exit is in progress; the draft has been kept.")
                 | _ -> event
 
-            let effects = apply event
+            let interceptFullComposerDismissal =
+                match event, avatar with
+                | ClientEvent.Act(ClientAction.Escape | ClientAction.DismissOrInterrupt | ClientAction.HandleInterrupt),
+                  Some value when
+                    value.StageMode = Galatea.Avatar.AvatarStageMode.Full
+                    && value.FullComposerOpen
+                    && state.panel.IsNone
+                    && not (ClientComposer.omniPaletteVisible state)
+                    && (ClientComposer.editor state).Length = 0
+                    && (ClientState.conversation state).references.IsEmpty
+                    && not (ClientState.conversation state).shellMode
+                    ->
+                    value.CloseFullComposer()
+                    true
+                | _ -> false
 
-            for effect in effects do
-                execute effect
+            if not interceptFullComposerDismissal then
+                let effects = apply event
+
+                match event, avatar with
+                | ClientEvent.Act(ClientAction.SubmitComposer | ClientAction.SubmitDraft _), Some value when
+                    (ClientComposer.editor state).Length = 0
+                    ->
+                    value.CloseFullComposer()
+                | _, Some value when
+                    value.StageMode = Galatea.Avatar.AvatarStageMode.Full
+                    && not value.FullComposerOpen
+                    && (ClientComposer.editor state).Length > 0
+                    ->
+                    value.OpenFullComposer()
+                | _ -> ()
+
+                for effect in effects do
+                    execute effect
 
 
         let avatarStage columns lines =
@@ -569,13 +599,32 @@ module internal TerminalClientRuntime =
             | Some value when not value.Failed ->
                 let layout = ClientComposer.layout columns lines state
                 let conversationRows = TerminalLayout.minimumConversationRows lines layout
+                let conv = ClientState.conversation state
+                let editor = ClientComposer.editor state
 
-                TerminalLayout.avatarStageLayoutForPanel
+                if
+                    value.StageMode = Galatea.Avatar.AvatarStageMode.Full
+                    && editor.Length > 0
+                    && not value.FullComposerOpen
+                then
+                    value.OpenFullComposer()
+
+                let fullDialogOpen =
+                    value.FullComposerOpen
+                    || editor.Length > 0
+                    || not conv.references.IsEmpty
+                    || conv.shellMode
+                    || ClientState.hasQuestions state
+
+                TerminalLayout.avatarStageLayoutForModeWithDialog
+                    value.StageMode
                     columns
                     lines
                     conversationRows
                     true
+                    (ClientComposer.omniPaletteVisible state)
                     (state.panel |> Option.map _.name)
+                    fullDialogOpen
             | _ -> AvatarLayout.Hidden
 
         let loadConfiguration () = act (ClientAction.QueryConfiguration)
@@ -631,10 +680,22 @@ module internal TerminalClientRuntime =
                             |> Option.exists (fun panel -> TerminalLayout.isRightDrawer panel.name)
 
                         match avatarStage columns lines with
+                        | AvatarLayout.FullStage ->
+                            value.Publish(columns, AvatarView.CanvasHeight(columns, lines), state, coReading = false)
                         | AvatarLayout.LeftStage stageCols ->
-                            value.Publish(stageCols, lines, state, coReading = coReading)
+                            value.Publish(
+                                stageCols,
+                                AvatarView.CanvasHeight(stageCols, lines),
+                                state,
+                                coReading = coReading
+                            )
                         | AvatarLayout.TopCameo stageRows ->
-                            value.Publish(columns, stageRows, state, coReading = false)
+                            value.Publish(
+                                columns,
+                                AvatarView.CanvasHeight(columns, stageRows),
+                                state,
+                                coReading = false
+                            )
                         | AvatarLayout.Hidden -> value.Publish(columns, 0, state, coReading = false))
 
 
@@ -727,6 +788,7 @@ module internal TerminalClientRuntime =
                     view,
                     themeFor =
                         (fun capabilities ->
+                            avatar |> Option.iter (fun value -> value.ConfigureTerminal capabilities)
                             palette <- TerminalTheme.createForCapabilities state.interaction.preferences capabilities
 
                             TerminalTheme.theme false palette),

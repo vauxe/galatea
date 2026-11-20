@@ -1,8 +1,11 @@
 namespace Galatea.Avatar
 
 open System
+open System.Buffers
+open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
+open System.IO.Compression
 open System.IO.Pipes
 open System.Text
 open System.Text.Json
@@ -10,11 +13,12 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.App
+open Galatea.Terminal
 
 type internal IWorkerRenderer =
     inherit IDisposable
     abstract Camera: WorkerCamera
-    abstract Render: SceneState * int * int -> CellFrame
+    abstract Render: SceneState * int * int * int * int -> CellFrame
 
 type internal WorkerDeadlines =
     { Startup: TimeSpan
@@ -69,7 +73,7 @@ module internal WorkerProcess =
                     let mutable stopping = false
 
                     while true do
-                        let! kind, body = WorkerProtocol.read pipe 80 CancellationToken.None
+                        let! kind, body = WorkerProtocol.read pipe WorkerProtocol.requestLimit CancellationToken.None
 
                         if kind = WorkerProtocol.stop && body.Length = 0 && not stopping then
                             stopping <- true
@@ -109,14 +113,13 @@ module internal WorkerProcess =
 
                                 while requests.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult() do
                                     let request = requests.Reader.ReadAsync().AsTask().GetAwaiter().GetResult()
-                                    let state, columns, rows = WorkerProtocol.decodeRequest request
-                                    use frame = renderer.Render(state, columns, rows)
 
-                                    WorkerProtocol.write
-                                        pipe
-                                        WorkerProtocol.frame
-                                        (WorkerProtocol.encodeFrame frame)
-                                        CancellationToken.None
+                                    let state, columns, rows, cellPixelWidth, cellPixelHeight =
+                                        WorkerProtocol.decodeRequest request
+
+                                    use frame = renderer.Render(state, columns, rows, cellPixelWidth, cellPixelHeight)
+
+                                    WorkerProtocol.writeFrame pipe frame CancellationToken.None
                                     |> fun work -> work.GetAwaiter().GetResult()
                             // boundary: GPU render loop thread boundary reports failure over the pipe before disposing renderer.
                             with error ->
@@ -143,9 +146,124 @@ module internal WorkerProcess =
                 return 2
         }
 
+    let private crcTable =
+        Array.init 256 (fun idx ->
+            let mutable c = uint32 idx
+
+            for _ in 1..8 do
+                c <- (c >>> 1) ^^^ (if c &&& 1u = 1u then 0xedb88320u else 0u)
+
+            c)
+
+    let private pngSignature = [| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]
+    let private ihdrTag = "IHDR"B
+    let private idatTag = "IDAT"B
+    let private iendTag = "IEND"B
+
+    type private PngScratch() =
+        let pngStream = new MemoryStream(65536)
+        let compressedStream = new MemoryStream(65536)
+        let headerBuf = Array.zeroCreate<byte> 4
+        let ihdr = Array.zeroCreate<byte> 13
+        let mutable filteredBuf = Array.empty<byte>
+
+        let writeBigEndian (value: int) =
+            BinaryPrimitives.WriteInt32BigEndian(headerBuf.AsSpan(), value)
+            pngStream.Write(headerBuf, 0, 4)
+
+        let writeChunk (typeBytes: byte array) (data: byte array) (count: int) =
+            writeBigEndian count
+            pngStream.Write(typeBytes, 0, 4)
+
+            if count > 0 then
+                pngStream.Write(data, 0, count)
+
+            let mutable crc = 0xffffffffu
+            crc <- (crc >>> 8) ^^^ crcTable[int ((crc ^^^ uint32 typeBytes[0]) &&& 0xffu)]
+            crc <- (crc >>> 8) ^^^ crcTable[int ((crc ^^^ uint32 typeBytes[1]) &&& 0xffu)]
+            crc <- (crc >>> 8) ^^^ crcTable[int ((crc ^^^ uint32 typeBytes[2]) &&& 0xffu)]
+            crc <- (crc >>> 8) ^^^ crcTable[int ((crc ^^^ uint32 typeBytes[3]) &&& 0xffu)]
+
+            for i = 0 to count - 1 do
+                crc <- (crc >>> 8) ^^^ crcTable[int ((crc ^^^ uint32 data[i]) &&& 0xffu)]
+
+            writeBigEndian (int (~~~crc))
+
+        member _.EncodeUtf8 (width: int) (height: int) (samples: uint32 array) =
+            let rowStride = 1 + width * 3
+            let totalFiltered = height * rowStride
+
+            if filteredBuf.Length < totalFiltered then
+                filteredBuf <- Array.zeroCreate<byte> totalFiltered
+
+            for y = 0 to height - 1 do
+                let mutable prevR, prevG, prevB = 0uy, 0uy, 0uy
+                let rowBase = y * width * 2
+                let mutable outIdx = y * rowStride
+                filteredBuf[outIdx] <- 1uy // PNG Sub filter yields smaller compressed stage gradients.
+                outIdx <- outIdx + 1
+
+                for x = 0 to width - 1 do
+                    let word = samples[rowBase + x * 2]
+                    let r = byte word
+                    let g = byte (word >>> 8)
+                    let b = byte (word >>> 16)
+                    filteredBuf[outIdx] <- r - prevR
+                    filteredBuf[outIdx + 1] <- g - prevG
+                    filteredBuf[outIdx + 2] <- b - prevB
+                    outIdx <- outIdx + 3
+                    prevR <- r
+                    prevG <- g
+                    prevB <- b
+
+            compressedStream.SetLength 0L
+            compressedStream.Position <- 0L
+
+            do
+                use zlib = new ZLibStream(compressedStream, CompressionLevel.Fastest, true)
+                zlib.Write(filteredBuf, 0, totalFiltered)
+
+            pngStream.SetLength 0L
+            pngStream.Position <- 0L
+            pngStream.Write(pngSignature, 0, 8)
+            BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0, 4), width)
+            BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4, 4), height)
+            ihdr[8] <- 8uy
+            ihdr[9] <- 2uy
+            writeChunk ihdrTag ihdr 13
+            writeChunk idatTag (compressedStream.GetBuffer()) (int compressedStream.Length)
+            writeChunk iendTag Array.empty 0
+
+            let pngLen = int pngStream.Length
+            let utf8Len = Buffers.Text.Base64.GetMaxEncodedToUtf8Length pngLen
+            let rentedUtf8 = ArrayPool<byte>.Shared.Rent utf8Len
+            let mutable consumed = 0
+            let mutable written = 0
+
+            try
+                Buffers.Text.Base64.EncodeToUtf8(
+                    ReadOnlySpan<byte>(pngStream.GetBuffer(), 0, pngLen),
+                    rentedUtf8.AsSpan(0, utf8Len),
+                    &consumed,
+                    &written
+                )
+                |> ignore
+
+                struct (rentedUtf8, written)
+            with _ ->
+                ArrayPool<byte>.Shared.Return rentedUtf8
+                reraise ()
+
+        interface IDisposable with
+            member _.Dispose() =
+                compressedStream.Dispose()
+                pngStream.Dispose()
+
     let private create options =
         let model = Model.loadWithAssets options.Model options.Toons
         let face, bounds = Camera.faceAnchor model, Camera.fullBounds model
+        let pngScratch = new PngScratch()
+        let sixelEncoder = SixelCodec.Encoder()
 
         let renderer =
             new StageRenderer.Renderer(
@@ -153,7 +271,10 @@ module internal WorkerProcess =
                 ?gpu = options.Gpu,
                 studio = (options.Lighting = AvatarLighting.Studio),
                 ?materialProfile = options.Materials,
-                ?motionProfile = options.Motion
+                ?motionProfile = options.Motion,
+                ?fontPath = options.Font,
+                glyphMode = options.Glyphs,
+                bounds = bounds
             )
 
         { new IWorkerRenderer with
@@ -163,10 +284,38 @@ module internal WorkerProcess =
                   Height = model.Height
                   Bounds = bounds }
 
-            member _.Render(state, columns, rows) =
-                renderer.RenderFrame(state, columns, rows)
+            member _.Render(state, columns, rows, cellPixelWidth, cellPixelHeight) =
+                match state.Mode with
+                | AvatarRenderMode.Graphics ->
+                    renderer.SetGlyphMode AvatarGlyphMode.Full
 
-            member _.Dispose() = (renderer :> IDisposable).Dispose() }
+                    renderer.RenderGraphicsFrame(
+                        state,
+                        columns,
+                        rows,
+                        pngScratch.EncodeUtf8,
+                        graphicsFormat = GraphicsFormat.KittyPng
+                    )
+                | AvatarRenderMode.Sixel ->
+                    renderer.SetGlyphMode AvatarGlyphMode.Full
+
+                    renderer.RenderGraphicsFrame(
+                        state,
+                        columns,
+                        rows,
+                        sixelEncoder.EncodeUtf8 cellPixelWidth cellPixelHeight,
+                        graphicsFormat = GraphicsFormat.SixelDcs
+                    )
+                | AvatarRenderMode.Braille ->
+                    renderer.SetGlyphMode AvatarGlyphMode.Braille
+                    renderer.RenderFrame(state, columns, rows)
+                | AvatarRenderMode.Full ->
+                    renderer.SetGlyphMode AvatarGlyphMode.Full
+                    renderer.RenderFrame(state, columns, rows)
+
+            member _.Dispose() =
+                (pngScratch :> IDisposable).Dispose()
+                (renderer :> IDisposable).Dispose() }
 
     let tryRun arguments =
         match arguments with
@@ -353,9 +502,21 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                                 (WorkerProtocol.encodeRequest request)
                                 timeout.Token
 
-                        let limit = max 4096 (WorkerProtocol.dimensions request.Columns request.Rows)
-                        let! body = receive connection WorkerProtocol.frame limit timeout.Token
-                        return WorkerProtocol.decodeFrame request.Columns request.Rows body
+                        let limit =
+                            if
+                                request.State.Mode = AvatarRenderMode.Graphics
+                                || request.State.Mode = AvatarRenderMode.Sixel
+                            then
+                                WorkerProtocol.maximumGraphicsFrameBytes
+                            else
+                                max 4096 (WorkerProtocol.dimensions request.Columns request.Rows)
+
+                        let! kind, body = WorkerProtocol.read connection limit timeout.Token
+
+                        if kind = WorkerProtocol.error then
+                            raise (IOException("Avatar worker: " + Encoding.UTF8.GetString body))
+
+                        return WorkerProtocol.decodeFrameWithKind kind request.Columns request.Rows body
                     with :? OperationCanceledException when not token.IsCancellationRequested ->
                         return raise (TimeoutException "Avatar worker rendering timed out.")
                 with error ->

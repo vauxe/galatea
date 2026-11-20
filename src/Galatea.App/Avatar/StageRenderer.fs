@@ -1,11 +1,23 @@
 namespace Galatea.Avatar
 
 open System
+open System.Numerics
 open System.Threading
+open Galatea.Terminal
 
 /// Adaptive rendering requires a hardware GPU. Errors propagate to the terminal lifecycle.
 module StageRenderer =
-    type Renderer(model: Model, ?gpu: string, ?studio: bool, ?materialProfile: string, ?motionProfile: string) =
+    type Renderer
+        (
+            model: Model,
+            ?gpu: string,
+            ?studio: bool,
+            ?materialProfile: string,
+            ?motionProfile: string,
+            ?fontPath: string,
+            ?glyphMode: AvatarGlyphMode,
+            ?bounds: Vector3 array
+        ) =
         do
             match Environment.GetEnvironmentVariable("GALATEA_RENDERER") with
             | null
@@ -23,11 +35,34 @@ module StageRenderer =
             if not (List.contains backend [ "auto"; "vulkan"; "gl"; "dx12"; "metal" ]) then
                 invalidArg "GALATEA_GPU_BACKEND" "Use auto, vulkan, gl, dx12, or metal."
 
-        let motion = motionProfile |> Option.map (SecondaryMotion.load model)
-        let animator = Animator.Evaluator(model, ?motion = motion)
+        let isVmd =
+            motionProfile
+            |> Option.exists (fun p -> p.EndsWith(".vmd", StringComparison.OrdinalIgnoreCase))
+
+        let vmd =
+            if isVmd then
+                motionProfile |> Option.map (Vmd.load model)
+            else
+                None
+
+        let motion =
+            if isVmd then
+                Some(SecondaryMotion.fromModel model)
+            else
+                motionProfile |> Option.map (SecondaryMotion.load model)
+
+        let animator = Animator.Evaluator(model, ?motion = motion, ?vmd = vmd)
 
         let gpu =
-            new GpuRaster.Renderer(model, ?gpu = gpu, ?studio = studio, ?materialProfile = materialProfile)
+            new GpuRaster.Renderer(
+                model,
+                ?gpu = gpu,
+                ?studio = studio,
+                ?materialProfile = materialProfile,
+                ?fontPath = fontPath,
+                ?glyphMode = glyphMode,
+                ?bounds = bounds
+            )
 
         let gate = obj ()
         let mutable previous: SceneState option = None
@@ -36,6 +71,20 @@ module StageRenderer =
         let check () =
             ObjectDisposedException.ThrowIf(disposed, "StageRenderer.Renderer")
 
+        let isCameraJump (old: SceneState) (next: SceneState) =
+            let yawDelta = abs (MathF.IEEERemainder(next.Yaw - old.Yaw, MathF.Tau))
+            let pitchDelta = abs (next.Pitch - old.Pitch)
+
+            let zoomRatio =
+                max (next.Zoom / max 0.01f old.Zoom) (old.Zoom / max 0.01f next.Zoom)
+
+            let panDelta = Vector3.Distance(next.Pan, old.Pan)
+
+            yawDelta > 0.35f
+            || pitchDelta > 0.35f
+            || zoomRatio > 1.25f
+            || panDelta > max 0.05f (model.Height * 0.25f)
+
         let prepare state =
             check ()
 
@@ -43,14 +92,9 @@ module StageRenderer =
             | Some old when
                 old.Composition <> state.Composition
                 || old.Light <> state.Light
-                || old.Action <> state.Action
-                || old.ActionStart <> state.ActionStart
-                || old.Expression <> state.Expression
-                || old.Yaw <> state.Yaw
-                || old.Pitch <> state.Pitch
-                || old.Zoom <> state.Zoom
-                || old.Pan <> state.Pan
+                || old.Mode <> state.Mode
                 || old.Time > state.Time
+                || isCameraJump old state
                 ->
                 gpu.Reset()
             | _ -> ()
@@ -68,6 +112,11 @@ module StageRenderer =
                 animator.Reset()
                 gpu.Reset())
 
+        member _.SetGlyphMode(mode: AvatarGlyphMode) =
+            lock gate (fun () ->
+                check ()
+                gpu.SetGlyphMode mode)
+
         /// Transfers ownership to the caller, which must dispose the frame.
         member _.RenderFrame(state, columns, rows, ?cancellationToken: CancellationToken) =
             lock gate (fun () ->
@@ -83,6 +132,24 @@ module StageRenderer =
                 let token = defaultArg cancellationToken CancellationToken.None
                 token.ThrowIfCancellationRequested()
                 gpu.CaptureFrame(state, prepare state, columns, rows, token))
+
+        member internal _.RenderGraphicsFrame
+            (state, columns, rows, encodeUtf8, ?graphicsFormat: GraphicsFormat, ?cancellationToken: CancellationToken)
+            =
+            lock gate (fun () ->
+                check ()
+                let token = defaultArg cancellationToken CancellationToken.None
+                token.ThrowIfCancellationRequested()
+
+                gpu.RenderGraphicsFrame(
+                    state,
+                    prepare state,
+                    columns,
+                    rows,
+                    encodeUtf8,
+                    token,
+                    ?graphicsFormat = graphicsFormat
+                ))
 
         /// Transfers ownership of a pixel frame without running glyph matching.
         member _.RenderPixels(state, width, height, ?cancellationToken: CancellationToken) =

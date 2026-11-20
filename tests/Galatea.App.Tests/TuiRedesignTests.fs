@@ -510,7 +510,8 @@ let tests =
                         (TerminalLayout.coversConversation medium (Some PanelKind.Files))
                         "narrow drawer sheet covers conversation"
 
-                testCase "TUI-06 dockable avatar stage co-reading breakpoints Braille oscilloscope and F9 HUD toggle"
+                testCase
+                    "TUI-06 dockable avatar stage co-reading breakpoints Braille oscilloscope and conflict-free shortcuts"
                 <| fun () ->
                     match TerminalLayout.avatarStageLayout 120 30 12 true with
                     | AvatarLayout.LeftStage cols ->
@@ -568,11 +569,33 @@ let tests =
                         AvatarLayout.Hidden
                         "disabled avatar stays hidden"
 
+                    Expect.equal
+                        (TerminalLayout.avatarStageLayoutForMode AvatarStageMode.Cinema 160 48 12 true false None)
+                        (AvatarLayout.TopCameo 36)
+                        "Cinema stage allocates 75% viewport height above dialog bar"
+
+                    Expect.equal
+                        (TerminalLayout.avatarStageLayoutForMode AvatarStageMode.Full 160 48 12 true false None)
+                        AvatarLayout.FullStage
+                        "Full stage claims entire terminal when no panel or omni palette is active"
+
+                    Expect.isTrue
+                        (match
+                            TerminalLayout.avatarStageLayoutForMode AvatarStageMode.Full 160 48 12 true true None
+                         with
+                         | AvatarLayout.LeftStage _ -> true
+                         | _ -> false)
+                        "Full stage yields back to Split when Ctrl+P omni palette opens"
+
                     let options =
                         { Model = "synthetic.pmx"
                           Toons = None
                           Materials = None
                           Motion = None
+                          Font = None
+                          Graphics = AvatarGraphics.Off
+                          Glyphs = AvatarGlyphMode.Full
+                          Layout = AvatarStageMode.Split
                           Gpu = None
                           Lighting = AvatarLighting.Studio
                           RenderFps = 60.
@@ -672,15 +695,12 @@ let tests =
                         (beforeHud.Contains("GALATEA / AVATAR", StringComparison.Ordinal))
                         "stage is HUD-free by default"
 
-                    let bindings = Bindings(stubFocusControl ())
-                    avatar.BindShortcuts(bindings, Set.empty)
+                    avatar.CycleStage()
+                    Expect.equal avatar.StageMode AvatarStageMode.Cinema "CycleStage advances Split to Cinema"
 
-                    match bindings.TryFind(KeyPress.Of(Key.Function 9)) with
-                    | Some toggle -> toggle ()
-                    | None -> failtest "Expected F9 HUD toggle binding"
-
+                    avatar.ToggleHelp()
                     let afterHud = renderStageBuffer avatar 36 20 palette
-                    Expect.stringContains afterHud "GALATEA / AVATAR" "F9 toggles stage HUD diagnostics"
+                    Expect.stringContains afterHud "GALATEA / AVATAR" "HUD toggle displays stage diagnostics"
 
                 testCase "TUI-07 74ch vocal lane dynamic envelope spine compacted seam and rewind scrub"
                 <| fun () ->

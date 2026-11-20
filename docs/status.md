@@ -163,7 +163,7 @@ The [client architecture](../src/Galatea.App/Tui/README.md) and [terminal scope]
 - Shell output sharing has a message-size limit below the combined capture limit; oversized results remain local and the refusal is visible.
   See [local shell commands](terminal-client.md#local-shell-commands) for the sharing boundary.
 - Some generated labels still contain Unicode punctuation when simple symbols are selected.
-  Automated unit, interaction, and Linux PTY fixtures cover the dark/light five-tier surface palettes with Phosphor Teal selection contrast, borderless VFD top header, `75%` compaction-threshold context/token horizon gauge without currency estimates, pure-CPU Braille oscilloscope fallback, `74`-column prose lane, active 4-line / completed 1-line dynamic audit spines, compacted-context seams, zero-modal inline `DockedGate` bars (`Question` with `Alt+Enter` approval interlock, in-place `Rewind` with `Alt+F` fork, `Rename`, `Close`), responsive right Inspector drawers (`>= 108` columns) versus full-height sheets (`< 108` columns), wide-screen Live Rack and subagent strip (`Alt+1..9` / `Alt+0`), dual-pane `Ctrl+P` omni-palette, and borderless `LeftStage`/`TopCameo` avatar stage (`>= 132` column co-reading gaze and `F9` HUD toggle).
+  Automated unit, interaction, and Linux PTY fixtures cover the dark/light five-tier surface palettes with Phosphor Teal selection contrast, borderless VFD top header, `75%` compaction-threshold context/token horizon gauge without currency estimates, pure-CPU Braille oscilloscope fallback, `74`-column prose lane, active 4-line / completed 1-line dynamic audit spines, compacted-context seams, zero-modal inline `DockedGate` bars (`Question` with `Alt+Enter` approval interlock, in-place `Rewind` with `Alt+F` fork, `Rename`, `Close`), responsive right Inspector drawers (`>= 108` columns) versus full-height sheets (`< 108` columns), wide-screen Live Rack and subagent strip (`Alt+1..9` / `Alt+0`), dual-pane `Ctrl+P` omni-palette, and borderless `LeftStage`/`TopCameo` avatar stage (`>= 132` column co-reading gaze and `/` or `Ctrl+P` diagnostics toggle).
   Glyph width, font fallback, contrast, clipboard interoperability, and accessibility still require real-terminal acceptance.
 
 ### Terminal rendering and performance
@@ -180,35 +180,29 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
 - Avatar settings are startup-only; the Interface panel preserves them but cannot edit them.
 - Avatar presentation is terminal-only; experimental graphical windows and their command and configuration interfaces have been removed.
 - Same-frame source and reconstructed-character captures are implemented, including asset fingerprints and separate pixel timing.
-  A versioned profile supplies explicit indexed material roles, procedural HDR studio reflections, and optional filtered or multi-direction soft shadows.
+  Version 2 profiles (and deterministic topological studio inference on unprofiled humanoid rigs) supply material roles, procedural HDR studio reflections, lossless PMX `.spa`/`.sph` sphere-map fusion, filtered or multi-direction soft shadows, paired-sample screen-space contact AO, selective HDR bloom, AgX gamut-compressing tone mapping, interior same-material subpixel luma-contrast anti-aliasing, foreground-protected `Close` portrait bokeh depth-of-field, eight-tap screen-space hair-to-face drop shadows, depth-offset screen-space warm/cool silhouette rim light, occluded eyebrow/eyelash `seeThrough` bangs transmission, eye-centered cranial normal smoothing, real-time 3D analytic facial SDF (with optional external `sdfMap` override) and tangent-space `normalMap` textures, skin terminator subsurface scattering, sawtooth Kajiya-Kay dual-lobe hair highlights, upper-eyelid eye shadow with concave iris parallax and dual cornea catchlights, Charlie cloth sheen, and 4× MSAA inverted-hull geometry outlines (using position-welded smooth normals and PMX per-vertex `EdgeScale`) paired with albedo-tinted internal contours.
+  Two-pass ordered premultiplied alpha blending over the 4× MSAA scene target preserves foreground dominance on layered bangs, eyelashes, and eye highlights.
   Optional pigment overrides replace baked texture lighting on uniformly painted surfaces while retaining texture alpha.
-  Optional per-material diffuse bands provide tinted, filtered shape shading while retaining physical cast shadows and material reflections.
-  Local comparisons cover Miku at 80×24 and 120×36, including fixed-frame Windows Terminal captures.
-  These captures show a flatter facial treatment; they do not establish improved glyph reconstruction or full animated terminal acceptance.
-  Authored facial shadow masks, external HDR environments, and local reflection occlusion remain absent.
-  Premium collectible appearance remains an artistic qualification target, not an established equivalence.
-  A local derived Miku asset applies bounded outer-hair normal smoothing; all other model bytes remain identical.
-  Matched motion clips cover this refinement, but coarse silhouettes and painted texture shading remain visible.
+  External HDR environments and local ray-traced reflection occlusion remain absent.
+  Premium collectible appearance remains an artistic qualification target across user-supplied models, not an established equivalence for arbitrary unprofiled assets.
 - Local second-model checks cover Animasa Luka converted from the bundled MMD model into PMX.
   Conversion preserves vertex positions, normals, UVs, and triangle indices; all 31 material roles use explicit profile entries.
   Offline captures cover seven views and ten seconds of animation.
-  Strong reflections expose coarse geometry and normal seams; this establishes compatibility, not premium appearance or MMD physics equivalence.
+  Strong reflections expose coarse geometry and normal seams; this establishes compatibility, not premium appearance or full rigid-body MMD physics equivalence.
   Three optional expression names are absent, and this model has no secondary-motion profile.
-- Single-map soft shadows still produce mottling around layered hair, neck, and collar geometry in the reference character.
-  Optional sixteen-direction shadows reduce visibility error against a local independent ray reference in one fixed pose.
-  This reference excludes material boundaries and translucent pixels; animated contact regions and other assets still require qualification.
-  Finite emitter samples and depth-map resolution still limit contact precision and penumbra smoothness.
+- Adaptive texel-snapped shadow volumes and golden-angle Vogel disk sampling improve portrait shadow density and eliminate grid banding in single-map soft shadows, though finite emitter samples and depth-map resolution still limit contact precision around tightly layered hair, neck, and collar geometry.
+  Optional sixteen-direction shadows reduce visibility error against a local independent ray reference in one fixed pose; animated contact regions and additional assets still require qualification.
 - Local Windows Terminal 1.24 captures cover 80×24 and 120×36 avatar grids with CaskaydiaMono Nerd Font at 16 points.
   All 803 candidate characters advance one cell; captured glyphs show no unexpected empty or missing-control matches.
-  The packaged Fairfax templates still differ from the measured terminal coverage.
-  Runtime font calibration and automatic font adaptation are unsupported.
-  Temporal fitting bounds current-frame error while penalizing changes in the displayed reconstruction.
+  An optional `avatar.font` path rasterizes supported glyphs from a user-supplied TTF or OTF font into an exact 8×16 coverage atlas via SkiaSharp at startup, excluding missing glyphs so the fitter never emits `.notdef` boxes; automatic terminal font auto-detection without a configured path remains unsupported.
+  An optional `avatar.glyphs: "braille"` setting renders colored Unicode Braille characters (`U+2801`–`U+28FF` and `U+0020`), a visible 1-row footer strip below the 3D pixel area exposes mouse hints alongside clickable `[Chars]`/`[Braille]`/`[Graphics]`, `[Split]`/`[Cinema]`/`[Full]`, and contextual `[Reset]` pills (also reachable via `Render mode` and `Stage layout` in `/` or `Ctrl+P`), and `Full` mode displays live assistant subtitles while automatically expanding the bottom composer on direct typing (`Type-to-Chat`) and collapsing back to full screen after send without dedicated global shortcut keys.
+  An optional `avatar.graphics` setting (`true`, `"auto"`, `"kitty"`, or `"sixel"`) emits Kitty graphics protocol PNG placements or adaptive 64-color Sixel DCS bitmaps scaled to reported `CSI 16 t` cell-pixel dimensions outside DEC mode 2026 synchronized text blocks while preserving cell hit-testing and clearing placements under modal scrims; iTerm2 inline image protocol is not implemented, and real-terminal Kitty, Sixel, and Braille acceptance across third-party desktop terminal windows remains open.
+  Temporal fitting bounds current-frame error while penalizing changes in the displayed reconstruction and retaining history across continuous small camera drags.
   Studio reflection integration runs during the native build; driver initialization and first submission still delay the first frame.
   Other font configurations, physical keyboard translation, and human IME operation remain unqualified.
   Cross-cell optimization and approximate candidate indexing are unimplemented.
-- PMX loading supports SDEF but skips non-vertex Morphs; full MMD physics and animation import are absent.
-  Explicit secondary-motion profiles supply fixed-step bone springs with bounded tip-to-capsule collision projection.
-  Mesh collision, segment collision, and self-collision remain absent; conflicting constraints can retain intersections.
+- PMX loading supports BDEF1/2/4, SDEF, Group/Vertex/Bone/primary UV/Material Morphs, translation and rotation bone grants, bounded CCD IK chains with Euler joint limits, bounded 30 FPS `.vmd` bone and Morph track playback with cubic Bezier channel easing, and optional `"motion": "authored"` conversion of PMX rigid bodies and 6DOF spring joints into multi-link bone springs, horizontal skirt/cloth cross-joints, and sphere/capsule colliders.
+  Secondary motion resolves closest segment-to-capsule collisions across full bone links and enforces lateral distance bounds across sibling cross-joints; mesh collision, arbitrary spring-to-spring self-collision, VMD camera/light tracks, and full rigid-body contact simulation remain absent.
   Animation expects common Japanese bone and expression names; alternate naming and automatic rest-pose retargeting are unsupported.
 - GPU submission and readback remain serial. Pipe transfers, selected snapshots, and UI composition still allocate.
   System-wide driver failures and operating-system I/O remain outside the renderer's bounded cleanup waits.

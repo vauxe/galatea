@@ -1,5 +1,7 @@
 namespace Galatea.Tui
 
+open Galatea.Avatar
+
 [<RequireQualifiedAccess>]
 type PanelSurface =
     | DockedGate
@@ -11,6 +13,7 @@ type PanelSurface =
 type AvatarLayout =
     | LeftStage of stageColumns: int
     | TopCameo of stageRows: int
+    | FullStage
     | Hidden
 
 type TerminalLayout =
@@ -79,9 +82,9 @@ module TerminalLayout =
         if not avatarEnabled then
             AvatarLayout.Hidden
         elif columns >= 110 && rows >= 18 then
-            AvatarLayout.LeftStage(min 38 (max 28 (columns * 26 / 100)))
+            AvatarLayout.LeftStage(min 112 (max 32 (min (columns - 66) (columns * 44 / 100))))
         elif columns >= 60 && rows - conversationRows >= 12 then
-            AvatarLayout.TopCameo(min 14 (rows - conversationRows))
+            AvatarLayout.TopCameo(min (max 14 (rows / 2)) (rows - conversationRows))
         else
             AvatarLayout.Hidden
 
@@ -93,10 +96,63 @@ module TerminalLayout =
             | Some name when isBottomSheet name -> AvatarLayout.Hidden
             | Some name when isRightDrawer name ->
                 if columns >= 132 && rows >= 18 then
-                    AvatarLayout.LeftStage(min 28 (max 24 (columns * 18 / 100)))
+                    AvatarLayout.LeftStage(min 48 (max 24 (columns * 20 / 100)))
                 else
                     AvatarLayout.Hidden
             | _ -> avatarStageLayout columns rows conversationRows true
+
+    let avatarStageLayoutForModeWithDialog
+        (mode: AvatarStageMode)
+        columns
+        rows
+        conversationRows
+        avatarEnabled
+        omniVisible
+        (panelOpt: PanelKind option)
+        fullDialogOpen
+        =
+        if not avatarEnabled then
+            AvatarLayout.Hidden
+        else
+            match mode with
+            | AvatarStageMode.Split -> avatarStageLayoutForPanel columns rows conversationRows true panelOpt
+            | AvatarStageMode.Cinema ->
+                match panelOpt with
+                | Some name when isBottomSheet name -> AvatarLayout.Hidden
+                | Some name when isRightDrawer name ->
+                    avatarStageLayoutForPanel columns rows conversationRows true panelOpt
+                | _ ->
+                    let dialogRows = max conversationRows (min 15 (rows * 25 / 100))
+
+                    if columns >= 60 && rows - dialogRows >= 12 then
+                        AvatarLayout.TopCameo(rows - dialogRows)
+                    else
+                        avatarStageLayout columns rows conversationRows true
+            | AvatarStageMode.Full ->
+                if omniVisible || panelOpt.IsSome then
+                    avatarStageLayoutForPanel columns rows conversationRows true panelOpt
+                elif fullDialogOpen then
+                    let dialogRows = max conversationRows (min 14 (rows * 25 / 100))
+
+                    if columns >= 60 && rows - dialogRows >= 10 then
+                        AvatarLayout.TopCameo(rows - dialogRows)
+                    else
+                        avatarStageLayout columns rows conversationRows true
+                elif columns >= 20 && rows >= 8 then
+                    AvatarLayout.FullStage
+                else
+                    AvatarLayout.Hidden
+
+    let avatarStageLayoutForMode
+        (mode: AvatarStageMode)
+        columns
+        rows
+        conversationRows
+        avatarEnabled
+        omniVisible
+        (panelOpt: PanelKind option)
+        =
+        avatarStageLayoutForModeWithDialog mode columns rows conversationRows avatarEnabled omniVisible panelOpt false
 
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.

@@ -64,13 +64,17 @@ Interface preference saves preserve the avatar options.
 | `model` | Required absolute PMX 2.0 path |
 | `toons` | Optional shared Toon texture directory; required when the model references shared Toon textures |
 | `materials` | Optional absolute [studio profile](#material-profiles) path |
-| `motion` | Optional absolute [secondary-motion profile](#secondary-motion) path |
+| `motion` | Optional absolute [secondary-motion profile](#secondary-motion) or `.vmd` motion clip path, or `authored` to derive springs and colliders from PMX rigid bodies and joints |
+| `font` | Optional absolute TTF or OTF font path for runtime 8×16 glyph coverage calibration |
+| `graphics` | `false` by default; `true` or `auto` enables pixel graphics using Kitty PNG when the terminal answers the startup `a=q` Kitty graphics probe (or advertises direct Kitty support outside ConPTY), Sixel when the terminal advertises Sixel (`DA1 ;4`, `WT_SESSION`, or known Sixel terminal names), and falls back to character rendering when neither protocol is available (such as inside `tmux`/`screen` or plain xterm); `kitty` or `sixel` selects that protocol explicitly while preserving cell hit-testing |
+| `glyphs` | `full` by default; `braille` renders colored Unicode Braille characters (`U+2801`–`U+28FF` and `U+0020`) using `2×4` subcell occupancy, screen-continuous `4×4` Bayer halftone dithering, local edge contrast, and bit-level temporal hysteresis (cannot be combined with enabled `graphics`) |
+| `layout` | `split` by default; `cinema` gives the stage ~75% viewport height above a compact bottom dialog strip; `full` fills the terminal above a 1-row subtitle/control strip and automatically expands a bottom composer when typing |
 | `gpu` | Optional adapter selector: `auto`, `discrete`, or an adapter-name substring |
 | `lighting` | `studio` by default; `authored` uses the model's authored lighting without a studio profile |
-| `render_fps` | Render ceiling; defaults to 60 FPS; zero means uncapped |
+| `render_fps` | Render ceiling; defaults to 60 FPS (bounded to 30 FPS for Kitty PNG and 24 FPS for Sixel streams when positive to prevent PTY/ConPTY pipe saturation); zero means uncapped |
 | `output_fps` | UI output ceiling; defaults to 60 FPS; zero means uncapped |
 
-With studio lighting and no `materials` field, the renderer uses generic lighting and the model's own material properties.
+With studio lighting and no `materials` field, humanoid rigs (`頭` plus torso hierarchy and at least three materials) automatically receive deterministic topological material roles and anime optical parameters (`face`, `eye`, `hair`, `skin`, `cloth`, `metal`, and occluded eyebrow/eyelash `seeThrough` transmission) derived strictly from bone weights, facial Morph displacements, dynamic rigid bodies, head-space bounds, and sampled texture chromaticity without inspecting material names; non-humanoid or minimal fixtures fall back to generic anime-cel key shading. Studio mode also applies soft PCSS shadows, studio reflections, lossless PMX `.spa`/`.sph` sphere-map luster fusion, paired-sample contact AO, selective HDR bloom, AgX tone mapping, interior same-material subpixel luma-contrast anti-aliasing, foreground-protected `Close` portrait bokeh depth-of-field, screen-space silhouette rim light, and 4× MSAA inverted-hull geometry outlines modulated by authored PMX per-vertex `EdgeScale`.
 The default key light favors the front of the model.
 Diffuse fill and restrained shadows keep facial features readable in small character grids.
 Model-specific material profiles are user-supplied.
@@ -103,11 +107,12 @@ Version 2 binds the configuration to exact PMX bytes and explicit material indic
   "lighting": {
     "direction": [-0.35, 0.45, -0.82],
     "key": 1.1, "fill": 0.4, "rim": 0.08, "shadow": 0.65, "exposure": 1.0,
-    "reflection": 0.9, "sourceRadius": 0.2, "shadowSamples": 16
+    "reflection": 0.9, "sourceRadius": 0.2, "shadowSamples": 16,
+    "ao": 0.35, "bloom": 0.25, "hairShadow": 0.55, "tonemap": "agx"
   },
   "materials": [
-    { "index": 0, "name": "Face", "role": "face", "roughness": 0.55 },
-    { "index": 1, "name": "Hair", "role": "hair", "anisotropy": 0.6 }
+    { "index": 0, "name": "Face", "role": "face", "roughness": 0.55, "normalSmooth": 0.65, "subsurface": 0.35 },
+    { "index": 1, "name": "Hair", "role": "hair", "anisotropy": 0.6, "hairSpecular": 0.7 }
   ]
 }
 ```
@@ -120,24 +125,34 @@ Diagnostic manifests record texture hashes separately.
 Version 2 rejects unknown fields, duplicate fields, unsupported versions, missing entries, and mismatched asset metadata.
 
 Roles supply artistic starting values; they do not infer material names or generate control textures.
-Face and skin share defaults; every other role has separate defaults:
+Every role supplies defaults for physical and stylized parameters:
 
-| Role | Roughness | Metalness | Reflectance | Wrap | Authored blend | Anisotropy | Clear coat |
-|---|---|---|---|---|---|---|---|
-| `generic` | 0.5 | 0 | 0.04 | 0 | 0.25 | 0 | 0 |
-| `face`, `skin` | 0.55 | 0 | 0.03 | 0.2 | 0.15 | 0 | 0 |
-| `eye` | 0.2 | 0 | 0.04 | 0 | 0.65 | 0 | 0.5 |
-| `hair` | 0.4 | 0 | 0.04 | 0 | 0.1 | 0.6 | 0.2 |
-| `cloth` | 0.72 | 0 | 0.035 | 0 | 0.1 | 0 | 0 |
-| `metal` | 0.3 | 1 | 0.04 | 0 | 0 | 0 | 0 |
+| Role | Roughness | Metalness | Reflectance | Wrap | Authored blend | Anisotropy | Clear coat | Normal smooth | Self shadow |
+|---|---|---|---|---|---|---|---|---|---|
+| `generic` | 0.5 | 0 | 0.04 | 0 | 0.25 | 0 | 0 | 0 | 1 |
+| `face` | 0.55 | 0 | 0.03 | 0.2 | 0.15 | 0 | 0 | 0.88 | 1 |
+| `skin` | 0.55 | 0 | 0.03 | 0.2 | 0.15 | 0 | 0 | 0 | 1 |
+| `eye` | 0.2 | 0 | 0.04 | 0 | 0.65 | 0 | 0.5 | 0 | 1 |
+| `hair` | 0.4 | 0 | 0.04 | 0 | 0.1 | 0.6 | 0.2 | 0 | 1 |
+| `cloth` | 0.72 | 0 | 0.035 | 0 | 0.1 | 0 | 0 | 0 | 1 |
+| `metal` | 0.3 | 1 | 0.04 | 0 | 0 | 0 | 0 | 0 | 1 |
 
-Optional overrides are `roughness`, `metalness`, `reflectance`, `wrap`, `authoredBlend`, `anisotropy`, `anisotropyRotation`, `clearCoat`, and `clearCoatRoughness`.
+Optional physical overrides are `roughness`, `metalness`, `reflectance`, `wrap`, `authoredBlend`, `anisotropy`, `anisotropyRotation`, `clearCoat`, and `clearCoatRoughness`.
 Roughness and coat roughness accept 0.08 through 1; anisotropy accepts 0 through 0.9.
 Rotation accepts radians within ±6.283186; other values accept 0 through 1.
 All values must be finite.
 Rotation defaults to zero; coat roughness defaults to 0.2.
 `authoredBlend` mixes the authored Toon/Sphere appearance into physical studio shading.
-Wrapped diffuse is an artistic approximation, not subsurface scattering.
+
+Version 2 materials also accept optional stylized and microsurface controls:
+- `normalSmooth` (`0` through `1`): blends deformed surface normals toward an eye-centered cranial proxy normal during diffuse and Toon evaluation, suppressing mesh-facet shadows across cheeks and nose bridges (`0.88` default on `face`).
+- `selfShadow` (`0` through `1`): scales shadow-map darkening on the receiver; `face` and `eye` materials additionally suppress coarse depth-map self-acne when a head bone is present so facial lighting relies on smooth SDF and bangs drop shadows.
+- `subsurface` (`0` through `1`) and `subsurfaceColor` (three sRGB components `0` through `1`): add a warm scattering band along the light-to-shade terminator and thin-surface backlight. `face` and `skin` default to `0.32` and `0.28` with `[0.94, 0.30, 0.24]`.
+- `sheen` (`0` through `1`) and `sheenColor` (three sRGB components `0` through `1`): add a Charlie microfiber grazing sheen lobe for cloth, velvet, and hosiery (`0.22` default on `cloth`).
+- `hairSpecular` (`0` through `2`) and `hairShift` (`-1` through `1`): add dual-lobe shifted Kajiya-Kay strand highlights with sawtooth strand-lock modulation and a subtle crown-to-tip depth gradient (`0.78` and `0.12` defaults on `hair`).
+- `irisDepth` (`0` through `0.5`): applies concave tangent-space UV parallax, upper-eyelid cool cast shadow, clean sclera preservation, luminance-headroom lower-iris caustics, and dual cornea catchlights (`0.24` default on `eye`).
+- `outlineTint` (`0` through `1`): blends chroma-boosted local surface albedo into both 4× MSAA inverted-hull geometry outlines (extruded along position-welded smooth normals and PMX per-vertex `EdgeScale`) and eight-neighbor internal depth/material crease lines.
+- `seeThrough` (`false`/`true` or `0` through `1`, defaulting to `0` in explicit profiles and `0.28` when `true`): renders front-facing eyebrows and upper eyelashes occluded by front hair (`WGPUCompareFunction_Greater` inside the 4× MSAA pass without depth writes, gated by head-forward and surface-normal view cosines) at controlled premultiplied opacity.
 
 Version 2 materials optionally accept a `toon` object for animation-style diffuse shading:
 
@@ -150,7 +165,7 @@ Version 2 materials optionally accept a `toon` object for animation-style diffus
 }
 ```
 
-Add this object to explicitly selected face or skin entries; roles do not enable it automatically.
+Add this object to explicitly selected entries; roles do not enable it automatically.
 `shadeColor` requires three finite sRGB components between zero and one.
 The renderer decodes this tint into linear space and multiplies it by the material's diffuse color.
 `shift` moves the light-facing threshold and accepts minus one through one; its default is zero.
@@ -163,8 +178,7 @@ Legacy profiles reject this object.
 
 The band modifies direct diffuse shape shading before cast-shadow attenuation.
 Fill, rim, specular, clear coat, reflections, and the final authored blend retain their existing calculations.
-This artistic response can illuminate back-facing normals; it does not simulate physical light transmission.
-It uses deformed surface normals, not an authored face shadow mask or SDF.
+An optional `sdfMap` supplies a head-aligned facial shadow threshold texture (red channel, horizontally mirrored when the key light crosses the head's sagittal plane) that replaces geometric normals inside the `toon` band; when no `sdfMap` is bound on a `face` material with a valid head bone, the shader evaluates a real-time 3D analytic facial SDF in eye-centered head space with a yaw-adaptive cheek terminator and under-eye lit triangle.
 
 An optional `paintColor` supplies three sRGB components between zero and one.
 `paintWeight` blends decoded pigment into unpremultiplied texture RGB in linear space, before material tint and lighting.
@@ -173,37 +187,31 @@ It defaults to one when `paintColor` exists; otherwise, paint remains disabled.
 Texture alpha still controls transparency, picking, and shadows.
 Use this override to replace baked lighting on uniformly painted surfaces; retain texture color where it carries intentional detail.
 
-An optional `roughnessMap` supplies the red channel as linear data through the model's primary UV coordinates.
-Paths resolve relative to the profile; the image uses clamp-to-edge addressing and linear filtering.
-The map replaces scalar roughness and follows the shared texture budget and dimension limits.
-UV derivatives supply anisotropic tangent directions; degenerate UVs select isotropic shading.
+Optional `roughnessMap`, `normalMap` (with `normalStrength` from `0` through `2`, defaulting to `1`), and `sdfMap` paths resolve relative to the profile.
+Each auxiliary map allows up to 4096 by 4096 pixels, uses clamp-to-edge addressing and linear filtering, and counts toward the shared 256 Mi-pixel texture budget.
+UV derivatives supply tangent frames for anisotropy, normal maps, and iris parallax; degenerate UVs select isotropic unperturbed shading.
 
 Lighting requires a nonzero three-component direction and finite bounded values.
 Key accepts 0 through 8; fill accepts 0 through 4; rim accepts 0 through 2.
 Shadow accepts 0 through 1; exposure accepts greater than zero through 8.
 Direction components cannot exceed 100000 in magnitude.
-Version 2 optionally accepts `reflection` from zero through four and `sourceRadius` from zero through 0.35 radians.
-Both default to zero; legacy profiles keep both disabled.
+Version 2 optionally accepts `reflection` (`0` through `4`), `sourceRadius` (`0` through `0.35` radians), `ao` (`0` through `2`), `bloom` (`0` through `3`), `hairShadow` (`0` through `2`), and `tonemap` (`standard` or `agx`).
+Numeric post-processing fields default to zero and `tonemap` defaults to `standard`; legacy profiles keep all of them at baseline defaults.
 Reflection controls a procedural HDR studio environment with three softboxes, aligned with the key light.
-The renderer generates a GGX-prefiltered environment and split-sum BRDF table once when a renderer enables reflections.
-Base surfaces and clear coat use separate roughness levels.
-Environment reflections use isotropic filtering; direct highlights retain the material's anisotropy.
-This distant environment does not include local reflections or scene occlusion.
+The renderer loads a prefiltered GGX environment and split-sum BRDF table when reflections are active.
+`ao` applies paired-sample screen-space contact ambient occlusion without dark background halos.
+`bloom` runs a half-resolution separable HDR bloom render pass above luminance `0.88` and composites glow over occupied character samples so empty stage cells retain exact terminal background colors.
+`hairShadow` projects an eight-tap screen-space light-direction depth offset from `hair` materials onto underlying `face` and `eye` receivers, while positive `rim` also adds a depth-offset screen-space warm-key and cool-kick silhouette rim light along foreground depth discontinuities.
+`agx` applies inset-matrix gamut compression and filmic S-curve highlight rolloff before sRGB quantization so bright highlights retain hue saturation.
 
+The shadow volume tightens around `UpperBody` and `Close` framings to concentrate depth texels on portrait features and snaps light-space bounds to integer shadow texels so subtle breathing and camera pans do not shimmer.
 The shadow filter uses geometric receiver normals and receiver-plane depth correction.
 Zero source radius selects nine deterministic tent-filter taps.
-A positive angular radius selects 25 blocker samples and 25 comparison samples for distance-dependent soft shadows.
-Blocker depth correction uses the center of the sampled integer texel.
-The filter caps its radius at 32 shadow texels; it does not simulate a finite rectangular emitter.
+A positive angular radius selects 16 golden-angle Vogel disk blocker samples and 16 comparison samples for distance-dependent soft shadows without rectangular grid banding.
+Blocker depth correction uses the center of the sampled integer texel, capped at 32 shadow texels.
 Version 2 also accepts `shadowSamples`: zero, eight, or sixteen; the default is zero.
-Zero retains the single-map filter described above.
-With positive source radius, eight or sixteen selects separate depth maps for deterministic emitter directions.
-Each direction projects the actual receiver and applies local depth correction at the selected texel center.
-The renderer averages visibility across these directions instead of estimating blocker distance.
+With positive source radius, eight or sixteen selects separate depth maps for deterministic emitter directions and averages visibility across them.
 Zero source radius retains the single-map filter regardless of the sample setting.
-The finite sample count can produce discrete penumbra steps during motion.
-These modes approximate a distant circular emitter, not a finite studio softbox.
-Sampling remains fixed in light space to avoid randomized frame noise.
 
 Before authoring a profile, inspect material indices, normals, UV orientation, alpha boundaries, and representative animated poses.
 Use derived asset copies for repairs and retain their source terms.
@@ -212,11 +220,13 @@ Save front, side, and moving comparisons before accepting an override.
 
 ## Secondary motion
 
-An optional motion profile enables explicit bone springs for hair, clothing, or accessories.
-The profile works with either lighting mode and loads before GPU initialization.
+An optional `motion` setting enables secondary bone dynamics or `.vmd` motion-clip playback.
+Setting `"motion": "authored"` converts dynamic PMX rigid bodies (`mode > 0`) and their 6DOF spring joints into up to 256 bounded bone springs (including multi-link curved-hair chains, free-hanging T-pose joints, and up to 256 horizontal sibling skirt/cloth cross-joint distance constraints) and converts kinematic (`mode = 0`) or locked non-simulated rigid bodies (excluding planar Bullet guard walls and internal hair-root anchors masked out by descendant chains) into up to 96 sphere or capsule colliders.
+Supplying an absolute `.vmd` path loads a bounded MMD Vocaloid Motion Data v1 or v2 clip (`<= 64` MiB, up to `500,000` Shift-JIS bone and Morph keyframes, 30 FPS looping playback with cubic Bezier channel interpolation) and automatically pairs it with `"authored"` secondary physics; morph-only `.vmd` presets retain procedural idle posture while bone-driven `.vmd` clips preserve procedural blinking and expressions on tracks not overridden by the clip.
+Alternatively, supplying an absolute JSON profile path binds explicit springs and capsules to exact PMX bytes and bone indices.
+Motion works with either lighting mode and loads before GPU initialization.
 Without it, unbound bones retain their authored rest rotations.
-Profiles cannot exceed 128 KiB and bind exact PMX bytes and bone indices.
-Unknown fields, duplicate fields, mismatched bone names, and unsupported versions fail loading.
+JSON profiles cannot exceed 128 KiB; unknown fields, duplicate fields, mismatched bone names, and unsupported versions fail loading.
 
 ```json
 {
@@ -237,7 +247,7 @@ Unknown fields, duplicate fields, mismatched bone names, and unsupported version
 Replace indices, names, dimensions, and the digest with values from the selected model.
 Vectors use model units and the bone's untranslated bind axes; `tip`, `start`, and `end` are offsets from its pivot.
 An equal capsule start and end defines a sphere.
-Primary pose evaluation runs first; spring rotations then propagate through the bone hierarchy.
+Primary pose evaluation runs first; spring rotations then propagate in topological parent-to-child order so multi-link chains articulate naturally.
 The same resulting pose drives color, shadows, picking, and SDEF.
 
 Profiles permit 64 springs and 32 capsules.
@@ -258,51 +268,46 @@ Each step evaluates the requested action and gaze at its simulation time.
 Changing those inputs between frames applies the latest controls during catch-up.
 
 Length and cone constraints alternate with six capsule projection passes.
-Collisions constrain spring tips; segment interiors, mesh surfaces, self-collision, and incompatible constraints have no penetration guarantee.
-Keep capsules feasible within each spring's permitted cone and inspect animated intersections.
-This bounded bone approximation does not import PMX rigid bodies or implement full MMD physics.
+Collision projection resolves closest segment-to-capsule intersections across the full spring link from pivot to tip.
+Mesh surfaces, spring-to-spring self-collision, and incompatible constraints have no penetration guarantee.
+This bounded bone solver approximates PMX rigid-body chains without running a full rigid-body contact engine.
 
-Speech controls the standard vowel Morphs while active; emotional vowels resume afterward.
+Procedural animation combines multi-harmonic breathing, subtle torso sway, eye micro-saccades, asymmetric fast-close/smooth-open blinks with periodic double-blinks, and four-vowel (`あ`, `い`, `う`, `え`) speech envelopes.
+Speech controls vowel Morphs while active; emotional vowels resume afterward.
 Blinks suppress competing surprise and calm eyelid Morphs during closure.
-Other expression and standard bone bindings retain their existing behavior.
+Pose evaluation expands Group Morphs, applies Bone Morphs, propagates rotation and translation grants, and solves bounded CCD IK chains with per-link Euler angle limits.
 
 ## Interaction
 
 The conversation reserves space for normal input padding, status, required controls, and at least four reading rows.
 The composer grows with explicit newlines or wrapped text, up to six visible input rows.
-Stage placement adapts to viewport geometry through `AvatarLayout`:
-- `LeftStage`: on wide viewports (`>= 110` columns and `>= 18` rows), the stage docks on the left (`28`–`38` columns) without a vertical divider rule, blending its `#070B10` stage canvas and subtle bottom plinth glow directly into the conversation background so the conversation and composer retain full vertical height. On ultra-wide viewports (`>= 132` columns), opening a right Inspector drawer retains a compact portrait `LeftStage` (`24`–`28` columns) and biases gaze rightward (`+0.30` X) toward the inspected content.
-- `TopCameo`: on medium viewports (`60`–`109` columns) with at least `12` rows remaining above the minimum conversation area, the stage docks above the conversation, capped at `14` rows, and yields height as the multiline composer grows.
-- `Hidden`: insufficient width or height, or split drawers below `132` columns, hide the avatar and pause its animation clock before crowding the conversation area.
+Stage placement adapts to viewport geometry and the selected `AvatarStageMode` (`avatar.layout`, the clickable `[Split]`/`[Cinema]`/`[Full]` pill in the stage footer bar, background double-click, or `Stage layout` in `/` and `Ctrl+P`) through `AvatarLayout`:
+- `Split` (default): on wide viewports (`>= 110` columns and `>= 18` rows), `LeftStage` allocates `44%` of terminal width (`32`–`112` columns while preserving at least `66` conversation columns) without a vertical divider rule. On ultra-wide viewports (`>= 132` columns), opening a right Inspector drawer retains a co-reading `LeftStage` (`20%` width, `24`–`48` columns) and biases gaze rightward (`+0.30` X). On medium viewports (`60`–`109` columns) with at least `12` rows remaining above the minimum conversation area, `TopCameo` expands up to half the viewport height and yields height as the multiline composer grows.
+- `Cinema`: on viewports with `>= 60` columns and at least `12` rows above a compact bottom dialog strip (`25%` height, bounded to `12`–`15` rows), `TopCameo` spans full terminal width across ~`70%`–`80%` of the screen while keeping live conversation reading and the composer docked below; opening a right drawer falls back to co-reading `LeftStage`.
+- `Full`: `FullStage` fills the terminal above a 1-row footer strip that displays live assistant subtitles or a `Type anywhere or click here to message Galatea…` prompt alongside clickable mode and layout pills. Typing any text, pasting, clicking the prompt, or pressing `Enter` automatically expands the bottom composer without leaving `Full` mode; submitting the message (or pressing `Esc` on an empty composer) collapses the composer back to the full-screen stage, while pressing `Esc` on `FullStage` or clicking `[Full]` returns to `Split`.
+- `Hidden`: insufficient width or height, `BottomSheet` panels, or split drawers below `132` columns hide the avatar and pause its animation clock before crowding the conversation area.
+
+When `width >= 28` and `height >= 7`, the bottom row of the stage sits outside the 3D pixel rectangle so Sixel and Kitty graphics never occlude its controls. In `Split` and `Cinema` modes this strip shows mouse guidance (`Drag orbit · Right-drag pan · Scroll zoom`) on the left and clickable `[Chars]`/`[Braille]`/`[Graphics]`, `[Split]`/`[Cinema]`/`[Full]`, and contextual `[Reset]` (shown whenever the camera moves away from its default pose) pills on the right.
 
 When no GPU avatar stage is active, empty zero-state conversations and active spine tips render a deterministic pure-CPU `2×4` Braille oscilloscope and formant waveform (`OscilloscopeView`) driven by the same six choreography states (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`).
 
-Session-state choreography drives subtle gaze, expression, and nodding cues from the selected Session snapshot (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`), while `F1`–`F5` provide manual framing, expression, and action overrides.
-
-Left drag orbits the camera; right drag pans it; the wheel changes zoom.
-Clicking the head triggers a happy nod; clicking the body triggers a wave.
-These clicks update the character's gaze without sending messages. Background clicks trigger no greeting.
-Double-click resets the camera.
+Session-state choreography drives gaze, expression, and nodding cues automatically from the selected Session snapshot (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`). The avatar registers no dedicated global shortcut keys, avoiding conflicts with terminal emulators and multiplexers.
 
 | Input | Action |
 |---|---|
-| F1 | Switch between upper-body and close framing |
-| F2 | Fit the full figure |
-| F3 | Wave |
-| F4 | Cycle expressions |
-| F5 | Toggle dance |
-| F6 | Toggle warm tint and background palette |
-| F7 | Pause or resume |
-| F8 | Restore the default camera |
-| F9 | Toggle help and renderer diagnostic overlay |
+| Click `[Chars]` / `[Braille]` / `[Graphics]` pill | Cycle live render mode (also in `/` or `Ctrl+P` → `Render mode`) |
+| Click `[Split]` / `[Cinema]` / `[Full]` pill | Cycle stage layout (also via background double-click or `Stage layout`) |
+| Click `[Reset]` pill or double-click character | Restore the default camera |
+| Left drag | Orbit camera |
+| Right drag or `Shift` + left drag | Pan camera |
+| Mouse wheel | Zoom camera in or out |
+| Click character head / body | Update gaze and trigger a happy nod or wave |
+| Type anywhere / click prompt in `Full` mode | Expand bottom composer in-place; submitting collapses back to `Full` |
+| `Ctrl+P` → `Avatar: Diagnostics` | Toggle renderer FPS and diagnostic overlay |
 
-These shortcuts operate while the terminal avatar is visible.
-Client key bindings and focused editor bindings take precedence.
-Click the avatar to focus its canvas.
-With canvas focus, Tab switches framing, Ctrl+arrows orbit or zoom, and Alt+arrows pan.
-Enter or Esc returns focus to the composer without sending its draft.
+Typing ordinary text while the stage has focus forwards input directly into the composer so mouse camera adjustments never block conversation typing. When the stage canvas has focus in `Split` or `Cinema`, `Arrows` orbit, `Shift+Arrows` pan, `+`/`-` zoom, `Tab` cycles framing, `Space` pauses or resumes animation, and `Esc` returns focus to the composer.
 
-By default the stage renders clean artwork without HUD text (`PAUSED · F7` or loading labels appear only when paused or awaiting frames). Pressing `F9` toggles the diagnostic overlay showing framing, action, expression, render rate, and render duration.
+By default the stage renders clean artwork without HUD text (`PAUSED · Space` or loading labels appear only when paused or awaiting frames). Choosing `Avatar: Diagnostics` in `/` or `Ctrl+P` toggles the diagnostic overlay showing framing, action, expression, render rate, and render duration.
 The rate counts GPU frames; it does not measure physical screen refresh.
 Render duration includes communication with the renderer process; the first frame also includes initialization.
 Set `GALATEA_FRAME_METRICS` to an output file before launch to record frame timing on exit.
@@ -347,16 +352,17 @@ Client events -> selected conversation + camera state
 ```
 
 The client captures animation time from a monotonic clock.
-The renderer evaluates the captured scene and uploads reusable pose buffers.
-GPU passes perform Morph and skinning, lighting, transparency composition, and character fitting.
+The renderer evaluates the captured scene and uploads reusable pose and dynamic Material Morph buffers.
+GPU passes perform Vertex and primary UV Morphs, skinning, opaque rasterization, two-pass ordered MSAA premultiplied alpha blending (backfaces first, then frontfaces), optional half-resolution HDR bloom, screen-space resolve, and character fitting.
 Ordinary terminal rendering returns only packed characters, colors, and picking data to the CPU.
-The child sends these packed cells to the client through a private pipe restricted to the same user.
+When pixel graphics rendering is active (`graphics` set to `true`, `auto`, `kitty`, or `sixel`, or toggled live through `Render mode`), the worker instead reads back resolved pixels alongside packed hit-testing cells and encodes either a Sub-filtered ZLib PNG payload for Kitty (`a=T,f=100,i=42,q=2` across 2048-byte `q=2` chunks) or an adaptive 64-color RLE Sixel DCS stream (`ESC P 0;1;0 q " 1;1;Ph;Pv ... ESC \`) resampled to the terminal's logical `CSI 16 t` cell-pixel dimensions; `FrameOutput` closes DEC mode 2026 synchronized text updates before streaming graphics payloads so terminal sync buffers never overflow mid-frame, deletes Kitty image `42` or repaints uncovered cells to erase Sixel whenever a mode transition, resize, or modal scrim removes the graphic, and wraps bottom-edge Sixel output in `?8452h`/`?8452l` so full-height stages do not scroll the alternate screen.
+The child sends frames to the client through a private pipe restricted to the same user.
 Only one frame request can be outstanding; there is no frame request backlog.
-The client validates message lengths and cell values before presentation.
+The client validates message lengths, Kitty Base64 or Sixel DCS byte ranges, and cell values before presentation.
 
 Inside the renderer process, the bridge reads character frames asynchronously.
 Pending readback uses nonblocking driver polls with short native sleeps.
-Sleep requests increase from 50 to 400 microseconds within each one-millisecond slice.
+Sleep requests increase from 25 to 200 microseconds within each two-millisecond slice after an immediate completion poll.
 Between slices, managed code checks cancellation and the ten-second timeout.
 Operating-system scheduling can extend a sleep beyond its requested duration.
 When updating this readback interface, rebuild the native renderer and App together.
@@ -414,7 +420,7 @@ Texture decoding uses StbImageSharp and produces RGBA pixels during asset loadin
 The loader checks dimensions before decoding and limits individual files to 128 MiB.
 Model textures allow at most 8192 by 8192 pixels; roughness maps allow 4096 by 4096.
 
-All model textures, shared Toon textures, retained color-map copies, and roughness maps share a 64 Mi-pixel budget.
+All model textures, shared Toon textures, retained color-map copies, and auxiliary profile maps share a 256 Mi-pixel budget.
 The loader reserves pixels before decoding or creating retained copies.
 Opaque textures shared by albedo and color maps reuse their storage.
 This budget counts base-level pixels; it does not measure total process memory or driver allocations.
@@ -434,7 +440,7 @@ The native skinning interface uses a versioned entry point to reject incompatibl
 Rebuild the native renderer and App together after changing this interface.
 
 PMX uses clockwise front faces.
-Single-sided materials reject backfaces in color, picking, and shadow passes.
+Single-sided materials cull backfaces in hardware across color, picking, and shadow passes, while guaranteed-opaque materials use discard-free fragment entry points to preserve hardware Early-Z.
 Double-sided materials retain both faces and reverse backface shading normals.
 The renderer records alpha bounds across every uploaded texture mip level.
 It skips material draws whose alpha bounds cannot reach the pass's accepted range.
@@ -445,7 +451,7 @@ The native renderer checks this budget before allocating resized targets.
 Model assets, fixed lighting textures, and driver overhead are separate.
 
 Shadow targets and pipelines follow the selected lighting mode.
-Disabled shadows use only one-pixel binding placeholders and allocate no shadow pipeline.
+Disabled shadows use only one-pixel binding placeholders and allocate no shadow pipelines.
 Enabled shadows use 2048-square depth layers.
 Single-map modes use 16 MiB of depth storage, or 32 MiB on GL for its depth-array compatibility requirement.
 Only single-map soft shadows allocate and write an additional 16 MiB packed depth target for blocker searches.
@@ -454,7 +460,7 @@ Default filtered shadows and multi-direction shadows do not write packed depth.
 Eight-direction shadows use 128 MiB; sixteen-direction shadows use 256 MiB, excluding binding placeholders and driver overhead.
 These fixed targets are separate from the viewport allocation budget.
 Mode changes allocate replacements before releasing previous targets; switching between eight and sixteen directions can briefly require 384 MiB.
-Only the selected shadow pipeline remains allocated.
+Only the selected shadow mode's pipelines remain allocated.
 
 The native build generates `studio.bin` from `tools/Avatar/studio-assets.c`.
 App packages this asset beside its shaders.
@@ -465,9 +471,9 @@ Exceeding an asset or frame budget disables the avatar with a client notice.
 
 The PMX importer supports BDEF1, BDEF2, BDEF4, and SDEF.
 Unsupported skinning types fail loading.
-Procedural animation uses bones and vertex Morphs; other Morph categories are skipped.
+Procedural animation evaluates Group, Vertex, Bone, primary UV, and Material Morphs alongside rotation and translation grants and bounded CCD IK chains; additional UV channels (`UV1`–`UV4`), Flip Morphs, and Impulse Morphs are skipped.
 Animation binds common Japanese MMD bone and expression names; missing bindings skip the corresponding motion.
-Secondary motion requires explicit indexed bone bindings; it does not classify fingers or hair by name.
+Secondary motion uses either an explicit indexed bone profile or `"motion": "authored"` rigid-body and joint conversion; it does not classify fingers or hair by name.
 Portrait framing targets the rest-position head bone, or estimates a target from mesh bounds when that bone is absent.
 Material names do not classify body parts or change outlines, lighting, or framing.
 
@@ -548,6 +554,7 @@ The default grid is 80×24 cells, producing 640×384 pixel images.
 Use `--motion-frames 0` to omit animation captures; the default records 100 frames at ten samples per second.
 Use `--motion-profile` to supply the optional motion profile; the manifest records its path and hash.
 Use `--motion-action idle|wave|nod|dance` and `--motion-view portrait|full` to select movement cases.
+Use `--glyphs full|braille` to select either the full character repertoire or colored Braille mode.
 The motion sequence also changes gaze and camera yaw; defaults select a portrait wave.
 The output directory must be absent or empty.
 
@@ -567,10 +574,8 @@ The atlas describes foreground coverage within one terminal cell.
 The renderer predicts each sample as `coverage * foreground + (1 - coverage) * background`.
 Colors use the resolved RGB24 domain consistently for fitting, quantization, and error measurement.
 The default templates were sampled from Fairfax HD in a 64×128 cell at a 128-pixel font size.
-They cannot predict another font's rendered coverage exactly.
-The renderer always uses the packaged atlas.
-FreeType rendered unhinted grayscale with baseline 96; area averaging produced 8×16 coverage.
-Frame rendering does not scan fonts or measure glyph coverage.
+When `avatar.font` supplies an absolute TTF or OTF path, `FontAtlas` rasterizes the admitted repertoire from that font via SkiaSharp at startup (`64×128` supersampled into `8×16` coverage) and uploads the calibrated atlas; otherwise, the renderer uses the packaged Fairfax HD atlas.
+Frame rendering does not scan system fonts or measure glyph coverage per frame.
 
 Each GPU search evaluates every template in the curated atlas directly.
 Equal fitting scores select the lowest atlas index; no runtime deduplication table is required.
@@ -593,7 +598,7 @@ The previous displayed reconstruction wins whenever it meets this bound.
 If its residual fits the fixed 1536-unit allowance, the renderer skips both searches.
 Otherwise, the independent solve establishes the full bound before the renderer decides whether to search temporal candidates.
 Unchanged samples reuse their output; material picking updates independently.
-Scene resets discard history.
+Discrete scene resets and camera jumps exceeding 0.35 radians discard history, while continuous small camera drags retain temporal history.
 Animation, camera movement, and source pixels remain unchanged.
 
 `glyphs.bin` uses little-endian words and a versioned header.

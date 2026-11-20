@@ -374,7 +374,8 @@ module internal TerminalClientView =
 
         let emptySigil =
             if
-                snapshot.panel.IsNone
+                avatarStage = AvatarLayout.Hidden
+                && snapshot.panel.IsNone
                 && conversation.session.IsNone
                 && (host.ReaderFor readerKey).Entries.IsEmpty
             then
@@ -544,6 +545,31 @@ module internal TerminalClientView =
                   yield "Message actions", label, (fun () -> context id)
               | _ -> () ]
 
+        let avatarPrimaryActions, avatarSearchActions =
+            match host.Avatar with
+            | Some value when not value.Failed ->
+                [ "Stage layout",
+                  "Split · Cinema · Full",
+                  (fun () ->
+                      host.Act ClientAction.CloseOmniPalette
+                      value.CycleStage())
+                  "Render mode",
+                  "Characters · Braille · Graphics",
+                  (fun () ->
+                      host.Act ClientAction.CloseOmniPalette
+                      value.CycleMode()) ],
+                [ "Avatar: Reset camera",
+                  "restore default framing",
+                  (fun () ->
+                      host.Act ClientAction.CloseOmniPalette
+                      value.ResetView())
+                  "Avatar: Diagnostics",
+                  "toggle FPS & renderer info",
+                  (fun () ->
+                      host.Act ClientAction.CloseOmniPalette
+                      value.ToggleHelp()) ]
+            | _ -> [], []
+
         let extraActions =
             [ if not snapshot.connected then
                   yield
@@ -552,6 +578,7 @@ module internal TerminalClientView =
                       (fun () ->
                           if host.Reconnect.CurrentCount = 0 then
                               host.Reconnect.Release() |> ignore) ]
+            @ avatarPrimaryActions
             @ recoveries
             @ retainedDrafts
             @ (if
@@ -671,6 +698,7 @@ module internal TerminalClientView =
             @ retries
             @ allRegistryChoices
             @ (extraActions |> List.map (suggestion None))
+            @ (avatarSearchActions |> List.map (suggestion None))
             @ sessionJumpActions
             @ modelBindActions
 
@@ -905,27 +933,30 @@ module internal TerminalClientView =
                     | panelOpt when TerminalLayout.coversConversation layout (panelOpt |> Option.map _.name) -> ()
                     | _ -> host.SetCurrentEditor((host.CurrentEditor()).Insert text))
 
+            let pasteIntoComposer (pasted: string) =
+                if pasted.Length > 262144 then
+                    host.Act(
+                        ClientAction.Notice
+                            "Paste exceeds 262,144 characters. Nothing was inserted; add a file reference or paste a smaller excerpt."
+                    )
+                else
+                    if
+                        host.State.panel
+                        |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
+                    then
+                        host.Act ClientAction.ClosePanel
+
+                    let inserted =
+                        (host.CurrentEditor()).Insert(pasted.Replace("\r\n", "\n").Replace("\r", "\n"))
+
+                    if inserted.Text.StartsWith("/", StringComparison.Ordinal) then
+                        host.Act(ClientAction.DismissSlash inserted.Text)
+
+                    host.SetCurrentEditor inserted
+
             bindings.Paste <-
                 Some(fun pasted ->
-                    if pasted.Length > 262144 then
-                        host.Act(
-                            ClientAction.Notice
-                                "Paste exceeds 262,144 characters. Nothing was inserted; add a file reference or paste a smaller excerpt."
-                        )
-                    else
-                        if
-                            host.State.panel
-                            |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
-                        then
-                            host.Act ClientAction.ClosePanel
-
-                        let inserted = editor.Insert(pasted.Replace("\r\n", "\n").Replace("\r", "\n"))
-
-                        if inserted.Text.StartsWith("/", StringComparison.Ordinal) then
-                            host.Act(ClientAction.DismissSlash inserted.Text)
-
-                        setEditor inserted
-
+                    pasteIntoComposer pasted
                     true)
 
             bindAction bindings KeyActionId.ComposerSend submit
@@ -1238,24 +1269,27 @@ module internal TerminalClientView =
             (onAccept: CommandSuggestion option -> unit)
             (onMove: int -> unit)
             =
+            let isRootModal = paletteEditorOpt.IsSome
+            let boundCols = if isRootModal then fullColumns else columns
+            let boundLines = if isRootModal then fullLines else lines
             let count = activeCompletion.Matches.Length
-            let cardWidth = max 28 (min (columns - 4) 88)
+            let cardWidth = max 28 (min (boundCols - 4) 88)
             let innerWidth = max 12 (cardWidth - 4)
-            let dualPane = columns >= 76 && innerWidth >= 68
-            let chromeRows = if paletteEditorOpt.IsSome then 5 else 4
+            let dualPane = boundCols >= 76 && innerWidth >= 68
+            let chromeRows = if isRootModal then 5 else 4
 
             let visibleRows =
-                max 1 (min (max 5 (lines - 8)) (min 10 (max (if dualPane then 7 else 1) count)))
+                max 1 (min (max 5 (boundLines - 8)) (min 10 (max (if dualPane then 7 else 1) count)))
 
-            let height = min (max (chromeRows + 1) (lines - 2)) (visibleRows + chromeRows)
+            let height = min (max (chromeRows + 1) (boundLines - 2)) (visibleRows + chromeRows)
             let listRows = max 1 (height - chromeRows)
             let first = max 0 (activeCompletion.Index - listRows + 1)
 
-            let left = max 0 ((columns - cardWidth) / 2)
+            let left = max 0 ((boundCols - cardWidth) / 2)
 
             let top =
-                if paletteEditorOpt.IsSome then
-                    max 0 ((lines - height) / 2)
+                if isRootModal then
+                    max 0 ((boundLines - height) / 2)
                 else
                     max layout.headerRows (layout.headerRows + layout.workRows - height)
 
@@ -1552,12 +1586,158 @@ module internal TerminalClientView =
 
             Ui.placed left top card
 
-        let layers =
+        let conversationLayers =
             if tooSmall then
                 [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
+            elif omniActive then
+                [ Ui.layer screen ]
             else
+                match (if lines >= 6 then frameSlashCompletion else None) with
+                | Some slashComp ->
+                    [ Ui.layer screen
+                      Ui.layer (
+                          renderCommandCard None slashComp acceptSlash (fun delta ->
+                              host.Act(ClientAction.MoveSlash delta))
+                      ) ]
+                | None ->
+                    match snapshot.panel, snapshot.activePanel with
+                    | Some panel, Some activePageId when
+                        TerminalLayout.panelSurface panel.name = PanelSurface.ReferencePopup
+                        ->
+                        let popup = panelWidget activePageId panel
+
+                        let height = min (max 1 layout.workRows) (UiMeasure.height popup (columns - 2) + 2)
+                        let top = max layout.headerRows (layout.headerRows + layout.workRows - height)
+
+                        [ Ui.layer screen
+                          Ui.layer (
+                              Ui.placed
+                                  1
+                                  top
+                                  (Ui.paint
+                                      { Style.Default with
+                                          Background = Color.Default }
+                                      popup
+                                   |> Ui.fixedWidth (max 1 (columns - 2))
+                                   |> Ui.fixedHeight height)
+                          ) ]
+                    | _ -> [ Ui.layer screen ]
+
+
+        member _.Render() =
+            let focusComposer () =
+                host.Act(ClientAction.FocusRegion FocusRegion.Composer)
+
+            let typeToChat (text: string) =
+                host.Avatar
+                |> Option.iter (fun v ->
+                    if v.StageMode = Galatea.Avatar.AvatarStageMode.Full then
+                        v.OpenFullComposer())
+
+                focusComposer ()
+
+                for struct (start, len) in TextWidth.clusters text do
+                    let part = text.Substring(start, len)
+
+                    match host.State.panel with
+                    | Some panel when panel.name = PanelKind.Reference ->
+                        host.SetCurrentEditor((host.CurrentEditor()).Insert part)
+                    | _ -> host.Act(ClientAction.InsertComposerText part)
+
+            let pasteToChat (pasted: string) =
+                host.Avatar
+                |> Option.iter (fun v ->
+                    if v.StageMode = Galatea.Avatar.AvatarStageMode.Full then
+                        v.OpenFullComposer())
+
+                focusComposer ()
+
+                if pasted.Length > 262144 then
+                    host.Act(
+                        ClientAction.Notice
+                            "Paste exceeds 262,144 characters. Nothing was inserted; add a file reference or paste a smaller excerpt."
+                    )
+                else
+                    if
+                        host.State.panel
+                        |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
+                    then
+                        host.Act ClientAction.ClosePanel
+
+                    let inserted =
+                        (host.CurrentEditor()).Insert(pasted.Replace("\r\n", "\n").Replace("\r", "\n"))
+
+                    if inserted.Text.StartsWith("/", StringComparison.Ordinal) then
+                        host.Act(ClientAction.DismissSlash inserted.Text)
+
+                    host.SetCurrentEditor inserted
+
+            let fullStageSubtitle () =
+                let latestAssistantLine () =
+                    (host.ReaderFor readerKey).Entries
+                    |> List.tryFindBack (fun entry ->
+                        entry.kind = TranscriptKind.AssistantMessage
+                        && not (String.IsNullOrWhiteSpace entry.text))
+                    |> Option.bind (fun entry ->
+                        entry.text.Split('\n')
+                        |> Array.map _.Trim()
+                        |> Array.tryFindBack (fun line -> line <> ""))
+
+                match ClientChrome.activity snapshot with
+                | Some(_, desc) ->
+                    match latestAssistantLine () with
+                    | Some line when
+                        (host.ReaderFor readerKey).Entries
+                        |> List.tryLast
+                        |> Option.exists (fun e ->
+                            e.kind = TranscriptKind.AssistantMessage && e.state = ItemState.Streaming)
+                        ->
+                        Some(safe line, true)
+                    | _ -> Some(safe desc, false)
+                | None -> latestAssistantLine () |> Option.map (fun line -> safe line, true)
+
+            let baseViewport =
+                Ui.layers conversationLayers
+                |> fun content ->
+                    match host.Avatar, avatarStage with
+                    | Some value, AvatarLayout.FullStage ->
+                        value.RenderStage(
+                            fullColumns,
+                            fullLines,
+                            host.Palette,
+                            isFullStage = true,
+                            ?fullStageSubtitle = fullStageSubtitle (),
+                            onFocusComposer = focusComposer,
+                            onTypeToChat = typeToChat,
+                            onPasteToChat = pasteToChat
+                        )
+                    | Some value, AvatarLayout.LeftStage stageCols when fullColumns > stageCols ->
+                        Ui.horizontal
+                            [ value.RenderStage(
+                                  stageCols,
+                                  fullLines,
+                                  host.Palette,
+                                  onFocusComposer = focusComposer,
+                                  onTypeToChat = typeToChat,
+                                  onPasteToChat = pasteToChat
+                              )
+                              content |> Ui.fill ]
+                    | Some value, AvatarLayout.TopCameo stageRows when stageRows > 0 && fullLines > stageRows ->
+                        Ui.vertical
+                            [ value.RenderStage(
+                                  fullColumns,
+                                  stageRows,
+                                  host.Palette,
+                                  onFocusComposer = focusComposer,
+                                  onTypeToChat = typeToChat,
+                                  onPasteToChat = pasteToChat
+                              )
+                              content |> Ui.fill ]
+                    | _ -> content
+
+            let rootLayers =
                 match
-                    (if omniActive && lines >= 6 then
+                    (if not tooSmall && omniActive && fullLines >= 6 then
                          frameOmniCompletion
                      else
                          None)
@@ -1565,61 +1745,18 @@ module internal TerminalClientView =
                 | Some omniComp ->
                     let paletteEditor = currentOmni().editor
 
-                    [ Ui.layer screen
+                    [ Ui.layer baseViewport
                       Ui.scrimModal
                           (Some(fun () -> host.Act ClientAction.CloseOmniPalette))
                           (renderCommandCard (Some paletteEditor) omniComp acceptOmni moveOmni) ]
-                | None ->
-                    match (if lines >= 6 then frameSlashCompletion else None) with
-                    | Some slashComp ->
-                        [ Ui.layer screen
-                          Ui.layer (
-                              renderCommandCard None slashComp acceptSlash (fun delta ->
-                                  host.Act(ClientAction.MoveSlash delta))
-                          ) ]
-                    | None ->
-                        match snapshot.panel, snapshot.activePanel with
-                        | Some panel, Some activePageId when
-                            TerminalLayout.panelSurface panel.name = PanelSurface.ReferencePopup
-                            ->
-                            let popup = panelWidget activePageId panel
+                | None -> [ Ui.layer baseViewport ]
 
-                            let height = min (max 1 layout.workRows) (UiMeasure.height popup (columns - 2) + 2)
-                            let top = max layout.headerRows (layout.headerRows + layout.workRows - height)
-
-                            [ Ui.layer screen
-                              Ui.layer (
-                                  Ui.placed
-                                      1
-                                      top
-                                      (Ui.paint
-                                          { Style.Default with
-                                              Background = Color.Default }
-                                          popup
-                                       |> Ui.fixedWidth (max 1 (columns - 2))
-                                       |> Ui.fixedHeight height)
-                              ) ]
-                        | _ -> [ Ui.layer screen ]
-
-
-        member _.Render() =
-            Ui.layers layers
-            |> fun content ->
-                match host.Avatar, avatarStage with
-                | Some value, AvatarLayout.LeftStage stageCols when fullColumns > stageCols ->
-                    Ui.horizontal [ value.RenderStage(stageCols, fullLines, host.Palette); content |> Ui.fill ]
-                | Some value, AvatarLayout.TopCameo stageRows when stageRows > 0 && fullLines > stageRows ->
-                    Ui.vertical [ value.RenderStage(fullColumns, stageRows, host.Palette); content |> Ui.fill ]
-                | _ -> content
+            Ui.layers rootLayers
             |> Ui.paint
                 { Style.Default with
                     Background = host.Palette.Background }
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureNavigation bindings
-
-                if avatarStage <> AvatarLayout.Hidden then
-                    host.Avatar
-                    |> Option.iter (fun value -> value.BindShortcuts(bindings, ClientKeys.reservedPresses))
 
                 bindAction bindings KeyActionId.OmniPalette (fun () ->
                     if ClientComposer.omniPaletteVisible host.State then

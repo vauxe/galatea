@@ -12,7 +12,8 @@ let vertex p =
       UV = Vector2.Zero
       Bones = [| 0 |]
       Weights = [| 1.f |]
-      Sdef = None }
+      Sdef = None
+      EdgeScale = 1.f }
 
 let model =
     { Name = "moving high-contrast contour"
@@ -39,13 +40,10 @@ let model =
              EdgeEnabled = false
              EdgeSize = 0.f
              EdgeColor = Vector4.Zero } |]
-      Bones =
-        [| { Name = "首"
-             Position = Vector3.Zero
-             Parent = -1
-             RotationSource = -1
-             RotationWeight = 0.f } |]
+      Bones = [| Bone.simple "首" Vector3.Zero -1 |]
       Morphs = [||]
+      RigidBodies = [||]
+      Joints = [||]
       Height = 2.f }
 
 let glyphs =

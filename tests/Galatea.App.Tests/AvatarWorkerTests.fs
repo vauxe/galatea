@@ -18,6 +18,10 @@ let private options =
       Toons = None
       Materials = None
       Motion = None
+      Font = None
+      Graphics = AvatarGraphics.Off
+      Glyphs = AvatarGlyphMode.Full
+      Layout = AvatarStageMode.Split
       Gpu = None
       Lighting = AvatarLighting.Studio
       RenderFps = 30.
@@ -32,6 +36,8 @@ let private request =
     { State = Scene.initial
       Columns = 60
       Rows = 13
+      CellPixelWidth = 8
+      CellPixelHeight = 16
       Animating = true
       InputChangedAt = 0L }
 
@@ -96,7 +102,7 @@ let private fake mode marker _ =
                        for y in [ 0.f; 2.f ] do
                            for z in [ -1.f; 1.f ] -> Vector3(x, y, z) |] }
 
-        member _.Render(_, columns, rows) =
+        member _.Render(_, columns, rows, _, _) =
             phase "render"
 
             if mode = "crash" then
@@ -173,15 +179,22 @@ let tests =
                 <| fun () ->
                     let value =
                         { request with
+                            CellPixelWidth = 10
+                            CellPixelHeight = 20
                             State =
                                 { Scene.initial with
                                     Action = Galatea.Avatar.Action.Dance
                                     Expression = Expression.Shy
-                                    Gaze = Vector2(0.2f, 0.5f) } }
+                                    Gaze = Vector2(0.2f, 0.5f)
+                                    Mode = AvatarRenderMode.Sixel } }
 
                     let bytes = WorkerProtocol.encodeRequest value
-                    let state, columns, rows = WorkerProtocol.decodeRequest bytes
-                    Expect.equal (state, columns, rows) (value.State, value.Columns, value.Rows) "complete scene"
+                    let state, columns, rows, cw, ch = WorkerProtocol.decodeRequest bytes
+
+                    Expect.equal
+                        (state, columns, rows, cw, ch)
+                        (value.State, value.Columns, value.Rows, 10, 20)
+                        "complete scene and cell pixel dimensions"
 
                     Expect.throwsT<InvalidDataException>
                         (fun () -> WorkerProtocol.decodeRequest (Array.append bytes [| 0uy |]) |> ignore)

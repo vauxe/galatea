@@ -1,12 +1,14 @@
 namespace Galatea.Avatar
 
 open System
+open System.Buffers
 open System.Buffers.Binary
 open System.IO
 open System.Numerics
 open System.Runtime.InteropServices
 open System.Text
 open System.Threading
+open Galatea.Terminal
 
 type internal WorkerCamera =
     { Description: string
@@ -22,15 +24,34 @@ module internal WorkerProtocol =
     let error = 3uy
     let render = 4uy
     let stop = 5uy
+    let graphicsFrame = 6uy
+    let sixelFrame = 7uy
     let controlLimit = 65536
+    let requestLimit = 86
+    let maximumGraphicsFrameBytes = 8 * 1024 * 1024
+
+    let private base64Chars =
+        SearchValues.Create(ReadOnlySpan<byte>("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="B))
+
+    let private sixelInteriorChars =
+        SearchValues.Create(
+            ReadOnlySpan<byte>("0123456789;\"#!$-?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"B)
+        )
+
+    let private sixelPrefix = "\u001bP0;1;0q\""B
 
     let write (stream: Stream) kind (body: byte array) (token: CancellationToken) =
         task {
-            let header = Array.zeroCreate<byte> 5
-            header[0] <- kind
-            BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(1), body.Length)
-            do! stream.WriteAsync(header.AsMemory(), token)
-            do! stream.WriteAsync(body.AsMemory(), token)
+            let total = 5 + body.Length
+            let rented = ArrayPool<byte>.Shared.Rent total
+
+            try
+                rented[0] <- kind
+                BinaryPrimitives.WriteInt32LittleEndian(rented.AsSpan(1, 4), body.Length)
+                body.AsSpan().CopyTo(rented.AsSpan(5, body.Length))
+                do! stream.WriteAsync(rented.AsMemory(0, total), token)
+            finally
+                ArrayPool<byte>.Shared.Return rented
         }
 
     let read (stream: Stream) limit (token: CancellationToken) =
@@ -78,14 +99,6 @@ module internal WorkerProtocol =
 
         value
 
-    let private number (reader: BinaryReader) =
-        let value = reader.ReadDouble()
-
-        if not (Double.IsFinite value) then
-            raise (InvalidDataException "Nonfinite avatar value.")
-
-        value
-
     let private vector reader =
         Vector3(single reader, single reader, single reader)
 
@@ -97,13 +110,11 @@ module internal WorkerProtocol =
     let private expressions =
         [| Expression.Neutral; Expression.Happy; Expression.Surprise; Expression.Shy |]
 
-    let private choice (reader: BinaryReader) values =
-        let index = reader.ReadInt32()
-
-        if index < 0 || index >= Array.length values then
-            raise (InvalidDataException "Invalid avatar scene choice.")
-
-        values[index]
+    let private renderModes =
+        [| AvatarRenderMode.Full
+           AvatarRenderMode.Braille
+           AvatarRenderMode.Graphics
+           AvatarRenderMode.Sixel |]
 
     let dimensions columns rows =
         if
@@ -117,50 +128,134 @@ module internal WorkerProtocol =
 
         columns * rows * 20
 
+    let private compositionCode =
+        function
+        | Composition.Full -> 0
+        | Composition.UpperBody -> 1
+        | Composition.Close -> 2
+
+    let private actionCode =
+        function
+        | Action.Idle -> 0
+        | Action.Wave -> 1
+        | Action.Nod -> 2
+        | Action.Dance -> 3
+
+    let private expressionCode =
+        function
+        | Expression.Neutral -> 0
+        | Expression.Happy -> 1
+        | Expression.Surprise -> 2
+        | Expression.Shy -> 3
+
+    let private renderModeCode =
+        function
+        | AvatarRenderMode.Full -> 0
+        | AvatarRenderMode.Braille -> 1
+        | AvatarRenderMode.Graphics -> 2
+        | AvatarRenderMode.Sixel -> 3
+
     let encodeRequest (request: FrameRequest) =
         dimensions request.Columns request.Rows |> ignore
 
-        encode (fun writer ->
-            let state = request.State
-            writer.Write state.Time
-            writer.Write state.Yaw
-            writer.Write state.Pitch
-            writer.Write state.Zoom
-            writeVector writer state.Pan
-            writer.Write(Array.findIndex ((=) state.Composition) compositions)
-            writer.Write(Array.findIndex ((=) state.Action) actions)
-            writer.Write state.ActionStart
-            writer.Write(Array.findIndex ((=) state.Expression) expressions)
-            writer.Write state.SpeakingUntil
-            writer.Write state.Gaze.X
-            writer.Write state.Gaze.Y
-            writer.Write state.Light
-            writer.Write request.Columns
-            writer.Write request.Rows)
+        if
+            request.CellPixelWidth < 1
+            || request.CellPixelWidth > 128
+            || request.CellPixelHeight < 1
+            || request.CellPixelHeight > 255
+        then
+            raise (InvalidDataException "Invalid avatar cell pixel dimensions.")
 
-    let decodeRequest body =
-        decode body (fun reader ->
-            let state =
-                { Time = number reader
-                  Yaw = single reader
-                  Pitch = single reader
-                  Zoom = single reader
-                  Pan = vector reader
-                  Composition = choice reader compositions
-                  Action = choice reader actions
-                  ActionStart = number reader
-                  Expression = choice reader expressions
-                  SpeakingUntil = number reader
-                  Gaze = Vector2(single reader, single reader)
-                  Light = reader.ReadInt32() }
+        let buf = Array.zeroCreate<byte> requestLimit
+        let span = buf.AsSpan()
+        let state = request.State
+        BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(0, 8), state.Time)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(8, 4), state.Yaw)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(12, 4), state.Pitch)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(16, 4), state.Zoom)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(20, 4), state.Pan.X)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(24, 4), state.Pan.Y)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(28, 4), state.Pan.Z)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(32, 4), compositionCode state.Composition)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(36, 4), actionCode state.Action)
+        BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(40, 8), state.ActionStart)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(48, 4), expressionCode state.Expression)
+        BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(52, 8), state.SpeakingUntil)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(60, 4), state.Gaze.X)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(64, 4), state.Gaze.Y)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(68, 4), state.Light)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(72, 4), renderModeCode state.Mode)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(76, 4), request.Columns)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(80, 4), request.Rows)
+        span[84] <- byte request.CellPixelWidth
+        span[85] <- byte request.CellPixelHeight
+        buf
 
-            let columns, rows = reader.ReadInt32(), reader.ReadInt32()
-            dimensions columns rows |> ignore
+    let private readFiniteSingle (span: ReadOnlySpan<byte>) offset =
+        let v = BinaryPrimitives.ReadSingleLittleEndian(span.Slice(offset, 4))
 
-            if state.Zoom <= 0.f || state.Light < 0 || state.Light > 1 then
-                raise (InvalidDataException "Invalid avatar scene values.")
+        if not (Single.IsFinite v) then
+            raise (InvalidDataException "Nonfinite avatar value.")
 
-            state, columns, rows)
+        v
+
+    let private readFiniteDouble (span: ReadOnlySpan<byte>) offset =
+        let v = BinaryPrimitives.ReadDoubleLittleEndian(span.Slice(offset, 8))
+
+        if not (Double.IsFinite v) then
+            raise (InvalidDataException "Nonfinite avatar value.")
+
+        v
+
+    let private readChoice (span: ReadOnlySpan<byte>) offset (values: 'T array) =
+        let index = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset, 4))
+
+        if uint index >= uint values.Length then
+            raise (InvalidDataException "Invalid avatar scene choice.")
+
+        values[index]
+
+    let decodeRequest (body: byte array) =
+        if body.Length < requestLimit then
+            raise (EndOfStreamException())
+
+        if body.Length > requestLimit then
+            raise (InvalidDataException "Trailing avatar worker data.")
+
+        let span = ReadOnlySpan<byte>(body, 0, requestLimit)
+
+        let state =
+            { Time = readFiniteDouble span 0
+              Yaw = readFiniteSingle span 8
+              Pitch = readFiniteSingle span 12
+              Zoom = readFiniteSingle span 16
+              Pan = Vector3(readFiniteSingle span 20, readFiniteSingle span 24, readFiniteSingle span 28)
+              Composition = readChoice span 32 compositions
+              Action = readChoice span 36 actions
+              ActionStart = readFiniteDouble span 40
+              Expression = readChoice span 48 expressions
+              SpeakingUntil = readFiniteDouble span 52
+              Gaze = Vector2(readFiniteSingle span 60, readFiniteSingle span 64)
+              Light = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(68, 4))
+              Mode = readChoice span 72 renderModes }
+
+        let columns = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(76, 4))
+        let rows = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(80, 4))
+        let cellPixelWidth = int span[84]
+        let cellPixelHeight = int span[85]
+        dimensions columns rows |> ignore
+
+        if
+            state.Zoom <= 0.f
+            || state.Light < 0
+            || state.Light > 1
+            || cellPixelWidth < 1
+            || cellPixelWidth > 128
+            || cellPixelHeight < 1
+        then
+            raise (InvalidDataException "Invalid avatar scene values.")
+
+        state, columns, rows, cellPixelWidth, cellPixelHeight
 
     let encodeCamera (value: WorkerCamera) =
         encode (fun writer ->
@@ -198,29 +293,143 @@ module internal WorkerProtocol =
 
             value)
 
-    let encodeFrame (value: CellFrame) =
-        let bytes = Array.zeroCreate<byte> (dimensions value.Columns value.Rows)
-
+    let private copyCellsLittleEndian (value: CellFrame) (cellBytes: int) (dest: Span<byte>) =
         if BitConverter.IsLittleEndian then
-            MemoryMarshal.AsBytes(value.Words).CopyTo(bytes)
+            MemoryMarshal.AsBytes(value.Words).CopyTo(dest)
         else
-            for index in 0 .. bytes.Length / 4 - 1 do
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(index * 4, 4), value.Buffer[index])
+            for index in 0 .. cellBytes / 4 - 1 do
+                BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice(index * 4, 4), value.Buffer[index])
 
-        bytes
+    let private graphicsWireKind (format: GraphicsFormat) =
+        match format with
+        | GraphicsFormat.KittyPng -> graphicsFrame
+        | GraphicsFormat.SixelDcs -> sixelFrame
 
-    let decodeFrame columns rows (bytes: byte array) =
-        if bytes.Length <> dimensions columns rows then
-            raise (InvalidDataException "Avatar frame size does not match its request.")
+    let encodeFrame (value: CellFrame) =
+        let cellBytes = dimensions value.Columns value.Rows
 
-        let result = new CellFrame(columns, rows)
+        match value.TryGetGraphicsUtf8() with
+        | ValueSome(struct (utf8Buf, utf8Len)) ->
+            if cellBytes + 4 + utf8Len > maximumGraphicsFrameBytes then
+                raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
+
+            let bytes = Array.zeroCreate<byte> (cellBytes + 4 + utf8Len)
+            copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
+            BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(cellBytes, 4), utf8Len)
+            ReadOnlySpan<byte>(utf8Buf, 0, utf8Len).CopyTo(bytes.AsSpan(cellBytes + 4, utf8Len))
+            bytes
+        | ValueNone ->
+            match value.GraphicsPayload with
+            | None ->
+                let bytes = Array.zeroCreate<byte> cellBytes
+                copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
+                bytes
+            | Some payload ->
+                let payloadBytes = Encoding.ASCII.GetBytes payload
+
+                if cellBytes + 4 + payloadBytes.Length > maximumGraphicsFrameBytes then
+                    raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
+
+                let bytes = Array.zeroCreate<byte> (cellBytes + 4 + payloadBytes.Length)
+                copyCellsLittleEndian value cellBytes (bytes.AsSpan(0, cellBytes))
+                BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(cellBytes, 4), payloadBytes.Length)
+                payloadBytes.CopyTo(bytes.AsSpan(cellBytes + 4))
+                bytes
+
+    /// Zero-intermediate-array pipe write directly from pooled CellFrame buffers.
+    let writeFrame (stream: Stream) (value: CellFrame) (token: CancellationToken) =
+        task {
+            let cellBytes = dimensions value.Columns value.Rows
+            let gfxKind = graphicsWireKind value.GraphicsFormat
+
+            match value.TryGetGraphicsUtf8() with
+            | ValueSome(struct (utf8Buf, utf8Len)) ->
+                let bodyLen = cellBytes + 4 + utf8Len
+
+                if bodyLen > maximumGraphicsFrameBytes then
+                    raise (InvalidDataException "Avatar graphics frame exceeds its size limit.")
+
+                let total = 5 + bodyLen
+                let rented = ArrayPool<byte>.Shared.Rent total
+
+                try
+                    rented[0] <- gfxKind
+                    BinaryPrimitives.WriteInt32LittleEndian(rented.AsSpan(1, 4), bodyLen)
+                    copyCellsLittleEndian value cellBytes (rented.AsSpan(5, cellBytes))
+                    BinaryPrimitives.WriteInt32LittleEndian(rented.AsSpan(5 + cellBytes, 4), utf8Len)
+                    ReadOnlySpan<byte>(utf8Buf, 0, utf8Len).CopyTo(rented.AsSpan(9 + cellBytes, utf8Len))
+                    do! stream.WriteAsync(rented.AsMemory(0, total), token)
+                finally
+                    ArrayPool<byte>.Shared.Return rented
+            | ValueNone ->
+                match value.GraphicsPayload with
+                | None ->
+                    let total = 5 + cellBytes
+                    let rented = ArrayPool<byte>.Shared.Rent total
+
+                    try
+                        rented[0] <- frame
+                        BinaryPrimitives.WriteInt32LittleEndian(rented.AsSpan(1, 4), cellBytes)
+                        copyCellsLittleEndian value cellBytes (rented.AsSpan(5, cellBytes))
+                        do! stream.WriteAsync(rented.AsMemory(0, total), token)
+                    finally
+                        ArrayPool<byte>.Shared.Return rented
+                | Some _ ->
+                    let encoded = encodeFrame value
+                    do! write stream gfxKind encoded token
+        }
+
+    let decodeFrameWithKind kind columns rows (bytes: byte array) =
+        let cellBytes = dimensions columns rows
+
+        let graphics =
+            if kind = frame then
+                if bytes.Length <> cellBytes then
+                    raise (InvalidDataException "Avatar frame size does not match its request.")
+
+                None
+            elif kind = graphicsFrame || kind = sixelFrame then
+                if bytes.Length < cellBytes + 4 || bytes.Length > maximumGraphicsFrameBytes then
+                    raise (InvalidDataException "Avatar graphics frame size is invalid.")
+
+                let payloadLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(cellBytes, 4))
+
+                if payloadLen <= 0 || cellBytes + 4 + payloadLen <> bytes.Length then
+                    raise (InvalidDataException "Avatar graphics payload length mismatch.")
+
+                let span = ReadOnlySpan<byte>(bytes, cellBytes + 4, payloadLen)
+
+                if kind = graphicsFrame then
+                    if span.IndexOfAnyExcept(base64Chars) >= 0 then
+                        raise (InvalidDataException "Invalid base64 byte in avatar graphics payload.")
+
+                    Some(GraphicsFormat.KittyPng, Encoding.ASCII.GetString span)
+                else
+                    if
+                        payloadLen < sixelPrefix.Length + 3
+                        || not (span.StartsWith(ReadOnlySpan<byte> sixelPrefix))
+                        || span[payloadLen - 2] <> 0x1buy
+                        || span[payloadLen - 1] <> byte '\\'
+                        || span.Slice(2, payloadLen - 4).IndexOfAnyExcept(sixelInteriorChars) >= 0
+                    then
+                        raise (InvalidDataException "Invalid Sixel DCS byte in avatar graphics payload.")
+
+                    Some(GraphicsFormat.SixelDcs, Encoding.ASCII.GetString span)
+            else
+                raise (InvalidDataException "Unexpected avatar frame message kind.")
+
+        let result =
+            match graphics with
+            | Some(fmt, payload) -> new CellFrame(columns, rows, payload, graphicsFormat = fmt)
+            | None -> new CellFrame(columns, rows)
+
         let buffer = result.Buffer
 
         try
             if BitConverter.IsLittleEndian then
-                MemoryMarshal.Cast<byte, uint32>(bytes.AsSpan()).CopyTo(buffer)
+                MemoryMarshal.Cast<byte, uint32>(bytes.AsSpan(0, cellBytes)).CopyTo(buffer)
             else
-                for index in 0 .. bytes.Length / 4 - 1 do
+                for index in 0 .. cellBytes / 4 - 1 do
                     buffer[index] <- BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index * 4, 4))
 
             for index in 0 .. columns * rows - 1 do
@@ -241,3 +450,6 @@ module internal WorkerProtocol =
         with _ ->
             (result :> IDisposable).Dispose()
             reraise ()
+
+    let decodeFrame columns rows (bytes: byte array) =
+        decodeFrameWithKind frame columns rows bytes
