@@ -11,6 +11,10 @@ open Galatea.Protocol
 
 /// Direct operations and bounded observations for the client that owns this host.
 module internal InProcessTransport =
+    /// Observations the owning client may leave unread before the host treats it as stalled.
+    /// Notifications stay typed in process, so the bound counts them instead of encoding each one.
+    let maximumQueued = 4096
+
     type private StandaloneTransport
         (runClient:
             IClientConnection
@@ -19,12 +23,12 @@ module internal InProcessTransport =
                 -> Task<Result<unit, string>>) =
         let gate = obj ()
         let instance = Guid.NewGuid().ToString("N")
-        let notifications = Channel.CreateUnbounded<Notification * int64>()
+        let notifications = Channel.CreateUnbounded<Notification>()
         let stop = new CancellationTokenSource()
         let sends = new SemaphoreSlim(1, 1)
         let mutable handlers: ClientHandlers option = None
         let admitted = HashSet<string>()
-        let mutable queuedBytes = 0L
+        let mutable queued = 0
         let mutable closed = false
 
         let complete () =
@@ -33,14 +37,9 @@ module internal InProcessTransport =
                 notifications.Writer.TryComplete() |> ignore)
 
         let publish notification =
-            let bytes = int64 (Encoding.UTF8.GetByteCount(Protocol.encode notification))
-
             lock gate (fun () ->
                 if not closed then
-                    if
-                        bytes > int64 ClientLimits.maxObjectUtf8Bytes
-                        || bytes > ClientTransports.outputBytes - queuedBytes
-                    then
+                    if queued >= maximumQueued then
                         closed <- true
 
                         let failure =
@@ -49,16 +48,16 @@ module internal InProcessTransport =
                         notifications.Writer.TryComplete failure |> ignore
                         handlers |> Option.iter (fun current -> current.failed failure)
                     else
-                        queuedBytes <- queuedBytes + bytes
-                        notifications.Writer.TryWrite(notification, bytes) |> ignore)
+                        queued <- queued + 1
+                        notifications.Writer.TryWrite notification |> ignore)
 
         let connection =
             { new IClientConnection with
                 member _.Read cancellation =
                     task {
                         try
-                            let! notification, bytes = notifications.Reader.ReadAsync(cancellation)
-                            lock gate (fun () -> queuedBytes <- queuedBytes - bytes)
+                            let! notification = notifications.Reader.ReadAsync(cancellation)
+                            lock gate (fun () -> queued <- queued - 1)
                             return Some(Ok notification)
                         with :? ChannelClosedException as error ->
                             return
@@ -81,40 +80,32 @@ module internal InProcessTransport =
                             do! sends.WaitAsync linked.Token
 
                         try
-                            if
-                                Encoding.UTF8.GetByteCount(ClientProtocol.encode request) > ClientLimits.maxObjectUtf8Bytes
-                            then
-                                return
-                                    Error
-                                        { id = Some(Request.id request)
-                                          session = None
-                                          text = "Request exceeds its byte limit." }
-                            else
-                                let current =
-                                    lock gate (fun () ->
-                                        if closed then
-                                            raise (IOException "The standalone client has closed.")
+                            let current =
+                                lock gate (fun () ->
+                                    if closed then
+                                        raise (IOException "The standalone client has closed.")
 
-                                        handlers
-                                        |> Option.defaultWith (fun () -> invalidOp "The application is not ready."))
+                                    handlers
+                                    |> Option.defaultWith (fun () -> invalidOp "The application is not ready."))
 
-                                try
-                                    let! result = current.request request linked.Token
+                            try
+                                let! result = current.request request linked.Token
 
-                                    match result with
-                                    | Notification.Accepted(_, session, _, _) ->
-                                        lock gate (fun () -> admitted.Add session |> ignore)
-                                    | _ -> ()
+                                match result with
+                                | Notification.Accepted(_, session, _, _) ->
+                                    lock gate (fun () -> admitted.Add session |> ignore)
+                                | _ -> ()
 
-                                    publish result
-                                    return Ok()
-                                with
-                                | :? OperationCanceledException as failure when linked.IsCancellationRequested ->
-                                    return raise failure
-                                | failure ->
-                                    current.failed failure
+                                publish result
+                                return Ok()
+                            with
+                            | :? OperationCanceledException as failure when linked.IsCancellationRequested ->
+                                return raise failure
+                            // ClientHandlers.respond already answered handler faults; what escapes stops the host.
+                            | failure ->
+                                current.failed failure
 
-                                    return raise failure
+                                return raise failure
                         finally
                             if not urgent then
                                 sends.Release() |> ignore

@@ -6,18 +6,23 @@ open System.Runtime.ExceptionServices
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 open Galatea.Json
 
 module internal McpDiscovery =
 
     open ResultWorkflow
 
+    /// Largest advertised input schema accepted from an MCP server.
+    let private schemaByteLimit = 65_536L
+
     type internal MountedDeclaration =
         { publicName: string
           description: string
-          schema: ExactText
+          schema: string
           serverName: string }
+
+    /// The advertised input schema as JSON text.
+    let internal schemaText (declaration: MountedDeclaration) = declaration.schema
 
     let private nextCursor methodName (response: JsonElement) =
         match response.TryGetProperty "nextCursor" with
@@ -170,8 +175,10 @@ module internal McpDiscovery =
                 | true, _ -> Error(sprintf "MCP tool '%s' inputSchema must be a JSON object" publicName)
 
             let! schema =
-                ExactText.tryCreate ToolContracts.schemaByteLimit schema
-                |> Result.mapError (fun error -> sprintf "MCP tool '%s' inputSchema: %s" publicName error.Message)
+                if int64 (Utf8.byteCount schema) <= schemaByteLimit then
+                    Ok schema
+                else
+                    Error(sprintf "MCP tool '%s' inputSchema exceeds the schema size limit" publicName)
 
             return
                 { publicName = publicName

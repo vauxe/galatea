@@ -1,11 +1,8 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Globalization
-open System.Threading
-open Galatea.Core
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -80,8 +77,7 @@ module TranscriptPresentation =
               active = false
               needsAttention = false }
         | ItemState.Pending
-        | ItemState.Included
-        | ItemState.Withdrawn ->
+        | ItemState.Included ->
             { badge = Some state.key
               active = false
               needsAttention = false }
@@ -115,11 +111,6 @@ module TranscriptPresentation =
                     else
                         state.key
                 )
-              active = false
-              needsAttention = true }
-        | _ ->
-            // An unrecognized state is still visible and warrants inspection.
-            { badge = Some state.key
               active = false
               needsAttention = true }
 
@@ -164,22 +155,26 @@ module TranscriptPresentation =
 
             singleLine.Substring(0, cut).TrimEnd() + "…"
 
+    /// Approval status keys as the protocol sends them.
     let approvalLabel (approval: ApprovalSnapshot) =
-        match ApprovalStatus.ofKey approval.status |> Result.toOption with
-        | Some ApprovalStatus.Reviewing -> "Reviewing"
-        | Some ApprovalStatus.AwaitingUser -> "Awaiting approval"
-        | Some ApprovalStatus.Approved -> "Approved"
-        | Some ApprovalStatus.Denied -> "Approval denied"
-        | Some ApprovalStatus.Failed -> "Review failed"
-        | Some ApprovalStatus.Cancelled -> "Review cancelled"
-        | None -> approval.status
+        match approval.status with
+        | "reviewing" -> "Reviewing"
+        | "awaiting_user" -> "Awaiting approval"
+        | "approved" -> "Approved"
+        | "denied" -> "Approval denied"
+        | "failed" -> "Review failed"
+        | "cancelled" -> "Review cancelled"
+        | other -> other
+
+    let private approvalOpen (approval: ApprovalSnapshot) =
+        approval.status = "reviewing" || approval.status = "awaiting_user"
 
     let withApproval (approval: ApprovalSnapshot option) (summary: TranscriptSummary) =
         match approval with
         | None -> summary
         | Some approval ->
             let parts =
-                if ApprovalStatus.ofKey approval.status |> Result.exists ApprovalStatus.isOpen then
+                if approvalOpen approval then
                     summary.parts |> List.filter (fun (role, _) -> role <> StatusPart)
                 else
                     summary.parts
@@ -242,6 +237,9 @@ type internal TranscriptSourceChange =
     | Append of previousLength: int * text: string
     | Unknown
 
+/// One displayed grapheme. Rows store compact arrays of these width-independent
+/// values; reading a row shifts their source offsets to the row's entry text.
+[<Struct>]
 type TranscriptCell =
     {
         text: string
@@ -256,19 +254,6 @@ type TranscriptCell =
         /// A hyperlink target, or empty.
         link: string
     }
-
-/// Compact width-independent glyph data. Rows refer to slices of this array;
-/// display cells are only materialized by readers of those rows.
-[<Struct>]
-type internal TranscriptGlyph =
-    { text: string
-      copyText: string
-      width: int
-      sourceStart: int
-      sourceEnd: int
-      emphasis: InlineStyle
-      token: TokenKind
-      link: string }
 
 type TranscriptStyle =
     | Prose
@@ -295,29 +280,42 @@ type internal TranscriptMetric =
     member this.Column = this.columnAndSpace >>> 1
     member this.IsSpace = this.columnAndSpace &&& 1 = 1
 
-type internal TranscriptLine = TranscriptGlyph array * bool * bool * TranscriptStyle * int * int
+/// One prepared source line: its cells, or their geometry, and source range.
+/// Presentation-only lines have a range of -1.
+type internal TranscriptLine<'cells> =
+    { cells: 'cells
+      breakAfter: bool
+      horizontal: bool
+      style: TranscriptStyle
+      lineStart: int
+      lineEnd: int }
 
 /// Styled glyph arrays shared across conversation snapshots, which several render readers use at once.
 /// The cache owns payloads, never snapshots. When it passes its budget it starts again empty:
 /// every entry is reconstructible from source, so dropping all of them only costs recomputation.
 type private TranscriptGlyphCache() =
     let budget = 8L * 1024L * 1024L
-    let items = ConcurrentDictionary<obj, TranscriptGlyph array>(HashIdentity.Reference)
+    let items = Dictionary<obj, TranscriptCell array>(HashIdentity.Reference)
+    let gate = obj ()
     let mutable bytes = 0L
 
     member _.TryFind(key) =
-        match items.TryGetValue key with
-        | true, data -> Some data
-        | _ -> None
+        lock gate (fun () ->
+            match items.TryGetValue key with
+            | true, data -> Some data
+            | _ -> None)
 
+    /// Lookup, insertion, and accounting share one short critical section, so
+    /// a concurrent reset cannot leave bytes counted for dropped entries.
     member _.Retain(key, data, size) =
-        if
-            size <= budget
-            && items.TryAdd(key, data)
-            && Interlocked.Add(&bytes, size) > budget
-        then
-            items.Clear()
-            Interlocked.Exchange(&bytes, 0L) |> ignore
+        if size <= budget then
+            lock gate (fun () ->
+                if items.TryAdd(key, data) then
+                    bytes <- bytes + size
+
+                    if bytes > budget then
+                        items.Clear()
+                        bytes <- 0L)
 
 type internal TranscriptAppendState =
     { stablePrefix: int
@@ -330,7 +328,7 @@ type internal TranscriptAppendState =
 
 /// A glyph view can read a large line directly from its compact recipe.
 /// Small lines may use the shared cache, without making that cache authoritative.
-type internal TranscriptGlyphView(count: int, read: int -> TranscriptGlyph) =
+type internal TranscriptGlyphView(count: int, read: int -> TranscriptCell) =
     member _.Count = count
 
     member _.Item
@@ -342,14 +340,15 @@ type internal TranscriptGlyphView(count: int, read: int -> TranscriptGlyph) =
                 yield read index
         }
 
-type internal TranscriptPrepared(source: string, factory: unit -> TranscriptLine list) =
+type internal TranscriptPrepared(source: string, factory: unit -> TranscriptLine<TranscriptCell array> list) =
     // One process-wide resource owner preserves the shared bound across immutable snapshots.
     static let glyphCache = TranscriptGlyphCache()
 
     let prepared =
         lazy
             (factory ()
-             |> List.map (fun (glyphs, hardBreak, horizontal, style, start, finish) ->
+             |> List.map (fun line ->
+                 let glyphs = line.cells
                  let mutable column = 0
                  let styles = ResizeArray<struct (int * InlineStyle * TokenKind * string)>()
                  let overrides = Dictionary<int, struct (string * string)>()
@@ -418,14 +417,21 @@ type internal TranscriptPrepared(source: string, factory: unit -> TranscriptLine
                        token = token
                        link = link }
 
-                 (metrics, hardBreak, horizontal, style, start, finish), obj (), read)
+                 { cells = metrics
+                   breakAfter = line.breakAfter
+                   horizontal = line.horizontal
+                   style = line.style
+                   lineStart = line.lineStart
+                   lineEnd = line.lineEnd },
+                 obj (),
+                 read)
              |> List.toArray)
 
     let geometry = lazy (prepared.Value |> Array.map (fun (geometry, _, _) -> geometry))
     member _.Geometry = geometry.Value
 
     member _.Glyphs(line) =
-        let (metrics, _, _, _, _, _), key, read = prepared.Value[line]
+        let { cells = metrics }, key, read = prepared.Value[line]
 
         match glyphCache.TryFind key with
         | Some glyphs -> TranscriptGlyphView(glyphs.Length, fun index -> glyphs[index])
@@ -613,7 +619,7 @@ type internal TranscriptSlice
                 )
         )
 
-    static member Direct(glyphs: TranscriptGlyph array) =
+    static member Direct(glyphs: TranscriptCell array) =
         let mutable column = 0
 
         let metrics =
@@ -700,23 +706,13 @@ type TranscriptRow
             sourceEnd
         )
 
-    member private _.Cell(glyph: TranscriptGlyph) : TranscriptCell =
-        { text = glyph.text
-          copyText = glyph.copyText
-          width = glyph.width
-          sourceStart =
-            if glyph.sourceStart < 0 then
-                glyph.sourceStart
-            else
-                glyph.sourceStart + sourceShift
-          sourceEnd =
-            if glyph.sourceEnd < 0 then
-                glyph.sourceEnd
-            else
-                glyph.sourceEnd + sourceShift
-          emphasis = glyph.emphasis
-          token = glyph.token
-          link = glyph.link }
+    member private _.Cell(glyph: TranscriptCell) =
+        let shift offset =
+            if offset < 0 then offset else offset + sourceShift
+
+        { glyph with
+            sourceStart = shift glyph.sourceStart
+            sourceEnd = shift glyph.sourceEnd }
 
     member _.FirstToken =
         let mutable first = 0

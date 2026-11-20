@@ -13,7 +13,7 @@ open Galatea.Tui.TerminalClientView
 open Galatea.TestSupport
 
 /// Exercise resource admission through the same event loop that owns input and frames.
-type private ClientOwner(copy, save) =
+type private ClientOwner(copy) =
     let peer = new ClientConnectionFixture()
     let lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
     let reconnect = new SemaphoreSlim(0, 1)
@@ -21,18 +21,7 @@ type private ClientOwner(copy, save) =
     let terminal = TerminalInteractionTests.TestPresentation()
 
     let owner =
-        ClientRun(
-            terminal.Device,
-            copy,
-            save,
-            None,
-            "/private/tmp",
-            "source",
-            peer.Connection,
-            lifetime,
-            reconnect,
-            changed
-        )
+        ClientRun(terminal.Device, copy, None, "/private/tmp", "source", peer.Connection, lifetime, reconnect, changed)
 
     do owner.Start()
 
@@ -92,185 +81,10 @@ type private ClientOwner(copy, save) =
 let private completion () =
     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-let private avatarPrefs fps =
-    { avatar =
-        Some
-            { Galatea.Avatar.AvatarOptions.Model = "/model.pmx"
-              Toons = None
-              Materials = None
-              Motion = None
-              Font = None
-              Graphics = Galatea.Avatar.AvatarGraphics.Off
-              Glyphs = Galatea.Avatar.AvatarGlyphMode.Full
-              Layout = Galatea.Avatar.AvatarStageMode.Split
-              Gpu = None
-              Lighting = Galatea.Avatar.AvatarLighting.Studio
-              RenderFps = fps
-              OutputFps = fps } }
-
-let private first = avatarPrefs 30.
-
-let private second = avatarPrefs 45.
-
-let private latest = avatarPrefs 60.
-
-let private settled (client: ClientOwner) =
-    waitUntil
-        (TimeSpan.FromSeconds 5.)
-        (fun () ->
-            task {
-                let! snapshot = client.Snapshot()
-                return snapshot.interaction.preferencesPending.IsNone
-            })
-        "preference completion reaches its owner"
-
 let tests =
     testList
         "client owner/integration"
-        [ testCaseTask "preference saves retain only the latest waiting snapshot while input continues"
-          <| fun () ->
-              task {
-                  use release = new ManualResetEventSlim()
-                  let entered = completion ()
-                  let writes = ConcurrentQueue<ClientPreferences>()
-
-                  use client =
-                      new ClientOwner(
-                          (fun _ -> Ok()),
-                          (fun value ->
-                              writes.Enqueue value
-
-                              if value = first then
-                                  entered.TrySetResult() |> ignore
-                                  release.Wait() // Deliberately noncooperative synchronous disk fixture.
-
-                              Ok())
-                      )
-
-                  try
-                      do! client.Invoke(fun run -> run.Act(ClientAction.ChangePreferences(first, true)))
-                      do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-
-                      do!
-                          client.Invoke(fun run ->
-                              run.Act(ClientAction.ChangePreferences(second, true))
-                              run.Act(ClientAction.ChangePreferences(latest, true)))
-
-                      client.Push "responsive"
-
-                      do!
-                          waitUntil
-                              (TimeSpan.FromSeconds 5.)
-                              (fun () -> client.Invoke(fun run -> run.CurrentEditor().Text = "responsive"))
-                              "input proceeds during a blocked save"
-                  finally
-                      release.Set()
-
-                  do! settled client
-
-                  Expect.equal
-                      (List.ofSeq writes)
-                      [ first; latest ]
-                      "writes preserve order and replace the waiting snapshot"
-              }
-          testCaseTask "preference failures retain their operation and a later save succeeds"
-          <| fun () ->
-              task {
-                  use client =
-                      new ClientOwner(
-                          (fun _ -> Ok()),
-                          (fun value -> if value = first then failwith "disk failed" else Ok())
-                      )
-
-                  let! operation =
-                      client.Invoke(fun run ->
-                          run.Act(ClientAction.ChangePreferences(first, true))
-                          run.State.interaction.preferencesPending.Value)
-
-                  do! settled client
-                  let! failed = client.Snapshot()
-
-                  Expect.equal
-                      failed.feedback.conditions[FeedbackOwner.Preferences].occurrence
-                      operation
-                      "failure correlates with the admitted write"
-
-                  Expect.stringContains
-                      failed.interaction.preferencesNotice.Value
-                      "disk failed"
-                      "the actual failure remains visible"
-
-                  do! client.Invoke(fun run -> run.Act(ClientAction.ChangePreferences(second, true)))
-                  do! settled client
-                  let! recovered = client.Snapshot()
-
-                  Expect.isFalse
-                      (recovered.feedback.conditions.ContainsKey FeedbackOwner.Preferences)
-                      "successful retry clears its own failure"
-              }
-          testCaseTask "preference completion and new actions share the UI owner"
-          <| fun () ->
-              task {
-                  use release = new ManualResetEventSlim()
-                  let entered = completion ()
-
-                  use client =
-                      new ClientOwner(
-                          (fun _ -> Ok()),
-                          (fun _ ->
-                              entered.TrySetResult() |> ignore
-                              release.Wait()
-                              Ok())
-                      )
-
-                  try
-                      do! client.Invoke(fun run -> run.Act(ClientAction.ChangePreferences(first, true)))
-                      do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-                      let! before = client.Snapshot()
-                      do! client.Invoke(fun run -> run.Act(ClientAction.ChangePreferences(second, false)))
-                      let! after = client.Snapshot()
-                      Expect.isSome before.interaction.preferencesPending "the blocked write owns an identity"
-                      Expect.equal after.interaction.preferences second "the next action commits without awaiting IO"
-                  finally
-                      release.Set()
-
-                  do! settled client
-              }
-          testCaseTask "closing drops a waiting preference save and rejects its late completion"
-          <| fun () ->
-              task {
-                  use release = new ManualResetEventSlim()
-                  let entered, exited = completion (), completion ()
-                  let writes = ConcurrentQueue<ClientPreferences>()
-
-                  use client =
-                      new ClientOwner(
-                          (fun _ -> Ok()),
-                          (fun value ->
-                              writes.Enqueue value
-                              entered.TrySetResult() |> ignore
-                              release.Wait()
-                              exited.TrySetResult() |> ignore
-                              Ok())
-                      )
-
-                  try
-                      do! client.Invoke(fun run -> run.Act(ClientAction.ChangePreferences(first, true)))
-                      do! entered.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-                      do! client.Invoke(fun run -> run.Act(ClientAction.ChangePreferences(second, true)))
-                      do! client.Stop()
-                      let final = client.FinalState
-                      release.Set()
-                      do! exited.Task.WaitAsync(TimeSpan.FromSeconds 5.)
-                      Expect.equal (List.ofSeq writes) [ first ] "the waiting save never starts after close"
-
-                      Expect.isTrue
-                          (obj.ReferenceEquals(final, client.FinalState))
-                          "late IO cannot commit another snapshot"
-                  finally
-                      release.Set()
-              }
-          testCaseTask "clipboard admits one operation and close does not await blocked copying"
+        [ testCaseTask "clipboard admits one operation and close does not await blocked copying"
           <| fun () ->
               task {
                   use release = new ManualResetEventSlim()
@@ -284,8 +98,7 @@ let tests =
                               entered.TrySetResult() |> ignore
                               release.Wait()
                               exited.TrySetResult() |> ignore
-                              Ok()),
-                          (fun _ -> Ok())
+                              Ok())
                       )
 
                   try
@@ -315,8 +128,7 @@ let tests =
                               if Interlocked.Increment(&count) = 1 then
                                   Error "clipboard failed"
                               else
-                                  Ok()),
-                          (fun _ -> Ok())
+                                  Ok())
                       )
 
                   let! pending =

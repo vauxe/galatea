@@ -10,7 +10,7 @@ Do not report vulnerability details in a public issue.
 ## Local development credentials
 
 The default echo model and ordinary test suites need no provider credentials.
-For ChatGPT access, follow [the login procedure](docs/operations.md#use-a-chatgpt-plan).
+For ChatGPT access, follow [the login procedure](docs/configuration.md#chatgpt-plan).
 For local API-key development:
 
 1. Copy `.env.example` to `.env` in the repository root.
@@ -28,7 +28,7 @@ uv run --no-project --env-file .env -- dotnet run --project src/Galatea.App
 Append `-- open` or `-- serve` for those modes.
 After a credential change, restart the backend.
 A new client cannot change the environment of a running backend.
-[Configuration](docs/layout-and-config.md) defines provider settings and workspace model defaults.
+[Configuration](docs/configuration.md) defines provider settings and workspace model defaults.
 
 ## Propose a change
 

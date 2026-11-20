@@ -1,88 +1,46 @@
 # Galatea.App
 
-App loads configuration and creates model and tool adapters.
-It connects users to the execution engine.
-It hosts [Runtime](../Galatea.Runtime/README.md) and contains the
-[Protocol](Protocol/README.md), [Terminal](Terminal/README.md), and [Tui](Tui/README.md) modules.
-These modules retain their logical namespaces and direct tests.
+App loads configuration, creates model and tool adapters, and runs them on the [`Galatea.Agent`](../Galatea.Agent) core.
+It also contains the [Protocol](Protocol/README.md), [Terminal](Terminal/README.md), and [Tui](Tui/README.md) modules, which keep their own namespaces and direct tests.
 
 ## Startup path
 
 `Program` routes command-line arguments and owns foreground shutdown signals.
-Default launch uses [InProcessTransport](InProcessTransport.fs) for direct client operations.
-The `open` command uses [HttpClientConnection](HttpClientConnection.fs) to attach to an existing shared host.
-Interactive streams select the TUI; redirected streams select `ScriptClient` for plain text or JSONL.
-Standalone script EOF drains accepted work; attached script EOF waits only for request responses.
-The HTTP connection merges responses with NDJSON events.
+Default launch runs `AgentBackend.standalone` with [InProcessTransport](InProcessTransport.fs) for direct client operations.
+`serve` runs `AgentBackend.start` over [HttpInput](HttpInput.fs); `open` attaches with [HttpClientConnection](HttpClientConnection.fs).
+Interactive streams select the terminal client; redirected streams select `ScriptClient` for plain text or JSONL.
 
-The `serve` command starts `AgentHost`.
-The host loads configuration and opens the store.
-It creates providers and tools, then constructs Runtime's `Execution`.
-It coordinates recovery, scheduling, client requests, and Runtime notifications.
-
-MCP setup accepts host cancellation and retains ownership until cleanup.
-On startup failure or exit, the host attempts every registered mount cleanup independently.
-The shared wait limit reports unfinished cleanup without hiding earlier failures.
-Shell command sessions end with the backend; host cleanup terminates every command and waits within the shared limit.
-The shell rechecks launch cancellation after every Store change, so Resume cannot preserve an old stopped command.
-
-App supplies child cleanup independently of tool activation.
-It asks each shell target to terminate and confirm the commands that child launched.
-Runtime receives confirmed completion or a reason containing unresolved handles.
+`AgentBackend` loads configuration, builds services through [Composition](Backend/Composition.fs) (provider adapter and tool set), opens the store, publishes the host record, settles orphaned roots, and serves client requests.
+`AgentService` owns the core `Host` for one transport and the client presentation state; [BackendProjection](Backend/BackendProjection.fs) and [BackendPresentation](Backend/BackendPresentation.fs) turn stored messages and tasks into protocol values as pure functions.
+Startup failure or exit closes MCP mounts and other acquired resources within the shared cleanup wait.
 
 ## Source map
 
 | files | responsibility |
 |---|---|
-| [Program.fs](Program.fs), [InProcessTransport.fs](InProcessTransport.fs), [ScriptClient.fs](ScriptClient.fs) | Own foreground execution, connect direct clients, and apply script EOF policies. |
-| [HttpClientConnection.fs](HttpClientConnection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Discover the private endpoint and share bounded HTTP communication between clients. |
-| [AgentHost.fs](AgentHost.fs), [ResourceCleanup.fs](ResourceCleanup.fs) | Assemble backend services, manage host lifetime, and bound resource cleanup waits. |
-| [ResultWorkflow.fs](ResultWorkflow.fs) | Compose request and response validation with short-circuiting and resource cleanup. |
-| [BackendRequests.fs](BackendRequests.fs) | Handle each client request against the running backend and return expected failures as results, including capture-token refusals. |
-| [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Load configuration, initialize application data, and perform backup and restore. |
-| [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), other `Model/` files | Classify and create providers. Handle codecs, streams, media, authentication, and transports. |
-| [Model/ProviderErrors.fs](Model/ProviderErrors.fs) | Classify native errors, retain diagnostics, and combine execution evidence with common outcomes. |
-| [ContentTool.fs](ContentTool.fs) | Read shared retained evidence by digest or entry ID. |
-| [Model/ModelCapabilities.fs](Model/ModelCapabilities.fs), [Model/models.json](Model/models.json) | Resolve image capabilities for the selected model and endpoint, with explicit overrides. |
-| [ImageColorProfile.fs](ImageColorProfile.fs) | Preserve original RGB ICC data when re-encoding PNG, JPEG, and WebP images. |
-| [ImagePreparation.fs](ImagePreparation.fs) | Decode, normalize, and resize model images under explicit detail budgets. |
-| [ViewImageTool.fs](ViewImageTool.fs) | Validate sandbox images and return retained bytes with image detail. |
-| [ExecutionEnvironment.fs](ExecutionEnvironment.fs) | Read files in the selected environment, check its policy, and run bounded commands with owned processes. |
-| [HostFileAccess.fs](HostFileAccess.fs), `HostFile*.fs` | Bound host reads for clients and workspace instructions. |
-| [ToolAuthorizationCoordinator.fs](ToolAuthorizationCoordinator.fs) | Apply backend tool policy and coordinate shared authorization before adapter execution. |
-| [ReviewFiles.fs](ReviewFiles.fs), [ToolApprovalReviewer.fs](ToolApprovalReviewer.fs) | Run bounded independent review with descriptor-bound read-only workspace inspections. |
-| [Shell.fs](Shell.fs), [ShellCommands.fs](ShellCommands.fs), [ShellContracts.fs](ShellContracts.fs) | Run sandbox commands and explicitly approved host commands through host-owned command sessions. |
-| [DockerSandbox.fs](DockerSandbox.fs) | Activate a Docker Sandbox binding and verify its identity and policy. |
-| [LinuxChildProcesses.fs](LinuxChildProcesses.fs) | Check Linux helper ownership, signal stable process handles, and reap adopted child exits. |
-| [HelperProcess.fs](HelperProcess.fs) | Start the application helper from the current executable or assembly. |
-| [OwnedProcess.fs](OwnedProcess.fs) | Own Linux command lifetime and descendant cleanup through a separate control pipe. |
-| [WindowsProcessJob.fs](WindowsProcessJob.fs) | Create and assign process jobs that terminate their members when closed. |
-| [McpTools.fs](McpTools.fs), other `Mcp*.fs` files | Implement MCP transports, handshake, discovery, and tool adapters. |
-| [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Load installed packages and Skills and read confined resources. |
-| [DelegateTool.fs](DelegateTool.fs) | Implements child Session creation, messages, follow-ups, inspection, waiting, and cancellation. |
-| [ToolContracts.fs](ToolContracts.fs) | Construct tool declarations and validate operation fields. |
-| [QuestionTool.fs](QuestionTool.fs) | Records structured questions and admits explicitly correlated user answers. |
-| [ClientTransport.fs](ClientTransport.fs), [HttpInput.fs](HttpInput.fs), [Attachments.fs](Attachments.fs) | Decode HTTP requests, dispatch typed operations, subscribe to events, and admit attachments. |
-| [BindingValidation.fs](BindingValidation.fs), [ClientControl.fs](ClientControl.fs), [ClientCapabilities.fs](ClientCapabilities.fs) | Validate Session bindings and client controls and expose authorized capabilities. |
-| [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs) | Authorize file and Git inspection. Capture references and update configuration. |
-| [ClientHistory.fs](ClientHistory.fs) | Read retained history and authorized content. Fit captured pages to the response limit. |
-| [ClientProjection.fs](ClientProjection.fs), [GoalPresentation.fs](GoalPresentation.fs), [AgentContext.fs](AgentContext.fs) | Project backend records for clients and assemble model instructions with optional note paths. |
-| [UnicodeText.fs](UnicodeText.fs), [BoundedIO.fs](BoundedIO.fs), [HttpBody.fs](HttpBody.fs), [ContentMedia.fs](ContentMedia.fs) | Process text and media. Bound I/O operations and HTTP body reads. |
+| [Program.fs](Program.fs), [InProcessTransport.fs](InProcessTransport.fs), [ScriptClient.fs](ScriptClient.fs), [AuthCommands.fs](AuthCommands.fs) | Foreground execution, direct clients, script EOF policy, and authentication commands. |
+| [Backend/](Backend/) | Client protocol on the core host: composition, request handling, projection, presentation, Session files, and instruction assembly. |
+| [ClientTransport.fs](ClientTransport.fs), [HttpInput.fs](HttpInput.fs), [HttpClientConnection.fs](HttpClientConnection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Transports, the private host registry, and bounded HTTP communication. |
+| [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Configuration, application data initialization, backup, and restore. |
+| [Providers/](Providers/) | `ModelAdapter` for each dialect: request encoding, streaming, response decoding, transports, and bounds. |
+| `Model/` | Provider kinds, error classification, HTTP helpers, the image capability catalog, and ChatGPT credentials. |
+| [Tools/](Tools/) | `read`, `edit`, `write`, `shell`, `skill`, MCP tool adapters, and the `ToolSet` factory. |
+| `Mcp*.fs` | MCP transports, handshake, and discovery. |
+| [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Installed Skills and plugin packages. |
+| [DockerSandbox.fs](DockerSandbox.fs), [ExecutionEnvironment.fs](ExecutionEnvironment.fs), [ShellProcess.fs](ShellProcess.fs) | Docker Sandbox activation and policy checks, command planning, and process launch. |
+| [OwnedProcess.fs](OwnedProcess.fs), [LinuxChildProcesses.fs](LinuxChildProcesses.fs), [WindowsProcessJob.fs](WindowsProcessJob.fs), [HelperProcess.fs](HelperProcess.fs), [ResourceCleanup.fs](ResourceCleanup.fs) | Process ownership, descendant cleanup, and bounded cleanup waits. |
+| [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs), `HostFile*.fs` | Client file and Git inspection, settings updates, and bounded host reads (Linux opens files beneath a root descriptor). |
+| [ImagePreparation.fs](ImagePreparation.fs), [ImageColorProfile.fs](ImageColorProfile.fs), [ContentMedia.fs](ContentMedia.fs) | Image decoding, normalization, and resizing. |
+| [StrictJson.fs](StrictJson.fs), [Text.fs](Text.fs), [UnicodeText.fs](UnicodeText.fs), [BoundedIO.fs](BoundedIO.fs), [HttpBody.fs](HttpBody.fs), [ResultWorkflow.fs](ResultWorkflow.fs) | Strict decoding, text and digest values, bounded I/O, and the `result` workflow. |
 
-Start with `Program` and `AgentHost`.
-Then follow the required adapter or client path.
-Tools implement Runtime's `ToolAdapter` contract.
-`AgentHost` assembles these tools.
-The in-process stdio harness lives in [BackendFixture.fs](../../tests/Galatea.App.Tests/BackendFixture.fs).
+Start with `Program` and `Backend/AgentBackend.fs`, then follow the adapter or client path you need.
+The in-process harness lives in [BackendFixture.fs](../../tests/Galatea.App.Tests/BackendFixture.fs).
 [Galatea.App.fsproj](Galatea.App.fsproj) lists all files in F# compilation order.
 
-Exact behavior belongs to [configuration](../../docs/layout-and-config.md),
-[providers](../../docs/providers.md), [tools](../../docs/tool-interface.md),
-[shell](../../docs/shell.md), [delegation](../../docs/subagents.md), and
-[clients](../../docs/client.md).
+Exact behavior belongs to [configuration](../../docs/configuration.md), [agent core](../../docs/agent.md), [providers](../../docs/providers.md), [execution](../../docs/execution.md), and [clients](../../docs/client.md).
 
 ## Optional avatar presentation
 
-[Avatar](Avatar) contains the PMX loader, animation evaluator, GPU bridge, and frame coordinator inside App.
+[Avatar](Avatar) contains the PMX loader, animation evaluator, GPU bridge, and frame coordinator.
 [Tui.AvatarView](Tui/AvatarView.fs) connects that renderer to the selected conversation without submitting backend work.
 [Terminal avatar](../../docs/avatar.md) defines configuration, resource ownership, and build requirements.

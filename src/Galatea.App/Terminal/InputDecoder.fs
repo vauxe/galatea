@@ -609,13 +609,20 @@ type InputDecoder() =
     /// Whether undecoded input is waiting, such as a lone Escape.
     member _.HasPending = pending.Count > 0 && not pasting
 
-    /// Ambiguous short escape prefixes (`ESC` or `ESC _`) resolve after a brief quiet period.
-    member _.HasLoneEscape =
+    /// Whether the waiting input is a key that may also begin a sequence: a lone
+    /// Escape, or Alt+[, Alt+O, and Alt+_, which share the CSI, SS3, and APC
+    /// introducers. A short quiet period resolves these. Longer partial
+    /// sequences and UTF-8 characters wait for the rest of their bytes.
+    member _.HasAmbiguousEscape =
         not pasting
-        && ((pending.Count = 1 && pending[0] = 0x1buy)
-            || (pending.Count = 2 && pending[0] = 0x1buy && pending[1] = byte '_'))
+        && pending.Count >= 1
+        && pending[0] = 0x1buy
+        && (pending.Count = 1
+            || pending.Count = 2
+               && (pending[1] = byte '[' || pending[1] = byte 'O' || pending[1] = byte '_'))
 
-    /// Resolve waiting input after a quiet period: a lone Escape is the Escape key.
+    /// Resolve waiting input after a quiet period: a lone Escape is the Escape
+    /// key, and Escape followed by `[`, `O`, or `_` is that Alt key.
     member _.Flush() =
         let events = List<InputEvent>()
 

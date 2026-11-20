@@ -8,7 +8,6 @@ open System.Text.Json.Nodes
 open System.Threading
 open Expecto
 open Galatea.App.Fixtures
-open Galatea.Core
 open Galatea.Protocol
 
 let private writeProject workdir (text: string) =
@@ -129,7 +128,7 @@ let tests =
               let request = json {| operation = "get"; workdir = root |} |> parseJson
 
               let view =
-                  ClientSettings.handle
+                  SettingsFixtures.handle
                       home
                       configuration
                       (JsonFixture.withRequestHead "settings" [] request
@@ -240,8 +239,13 @@ let tests =
               task {
                   let home = Path.Combine(root, "home")
                   AgentDirectory.initialize home
-                  let! _ = run home [ message "create" "main" root None ]
-                  let session = SessionId.ofSelector "main" |> ok |> SessionId.toText
+                  let! created = run home [ message "create" "main" root None ]
+
+                  let session =
+                      created
+                      |> List.find (fun item -> item.GetProperty("kind").GetString() = "accepted")
+                      |> _.GetProperty("session").GetString()
+                      |> nonNull
 
                   let admitted =
                       json

@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="Context.fs" />
+    <Compile Include="Permissions.fs" />
+    <Compile Include="Store.fs" />
+    <Compile Include="Ownership.fs" />
+    <Compile Include="Backup.fs" />
+    <Compile Include="Adapters.fs" />
+    <Compile Include="Classifier.fs" />
+    <Compile Include="HostState.fs" />
+    <Compile Include="Loop.fs" />
+    <Compile Include="Host.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="FSharp.SystemTextJson" />
+    <PackageReference Include="Microsoft.Data.Sqlite" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="G-Research.FSharp.Analyzers" GeneratePathProperty="true">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>analyzers</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Galatea.Agent.Tests" />
+  </ItemGroup>
+
+</Project>

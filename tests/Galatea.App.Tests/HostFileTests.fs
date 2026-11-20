@@ -6,11 +6,14 @@ open System.Threading
 open Expecto
 open Galatea.App
 open Galatea.App.Fixtures
-open Galatea.Core
 
 let private fileLimits =
-    HostFileLimits.tryCreate 4096L 1024L 256 65_536L 512 16 512L
-    |> requireOk "local-file limits"
+    { HostFileLimits.defaults with
+        maximumOpenBytes = 1024
+        maximumSearchEntries = 256
+        maximumSearchUtf8Bytes = 65_536L
+        maximumSearchHits = 512
+        maximumSearchPageSize = 16 }
 
 let private fileCase name action =
     testCase name (fun () -> withDirectorySync "galatea-local-file-test-" action)
@@ -94,9 +97,7 @@ let tests =
           testList
               "integration"
               [ fileCase "text search stops at the hit limit without allocating every matching line" (fun root ->
-                    let limits =
-                        HostFileLimits.tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L
-                        |> requireOk "limits"
+                    let limits = HostFileLimits.defaults
 
                     let authority = HostFileAuthority.tryCreate root [] |> requireOk "authority"
                     let path = Path.Combine(root, "dense.txt")
@@ -143,6 +144,52 @@ let tests =
                         (hits |> List.map HostFileSearchHit.byteColumn)
                         [ Some 4L; Some 6L ]
                         "columns count UTF-8 bytes and literal CR")
+                testCase "descriptor-bound reads refuse links and escapes below the root" (fun () ->
+                    if OperatingSystem.IsLinux() then
+                        withDirectorySync "galatea-local-file-test-" (fun root ->
+                            let work = Path.Combine(root, "work")
+                            let outside = Path.Combine(root, "outside")
+                            Directory.CreateDirectory(Path.Combine(work, "real")) |> ignore
+                            Directory.CreateDirectory outside |> ignore
+                            File.WriteAllText(Path.Combine(work, "real", "note.txt"), "inside")
+                            File.WriteAllText(Path.Combine(outside, "note.txt"), "outside authority")
+                            Directory.CreateSymbolicLink(Path.Combine(work, "swapped"), outside) |> ignore
+
+                            let opened path =
+                                match BoundedIO.Beneath.openRead work path false with
+                                | Ok handle ->
+                                    handle.Dispose()
+                                    Ok()
+                                | Error failure -> Error failure
+
+                            Expect.equal (opened (Path.Combine(work, "real", "note.txt"))) (Ok()) "plain files open"
+
+                            // No lexical check runs here: the open alone must refuse the replaced directory.
+                            Expect.equal
+                                (opened (Path.Combine(work, "swapped", "note.txt")))
+                                (Error BoundedIO.BeneathFailure.Link)
+                                "an intermediate link is refused by the descriptor lookup"
+
+                            Expect.equal
+                                (opened (Path.Combine(outside, "note.txt")))
+                                (Error BoundedIO.BeneathFailure.Outside)
+                                "an escape from the root is refused"
+
+                            Expect.equal
+                                (opened (Path.Combine(work, "real")))
+                                (Error BoundedIO.BeneathFailure.NotRegularFile)
+                                "a directory is not a regular file"
+
+                            let authority = HostFileAuthority.tryCreate work [] |> requireOk "authority"
+
+                            match HostFileRead.readPath fileLimits authority work (readReq "real/note.txt" 4L) with
+                            | Ok read ->
+                                Expect.equal (HostFileReadResult.bytes read) "de"B "ranges read from the descriptor"
+                            | Error failure -> failtestf "descriptor read failed: %A" failure
+
+                            match HostFileRead.readPath fileLimits authority work (readReq "real/note.txt" 7L) with
+                            | Error { reason = HostFileFailure.InvalidRequest } -> ()
+                            | outcome -> failtestf "an offset past EOF must be refused: %A" outcome))
                 testCase "authority paths are rechecked after a directory becomes a link" (fun () ->
                     for replaceAncestor in [ false; true ] do
                         withDirectorySync "galatea-local-file-test-" (fun root ->

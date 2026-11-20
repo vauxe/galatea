@@ -8,7 +8,7 @@ module internal ClientNotifications =
     open ClientConversations
     open ClientRequests
     open ClientReads
-    open ClientDispatch
+    open ClientState
     open ClientDrafts
 
     let private applySessionFacts key (snapshot: SessionSnapshot) (state: ClientSnapshot) =
@@ -83,23 +83,9 @@ module internal ClientNotifications =
         { next with pending = pending }
 
     let private canClearAttention (snapshot: SessionSnapshot) =
-        let waitingGoal =
-            snapshot.goal |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting)
-
-        let ended =
-            List.contains
-                snapshot.state
-                [ SessionRunState.Completed
-                  SessionRunState.Failed
-                  SessionRunState.Closed
-                  SessionRunState.Ended ]
-
         snapshot.question.IsNone
         && snapshot.blocked_calls.IsEmpty
-        && (ended
-            || (snapshot.state <> SessionRunState.Paused
-                && snapshot.state <> SessionRunState.Stopped
-                && not waitingGoal))
+        && snapshot.state <> SessionRunState.Waiting
 
     let private showNewQuestion key (snapshot: SessionSnapshot) (state: ClientSnapshot) (next: ClientSnapshot) =
         let previousQuestion =
@@ -154,7 +140,6 @@ module internal ClientNotifications =
                     | CallRunState.Running -> ItemState.Running
                     | CallRunState.Settled -> ItemState.Settled
                     | CallRunState.Blocked -> ItemState.Blocked
-                    | CallRunState.Other value -> ItemState.Other value
 
             let displayLabel =
                 if displayState = ItemState.Failed || displayState = ItemState.Blocked then
@@ -289,27 +274,8 @@ module internal ClientNotifications =
                         | Some lim -> sprintf "Token budget: %d." lim
                         | None -> "Token budget cleared."
                     )
-                elif previous.goal <> snapshot.goal then
-                    match previous.goal, snapshot.goal with
-                    | None, Some g -> Some(sprintf "Goal set: %s" g.objective)
-                    | Some g1, Some g2 when g1.objective <> g2.objective ->
-                        Some(sprintf "Goal updated: %s" g2.objective)
-                    | Some _, None -> Some "Goal cleared."
-                    | _ -> None
-                elif previous.state <> snapshot.state then
-                    if snapshot.state = SessionRunState.Paused then
-                        Some "Session paused."
-                    elif
-                        previous.state = SessionRunState.Paused
-                        && snapshot.state <> SessionRunState.Ended
-                    then
-                        Some "Session resumed."
-                    elif snapshot.state = SessionRunState.Stopped then
-                        Some "Execution stopped."
-                    elif snapshot.state = SessionRunState.Ended then
-                        Some "Session closed."
-                    else
-                        None
+                elif previous.state <> snapshot.state && snapshot.state = SessionRunState.Closed then
+                    Some "Session closed."
                 else
                     None
             | _ -> None
@@ -698,10 +664,6 @@ module internal ClientNotifications =
                             retainedNewer =
                                 markRetainedAdmission message.id AdmissionState.Refused next.drafts.retainedNewer } },
                 []
-            | Request.Control(_, ControlRequest.Goal _) ->
-                { next with
-                    metadataRefresh = (next.metadataRefresh @ [ request.target ]) |> List.distinct },
-                []
             | _ when
                 (match request.request with
                  | Request.Settings(_, SettingsRequest.Capabilities _) -> true
@@ -1025,19 +987,7 @@ module internal ClientNotifications =
                         |> List.filter (fun entry ->
                             let kind = entry.kind
 
-                            (kind = ItemKind.Control
-                             && (entry.source = Some "runtime:context"
-                                 || (entry.metadata
-                                     |> Option.bind _.withdrawn_input
-                                     |> Option.exists (fun id -> id <> ""))))
-                            || (kind = ItemKind.Input
-                                && entry.text
-                                   |> Option.exists (fun value ->
-                                       value.StartsWith(
-                                           "Conversation summary through position ",
-                                           StringComparison.Ordinal
-                                       )))
-                            || not (
+                            not (
                                 List.contains
                                     kind
                                     [ ItemKind.Model
@@ -1379,7 +1329,6 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
-        | Notification.Diagnostics _ -> state, []
         | Notification.Quitting _ ->
             { state with
                 feedback =
@@ -1395,21 +1344,6 @@ module internal ClientNotifications =
             []
         | Notification.Session snapshot -> receivedSession snapshot state
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
-        | Notification.HistoryLimit retainedBytes ->
-            { state with
-                feedback =
-                    match retainedBytes with
-                    | Some bytes ->
-                        ClientFeedback.report
-                            FeedbackOwner.HistoryLimit
-                            "history_limit"
-                            None
-                            (sprintf
-                                "History cleanup cannot meet its payload budget: %d bytes remain protected. Cleanup will retry."
-                                bytes)
-                            state.feedback
-                    | None -> ClientFeedback.resolve FeedbackOwner.HistoryLimit state.feedback },
-            []
         | Notification.Problem problem -> receivedProblem problem state
         | Notification.Settings(id, settings) -> receivedSettings id settings state
         | Notification.Workspace(id, reply) -> receivedWorkspace id reply state
@@ -1500,32 +1434,6 @@ module internal ClientNotifications =
             | Ok(), Some(key, snapshot) -> onSelectionCopied key snapshot next
             | _ -> next, []
         | _ -> state, []
-
-    let onPreferencesSaved operation result (state: ClientSnapshot) =
-        if state.interaction.preferencesPending <> Some operation then
-            state, []
-        else
-            { state with
-                feedback =
-                    match result with
-                    | Ok() -> ClientFeedback.resolve FeedbackOwner.Preferences state.feedback
-                    | Error text ->
-                        ClientFeedback.report
-                            FeedbackOwner.Preferences
-                            operation
-                            None
-                            ("Interface preferences were not saved: " + text)
-                            state.feedback
-                interaction =
-                    { state.interaction with
-                        preferencesPending = None
-                        preferencesNotice =
-                            Some(
-                                match result with
-                                | Ok() -> "Saved interface preferences."
-                                | Error text -> "Applied for this client; save failed: " + text
-                            ) } },
-            []
 
     let onGitBranchRead target id directory branch (state: ClientSnapshot) =
         match state.conversations.TryFind target with
@@ -1642,41 +1550,19 @@ module internal ClientNotifications =
                                 else
                                     item) })
 
-            let panels =
-                next.panels
-                |> Map.map (fun _ panel ->
-                    if
-                        panel.name = PanelKind.Reader
-                        && (panel.request |> Option.exists (fun id -> not (retained.ContainsKey id)))
-                    then
-                        { panel with
-                            request = None
-                            notice = Some "Read interrupted by disconnection. Refresh to retry." }
-                    else
-                        panel)
-
-            let panelStates =
-                next.panelStates
-                |> Map.map (fun _ model ->
-                    match model.browserCache.browsers.TryFind PanelKind.Reader with
-                    | Some panel when panel.request |> Option.exists (fun id -> not (retained.ContainsKey id)) ->
-                        let updated =
-                            { panel with
-                                request = None
-                                notice = Some "Read interrupted by disconnection. Refresh to retry." }
-
-                        { model with
-                            browserCache =
-                                { model.browserCache with
-                                    browsers = model.browserCache.browsers.Add(PanelKind.Reader, updated) } }
-                    | _ -> model)
+            let interrupt (panel: ClientPanel) =
+                if panel.request |> Option.exists (fun id -> not (retained.ContainsKey id)) then
+                    { panel with
+                        request = None
+                        notice = Some "Read interrupted by disconnection. Refresh to retry." }
+                else
+                    panel
 
             let next =
                 { next with
                     conversations = views
-                    panels = panels
-                    panelStates = panelStates
                     presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq) }
+                |> ClientPanels.mapReaders interrupt
 
             let next =
                 (next, pendingMessages)

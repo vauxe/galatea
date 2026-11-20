@@ -73,7 +73,8 @@ module internal SettingsPanel =
         | "default:key_env" -> "Environment variable name holding your API key (e.g. OPENAI_API_KEY)."
         | "default:auth_file" -> "Absolute path to OAuth token file (used by openai-chatgpt only)."
         | "default:base_url" -> "HTTPS API endpoint in config.json (leave blank for provider default)."
-        | "default:context_window" -> "Model context window in tokens; auto-compaction triggers near 75%."
+        | "default:context_window" ->
+            "Model context window in tokens; automatic compaction runs when a request plus max tokens reaches it."
         | "default:max_tokens" -> "Max output tokens per model reply (must stay below context window)."
         | "default:local.root" -> "Optional host directory confining local file tools and instructions."
         | _ -> "Select a row to edit or use Left/Right to switch options immediately."
@@ -316,7 +317,7 @@ module internal SettingsPanel =
                           (fun () -> openSessionInline SettingField.Tools rawSessionTools),
                           ignore
 
-                  let isRootBudget = s.budget_owner = s.session && s.state <> SessionRunState.Ended
+                  let isRootBudget = s.budget_owner = s.session && s.state <> SessionRunState.Closed
 
                   let budgetVal =
                       s.budget_limit |> Option.map string<int64> |> Option.defaultValue "No limit"

@@ -15,7 +15,6 @@ open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
 open Microsoft.Data.Sqlite
-open Galatea.Runtime
 
 [<DllImport("libc", SetLastError = true)>]
 extern int private kill(int pid, int signal)
@@ -220,11 +219,7 @@ type private Provider(?shellCommand: string) =
                            {| ``type`` = "function_call"
                               call_id = "shell-start"
                               name = "shell"
-                              arguments =
-                               JsonSerializer.Serialize
-                                   {| operation = "run"
-                                      command = shellCommand.Value
-                                      wait_ms = 0 |} |} |]
+                              arguments = JsonSerializer.Serialize {| command = shellCommand.Value |} |} |]
                 elif
                     input.Contains("schedule-reminder", StringComparison.Ordinal)
                     && Interlocked.CompareExchange(&timerSent, 1, 0) = 0
@@ -423,6 +418,30 @@ while IFS= read -r line; do
 done
 """
 
+/// The new core store of an application data directory, opened beside any running host.
+let private agentStore (data: string) =
+    Galatea.Agent.Store.Open(Path.Combine(data, "agent"))
+
+/// Whether a Session's active path ends with an assistant turn.
+let private answered (store: Galatea.Agent.Store) (session: Galatea.Agent.Session) =
+    store.Path session.id
+    |> List.tryLast
+    |> Option.exists (fun message ->
+        match message.body with
+        | Galatea.Agent.MessageBody.Assistant _ -> true
+        | _ -> false)
+
+/// The store holds `expected` Sessions and no host still owns their roots.
+let private expectReleased (data: string) expected message =
+    use store = agentStore data
+    let sessions = store.Sessions()
+    Expect.equal sessions.Length expected message
+
+    for root in sessions |> List.map _.root |> List.distinct do
+        match Galatea.Agent.Ownership.TryClaim(store, root) with
+        | Some owned -> (owned :> IDisposable).Dispose()
+        | None -> failtestf "%s: a host still owns a root Session." message
+
 let tests =
     testList
         "host processes"
@@ -480,9 +499,7 @@ let tests =
 
                                         Expect.stringContains errors "Fix this file" "error explains recovery"
 
-                                        Expect.isFalse
-                                            (File.Exists(Path.Combine(root, "backend.json")))
-                                            "no ready host is published"
+                                        Expect.isFalse (Fixtures.hasSharedHost root) "no ready host is published"
 
                                     return
                                         Expect.equal
@@ -838,7 +855,7 @@ let tests =
                                                                 "every started mount process exits"
 
                                                         Expect.isFalse
-                                                            (File.Exists(Path.Combine(data, "backend.json")))
+                                                            (Fixtures.hasSharedHost data)
                                                             "failed or cancelled setup never publishes a host"
 
                                                         let! _ = output
@@ -912,9 +929,7 @@ let tests =
                                                     do!
                                                         waitUntil
                                                             "optional failure does not prevent startup"
-                                                            (fun () ->
-                                                                File.Exists(Path.Combine(data, "backend.json"))
-                                                                || host.HasExited)
+                                                            (fun () -> Fixtures.hasSharedHost data || host.HasExited)
 
 
                                                     let! awaited30 =
@@ -992,8 +1007,7 @@ let tests =
                                                 task {
                                                     do!
                                                         waitUntil "shared host startup" (fun () ->
-                                                            File.Exists(Path.Combine(data, "backend.json"))
-                                                            || host.HasExited)
+                                                            Fixtures.hasSharedHost data || host.HasExited)
 
 
                                                     Expect.isFalse
@@ -1286,13 +1300,15 @@ let tests =
                                     use host = start data root [ "serve" ]
                                     let errors = host.StandardError.ReadToEndAsync()
                                     let output = host.StandardOutput.ReadToEndAsync()
-                                    let path = Path.Combine(data, "backend.json")
+                                    let path = data
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup
                                             (fun () ->
                                                 task {
-                                                    do! waitUntil "explicit host listens" (fun () -> File.Exists path)
+                                                    do!
+                                                        waitUntil "explicit host listens" (fun () ->
+                                                            Fixtures.hasSharedHost path)
 
                                                     use first = new Client(data, root)
                                                     use second = new Client(data, root)
@@ -1339,13 +1355,11 @@ let tests =
 
                                                     provider.Release()
                                                     use later = new Client(data, root)
-                                                    let database = Path.Combine(data, "store", "agent.sqlite")
 
                                                     do!
                                                         waitUntil "accepted work finishes" (fun () ->
-                                                            count
-                                                                database
-                                                                "SELECT COUNT(*) FROM calls WHERE state <> 'settled';" = 0L)
+                                                            use store = agentStore data
+                                                            store.Sessions() |> List.exists (answered store))
 
                                                     let! awaited48 = later.Sessions "saved"
 
@@ -1385,7 +1399,7 @@ let tests =
 
                                     let! awaited50 = errors
                                     Expect.equal host.ExitCode 0 (awaited50)
-                                    Expect.isFalse (File.Exists path) "shutdown removes discovery"
+                                    Expect.isFalse (Fixtures.hasSharedHost path) "shutdown removes discovery"
                                     let! _ = output
                                     return ()
                                 }
@@ -1495,23 +1509,10 @@ let tests =
                                                         "final committed reply survives EOF"
 
                                                     Expect.isFalse
-                                                        (File.Exists(Path.Combine(data, "backend.json")))
+                                                        (Fixtures.hasSharedHost data)
                                                         "standalone never publishes a network endpoint"
 
-                                                    use store =
-                                                        Galatea.Runtime.Store.tryOpenDirectory (
-                                                            Path.Combine(data, "store")
-                                                        )
-                                                        |> Result.defaultWith failtest
-                                                        |> Option.get
-
-                                                    let awaited57 = store.Sessions()
-
-                                                    return
-                                                        Expect.equal
-                                                            (awaited57 |> Result.defaultWith failtest).Length
-                                                            1
-                                                            "store lock released after completion"
+                                                    return expectReleased data 1 "store lock released after completion"
                                                 })
                                             (fun () ->
                                                 task {
@@ -1552,16 +1553,9 @@ let tests =
                                                     let! awaited59 = output
                                                     awaited59 |> ignore
 
-                                                    use store =
-                                                        Store.openDirectory (Path.Combine(data, "store"))
-                                                        |> Result.defaultWith failtest
+                                                    use store = agentStore data
 
-                                                    let awaited60 = store.Sessions()
-
-                                                    return
-                                                        Expect.isEmpty
-                                                            (awaited60 |> Result.defaultWith failtest)
-                                                            "quit creates no Session"
+                                                    return Expect.isEmpty (store.Sessions()) "quit creates no Session"
                                                 })
                                             (fun () ->
                                                 task {
@@ -1571,7 +1565,7 @@ let tests =
                                                 }))
                                 }
                     }
-                testCaseTask "standalone completion ignores unrelated paused Sessions"
+                testCaseTask "standalone completion ignores unrelated Sessions"
                 <| fun () ->
                     task {
                         return!
@@ -1621,7 +1615,7 @@ let tests =
                                                text = "notes"
                                                context_only = true |}
 
-                                    let! paused, _, failure =
+                                    let! first, firstOutput, firstError =
                                         run (
                                             creation
                                             + "\n"
@@ -1629,13 +1623,13 @@ let tests =
                                             + "\n"
                                         )
 
+                                    Expect.equal first 0 firstError
 
-                                    Expect.equal
-                                        paused
-                                        2
-                                        "the script that pauses its own accepted work reports incomplete work"
+                                    Expect.stringContains
+                                        firstOutput
+                                        "must be one of"
+                                        "an unknown control answers a problem"
 
-                                    Expect.stringContains failure "incomplete" "failure states the execution outcome"
                                     let! completed, output, error = run "new work\n"
                                     Expect.equal completed 0 error
 
@@ -1674,25 +1668,16 @@ let tests =
 
 
                                                     Expect.isFalse
-                                                        (File.Exists(Path.Combine(data, "backend.json")))
+                                                        (Fixtures.hasSharedHost data)
                                                         "no hidden shared host"
 
                                                     do! stopHost child
                                                     let! awaited67 = errors
                                                     Expect.equal child.ExitCode 0 (awaited67)
 
-                                                    use store =
-                                                        Galatea.Runtime.Store.tryOpenDirectory (
-                                                            Path.Combine(data, "store")
-                                                        )
-                                                        |> Result.defaultWith failtest
-                                                        |> Option.get
-
-                                                    let awaited68 = store.Sessions()
-
                                                     return
-                                                        Expect.equal
-                                                            (awaited68 |> Result.defaultWith failtest).Length
+                                                        expectReleased
+                                                            data
                                                             1
                                                             "shutdown saves history and releases ownership"
                                                 })

@@ -6,13 +6,11 @@ open System.Net.Http
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 open Galatea.Json
-open Galatea.Runtime
 
 /// Protocol decoders preserve native facts; Runtime owns recovery and accounting.
 module internal ProviderErrors =
-    exception Failure of ProviderError * ExecutionEvidence * string
+    exception Failure of ProviderFault * ExecutionEvidence * string
 
     let private bounded error =
         let cap limit =
@@ -28,7 +26,7 @@ module internal ProviderErrors =
         Failure(bounded error, execution, UnicodeText.prefixScalars 300 detail)
 
     let local kind detail =
-        failure (ProviderError.create kind) ExecutionEvidence.NotStarted detail
+        failure (ProviderFault.create kind) ExecutionEvidence.NotStarted detail
 
     let responseStatus root =
         ProviderJson.count root "status"
@@ -109,56 +107,56 @@ module internal ProviderErrors =
                 && (message.Equals("prompt is too long", StringComparison.OrdinalIgnoreCase)
                     || message.StartsWith("prompt is too long:", StringComparison.OrdinalIgnoreCase)))
         then
-            ProviderErrorKind.ContextLimit
+            ProviderFaultKind.ContextLimit
         elif status = Some 413 || kind = Some "request_too_large" then
-            ProviderErrorKind.RequestTooLarge
+            ProviderFaultKind.RequestTooLarge
         elif
             anyOf quotaCodes code
             || kind = Some "insufficient_quota"
             || kind = Some "billing_error"
         then
-            ProviderErrorKind.Quota
+            ProviderFaultKind.Quota
         elif
             status = Some 401
             || kind = Some "authentication_error"
             || code = Some "subscription_sharing_invalid_user"
             || anyOf grantCodes code
         then
-            ProviderErrorKind.Authentication
+            ProviderFaultKind.Authentication
         elif
             status = Some 403
             || kind = Some "permission_error"
             || anyOf permissionCodes code
         then
-            ProviderErrorKind.Permission
+            ProviderFaultKind.Permission
         elif
             code = Some "subscription_sharing_unsupported_capability"
             || code = Some "invalid_client"
             || code = Some "invalid_scope"
         then
-            ProviderErrorKind.InvalidRequest
+            ProviderFaultKind.InvalidRequest
         elif
             status = Some 429
             || kind = Some "rate_limit_error"
             || code = Some "rate_limit_exceeded"
             || code = Some "slow_down"
         then
-            ProviderErrorKind.RateLimit
+            ProviderFaultKind.RateLimit
         elif
             Option.exists (fun s -> s = 408 || s = 425 || s >= 500) status
             || anyOf unavailableKinds kind
             || anyOf unavailableCodes code
         then
-            ProviderErrorKind.Unavailable
+            ProviderFaultKind.Unavailable
         elif
             Option.exists (fun s -> s >= 400 && s < 500) status
             || kind = Some "invalid_request_error"
             || kind = Some "not_found_error"
             || kind = Some "conflict_error"
         then
-            ProviderErrorKind.InvalidRequest
+            ProviderFaultKind.InvalidRequest
         else
-            ProviderErrorKind.Unknown
+            ProviderFaultKind.Unknown
 
     let private decode status root =
         errorObject root
@@ -177,7 +175,7 @@ module internal ProviderErrors =
 
             let detail = Option.defaultValue "Provider returned an error." message
 
-            { ProviderError.create (classify status code kind detail) with
+            { ProviderFault.create (classify status code kind detail) with
                 status = status
                 code = code
                 errorType = kind
@@ -189,7 +187,7 @@ module internal ProviderErrors =
         decode (responseStatus root) root
         |> Option.iter (fun (error, detail) ->
             let execution =
-                if error.kind = ProviderErrorKind.ContextLimit then
+                if error.kind = ProviderFaultKind.ContextLimit then
                     ExecutionEvidence.NotStarted
                 else
                     ExecutionEvidence.Unknown
@@ -222,7 +220,7 @@ module internal ProviderErrors =
         let status = int response.StatusCode
 
         let fallback reqId =
-            { ProviderError.create (classify (Some status) None None "") with
+            { ProviderFault.create (classify (Some status) None None "") with
                 status = Some status
                 requestId = reqId },
             details
@@ -254,18 +252,18 @@ module internal ProviderErrors =
 
     let private normalize (error: exn) =
         let unknown kind detail =
-            Some(ProviderError.create kind, ExecutionEvidence.Unknown, detail)
+            Some(ProviderFault.create kind, ExecutionEvidence.Unknown, detail)
 
         match error with
         | Failure(error, execution, detail) -> Some(error, execution, detail)
-        | ProviderJson.InvalidJson detail -> unknown ProviderErrorKind.InvalidResponse detail
+        | ProviderJson.InvalidJson detail -> unknown ProviderFaultKind.InvalidResponse detail
         | :? JsonException
-        | :? InvalidDataException -> unknown ProviderErrorKind.InvalidResponse error.Message
+        | :? InvalidDataException -> unknown ProviderFaultKind.InvalidResponse error.Message
         | :? HttpRequestException
         | :? Net.WebSockets.WebSocketException
         | :? IOException
         | :? TimeoutException
-        | :? OperationCanceledException -> unknown ProviderErrorKind.Transport error.Message
+        | :? OperationCanceledException -> unknown ProviderFaultKind.Transport error.Message
         | _ -> None
 
     let notStarted error =
@@ -298,14 +296,14 @@ module internal ProviderErrors =
                    ProviderJson.field value name
                    |> Option.exists (fun f -> f.ValueKind = JsonValueKind.Array && f.GetArrayLength() > 0)))
 
-    let private describe (error: ProviderError) message =
+    let private describe (error: ProviderFault) message =
         [ error.requestId |> Option.map ((+) "request_id=")
           error.status |> Option.map (sprintf "provider HTTP %d:")
           error.code |> Option.map ((+) "code=")
           error.errorType |> Option.map ((+) "type=")
           error.parameter |> Option.map ((+) "param=")
           match error.kind, error.retryAfter with
-          | (ProviderErrorKind.RateLimit | ProviderErrorKind.Unavailable), Some delay ->
+          | (ProviderFaultKind.RateLimit | ProviderFaultKind.Unavailable), Some delay ->
               Some $"Suggested retry delay: %g{delay.TotalSeconds} seconds."
           | _ -> None
           if error.code = Some "subscription_sharing_usage_limit_exceeded" then
@@ -320,44 +318,3 @@ module internal ProviderErrors =
         match error with
         | Failure(provider, _, detail) -> describe (bounded provider) detail
         | _ -> error.Message
-
-    let captureOutcome
-        (limits: ContentLimits)
-        (cancellation: CancellationToken)
-        evidence
-        (call: unit -> Task<TurnResponse>)
-        =
-        task {
-            try
-                let! result = call ()
-                return CallOutcome.Returned result
-            with
-            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
-                return raise (OperationCanceledException cancellation)
-            // boundary: Provider invocation normalizes recognized HTTP/transport errors into CallOutcome and rethrows bugs.
-            | error ->
-                match normalize error with
-                | None -> return raise error
-                | Some(error, execution, detail) ->
-                    let execution =
-                        match evidence (), execution with
-                        | ExecutionEvidence.Started, _
-                        | _, ExecutionEvidence.Started -> ExecutionEvidence.Started
-                        | ExecutionEvidence.NotStarted, _ -> ExecutionEvidence.NotStarted
-                        | _, value -> value
-
-                    let error = bounded error
-
-                    let problem =
-                        Problem.provider
-                            error
-                            execution
-                            (ProviderJson.content limits (UnicodeText.prefixScalars 1024 (describe error detail)))
-
-                    return
-                        match error.kind with
-                        | ProviderErrorKind.Transport -> CallOutcome.Indeterminate problem
-                        | ProviderErrorKind.InvalidResponse -> CallOutcome.Failed problem
-                        | _ when execution = ExecutionEvidence.Started -> CallOutcome.Failed problem
-                        | _ -> CallOutcome.Refused problem
-        }

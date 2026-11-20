@@ -19,6 +19,7 @@ module internal ScriptClient =
         |> Result.mapError (fun text ->
             { id = None
               session = None
+              code = ProblemCode.InvalidRequest
               text = text })
         |> Result.bind (fun (line: string) ->
             if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then

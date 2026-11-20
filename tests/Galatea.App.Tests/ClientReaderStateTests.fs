@@ -52,8 +52,7 @@ let tests =
                         { populated with
                             conversations = populated.conversations.Add("other", populated.conversations["main"]) }
 
-                    let before =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 populated
+                    let before = ClientPresentationFixture.initialize 80 24 populated
 
                     let other = before.conversations["other"]
 
@@ -75,6 +74,57 @@ let tests =
                     Expect.isTrue
                         (obj.ReferenceEquals(changed.conversations, after.conversations))
                         "reconciliation preserves an already committed map when no reveal clears"
+                testCase "changing one conversation item settles only that item and its withdrawal target"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+
+                    let items =
+                        [ for index in 1..20000 ->
+                              let id = $"input:{index}"
+
+                              id,
+                              { toolItem id ItemKind.User (int64 index) ItemState.Pending "prompt" with
+                                  tool = None } ]
+                        |> Map.ofList
+
+                    let view =
+                        { initial.conversations["main"] with
+                            includedInputs = Set.ofList [ "input:1"; "input:20001" ] }
+                        |> ConversationItems.mergeHistory items
+
+                    Expect.equal view.items["input:1"].state ItemState.Included "history merge settles included inputs"
+
+                    let stream text =
+                        { toolItem "stream:turn" ItemKind.Assistant 0L ItemState.Streaming text with
+                            source = ClientItemSource.Local
+                            tool = None }
+
+                    let streamed =
+                        view
+                        |> ConversationItems.put (stream "a")
+                        |> ConversationItems.put (stream "ab")
+
+                    let before = GC.GetAllocatedBytesForCurrentThread()
+                    let streamed = streamed |> ConversationItems.put (stream "abc")
+                    let allocated = GC.GetAllocatedBytesForCurrentThread() - before
+
+                    Expect.isLessThan
+                        allocated
+                        (256L * 1024L)
+                        "a delta replaces one map path instead of rebuilding every item"
+
+                    Expect.equal
+                        (ClientText.materialize streamed.items["stream:turn"].textContent)
+                        "abc"
+                        "the delta text"
+
+                    let included =
+                        streamed
+                        |> ConversationItems.put (toolItem "input:20001" ItemKind.User 20001L ItemState.Pending "late")
+
+                    Expect.equal included.items["input:20001"].state ItemState.Included "a put item is settled"
+                    Expect.equal included.items["input:3"].state ItemState.Pending "other items keep their state"
+
                 testCase "record reads use explicit identity and never interpret display ids"
                 <| fun () ->
                     for identity in [ None; Some "native:record:opaque" ] do
@@ -141,9 +191,7 @@ let tests =
                             availability = Some ContentAvailability.Exact }
 
                     let project item =
-                        let state =
-                            withItem item
-                            |> ClientPresentationFixture.initialize ClientPreferences.defaults 120 40
+                        let state = withItem item |> ClientPresentationFixture.initialize 120 40
 
                         state.interaction.readers[ReaderKey.Conversation "main"].Entries
                         |> List.find (fun entry -> entry.id = item.id)
@@ -230,8 +278,7 @@ let tests =
                         { initial with
                             conversations = initial.conversations.Add("welcome", owner) }
 
-                    let state =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 120 40 initial
+                    let state = ClientPresentationFixture.initialize 120 40 initial
 
                     let conversation = state.interaction.readers[ReaderKey.Conversation "welcome"]
                     Expect.isSome (conversation.Entry "message") "real conversation retains its message"
@@ -688,12 +735,7 @@ let tests =
                             { target = "main"
                               current = (fun () -> current)
                               dispatch = ignore
-                              palette =
-                                (fun () ->
-                                    TerminalTheme.createForPreferences
-                                        ClientPreferences.defaults
-                                        Galatea.Terminal.TrueColor
-                                        None)
+                              palette = (fun () -> TerminalTheme.createForBackground None)
                               reconnect = ignore
                               openLink = ignore
                               revealResult = ignore }
@@ -944,8 +986,7 @@ let tests =
                         { initial with
                             conversations = initial.conversations.Add("main", conversation) }
 
-                    let projected =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 state
+                    let projected = ClientPresentationFixture.initialize 80 24 state
 
                     let text =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -1015,8 +1056,7 @@ let tests =
                                         items = entries |> List.map (fun item -> item.id, item) |> Map.ofList }
                                 ) }
 
-                    let projected =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 state
+                    let projected = ClientPresentationFixture.initialize 80 24 state
 
                     let reader = projected.interaction.readers[(ReaderKey.Conversation "main")]
 
@@ -1043,8 +1083,7 @@ let tests =
                                         expanded = Set.ofList [ "reason"; "read-one"; "read-two" ] }
                                 ) }
 
-                    let expandedProjected =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 expandedState
+                    let expandedProjected = ClientPresentationFixture.initialize 80 24 expandedState
 
                     let expandedRendered =
                         expandedProjected.interaction.readers[(ReaderKey.Conversation "main")].Rows
@@ -1170,8 +1209,7 @@ let tests =
                     let first =
                         ClientState.create "/project" "main" |> delta (String.replicate 4096 "x")
 
-                    let first =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 first
+                    let first = ClientPresentationFixture.initialize 80 24 first
 
                     let selected =
                         first.interaction.readers[(ReaderKey.Conversation "main")]
@@ -1213,8 +1251,7 @@ let tests =
 
                     let first = ClientState.create "/project" "main" |> delta "A👩"
 
-                    let first =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 first
+                    let first = ClientPresentationFixture.initialize 80 24 first
 
                     let selected =
                         first.interaction.readers[(ReaderKey.Conversation "main")]
@@ -1296,8 +1333,7 @@ let tests =
                         { initial with
                             conversations = initial.conversations.Add("main", { conversation with items = items }) }
 
-                    let visible =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 populated
+                    let visible = ClientPresentationFixture.initialize 80 24 populated
 
                     let isMaterialized state =
                         match state.conversations["main"].items["message:1"].textContent with
@@ -1477,6 +1513,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some(request effects)
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "Read failed." }
                             ))
                             copying

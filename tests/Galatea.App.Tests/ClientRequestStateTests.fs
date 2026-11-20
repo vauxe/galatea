@@ -62,6 +62,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some id
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "refused" }
                             ))
                             waiting

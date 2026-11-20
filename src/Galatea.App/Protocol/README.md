@@ -2,7 +2,7 @@
 
 Protocol defines the JSON messages shared by the backend in
 [App](../README.md) and the [terminal client](../Tui/README.md).
-Protocol is compiled inside App and uses no Runtime domain or storage types.
+Protocol is compiled inside App and uses no agent core domain or storage types.
 Wire snapshots carry client data without exposing database records.
 
 ## Files and flow

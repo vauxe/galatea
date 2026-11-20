@@ -110,17 +110,12 @@ module ConversationView =
 
     let private drawSigil
         (palette: TerminalPalette)
-        simpleSymbols
         (choreography: ChoreographyState)
         (pulseFrame: int)
         (workspace: string)
         (painter: Painter)
         =
-        let mark =
-            if simpleSymbols then
-                "+  G A L A T E A"
-            else
-                "◇  G A L A T E A"
+        let mark = "◇  G A L A T E A"
 
         let folder =
             let trimmed = workspace.TrimEnd('/', '\\')
@@ -133,17 +128,13 @@ module ConversationView =
                 | "" -> trimmed
                 | name -> name
 
-        let hints =
-            if simpleSymbols then
-                "/ commands; @ attach; ! shell"
-            else
-                "/ commands · @ attach · ! shell"
+        let hints = "/ commands · @ attach · ! shell"
 
         let waveRows =
             if painter.Height >= 14 && painter.Width >= 34 then
                 let waveWidth = min 44 (max 24 (painter.Width * 2 / 5))
                 let waveHeight = if painter.Height >= 18 then 5 else 3
-                OscilloscopeView.renderRows palette simpleSymbols choreography pulseFrame waveWidth waveHeight
+                OscilloscopeView.renderRows palette choreography pulseFrame waveWidth waveHeight
             else
                 [||]
 
@@ -153,7 +144,7 @@ module ConversationView =
                   yield folder, Style.foreground palette.Muted
               if painter.Width >= 24 then
                   let ruleLen = min 32 (max 12 (painter.Width / 3))
-                  yield String.replicate ruleLen (if simpleSymbols then "-" else "─"), Style.foreground palette.Hairline
+                  yield String.replicate ruleLen "─", Style.foreground palette.Hairline
               if painter.Width >= 48 then
                   yield hints, Style.foreground palette.Muted ]
 
@@ -208,7 +199,7 @@ module ConversationView =
         match emptySigil with
         | Some sigil when state.Entries.IsEmpty && painter.Height >= 4 && painter.Width >= 20 ->
             let choreo, pulse = oscilloscope
-            drawSigil palette state.SimpleSymbols choreo pulse sigil painter
+            drawSigil palette choreo pulse sigil painter
         | _ -> ()
 
         let cursorPosition = state.Cursor
@@ -313,7 +304,7 @@ module ConversationView =
                 painter.Write(
                     0,
                     y,
-                    String.replicate painter.Width (if state.SimpleSymbols then "-" else "─"),
+                    String.replicate painter.Width "─",
                     { rowStyle with
                         Foreground = palette.Hairline
                         Attributes = TextAttributes.Dim }

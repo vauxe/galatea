@@ -4,8 +4,19 @@ open System
 open System.Threading.Tasks
 
 /// One wait budget for independent host resources. A timeout does not prove termination.
+/// Each nested owner waits one step less than the owner waiting for it, so the innermost
+/// owner reports its specific failure before an outer wait expires with a generic one.
 module internal ResourceCleanup =
     let timeout = TimeSpan.FromSeconds 5.
+    let private within (outer: TimeSpan) = outer - TimeSpan.FromMilliseconds 500.
+    /// Shell backends inside the host cleanup.
+    let shellTimeout = within timeout
+    /// Commands inside one shell backend.
+    let commandTimeout = within shellTimeout
+    /// One owned process inside its command.
+    let processTimeout = within commandTimeout
+    /// Descendant cleanup inside the process-owner helper.
+    let descendantTimeout = within processTimeout
 
     let close (timeout: TimeSpan) (resources: (string * (unit -> unit)) list) =
         task {

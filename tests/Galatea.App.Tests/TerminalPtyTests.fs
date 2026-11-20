@@ -363,11 +363,13 @@ type private PtyBackend(directory: string) =
         listener.Prefixes.Add endpoint
         listener.Start()
 
+    let publication =
         BackendDiscovery.publish
             directory
-            { instance = "00112233445566778899aabbccddeeff"
-              endpoint = endpoint
-              accessKey = (String.replicate 64 "a") }
+            (HostRecord.Shared
+                { instance = "00112233445566778899aabbccddeeff"
+                  endpoint = endpoint
+                  accessKey = (String.replicate 64 "a") })
         |> Result.defaultWith failtest
 
     let accepting =
@@ -432,7 +434,7 @@ type private PtyBackend(directory: string) =
                 task {
                     listener.Close()
                     do! accepting
-                    return BackendDiscovery.remove directory "00112233445566778899aabbccddeeff"
+                    return (publication :> IDisposable).Dispose()
                 }
                 :> Task
             )
@@ -655,12 +657,13 @@ let private run () =
                                 revision = 1L
                                 selector = selected
                                 title = Some "Fix login"
-                                state = SessionRunState.Working
+                                state = SessionRunState.Running
                                 binding =
                                     { snapshot.binding with
                                         model = "fake"
                                         workdir = repository }
                                 running_calls = 1
+                                owner_host = None
                                 context =
                                     { estimated_tokens = Some 10L
                                       window_tokens = 1000L } }
@@ -670,7 +673,7 @@ let private run () =
 
             do!
                 emit
-                    "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"state\":\"running\",\"sequence\":2}"
+                    "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"target_kind\":\"model\",\"state\":\"running\",\"sequence\":2}"
 
             let draft = "中文草稿\nsecond line"
             write ("\u001b[200~" + draft + "\u001b[201~")
@@ -969,7 +972,7 @@ let private run () =
                 emit (
                     "{\"kind\":\"problem\",\"id\":"
                     + JsonSerializer.Serialize(requireText refused "id")
-                    + ",\"text\":\"creation refused\"}"
+                    + ",\"code\":\"refused\",\"text\":\"creation refused\"}"
                 )
 
             until (fun () -> screen.Contains "creation refused") "creation refusal"
@@ -1418,12 +1421,12 @@ let private runKeyboardWorkflow () =
                   preview = ""
                   parent = None
                   state = SessionRunState.Idle
-                  goal = None
                   binding =
                     { model = "custom-model"
                       reasoning_effort = None
                       workdir = workspace
-                      tools = [] }
+                      tools = []
+                      permission_mode = SessionPermissionMode.Default }
                   question = None
                   budget_owner = "workflow-session"
                   budget_limit = None
@@ -1436,6 +1439,7 @@ let private runKeyboardWorkflow () =
                   tokens_charged = 0L
                   blocked_calls = []
                   running_calls = 0
+                  owner_host = None
                   context =
                     { estimated_tokens = None
                       window_tokens = 10000L } }

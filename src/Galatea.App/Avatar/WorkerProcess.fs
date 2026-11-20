@@ -322,6 +322,14 @@ module internal WorkerProcess =
         | [| flag; pipe |] when flag = argument -> Some(run pipe create |> fun work -> work.GetAwaiter().GetResult())
         | _ -> None
 
+/// One render worker owns Render; the UI owns camera updates and presentation.
+type internal IAvatarRenderer =
+    inherit IDisposable
+    abstract Description: string
+    abstract ModelHeight: float32
+    abstract Render: FrameRequest * CancellationToken -> CellFrame
+    abstract Pan: int * int * int * int * SceneState -> SceneState
+
 /// Construction is pure; the render coordinator starts and initializes the child.
 /// The client process uses no native renderer, model loader, or GPU resource.
 type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessStartInfo, ?deadlines: WorkerDeadlines) =
@@ -525,6 +533,12 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
             }
 
         operation.GetAwaiter().GetResult()
+
+    interface IAvatarRenderer with
+        member this.Description = this.Description
+        member this.ModelHeight = this.ModelHeight
+        member this.Render(request, token) = this.Render(request, token)
+        member this.Pan(width, height, dx, dy, state) = this.Pan(width, height, dx, dy, state)
 
     interface IDisposable with
         member _.Dispose() =

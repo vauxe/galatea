@@ -3,9 +3,7 @@ namespace Galatea.App
 open System
 open System.Text.Json
 open System.Text.Json.Nodes
-open Galatea.Core
 open Galatea.Json
-open Galatea.Runtime
 
 type ProviderKind = Galatea.Protocol.ProviderKind
 
@@ -60,8 +58,7 @@ type ProviderConfiguration =
       maxOutputTokens: int64
       contextWindow: int64
       reasoningEffort: string option
-      maxResponseBytes: int
-      maxEnvelopeBytes: int }
+      maxResponseBytes: int }
 
 module internal ProviderJson =
     /// Raised by the strict provider JSON readers below. Each message names what was expected.
@@ -160,29 +157,6 @@ module internal ProviderJson =
     let parse (value: string) =
         StrictJson.parseObject "Provider JSON" value |> require
 
-    let content limits value = Content.text limits value |> require
-
-    let invalidItem detail =
-        ModelItem.Invalid(UnicodeText.prefixScalars 300 detail)
-
-    let toolCall (limits: ContentLimits) id name arguments =
-        parse arguments |> ignore
-
-        ModelItem.ToolCall
-            { providerCallId = id
-              name = name
-              arguments =
-                ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
-                |> Result.mapError _.Message
-                |> require }
-
-    let emitDelta (context: OperationContext) reasoning value =
-        context.stream
-            { session = context.session
-              turn = context.callId
-              reasoning = reasoning
-              text = value }
-
     let groupByIndex entries =
         let grouped =
             entries
@@ -203,9 +177,6 @@ module internal ProviderJson =
                 n
 
         if n = 0 then None else Some(value.Substring(0, n))
-
-    let sourceText source body =
-        InputSource.header source + "\n" + Content.preview body
 
     let private strictKeywords =
         set
@@ -375,107 +346,3 @@ module internal ProviderJson =
 
     let digest (value: string) =
         value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
-
-    let withEnvelope
-        limits
-        (configuration: ProviderConfiguration)
-        (request: TurnRequest)
-        content
-        (response: TurnResponse)
-        =
-        let admitted = Admission.items limits request.tools response |> Transcript.response
-
-        // Removed items invalidate native positions. Keep their existing diagnostics.
-        if admitted.Length <> response.items.Length then
-            response
-        else
-            match ExactText.tryCreate (int64 configuration.maxEnvelopeBytes) content with
-            | Ok content ->
-                { response with
-                    envelope =
-                        Some
-                            { startIndex = request.conversation.Length
-                              itemCount = admitted.Length
-                              outputTokens = response.usage.outputTokens
-                              dialect = dialect configuration
-                              model = configuration.model
-                              prefixDigest = request.prefixDigest
-                              predecessorsRemoved = false
-                              content = content } }
-            | Error _ ->
-                { response with
-                    items =
-                        response.items
-                        @ [ ModelItem.Invalid
-                                "Provider continuity exceeds the retained envelope limit; native replay data was not retained." ] }
-
-    let hasIntactPrefix prefixDigest (envelope: NativeEnvelope) =
-        envelope.prefixDigest = prefixDigest && not envelope.predecessorsRemoved
-
-    let matchesNativeEnvelope configuration length =
-        let key = dialect configuration
-
-        fun (envelope: NativeEnvelope) ->
-            envelope.dialect = key
-            && envelope.model = configuration.model
-            && envelope.startIndex <= length
-
-    // A client-tool loop ends at an assistant message without tool calls.
-    let private toolLoopIndices conversation =
-        let assistant =
-            function
-            | TranscriptItem.AssistantText _
-            | TranscriptItem.ToolCall _ -> true
-            | _ -> false
-
-        let rec collect remaining indices =
-            let remaining = List.skipWhile (snd >> assistant >> not) remaining
-            let group = List.takeWhile (snd >> assistant) remaining
-
-            if
-                group
-                |> List.exists (function
-                    | _, TranscriptItem.ToolCall _ -> true
-                    | _ -> false)
-            then
-                collect
-                    (List.skip group.Length remaining)
-                    (List.fold (fun found (index, _) -> Set.add index found) indices group)
-            else
-                indices
-
-        collect (conversation |> List.indexed |> List.rev) Set.empty
-
-    let reasoningReplay configuration (request: TurnRequest) coveredItems =
-        let matches =
-            coveredItems
-            |> Option.defaultWith (fun () -> request.conversation.Length)
-            |> matchesNativeEnvelope configuration
-
-        let required =
-            lazy
-                (let conversation =
-                    match coveredItems with
-                    | Some count -> List.take count request.conversation
-                    | None -> request.conversation
-
-                 toolLoopIndices conversation)
-
-        let keepsReasoning =
-            ProviderKind.isDeepSeek configuration.kind && not request.tools.IsEmpty
-
-        fun envelope ->
-            matches envelope
-            && (keepsReasoning
-                || hasIntactPrefix request.prefixDigest envelope
-                || required.Value.Contains envelope.startIndex)
-
-    let preservesReasoning hasReasoning configuration (request: TurnRequest) coveredItems =
-        let current = reasoningReplay configuration request None
-        let measured = reasoningReplay configuration request (Some coveredItems)
-
-        request.envelopes
-        |> List.forall (fun envelope ->
-            envelope.startIndex >= coveredItems
-            || measured envelope = current envelope
-            || not (hasReasoning envelope))

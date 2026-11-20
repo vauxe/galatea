@@ -15,10 +15,30 @@ let private handlers snapshots failed =
       snapshots = fun () -> snapshots
       waitForCompletion = fun _ _ -> Task.FromResult(Ok()) }
 
+/// The problem code the host fault policy gives one handler outcome.
+let private codeOf (handle: Request -> CancellationToken -> Task<Result<Notification, string>>) =
+    task {
+        match! ClientHandlers.respond handle (Request.QuitAgent "q") CancellationToken.None with
+        | Notification.Problem problem -> return Some problem.code
+        | _ -> return None
+    }
+
 let tests =
     testList
         "in-process transport/unit"
-        [ testCaseTask "standalone reconnect is an expected refusal"
+        [ testCaseTask "a refusal and an unexpected fault carry stable problem codes"
+          <| fun () ->
+              task {
+                  let! refused = codeOf (fun _ _ -> Task.FromResult(Error "no"))
+
+                  let! faulted =
+                      codeOf (fun _ _ ->
+                          Task.FromException<Result<Notification, string>>(InvalidOperationException "bug"))
+
+                  Expect.equal refused (Some ProblemCode.Refused) "an expected refusal"
+                  Expect.equal faulted (Some ProblemCode.Internal) "an unexpected fault"
+              }
+          testCaseTask "standalone reconnect is an expected refusal"
           <| fun () ->
               task {
                   use transport =
@@ -36,58 +56,6 @@ let tests =
 
                   let! outcome = transport.Run(handlers [] raise, CancellationToken.None) |> wait
                   Expect.equal outcome (Ok()) "refusal is handled by the client"
-              }
-          testCaseTask "oversized input is refused before admission and the next request still works"
-          <| fun () ->
-              task {
-                  let mutable admitted = 0
-                  let baseHandlers = handlers [] raise
-
-                  let current =
-                      { baseHandlers with
-                          request =
-                              fun request token ->
-                                  admitted <- admitted + 1
-                                  baseHandlers.request request token }
-
-                  use transport =
-                      InProcessTransport.create (fun connection finish token ->
-                          task {
-                              let message text =
-                                  Request.Message
-                                      { id = "direct"
-                                        target = MessageTarget.Selector("main", Some "/workspace", None, None)
-                                        text = text
-                                        attachments = []
-                                        captures = []
-                                        context_only = false
-                                        capture = None }
-
-                              let! refused =
-                                  connection.Send(message (String('x', ClientLimits.maxObjectUtf8Bytes)), token)
-
-                              Expect.isError refused "large request does not bypass the normal interface bound"
-                              Expect.equal admitted 0 "refusal precedes backend mutation"
-                              let! sent = connection.Send(message "hello", token)
-                              Expect.equal sent (Ok()) "connection remains usable"
-                              let! receipt = connection.Read token
-
-                              Expect.equal
-                                  receipt
-                                  (Some(Ok(Notification.Accepted("direct", "session", "input", 1L))))
-                                  "typed receipt"
-
-                              let! outcome = finish token
-                              Expect.equal outcome (Ok()) "explicit drain completion"
-                              let! ended = connection.Read token
-                              Expect.isNone ended "drained connection ends after its receipts"
-
-                              return Ok()
-                          })
-
-                  let! outcome = transport.Run(current, CancellationToken.None) |> wait
-                  Expect.equal outcome (Ok()) "the client run succeeds"
-                  Expect.equal admitted 1 "one valid admission"
               }
           testCaseTask "quit agent bypasses a pending standalone request"
           <| fun () ->
@@ -188,10 +156,12 @@ let tests =
                       Notification.Problem
                           { id = None
                             session = None
-                            text = String('x', 600000) }
+                            code = ProblemCode.Refused
+                            text = "unread" }
 
                   let current =
-                      handlers (List.replicate 16 notice) (fun error -> reported <- Some error)
+                      handlers (List.replicate (InProcessTransport.maximumQueued + 1) notice) (fun error ->
+                          reported <- Some error)
 
                   use transport =
                       InProcessTransport.create (fun connection _ token ->

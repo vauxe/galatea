@@ -14,18 +14,12 @@ type HostMode =
 
 type HostSnapshot = { instance: string; mode: HostMode }
 
-type GoalSnapshot =
-    { revision: int64
-      state: GoalRunState
-      objective: string
-      reason: string
-      evidence: RecordId list }
-
 type BindingSnapshot =
     { model: string
       reasoning_effort: string option
       workdir: string
-      tools: string list }
+      tools: string list
+      permission_mode: SessionPermissionMode }
 
 type ContextSnapshot =
     { estimated_tokens: int64 option
@@ -64,7 +58,6 @@ module SnapshotWire =
           preview: string
           parent: string option
           state: SessionRunState
-          goal: GoalSnapshot option
           question: QuestionSnapshot option
           binding: BindingSnapshot
           budget_owner: string
@@ -76,6 +69,7 @@ module SnapshotWire =
           tokens_charged: int64
           blocked_calls: string list
           running_calls: int
+          owner_host: string option
           context: ContextSnapshot
           activity: string option
           priority: int64 option
@@ -117,7 +111,6 @@ and CallSnapshotConverter() =
             | CallTargetView.Model -> Some "model"
             | CallTargetView.Compaction -> Some "compaction"
             | CallTargetView.Tool _ -> Some "tool"
-            | CallTargetView.Unclassified _ -> None
 
         JsonSerializer.Serialize(
             writer,
@@ -143,7 +136,7 @@ and CallSnapshotDecoder private () =
             | Some "model" when wire.target = "model" -> return CallTargetView.Model
             | Some "compaction" when wire.target = "compact" -> return CallTargetView.Compaction
             | Some "tool" -> return CallTargetView.Tool wire.target
-            | None -> return CallTargetView.Unclassified wire.target
+            | None -> return! Error(ReplyChecks.at path "target_kind" + " is required")
             | Some _ -> return! Error(ReplyChecks.at path "target_kind" + " is not a valid Call target category.")
         }
 
@@ -170,27 +163,30 @@ and CallSnapshotDecoder private () =
         }
 
 type SessionSnapshot =
-    { instance: string
-      revision: int64
-      session: string
-      selector: string
-      title: string option
-      preview: string
-      parent: string option
-      state: SessionRunState
-      goal: GoalSnapshot option
-      question: QuestionSnapshot option
-      binding: BindingSnapshot
-      budget_owner: string
-      budget_limit: int64 option
-      balance: int64 option
-      history_position: int64
-      path_position: int64
-      active_calls: CallSnapshot list
-      tokens_charged: int64
-      blocked_calls: string list
-      running_calls: int
-      context: ContextSnapshot }
+    {
+        instance: string
+        revision: int64
+        session: string
+        selector: string
+        title: string option
+        preview: string
+        parent: string option
+        state: SessionRunState
+        question: QuestionSnapshot option
+        binding: BindingSnapshot
+        budget_owner: string
+        budget_limit: int64 option
+        balance: int64 option
+        history_position: int64
+        path_position: int64
+        active_calls: CallSnapshot list
+        tokens_charged: int64
+        blocked_calls: string list
+        running_calls: int
+        /// Another live host that runs this Session; this host can only read it.
+        owner_host: string option
+        context: ContextSnapshot
+    }
 
 module SessionSnapshot =
     open ReplyChecks
@@ -240,6 +236,7 @@ module SessionSnapshot =
             do! check (wire.path_position <= wire.history_position) "$.path_position cannot exceed $.history_position."
             let! _ = nonBlank path "session" wire.session
             let! _ = nonBlank path "instance" wire.instance
+            let! _ = wire.owner_host |> traverseOption (nonBlank path "owner_host")
             let! question = wire.question |> traverseOption (question (at path "question"))
             let! _ = nonBlank (at path "binding") "workdir" wire.binding.workdir
             let! _ = nonnegative (at path "context") "window_tokens" wire.context.window_tokens
@@ -261,7 +258,6 @@ module SessionSnapshot =
                   preview = wire.preview
                   parent = wire.parent
                   state = wire.state
-                  goal = wire.goal
                   question = question
                   binding = wire.binding
                   budget_owner = wire.budget_owner
@@ -273,6 +269,7 @@ module SessionSnapshot =
                   tokens_charged = wire.tokens_charged
                   blocked_calls = wire.blocked_calls
                   running_calls = wire.running_calls
+                  owner_host = wire.owner_host
                   context = wire.context }
         }
 

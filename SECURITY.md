@@ -28,39 +28,33 @@ Describe the expected behavior and the observed behavior.
 
 ## Threat model
 
-The host account and configured adapters define Galatea's authority. The
-[process and network boundary](docs/sandbox.md) specifies the resources that each
-adapter can access. It also identifies the operating-system, Docker, or remote
-service controls that enforce each boundary.
+The host account and configured adapters define Galatea's authority.
+[Execution](docs/execution.md#boundaries) lists the resources each adapter can reach and the operating-system, Docker, or remote-service control that enforces each boundary.
+File tools and host shell commands run with the backend account's permissions; [permission modes and rules](docs/agent.md#permissions) decide whether each call runs.
 
-Treat provider responses, user input, Skill material, local files, and process
-output as untrusted content. Apply the same rule to MCP declarations and
-results. Type checks and byte limits restrict data shape and size. Source
-labels identify attribution. These controls do not establish truth or prevent
-prompt injection.
+Treat provider responses, user input, Skill material, local files, process output, and MCP declarations and results as untrusted content.
+Type checks and byte limits restrict data shape and size. Source labels identify attribution. These controls do not establish truth or prevent prompt injection.
+In `Auto` mode, a model classifier decides undecided calls; it can make mistakes and is not an isolation boundary.
+`Bypass` mode runs every call without a prompt; use it only inside an isolated environment.
 
-[Instruction trust and precedence](docs/layout-and-config.md#instruction-trust-and-precedence) defines workspace instruction loading and intended conflict handling.
+[User and workspace instructions](docs/configuration.md#user-and-workspace-instructions) defines workspace instruction loading and intended conflict handling.
 
-A timeout or client interruption does not prove that the external action stopped.
-Interrupted external operations are not replayed.
-After restart, unfinished Sessions wait for explicit resume.
-See [unknown outcomes](docs/operations.md#inspect-unknown-outcomes) for inspection and recovery.
+A timeout or client interruption does not prove that an external action stopped. Interrupted external operations are not replayed; recovery reports them as unknown.
 
-Sessions share retained history and content within the same application data directory.
+Sessions share history and Session files within one application data directory.
 Session separation controls context and execution, not confidentiality between tasks.
-Execution grants, sandbox policy, transport access checks, and credential protection remain enforced.
-Use separate stores and operating-system boundaries when workloads need confidential separation.
+Use separate application data directories and operating-system boundaries when workloads need confidential separation.
 
 ## Credentials and provider data
 
-Configure credentials and endpoints through [model configuration](docs/layout-and-config.md#model-providers).
+Configure credentials and endpoints through [model configuration](docs/configuration.md#model-providers).
 Trust the selected endpoint before supplying credentials or conversation data.
 Use HTTP only for a trusted loopback endpoint. Use HTTPS for other endpoints.
 
 Keep credentials out of configuration and version control.
 Restrict authentication files and their directories to trusted operating-system identities.
-Use the [ChatGPT authentication commands](docs/operations.md#use-a-chatgpt-plan) to manage Galatea registrations.
-The [provider contract](docs/providers.md#dialects) defines credential protection and refresh coordination.
+Use the [ChatGPT authentication commands](docs/configuration.md#chatgpt-plan) to manage Galatea registrations.
+The [provider contract](docs/providers.md) defines credential protection and refresh coordination.
 
 Provider clients disable redirects and cookies. For each model request, the
 selected provider receives instructions, conversation, selected tool definitions,
@@ -69,31 +63,25 @@ and use for training.
 
 ## Stored data
 
-The [application data directory](docs/layout-and-config.md#application-data) contains configuration, authentication files, conversation history, and tool data.
-Tool arguments, results, and referenced content can contain sensitive information.
+The [application data directory](docs/configuration.md#application-data) contains configuration, authentication files, conversation history, task output, and the private host registry.
+Tool arguments, results, and saved output can contain sensitive information.
 Protect this directory and backups with filesystem and storage access controls.
-Use the [backup procedure](docs/layout-and-config.md#store-and-backup) to preserve consistent history and referenced content.
+Use the [backup procedure](docs/configuration.md#store-and-backup) for a consistent copy.
 
 ## Deployment checklist
 
 - Apply least privilege to the host account.
-- Enable `tools.host_execution` only when the configured reviewer may authorize host actions.
-  Every approved host command uses backend account permissions and inherited environment, outside Docker.
-  Keep backend programs and application data outside writable sandbox mounts.
-  Model review is the default; use `tools.approval: "user"` for manual review.
-  Model review can make mistakes and does not create an operating-system isolation boundary.
-  Local browsing exclusions do not restrict shell commands. Secrets in mounted directories remain visible according to mount permissions.
-- MCP tool calls default to individual review. Review does not isolate MCP transports or remote services.
-  Use task authorization only when the complete configured tool boundary is appropriate for the root task and its children.
+- Choose the permission mode deliberately. `default` asks before edits and host commands; deny rules apply in every mode.
+  Add deny rules for credentials and system paths, for example `read(~/.ssh/**)`.
+- For untrusted workloads, configure a Docker Sandbox so commands run inside its mounts and network policy.
+  Keep backend programs, application data, and credentials outside writable sandbox mounts.
+  File tools still act on the host; restrict them with rules.
+- MCP calls follow the permission mode; review does not isolate MCP transports or remote services.
 - Protect the application data directory, backups, and authentication files.
 - Pass only the credentials that the selected provider needs.
-- Select local roots, exclusions, packages, MCP servers, and child tool lists
-  for the intended task authority.
-- Set Docker Sandbox filesystem and network policy for ordinary model workspace operations.
-  Host file exclusions apply to client reads and instructions; they do not restrict sandbox commands.
-- The shell can write the whole workspace, including `.git`. Git hooks and
-  configuration written there run on the host. Review them, or mount `.git`
-  read-only in the sandbox if the model does not need to commit.
+- Select local roots, exclusions, packages, MCP servers, and child tool lists for the intended task authority.
+- Commands can write the whole workspace, including `.git`. Git hooks and configuration written there run on the host.
+  Review them, or mount `.git` read-only in the sandbox if the model does not need to commit.
 - Apply host limits for CPU, memory, disk, processes, and network access.
 - Restrict host network output to the intended provider and MCP destinations.
 

@@ -151,11 +151,15 @@ module SessionsQuery =
                     else
                         Ok(int count))
 
+            let! state =
+                wire.state
+                |> traverseOption (WireCases.tryParse<SessionRunState> "$.state is not a known Session state.")
+
             return
                 { session_id = wire.session_id
                   query = wire.query
                   directory = wire.directory
-                  state = wire.state |> Option.map SessionRunState.ofKey
+                  state = state
                   include_ended = defaultArg wire.include_ended false
                   attention_only = defaultArg wire.attention_only false
                   cursor = wire.cursor
@@ -255,7 +259,6 @@ module ShellCapture =
 /// The facts a client needs about a retained item. The host writes only the members that apply to it.
 type ItemMetadata =
     { starts_turn: bool option
-      withdrawn_input: string option
       included_inputs: string list option
       approval: ApprovalSnapshot option
       shell: ShellCapture option }
@@ -263,7 +266,6 @@ type ItemMetadata =
 module ItemMetadata =
     let empty =
         { starts_turn = None
-          withdrawn_input = None
           included_inputs = None
           approval = None
           shell = None }
@@ -307,44 +309,6 @@ module HistoryItem =
 
     let decode (element: JsonElement) = decodeAt "$" element
 
-/// A complete goal definition submitted by a client.
-type GoalDefinitionRequest = { objective: string }
-
-type GoalRequest =
-    { session: string
-      expected_revision: int64
-      definition: GoalDefinitionRequest option }
-
-/// Shape of a `goal` control request. `clear` is a `JsonElement` so that any written value is rejected.
-module GoalWire =
-    type Request =
-        { kind: string
-          id: string
-          control: string
-          session: string
-          expected_revision: int64
-          objective: string option
-          clear: JsonElement }
-
-module GoalRequest =
-    let decode (root: JsonElement) : Result<GoalRequest, string> =
-        result {
-            let! wire = StrictJson.decodeElement<GoalWire.Request> root
-            do! check (wire.expected_revision >= 0L) "$.expected_revision must be a nonnegative integer."
-
-            let! definition =
-                match wire.clear.ValueKind, wire.objective with
-                | JsonValueKind.Undefined, Some objective -> Ok(Some { objective = objective })
-                | JsonValueKind.Undefined, None -> Error "$.objective is required."
-                | JsonValueKind.True, None -> Ok None
-                | _ -> Error "$.clear requires clear:true and no definition fields."
-
-            return
-                { session = wire.session
-                  expected_revision = wire.expected_revision
-                  definition = definition }
-        }
-
 /// Byte ranges and history queries are decoded before client or backend state handling.
 type HistoryRange = { offset: int64; maximumBytes: int }
 
@@ -377,47 +341,6 @@ type HistoryReadView =
 type HistoryRead =
     { session: string
       view: HistoryReadView }
-
-module private LegacyHistoryIdentity =
-    let private split (value: string) =
-        match value.Split(':', 2) with
-        | [| prefix; rest |] -> prefix, rest
-        | _ -> value, ""
-
-    let private record path value =
-        let prefix, rest = split value
-
-        match prefix with
-        | "stream"
-        | "reply" ->
-            let identity = rest.Split(':', 2)[0]
-
-            if RequestChecks.isBlank identity then
-                Error(path + " identity is malformed.")
-            else
-                Ok("observation:" + identity)
-        | _ -> Ok value
-
-    let private recordId path value =
-        RequestChecks.nonBlank path value |> Result.map RecordId.create
-
-    let recordIdentity path value =
-        record path value |> Result.bind (recordId path)
-
-    let anchorIdentity path value =
-        result {
-            let! value = record path value
-            let prefix, rest = split value
-
-            match prefix with
-            | "input"
-            | "control"
-            | "call"
-            | "observation" ->
-                do! check (not (RequestChecks.isBlank rest)) (path + " identity is malformed.")
-                return! recordId path rest
-            | _ -> return! recordId path value
-        }
 
 /// Shapes of the `history` requests, one per view. Field names are the JSON member names.
 module HistoryWire =
@@ -462,6 +385,9 @@ module HistoryWire =
           page_size: int64 option }
 
 module HistoryRead =
+    let private recordId path value =
+        RequestChecks.nonBlank path value |> Result.map RecordId.create
+
     let private range (offset: int64 option) (maximumBytes: int64 option) =
         result {
             let! offset = RequestChecks.nonnegative "$.offset" offset
@@ -479,7 +405,7 @@ module HistoryRead =
         result {
             let! wire = StrictJson.decodeElement<HistoryWire.InputDraft> root
             let! session = session wire.session_id
-            let! record = LegacyHistoryIdentity.recordIdentity "$.record" wire.record
+            let! record = recordId "$.record" wire.record
 
             return
                 { session = session
@@ -501,7 +427,7 @@ module HistoryRead =
         result {
             let! wire = StrictJson.decodeElement<HistoryWire.RecordText> root
             let! session = session wire.session_id
-            let! record = LegacyHistoryIdentity.recordIdentity "$.record" wire.record
+            let! record = recordId "$.record" wire.record
             let! range = range wire.offset wire.maximum_bytes
 
             let! field =
@@ -518,8 +444,8 @@ module HistoryRead =
         result {
             let! wire = StrictJson.decodeElement<HistoryWire.Conversation> root
             let! session = session wire.session_id
-            let! around = wire.around |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.around")
-            let! record = wire.record |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.record")
+            let! around = wire.around |> traverseOption (recordId "$.around")
+            let! record = wire.record |> traverseOption (recordId "$.record")
             let! after = RequestChecks.nonnegative "$.after" wire.after
             let! through = RequestChecks.nonnegative "$.through" wire.through
             let! pageSize = RequestChecks.size "$.page_size" 20 32 wire.page_size
@@ -586,28 +512,26 @@ type BindingRequest =
     { model: string option
       reasoning_effort: string option option
       workdir: string option
-      tools: string list option }
+      tools: string list option
+      permission_mode: SessionPermissionMode option }
 
 module BindingRequest =
     let empty =
         { model = None
           reasoning_effort = None
           workdir = None
-          tools = None }
+          tools = None
+          permission_mode = None }
 
 [<RequireQualifiedAccess>]
 type ControlRequest =
-    | Pause of session: string
-    | Resume of session: string
     | Cancel of session: string
     | Close of session: string
     | Compact of session: string
-    | WithdrawInput of session: string * input: string
     | Rewind of session: string * beforeInput: string
     | Fork of session: string * selector: string * beforeInput: string option
     | Budget of session: string * tokens: int64
     | Bind of session: string * change: BindingRequest
-    | Goal of GoalRequest
 
 /// Shapes of the `control` requests, one per operation shape. Field names are the JSON member names.
 module ControlWire =
@@ -616,13 +540,6 @@ module ControlWire =
           id: string
           control: string
           session: string }
-
-    type Input =
-        { kind: string
-          id: string
-          control: string
-          session: string
-          input_id: string }
 
     type Rewind =
         { kind: string
@@ -655,7 +572,8 @@ module ControlWire =
           model: string option
           reasoning_effort: JsonElement
           workdir: string option
-          tools: string list option }
+          tools: string list option
+          permission_mode: SessionPermissionMode option }
 
 module ControlRequest =
     let private simple (make: string -> ControlRequest) root =
@@ -680,22 +598,17 @@ module ControlRequest =
                     { model = wire.model
                       reasoning_effort = effort
                       workdir = wire.workdir
-                      tools = wire.tools }
+                      tools = wire.tools
+                      permission_mode = wire.permission_mode }
                 )
         }
 
     let decode (root: JsonElement) : Result<ControlRequest, string> =
         StrictJson.decodeTaggedElement
             "control"
-            [ "pause", simple ControlRequest.Pause
-              "resume", simple ControlRequest.Resume
-              "cancel", simple ControlRequest.Cancel
+            [ "cancel", simple ControlRequest.Cancel
               "close", simple ControlRequest.Close
               "compact", simple ControlRequest.Compact
-              "withdraw_input",
-              (fun r ->
-                  StrictJson.decodeElement<ControlWire.Input> r
-                  |> Result.map (fun w -> ControlRequest.WithdrawInput(w.session, w.input_id)))
               "rewind",
               (fun r ->
                   StrictJson.decodeElement<ControlWire.Rewind> r
@@ -708,8 +621,7 @@ module ControlRequest =
               (fun r ->
                   StrictJson.decodeElement<ControlWire.Budget> r
                   |> Result.map (fun w -> ControlRequest.Budget(w.session, w.tokens)))
-              "bind", bind
-              "goal", GoalRequest.decode >> Result.map ControlRequest.Goal ]
+              "bind", bind ]
             root
 
     let toJson id control =
@@ -723,21 +635,9 @@ module ControlRequest =
         JsonOut.text root "id" id
 
         match control with
-        | ControlRequest.Goal goal ->
-            operation "goal" goal.session
-            JsonOut.int64 root "expected_revision" goal.expected_revision
-
-            match goal.definition with
-            | None -> JsonOut.flag root "clear" true
-            | Some definition -> JsonOut.text root "objective" definition.objective
-        | ControlRequest.Pause session -> operation "pause" session
-        | ControlRequest.Resume session -> operation "resume" session
         | ControlRequest.Cancel session -> operation "cancel" session
         | ControlRequest.Close session -> operation "close" session
         | ControlRequest.Compact session -> operation "compact" session
-        | ControlRequest.WithdrawInput(session, input) ->
-            operation "withdraw_input" session
-            JsonOut.text root "input_id" input
         | ControlRequest.Rewind(session, before) ->
             operation "rewind" session
             JsonOut.text root "before_input" before
@@ -758,5 +658,8 @@ module ControlRequest =
 
             change.tools
             |> Option.iter (fun value -> root.Add("tools", JsonSerializer.SerializeToNode value))
+
+            change.permission_mode
+            |> Option.iter (fun mode -> JsonOut.text root "permission_mode" mode.key)
 
         root

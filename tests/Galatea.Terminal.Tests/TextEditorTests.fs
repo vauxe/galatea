@@ -267,9 +267,16 @@ let tests =
                     editor <- editor.SelectAll()
                     Expect.equal editor.Version original.Version "movement is not a text change"
                     editor <- editor.Insert "new"
+                    let inserted = editor.Version
                     editor <- editor.Undo()
                     Expect.equal original.Text "text" "prior snapshot is unchanged"
-                    Expect.equal editor.Version (before + 2L) "version counts changes"
+                    Expect.isGreaterThan inserted before "an edit advances the version"
+                    Expect.isGreaterThan editor.Version inserted "undo advances the version"
+
+                    Expect.notEqual
+                        (TextEditor "text").Version
+                        (TextEditor "text").Version
+                        "a replacement editor never repeats another editor's revision"
 
                 testCase "double-click word selection covers words and punctuation runs"
                 <| fun () ->

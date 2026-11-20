@@ -197,11 +197,9 @@ module ClientPresentation =
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
-    let private compactionHeaderPrefix = "Conversation summary through position "
-
     let private tryParseCompactionSummary (text: string) =
-        if text.StartsWith(compactionHeaderPrefix, StringComparison.Ordinal) then
-            let rest = text.Substring compactionHeaderPrefix.Length
+        if text.StartsWith(ConversationItems.compactionSummaryPrefix, StringComparison.Ordinal) then
+            let rest = text.Substring ConversationItems.compactionSummaryPrefix.Length
             let dot = rest.IndexOf('.', StringComparison.Ordinal)
 
             let positionLabel =
@@ -286,7 +284,7 @@ module ClientPresentation =
         | ItemKind.Tool -> TranscriptKind.Tool
         | ItemKind.Shell -> TranscriptKind.Shell
         | ItemKind.Context when ClientItem.isShell item -> TranscriptKind.Shell
-        | ItemKind.Input when (tryParseCompactionSummary item.text).IsSome -> TranscriptKind.Compacted
+        | ItemKind.Summary -> TranscriptKind.Compacted
         | ItemKind.Reasoning -> TranscriptKind.Reasoning
         | ItemKind.Notice -> TranscriptKind.Notice
         | ItemKind.User -> TranscriptKind.UserMessage
@@ -500,7 +498,6 @@ module ClientPresentation =
         let before =
             readers.TryFind(ReaderKey.Conversation target)
             |> Option.defaultWith (fun () -> TranscriptState())
-            |> fun reader -> reader.SetSimpleSymbols false
 
         let unchanged =
             previous
@@ -638,8 +635,6 @@ module ClientPresentation =
     let internal prepareReaderLayouts targets (bounds: string -> Rect option) (state: ClientSnapshot) =
         let conversationKey = ReaderKey.Conversation state.selected
 
-        let simpleSymbols = false
-
         let readers =
             (state.interaction.readers, targets)
             ||> Seq.fold (fun readers key ->
@@ -657,8 +652,7 @@ module ClientPresentation =
 
                     match canvas |> Option.bind bounds with
                     | Some viewport ->
-                        let prepared =
-                            reader.SetSimpleSymbols(simpleSymbols).Layout(viewport.Width, viewport.Height)
+                        let prepared = reader.Layout(viewport.Width, viewport.Height)
 
                         if obj.ReferenceEquals(reader, prepared) then
                             readers

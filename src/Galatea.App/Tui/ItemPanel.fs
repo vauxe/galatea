@@ -1,9 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
-open System.IO
-open System.Text
 open System.Text.Json
 open System.Text.RegularExpressions
 open Galatea.Terminal
@@ -252,7 +249,6 @@ module internal ItemPanel =
         let control = renderControl frame
         let closeAction = ClientAction.ClosePanel
 
-
         let openDiagnostics () =
             let latest = current ()
 
@@ -287,14 +283,6 @@ module internal ItemPanel =
                    elif toolItem then "Copy displayed output"
                    else "Copy message"),
                   copy copyAction
-                  match retained with
-                  | Some({ kind = ItemKind.User
-                           state = ItemState.Pending
-                           record = Some identity }) ->
-                      "withdraw",
-                      "Withdraw pending message",
-                      (fun () -> control (fun session -> ControlRequest.WithdrawInput(session, identity.value)))
-                  | _ -> ()
                   match retained with
                   | Some({ kind = ItemKind.User
                            record = Some identity } as item) when
@@ -546,9 +534,7 @@ module internal ItemPanel =
         let contextId = panelState.item.itemId
         let contextSelected = panelState.item.fromSelection
 
-
         let button = renderButton frame
-
 
         let diagnostics = panel.name <> PanelKind.Item
 

@@ -117,7 +117,7 @@ let private referenceList state dispatch =
         { target = state.selected
           current = (fun () -> state)
           dispatch = dispatch
-          palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+          palette = (fun () -> TerminalTheme.createForBackground None)
           openLink = ignore
           reconnect = ignore
           revealResult = ignore }
@@ -140,8 +140,8 @@ let tests =
                                 { snapshot =
                                     { QueryResponseFixtures.snapshot name with
                                         title = Some name
-                                        state = SessionRunState.Paused }
-                                  activity = "Paused"
+                                        state = SessionRunState.Waiting }
+                                  activity = "Waiting for you"
                                   priority = 0L
                                   last_activity = 0L })
                           cursor = cursor }
@@ -193,8 +193,7 @@ let tests =
                             { target = returned.selected
                               current = (fun () -> returned)
                               dispatch = ignore
-                              palette =
-                                (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                              palette = (fun () -> TerminalTheme.createForBackground None)
                               openLink = ignore
                               reconnect = ignore
                               revealResult = ignore }
@@ -318,8 +317,7 @@ let tests =
                         { target = "main"
                           current = (fun () -> state)
                           dispatch = (fun action -> state <- act action state |> fst)
-                          palette =
-                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                          palette = (fun () -> TerminalTheme.createForBackground None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = (fun target -> revealed <- Some target) }
@@ -409,8 +407,7 @@ let tests =
                         { target = state.selected
                           current = (fun () -> state)
                           dispatch = queued.Add
-                          palette =
-                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                          palette = (fun () -> TerminalTheme.createForBackground None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }
@@ -746,8 +743,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
                     let status = initial |> act (ClientAction.OpenPanel PanelKind.Status) |> fst
-                    let goal = status |> act (ClientAction.OpenPanel PanelKind.Goal) |> fst
-                    let call = goal |> act (ClientAction.OpenCall "call-id") |> fst
+                    let budget = status |> act (ClientAction.OpenPanel PanelKind.Budget) |> fst
+                    let call = budget |> act (ClientAction.OpenCall "call-id") |> fst
                     let settings = call |> act (ClientAction.OpenPanel PanelKind.Settings) |> fst
                     let backCall = settings |> act ClientAction.ClosePanel |> fst
 
@@ -756,34 +753,39 @@ let tests =
                         (Some PanelKind.Call)
                         "settings returns to source"
 
-                    let backGoal = backCall |> act ClientAction.ClosePanel |> fst
-                    Expect.equal (backGoal.panel |> Option.map _.name) (Some PanelKind.Goal) "Call returns to Goal"
-                    let backStatus = backGoal |> act ClientAction.ClosePanel |> fst
+                    let backBudget = backCall |> act ClientAction.ClosePanel |> fst
+
+                    Expect.equal
+                        (backBudget.panel |> Option.map _.name)
+                        (Some PanelKind.Budget)
+                        "Call returns to Budget"
+
+                    let backStatus = backBudget |> act ClientAction.ClosePanel |> fst
 
                     Expect.equal
                         (backStatus.panel |> Option.map _.name)
                         (Some PanelKind.Status)
-                        "Goal returns to Status"
+                        "Budget returns to Status"
 
                     let composer = backStatus |> act ClientAction.ClosePanel |> fst
                     Expect.isNone composer.panel "final Back reaches conversation"
-                testCase "goal evidence retains a source bookmark and the preceding page"
+                testCase "evidence retains a source bookmark and the preceding page"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
 
-                    let goal =
+                    let budget =
                         initial
                         |> act (ClientAction.OpenPanel PanelKind.Status)
                         |> fst
-                        |> act (ClientAction.OpenPanel PanelKind.Goal)
+                        |> act (ClientAction.OpenPanel PanelKind.Budget)
                         |> fst
 
                     let evidence =
-                        goal |> act (ClientAction.OpenEvidence(RecordId.create "record")) |> fst
+                        budget |> act (ClientAction.OpenEvidence(RecordId.create "record")) |> fst
 
                     Expect.isNone evidence.panel "evidence reads conversation"
                     let saved = evidence.interaction.searchReturn.Value.pageId
-                    Expect.equal evidence.panels[saved].name PanelKind.Goal "source can be restored"
+                    Expect.equal evidence.panels[saved].name PanelKind.Budget "source can be restored"
                     let restored = evidence |> act (ClientAction.RestorePanel saved) |> fst
                     let parent = restored |> act ClientAction.ClosePanel |> fst
 
@@ -856,8 +858,7 @@ let tests =
                         { target = "draft"
                           current = (fun () -> state)
                           dispatch = (fun action -> state <- act action state |> fst)
-                          palette =
-                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                          palette = (fun () -> TerminalTheme.createForBackground None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }
@@ -1441,8 +1442,7 @@ let tests =
                         { target = "first"
                           current = (fun () -> waiting)
                           dispatch = ignore
-                          palette =
-                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                          palette = (fun () -> TerminalTheme.createForBackground None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }
@@ -1468,6 +1468,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some betaId
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "search refused" }
                             ))
                             waiting

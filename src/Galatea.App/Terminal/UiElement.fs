@@ -46,7 +46,6 @@ type Theme =
       SecondaryAccent: Style
       Attention: Style
       Error: Style
-      SimpleSymbols: bool
       Selected: Style
       Hover: Style
       Border: Style
@@ -63,7 +62,6 @@ type Theme =
           SecondaryAccent = Style.Default |> Style.withAttributes TextAttributes.Bold
           Attention = Style.Default |> Style.withAttributes TextAttributes.Bold
           Error = Style.Default |> Style.withAttributes TextAttributes.Bold
-          SimpleSymbols = false
           Selected = Style.Default |> Style.withAttributes TextAttributes.Reverse
           Hover = Style.Default |> Style.withAttributes TextAttributes.Underline
           Border = Style.Default |> Style.withAttributes TextAttributes.Dim

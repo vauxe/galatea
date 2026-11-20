@@ -117,7 +117,7 @@ let private withItemMenu source selected contextText code check =
                 { target = "draft"
                   current = current
                   dispatch = dispatch
-                  palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                  palette = (fun () -> TerminalTheme.createForBackground None)
                   openLink = ignore
                   reconnect = ignore
                   revealResult = ignore }
@@ -172,51 +172,7 @@ let tests =
         "item actions"
         [ testList
               "integration"
-              [ testCaseTask "withdraw uses retained input identity and requires it"
-                <| fun () ->
-                    task {
-                        for identity in [ Some "raw:input:record"; None ] do
-                            let source =
-                                { item "input:display:input:slot" ItemKind.User "pending" None with
-                                    state = ItemState.Pending
-                                    record = identity |> Option.map RecordId.create }
-
-                            do!
-                                withItemMenu source false "pending" None (fun presentation _ effects _ cancellation ->
-                                    task {
-                                        Expect.equal
-                                            (presentation.Screen.Contains "Withdraw pending message")
-                                            identity.IsSome
-                                            "display ids never create authority to withdraw"
-
-                                        match identity with
-                                        | None -> return ()
-                                        | Some expected ->
-                                            do! activateAction presentation cancellation 1
-
-                                            let withdrawal () =
-                                                effects.ToArray()
-                                                |> Array.tryPick (function
-                                                    | ClientEffect.Send(Request.Control(_,
-                                                                                        ControlRequest.WithdrawInput(session,
-                                                                                                                     input))) ->
-                                                        Some(session, input)
-                                                    | _ -> None)
-
-                                            do!
-                                                waitUntil presentation cancellation "withdraw request" (fun () ->
-                                                    (withdrawal ()).IsSome)
-
-
-                                            return
-                                                Expect.equal
-                                                    (withdrawal ())
-                                                    (Some("session", expected))
-                                                    "raw identity is passed unchanged"
-                                    })
-
-                    }
-                testCaseTask "historical message actions use retained identities for rewind and fork"
+              [ testCaseTask "historical message actions use retained identities for rewind and fork"
                 <| fun () ->
                     task {
                         for fork in [ false; true ] do

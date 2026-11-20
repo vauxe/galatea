@@ -10,7 +10,6 @@ let private run argv =
             "Galatea.App"
             [ RequestValidationTests.tests
               QuestionInteractionTests.tests
-              InteractionContractTests.tests
               GlyphAtlasTests.tests
               AvatarTests.tests
               AvatarWorkerTests.tests
@@ -18,7 +17,6 @@ let private run argv =
               ClientWorkspaceTests.tests
               ClientWorkspaceReadTests.tests
               ClientSettingsTests.tests
-              ClientCapabilitiesTests.tests
               ClientPreferencesTests.tests
               TerminalInputTests.tests
               TerminalKeysTests.tests
@@ -30,7 +28,6 @@ let private run argv =
               ConversationInteractionTests.tests
               ClientItemActionTests.tests
               MultiClientInteractionTests.tests
-              AttachmentTests.tests
               ClientLayoutStateTests.tests
               ClientReaderStateTests.tests
               ClientHistoryStateTests.tests
@@ -40,13 +37,13 @@ let private run argv =
               ClientOwnerTests.tests
               ClientHostTests.tests
               CommandCompletionTests.tests
-              ClientUxCompletionTests.tests
+              ClientJourneyTests.tests
               ClientFeedbackTests.tests
               ClientChromeTests.tests
               ClientBottomPaneTests.tests
               ClientControlPanelTests.tests
               ClientBrowserStateTests.tests
-              ClientArchitectureStateTests.tests
+              ClientTransitionTests.tests
               ClientGitTests.tests
               TuiTests.tests
               HostProcessTests.tests
@@ -55,36 +52,26 @@ let private run argv =
               HttpClientConnectionTests.tests
               TerminalPtyTests.tests
               ClientTransportTests.tests
+              AgentBackendTests.tests
               RequestDecodingTests.tests
               ReplyDecodingTests.tests
+              ProtocolSchemaTests.tests
               InProcessTransportTests.tests
               HttpInputTests.tests
-              BindingTests.tests
-              DelegateTests.tests
               MaintenanceTests.tests
-              AgentContextTests.tests
-              HostLifecycleTests.tests
               HostConfigurationTests.tests
-              HostInteractionTests.tests
               AgentDirectoryTests.tests
               ProjectConfigurationTests.tests
               HostFileTests.tests
-              ProviderTests.tests
               ChatGptAuthTests.tests
-              ResponsesConnectionTests.tests
-              ContentToolTests.tests
-              ViewImageToolTests.tests
-              ToolSummaryTests.tests
+              ProviderAdapterTests.tests
               ImagePreparationTests.tests
               OwnedProcessTests.tests
-              McpTests.tests
+              ToolAdapterTests.tests
               DockerSandboxTests.tests
-              ShellTests.tests
-              HostExecutionTests.tests
-              SkillsTests.tests
               AgentPluginsTests.tests
               McpHttpTests.tests
-              TuiRedesignTests.tests ])
+              ClientRenderingTests.tests ])
 
 [<EntryPoint>]
 let main argv =

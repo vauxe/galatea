@@ -46,7 +46,7 @@ module internal TranscriptMarkdown =
         else
             text.Substring(offset, length)
 
-    let clusters (text: string) baseOffset : TranscriptGlyph array =
+    let clusters (text: string) baseOffset : TranscriptCell array =
         let elements = StringInfo.GetTextElementEnumerator text
 
         [| while elements.MoveNext() do
@@ -190,7 +190,7 @@ module internal TranscriptMarkdown =
           links = links }
 
     let private lineCells (line: string) baseOffset (markup: InlineMap) =
-        let result = ResizeArray<TranscriptGlyph>()
+        let result = ResizeArray<TranscriptCell>()
         let mutable index = 0
 
         while index < line.Length do
@@ -243,11 +243,10 @@ module internal TranscriptMarkdown =
         lines.Add(source.Substring(start), start, false)
         lines |> Seq.toList
 
-    let private codeHeaderCells simpleSymbols (info: string) =
+    let private codeHeaderCells (info: string) =
         let label = info.Trim()
 
-        let display =
-            (if simpleSymbols then "-- " else "─ ") + (if label = "" then "code" else label)
+        let display = "─ " + (if label = "" then "code" else label)
 
         clusters display 0
         |> Array.map (fun cell ->
@@ -256,9 +255,9 @@ module internal TranscriptMarkdown =
                 sourceStart = -1
                 sourceEnd = -1 })
 
-    let private tableDividerCells simpleSymbols (widths: int array) =
-        let rule = if simpleSymbols then "-" else "─"
-        let junction = if simpleSymbols then "-+-" else "─┼─"
+    let private tableDividerCells (widths: int array) =
+        let rule = "─"
+        let junction = "─┼─"
 
         [| for column = 0 to widths.Length - 1 do
                let w = max 1 widths[column]
@@ -286,13 +285,7 @@ module internal TranscriptMarkdown =
                              token = Plain
                              link = "" } |]
 
-    let private tableCells
-        simpleSymbols
-        (source: string)
-        (parts: (string * int) list)
-        (widths: int array)
-        (markup: InlineMap)
-        =
+    let private tableCells (source: string) (parts: (string * int) list) (widths: int array) (markup: InlineMap) =
         let parts = parts |> List.toArray
 
         [| for column = 0 to parts.Length - 1 do
@@ -331,7 +324,7 @@ module internal TranscriptMarkdown =
                          link = "" }
 
                    yield
-                       { text = if simpleSymbols then "|" else "│"
+                       { text = "│"
                          copyText = "\t"
                          width = 1
                          sourceStart = separator
@@ -442,7 +435,7 @@ module internal TranscriptMarkdown =
 
         rows, widths
 
-    let private classifyLines simpleSymbols (source: string) =
+    let private classifyLines (source: string) =
         let parsed = Markdown.Parse(source, pipeline)
         let markup = inlineMap source parsed
         let lines = splitLines source |> List.toArray
@@ -594,12 +587,12 @@ module internal TranscriptMarkdown =
             else
                 let cells =
                     match styles[index] with
-                    | CodeHeader -> codeHeaderCells simpleSymbols codeHeaders[index]
+                    | CodeHeader -> codeHeaderCells codeHeaders[index]
                     | TableHeader
                     | Table ->
                         let parts, widths = tables[index]
-                        tableCells simpleSymbols source parts widths markup
-                    | TableDivider -> tableDividerCells simpleSymbols tableDividers[index]
+                        tableCells source parts widths markup
+                    | TableDivider -> tableDividerCells tableDividers[index]
                     | Code ->
                         match tokens[index] with
                         | Some kinds -> codeCells line offset kinds
@@ -608,21 +601,21 @@ module internal TranscriptMarkdown =
 
                 let isPresentation = styles[index] = CodeHeader || styles[index] = TableDivider
 
-                Some(
-                    cells,
-                    (if isPresentation then false else hardBreak),
-                    code[index]
-                    || styles[index] = Table
-                    || styles[index] = TableHeader
-                    || styles[index] = TableDivider,
-                    styles[index],
-                    (if isPresentation then -1 else offset),
-                    (if isPresentation then -1 else offset + line.Length)
-                ))
+                Some
+                    { cells = cells
+                      breakAfter = not isPresentation && hardBreak
+                      horizontal =
+                        code[index]
+                        || styles[index] = Table
+                        || styles[index] = TableHeader
+                        || styles[index] = TableDivider
+                      style = styles[index]
+                      lineStart = if isPresentation then -1 else offset
+                      lineEnd = if isPresentation then -1 else offset + line.Length })
         |> Array.choose id
         |> Array.toList
 
-    let prepareEntry simpleSymbols (entry: TranscriptEntry) =
+    let prepareEntry (entry: TranscriptEntry) =
         if entry.kind = Source then
             let source = entry.text.Split('\n')
             let mutable offset = 0
@@ -649,7 +642,12 @@ module internal TranscriptMarkdown =
                         codeCells line start tokens
                     | None -> clusters line start
 
-                cells, index < source.Length - 1, true, Code, start, start + line.Length)
+                { cells = cells
+                  breakAfter = index < source.Length - 1
+                  horizontal = true
+                  style = Code
+                  lineStart = start
+                  lineEnd = start + line.Length })
             |> Array.toList
         elif entry.kind = UserMessage || entry.kind = Shell then
             let lines = entry.text.Split('\n')
@@ -659,7 +657,13 @@ module internal TranscriptMarkdown =
             |> Array.mapi (fun index line ->
                 let start = offset
                 offset <- offset + line.Length + 1
-                clusters line start, index < lines.Length - 1, false, Prose, start, start + line.Length)
+
+                { cells = clusters line start
+                  breakAfter = index < lines.Length - 1
+                  horizontal = false
+                  style = Prose
+                  lineStart = start
+                  lineEnd = start + line.Length })
             |> Array.toList
         else
-            classifyLines simpleSymbols entry.text
+            classifyLines entry.text

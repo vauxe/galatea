@@ -4,16 +4,11 @@ open System
 open System.IO
 open Expecto
 open SkiaSharp
-open Galatea.Core
-open Galatea.Runtime
 
 let private ok =
     function
     | Ok value -> value
     | Error error -> failtestf "%A" error
-
-let private blocks configuration =
-    ProviderMedia.blocks configuration (ModelCapabilities.imageDetailPolicy configuration configuration.model)
 
 let private encoded format (width: int) (height: int) =
     use bitmap = new SKBitmap(width, height)
@@ -57,23 +52,10 @@ let private jpegSegment marker (bytes: byte[]) =
 let private gif =
     Convert.FromBase64String "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 
-let private limits =
-    { maxParts = 8
-      maxInlineUtf8Bytes = 4096L
-      maxReferencedBytes = 8_388_608L
-      maxPreviewUtf8Bytes = 1024L }
-
 let private configuration =
     Config.parse """{"model":{"kind":"openai-responses","model":"gpt-6.1-sol","key_env":"IMAGE_TEST_KEY"}}"""
     |> ok
     |> _.model
-
-let private content detail bytes =
-    let reference =
-        ExactContentRef.tryCreate (ContentDigest.compute bytes) "image/png" (int64 bytes.Length) None
-        |> ok
-
-    AgentContent.tryCreate limits [ ContentPart.Image(reference, detail) ] |> ok
 
 let private imageNode (nodes: System.Text.Json.Nodes.JsonObject list) =
     nodes
@@ -104,36 +86,6 @@ let tests =
                   let prepared = ImagePreparation.prepare ImageDetail.High bytes
                   Expect.equal prepared.bytes bytes "unchanged image preserves metadata and encoding"
                   Expect.equal prepared.mediaType media "native MIME type"
-
-          testCase "image validation decodes pixels and rejects signature-only or truncated files"
-          <| fun () ->
-              let bytes = encoded SKEncodedImageFormat.Png 128 96
-
-              for bad in [ bytes[..7]; bytes[..32]; [| 0uy; 1uy; 2uy |] ] do
-                  Expect.throwsT<InvalidDataException>
-                      (fun () -> ImagePreparation.validate bad |> ignore)
-                      "header alone cannot pass as an image"
-
-                  Expect.throwsT<InvalidDataException>
-                      (fun () -> ImagePreparation.prepare ImageDetail.High bad |> ignore)
-                      "metadata fallback cannot hide invalid image pixels"
-
-                  Expect.isError
-                      (ImagePreparation.tryPrepare ImageDetail.High bad)
-                      "provider preparation receives a decoder refusal"
-
-                  try
-                      blocks configuration (fun _ -> Ok bad) None (content ImageDetail.High bad)
-                      |> ignore
-
-                      failtest "invalid image was accepted by the provider"
-                  with ProviderErrors.Failure(error, evidence, _) ->
-                      Expect.equal
-                          error.kind
-                          ProviderErrorKind.InvalidRequest
-                          "malformed pixels remain an input refusal"
-
-                      Expect.equal evidence ExecutionEvidence.NotStarted "no provider request started"
 
           testCase "high resizes large images while original preserves an image within its budget"
           <| fun () ->
@@ -619,234 +571,4 @@ let tests =
                   Expect.equal
                       (ImageColorProfile.preserve media source target)
                       target
-                      "invalid source lengths are bounded and do not discard encoded pixels"
-
-          testCase "oversized image headers report request size failure before pixel allocation"
-          <| fun () ->
-              let bytes = Array.copy gif
-              // GIF logical screen dimensions: 8193 x 8192, over the decode limit.
-              bytes[6] <- 1uy
-              bytes[7] <- 32uy
-              bytes[8] <- 0uy
-              bytes[9] <- 32uy
-
-              let reference =
-                  ExactContentRef.tryCreate (ContentDigest.compute bytes) "image/gif" (int64 bytes.Length) None
-                  |> ok
-
-              let oversized = AgentContent.tryCreate limits [ ContentPart.Media reference ] |> ok
-
-              try
-                  blocks configuration (fun _ -> Ok bytes) None oversized |> ignore
-                  failtest "oversized image was accepted"
-              with ProviderErrors.Failure(error, evidence, _) ->
-                  Expect.equal error.kind ProviderErrorKind.RequestTooLarge "size limits have a distinct category"
-                  Expect.equal evidence ExecutionEvidence.NotStarted "no provider request started"
-
-          testCase "image estimates and wire detail share the current model policy"
-          <| fun () ->
-              let bytes = encoded SKEncodedImageFormat.Png 2 2
-
-              let reference =
-                  ExactContentRef.tryCreate (ContentDigest.compute bytes) "image/png" (int64 bytes.Length) None
-                  |> ok
-
-              let configured =
-                  Config.parse
-                      """{"model":{"kind":"openai-responses","model":"gpt-6.1-sol","key_env":"IMAGE_TEST_KEY"}}"""
-                  |> ok
-                  |> _.model
-
-              for config in
-                  [ configured
-                    { configured with
-                        model = "unknown-model" } ] do
-                  let adapter = ProviderFixture.create limits (fun _ -> Ok bytes) config
-
-                  for part in
-                      [ ContentPart.Media reference
-                        ContentPart.Image(reference, ImageDetail.High)
-                        ContentPart.Image(reference, ImageDetail.Original) ] do
-                      let body = AgentContent.tryCreate limits [ part ] |> ok
-
-                      for item in
-                          [ TranscriptItem.Input(InputSource.User, body)
-                            TranscriptItem.ToolResult("image-result", body) ] do
-                          let request =
-                              { facts =
-                                  { session = SessionId.derive [ "image-policy" ] |> ok
-                                    purpose = ModelPurpose.Respond
-                                    binding =
-                                      { model = config.model
-                                        dialect = "responses"
-                                        reasoningEffort = None
-                                        workingDirectory = "/"
-                                        tools = Set.empty }
-                                    imageDetailPolicy = adapter.imageDetailPolicy
-                                    prefix = Content.text limits "instructions" |> ok
-                                    prefixDigest = "images"
-                                    tools = []
-                                    inputs = [] }
-                                conversation = [ item ]
-                                envelopes = [] }
-
-                          let rendered = ResponsesCodec.render config (fun _ -> Ok bytes) request
-                          let wire = rendered
-                          let original = wire.Contains "\"detail\":\"original\""
-                          let expected = config.model = "gpt-6.1-sol"
-
-                          Expect.equal original expected "the selected model and configuration determine wire detail"
-
-                          let high =
-                              Context.estimate
-                                  { request with
-                                      facts =
-                                          { request.facts with
-                                              imageDetailPolicy = ImageDetailPolicy.HighOnly } }
-
-                          Expect.equal
-                              (Context.estimate request - high)
-                              (if original then 24576L else 0L)
-                              "estimation uses the same detail tier"
-
-                          let record =
-                              ModelRequestRecord.ofRequest request
-                              |> Serialization.encode
-                              |> Serialization.decode<ModelRequestRecord>
-
-                          let restored =
-                              ModelRequestRecord.compose record request.conversation request.envelopes
-
-                          Expect.equal
-                              restored
-                              request
-                              "request reconstruction retains policy without rewriting history"
-
-          testCase "provider preparation preserves image detail and downgrades unsupported original requests"
-          <| fun () ->
-              let bytes = encoded SKEncodedImageFormat.Png 2304 864
-              let body = content ImageDetail.Original bytes
-
-              let original = blocks configuration (fun _ -> Ok bytes) None body |> imageNode
-
-              Expect.equal
-                  ((original["detail"] |> nonNull).GetValue<string>())
-                  "original"
-                  "supported model keeps original detail"
-
-              let originalUrl = (original["image_url"] |> nonNull).GetValue<string>()
-
-              Expect.equal
-                  originalUrl
-                  ("data:image/png;base64," + Convert.ToBase64String bytes)
-                  "original bytes reach the model"
-
-              let highOnly =
-                  { configuration with
-                      model = "unknown-model" }
-
-              let nodes = blocks highOnly (fun _ -> Ok bytes) None body
-              let high = imageNode nodes
-
-              Expect.equal
-                  ((high["detail"] |> nonNull).GetValue<string>())
-                  "high"
-                  "capabilities decide effective detail"
-
-              let highUrl = (high["image_url"] |> nonNull).GetValue<string>()
-
-              Expect.equal
-                  (highUrl.Split(',')[1] |> Convert.FromBase64String |> imageSize)
-                  (2048, 768)
-                  "fallback applies the high budget"
-
-              Expect.isTrue
-                  (nodes
-                   |> List.exists (fun node -> node.ToJsonString().Contains("2304x864 to 2048x768")))
-                  "model receives resize dimensions"
-
-          testCase "unified image budget uses the original budget even for high-detail input"
-          <| fun () ->
-              let bytes = encoded SKEncodedImageFormat.Png 2304 864
-
-              let nodes =
-                  blocks configuration (fun _ -> Ok bytes) None (content ImageDetail.High bytes)
-
-              let image = imageNode nodes
-
-              Expect.equal
-                  ((image["detail"] |> nonNull).GetValue<string>())
-                  "original"
-                  "unified budget follows current Codex behavior"
-
-              Expect.equal
-                  ((image["image_url"] |> nonNull).GetValue<string>())
-                  ("data:image/png;base64," + Convert.ToBase64String bytes)
-                  "unified budget avoids unnecessary high-detail resizing"
-
-          testCase "text-only provider rejects images before resolving stored bytes"
-          <| fun () ->
-              let bytes = encoded SKEncodedImageFormat.Png 2 2
-              let mutable resolved = false
-              let textOnly = (Config.parse """{"model":{"kind":"stub"}}""" |> ok).model
-
-              Expect.throws
-                  (fun () ->
-                      blocks
-                          textOnly
-                          (fun _ ->
-                              resolved <- true
-                              Ok bytes)
-                          None
-                          (content ImageDetail.High bytes)
-                      |> ignore)
-                  "unsupported input is local failure"
-
-              Expect.isFalse resolved "model capability check precedes file access"
-
-          testCase "image capabilities use model metadata without configuration"
-          <| fun () ->
-              let automatic =
-                  Config.parse
-                      """{"model":{"kind":"openai-responses","model":"gpt-6.1-sol","key_env":"IMAGE_TEST_KEY"}}"""
-                  |> ok
-                  |> _.model
-
-              Expect.equal
-                  (ModelCapabilities.image automatic automatic.model)
-                  (true, true)
-                  "catalog supports original images"
-
-              Expect.equal
-                  (ModelCapabilities.image automatic "unknown-model")
-                  (true, false)
-                  "unknown model uses high detail"
-
-              let bytes = encoded SKEncodedImageFormat.Png 2304 864
-
-              for model, expected in [ "gpt-6.1-sol", "original"; "unknown-model", "high" ] do
-                  let image =
-                      blocks { automatic with model = model } (fun _ -> Ok bytes) None (content ImageDetail.High bytes)
-                      |> imageNode
-
-                  Expect.equal
-                      ((image["detail"] |> nonNull).GetValue<string>())
-                      expected
-                      "request uses the selected model"
-
-              for kind in [ ProviderKind.Chat; ProviderKind.Anthropic ] do
-                  Expect.equal
-                      (ModelCapabilities.image { automatic with kind = kind } automatic.model)
-                      (true, false)
-                      "other dialects do not send Responses original detail"
-
-              Expect.equal
-                  (ModelCapabilities.image
-                      { automatic with
-                          baseUrl = "https://compatible.example/v1" }
-                      automatic.model)
-                  (true, false)
-                  "custom endpoints do not inherit OpenAI metadata by name"
-
-              let stub = Config.parse """{"model":{"kind":"stub"}}""" |> ok
-              Expect.equal (ModelCapabilities.image stub.model "stub") (false, false) "stub has no vision model" ]
+                      "invalid source lengths are bounded and do not discard encoded pixels" ]

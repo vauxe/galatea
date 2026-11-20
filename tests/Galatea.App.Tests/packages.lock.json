@@ -12,6 +12,15 @@
           "Mono.Cecil": "[0.11.6, 1.0.0)"
         }
       },
+      "FsCheck": {
+        "type": "Direct",
+        "requested": "[3.6.0, )",
+        "resolved": "3.6.0",
+        "contentHash": "XjZ5sWf/QKLqB9aMKG7FvrT/8Ak2fPo0ygRstindBWZWU8P3EcmvYJ5UkX0daIL4+bZeaiD9ThkftGlIx3ZewQ==",
+        "dependencies": {
+          "FSharp.Core": "5.0.2"
+        }
+      },
       "Microsoft.Data.Sqlite.Core": {
         "type": "Transitive",
         "resolved": "10.0.14",
@@ -61,24 +70,25 @@
           "SQLitePCLRaw.core": "3.0.5"
         }
       },
+      "galatea.agent": {
+        "type": "Project",
+        "dependencies": {
+          "FSharp.SystemTextJson": "[1.4.36, )",
+          "Microsoft.Data.Sqlite": "[10.0.14, )",
+          "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
+        }
+      },
       "galatea.app": {
         "type": "Project",
         "dependencies": {
-          "Galatea.Runtime": "[1.0.0, )",
+          "FSharp.SystemTextJson": "[1.4.36, )",
+          "Galatea.Agent": "[1.0.0, )",
           "Markdig": "[1.5.0, )",
           "SkiaSharp": "[3.119.4, )",
           "SkiaSharp.NativeAssets.Linux.NoDependencies": "[3.119.4, )",
           "StbImageSharp": "[2.30.16, )",
           "Wcwidth": "[4.0.1, )",
           "YamlDotNet": "[18.1.0, )"
-        }
-      },
-      "galatea.runtime": {
-        "type": "Project",
-        "dependencies": {
-          "FSharp.SystemTextJson": "[1.4.36, )",
-          "Microsoft.Data.Sqlite": "[10.0.14, )",
-          "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
         }
       },
       "FSharp.Core": {

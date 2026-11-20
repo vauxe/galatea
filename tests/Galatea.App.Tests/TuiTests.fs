@@ -10,7 +10,6 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
 open Galatea.Tui
-open Galatea.Runtime
 
 let private ok =
     function
@@ -68,13 +67,13 @@ let private session =
       title = None
       preview = ""
       parent = None
-      state = (SessionRunState.Other "ready")
-      goal = None
+      state = SessionRunState.Idle
       binding =
         { model = "echo"
           reasoning_effort = Some "high"
           workdir = "/tmp"
-          tools = [] }
+          tools = []
+          permission_mode = SessionPermissionMode.Default }
       question = None
       budget_owner = "s"
       budget_limit = Some 100L
@@ -87,6 +86,7 @@ let private session =
       tokens_charged = 3L
       blocked_calls = []
       running_calls = 1
+      owner_host = None
       context =
         { estimated_tokens = Some 20L
           window_tokens = 1000L } }
@@ -151,8 +151,7 @@ let tests =
                           CallTargetView.Compaction, false
                           CallTargetView.Tool "model", true
                           CallTargetView.Tool "compact", true
-                          CallTargetView.Tool "reply", true
-                          CallTargetView.Unclassified "model", true ] do
+                          CallTargetView.Tool "reply", true ] do
                         let initial = ClientState.create "/tmp" "main"
 
                         let bound, _ =
@@ -260,6 +259,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some id
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "rename refused" }
                             ))
                             pending
@@ -370,6 +370,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some "one"
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "refused" }
                             ))
                             waiting
@@ -848,6 +849,39 @@ let tests =
                         "exact retained answer"
                         "confirmation improves completeness without a new sequence or identity"
 
+                testCase "permission mode cycles default, accept edits, plan, auto without reaching bypass"
+                <| fun () ->
+                    for current, expected in
+                        [ SessionPermissionMode.Default, SessionPermissionMode.AcceptEdits
+                          SessionPermissionMode.AcceptEdits, SessionPermissionMode.Plan
+                          SessionPermissionMode.Plan, SessionPermissionMode.Auto
+                          SessionPermissionMode.Auto, SessionPermissionMode.Default
+                          SessionPermissionMode.Bypass, SessionPermissionMode.Default ] do
+                        let snapshot =
+                            { session with
+                                binding =
+                                    { session.binding with
+                                        permission_mode = current } }
+
+                        let bound, _ =
+                            (ClientTransition.update 120 40)
+                                (ClientEvent.Received(Notification.Session snapshot))
+                                (ClientState.create "/tmp" "main")
+
+                        let _, effects = act ClientAction.CyclePermissionMode bound
+
+                        match
+                            effects
+                            |> List.tryPick (function
+                                | ClientEffect.Send request -> Some request
+                                | _ -> None)
+                        with
+                        | Some(Request.Control(_, ControlRequest.Bind(owner, change))) ->
+                            Expect.equal owner "s" "the selected Session is bound"
+                            Expect.equal change.permission_mode (Some expected) "next mode"
+                            Expect.isNone change.model "only the mode changes"
+                        | other -> failtestf "expected a bind control, got %A" other
+
                 testCase "typed binding controls preserve omitted set and cleared effort"
                 <| fun () ->
                     let bound, _ =
@@ -1252,6 +1286,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some id
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "Invalid project configuration." }
                             ))
                             loading
@@ -1369,8 +1404,7 @@ let tests =
                     let reviewing = initial |> update (Notification.Call request)
 
                     let entry width height snapshot =
-                        let projected =
-                            ClientPresentationFixture.initialize ClientPreferences.defaults width height snapshot
+                        let projected = ClientPresentationFixture.initialize width height snapshot
 
                         let entries =
                             projected.interaction.readers[ReaderKey.Conversation "main"].Entries
@@ -1501,8 +1535,7 @@ let tests =
                         "second"
                         "CallObservation text remains raw"
 
-                    let projected =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 100 40 detailed
+                    let projected = ClientPresentationFixture.initialize 100 40 detailed
 
                     let text =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -1639,8 +1672,7 @@ let tests =
                     Expect.equal observation.text raw "CallObservation retains exact open output"
                     Expect.equal observation.parts.Length 2 "inline text and content reference remain distinct"
 
-                    let projected =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 100 40 detailed
+                    let projected = ClientPresentationFixture.initialize 100 40 detailed
 
                     let text =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -1764,8 +1796,7 @@ let tests =
                     Expect.equal message.id "shell-run" "share request tracks local command"
                     Expect.equal sharing.conversations["main"].items.Count 1 "single sharing row"
 
-                    let projected =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 sharing
+                    let projected = ClientPresentationFixture.initialize 80 24 sharing
 
                     let shell =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -2073,6 +2104,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some secondId
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "Content is unavailable." }
                             ))
                             partial
@@ -2169,6 +2201,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some firstId
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "Read failed." }
                             ))
                             requesting
@@ -2310,10 +2343,16 @@ let tests =
 
                             try
                                 let directory = Path.Combine(root, "galatea")
-                                let path = Path.Combine(directory, "backend.json")
+                                let path = directory
                                 use hostStop = new CancellationTokenSource()
                                 let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-                                let host = AgentHost.start directory (fun () -> ready.SetResult()) hostStop.Token
+
+                                let host =
+                                    AgentBackend.start
+                                        Composition.services
+                                        directory
+                                        (fun () -> ready.SetResult())
+                                        hostStop.Token
 
                                 use _cleanup =
                                     { new IAsyncDisposable with
@@ -2336,11 +2375,11 @@ let tests =
 
                                 let firstConnection =
                                     Task.Run<Result<IClientConnection, string>>(fun () ->
-                                        HttpClientConnection.Attach(directory, timeout.Token))
+                                        HttpClientConnection.Attach(directory, None, timeout.Token))
 
                                 let secondConnection =
                                     Task.Run<Result<IClientConnection, string>>(fun () ->
-                                        HttpClientConnection.Attach(directory, timeout.Token))
+                                        HttpClientConnection.Attach(directory, None, timeout.Token))
 
                                 let! connections = Task.WhenAll(firstConnection, secondConnection)
 
@@ -2456,7 +2495,7 @@ let tests =
 
                                 do! otherClient.Close().WaitAsync(timeout.Token)
                                 Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
-                                let! observer = HttpClientConnection.Attach(directory, timeout.Token)
+                                let! observer = HttpClientConnection.Attach(directory, None, timeout.Token)
                                 let observer = observer |> Result.defaultWith failtest
 
                                 do!
@@ -2485,54 +2524,40 @@ let tests =
 
                                 hostStop.Cancel()
                                 let! awaited13 = host
-                                Expect.equal (awaited13) (Ok true) "explicit shutdown"
+                                Expect.equal awaited13 (Ok()) "explicit shutdown"
 
-                                use store =
-                                    Galatea.Runtime.Store.tryOpenDirectory (Path.Combine(directory, "store"))
-                                    |> ok
-                                    |> Option.defaultWith (fun () -> failtest "stopped host did not release its store")
+                                use store = Galatea.Agent.Store.Open(Path.Combine(directory, "agent"))
 
                                 Expect.isFalse
-                                    (File.Exists path)
+                                    (Fixtures.hasSharedHost path)
                                     "stopped host removed discovery before releasing ownership"
 
-                                Expect.equal
-                                    (store.Sessions()
-                                     |> ok
-                                     |> List.exactlyOne
-                                     |> _.id
-                                     |> Galatea.Core.SessionId.toText)
-                                    admittedSession
-                                    "admitted Session survives client exit"
+                                let saved = store.Sessions() |> List.exactlyOne
+                                let (Galatea.Agent.SessionId savedId) = saved.id
+                                Expect.equal savedId admittedSession "admitted Session survives client exit"
+
+                                match Galatea.Agent.Ownership.TryClaim(store, saved.root) with
+                                | Some owned -> (owned :> IDisposable).Dispose()
+                                | None -> failtest "stopped host did not release its Session"
 
                                 File.Delete(Path.Combine(root, "attachment.txt"))
 
-                                let digest =
-                                    Galatea.Core.ContentDigest.compute (Galatea.Core.Utf8.encode "original attachment")
-
-                                let reference = store.ContentReference digest |> ok |> Option.get
-
-                                Expect.equal
-                                    (store.ReadContent(reference, 0L, 1024, 1024) |> ok |> Galatea.Core.Utf8.decode)
-                                    "original attachment"
+                                Expect.isTrue
+                                    (Directory.EnumerateFiles(
+                                        store.SessionDirectory saved.id,
+                                        "*",
+                                        SearchOption.AllDirectories
+                                     )
+                                     |> Seq.exists (fun file -> File.ReadAllText file = "original attachment"))
                                     "host captures bytes before acknowledging"
 
-                                let replies =
-                                    store.Observations()
-                                    |> ok
-                                    |> List.filter (fun observation ->
-                                        match observation.outcome with
-                                        | Some(Galatea.Core.CallOutcome.Returned(Galatea.Core.InvocationOutput.Model response)) ->
-                                            response.items
-                                            |> List.exists (function
-                                                | Galatea.Core.ModelItem.Text _ -> true
-                                                | _ -> false)
-                                        | _ -> false)
-
-                                Expect.isGreaterThan
-                                    replies.Length
-                                    0
-                                    "admitted messages reached durable replies before host shutdown"
+                                Expect.isTrue
+                                    (store.Path saved.id
+                                     |> List.exists (fun message ->
+                                         match message.body with
+                                         | Galatea.Agent.MessageBody.Assistant _ -> true
+                                         | _ -> false))
+                                    "the admitted message was answered"
                             finally
                                 Directory.Delete(root, true)
                     }
@@ -2546,18 +2571,17 @@ let tests =
                         Directory.CreateDirectory root |> ignore
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
                         use hostStop = new CancellationTokenSource()
-                        let host = AgentHost.start directory ignore hostStop.Token
+                        let host = AgentBackend.start Composition.services directory ignore hostStop.Token
                         let ready = DateTime.UtcNow.AddSeconds 5.
 
-                        while not (File.Exists(Path.Combine(directory, "backend.json")))
-                              && DateTime.UtcNow < ready do
+                        while not (Fixtures.hasSharedHost directory) && DateTime.UtcNow < ready do
                             do! System.Threading.Tasks.Task.Delay(10)
 
                         do!
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        let! client = HttpClientConnection.Attach(directory, timeout.Token)
+                                        let! client = HttpClientConnection.Attach(directory, None, timeout.Token)
                                         let client = client |> Result.defaultWith failtest
 
                                         return!

@@ -36,13 +36,6 @@ let private snapshot: SessionSnapshot =
     { QueryResponseFixtures.snapshot "s" with
         title = Some "Title"
         parent = Some "parent"
-        goal =
-            Some
-                { revision = 2L
-                  state = GoalRunState.Active
-                  objective = "ship"
-                  reason = "because"
-                  evidence = [ RecordId.create "record-1" ] }
         question =
             Some
                 { id = "q1"
@@ -55,9 +48,10 @@ let private snapshot: SessionSnapshot =
         active_calls =
             [ call CallTargetView.Model CallRunState.Running 3L
               call (CallTargetView.Tool "shell") CallRunState.Blocked 4L
-              call (CallTargetView.Unclassified "legacy") CallRunState.Admitted 5L ]
+              call (CallTargetView.Tool "legacy") CallRunState.Admitted 5L ]
         blocked_calls = [ "c-4" ]
         running_calls = 1
+        owner_host = None
         context =
             { estimated_tokens = Some 12L
               window_tokens = 1000L } }
@@ -152,7 +146,8 @@ let private capabilities: CapabilityPage =
         { model = "m"
           reasoning_effort = Some "high"
           workdir = "/work"
-          tools = [ "shell" ] }
+          tools = [ "shell" ]
+          permission_mode = SessionPermissionMode.Default }
       entries =
         [ { id = "tool:shell"
             kind = CapabilityKind.Tool
@@ -166,7 +161,7 @@ let private capabilities: CapabilityPage =
             reason = Some "why"
             shortened = true }
           { id = "skill:x"
-            kind = CapabilityKind.Other "future"
+            kind = CapabilityKind.Skill
             name = "x"
             description = ""
             source = None
@@ -211,10 +206,6 @@ let private sessions: SessionPage =
             last_activity = 6L } ]
       cursor = Some "more" }
 
-let private diagnostics =
-    use document = JsonDocument.Parse """{"usage":{"input":1},"controls":null}"""
-    document.RootElement.Clone()
-
 let private values: (string * Notification) list =
     [ "quitting", Notification.Quitting "q"
       "host shared",
@@ -231,7 +222,6 @@ let private values: (string * Notification) list =
       "call tool", Notification.Call(call (CallTargetView.Tool "shell") CallRunState.Running 1L)
       "call model", Notification.Call(call CallTargetView.Model CallRunState.Settled 2L)
       "call compaction", Notification.Call(call CallTargetView.Compaction CallRunState.Running 3L)
-      "call legacy", Notification.Call(call (CallTargetView.Unclassified "x") CallRunState.Settled 4L)
       "control", Notification.Control("s", "input", 4L, "pause")
       "reply with turn", Notification.Reply("s", "c", 5L, "text", Some "turn")
       "reply without turn", Notification.Reply("s", "c", 5L, "text", None)
@@ -241,14 +231,14 @@ let private values: (string * Notification) list =
       Notification.Problem
           { id = Some "r"
             session = Some "s"
+            code = ProblemCode.InvalidRequest
             text = "bad" }
       "problem bare",
       Notification.Problem
           { id = None
             session = None
+            code = ProblemCode.InvalidRequest
             text = "bad" }
-      "history limit", Notification.HistoryLimit(Some 10L)
-      "history limit unbounded", Notification.HistoryLimit None
       "history draft",
       Notification.History(
           "h",
@@ -423,6 +413,7 @@ let private problemOf id text =
         Notification.Problem
             { id = Some id
               session = None
+              code = ProblemCode.InvalidRequest
               text = text }
     )
 
@@ -433,14 +424,6 @@ let tests =
           <| fun () ->
               for name, value in values do
                   Expect.equal (decode (Protocol.encode value)) (Ok value) name
-
-          testCase "diagnostics data round-trips by its text"
-          <| fun () ->
-              match decode (Protocol.encode (Notification.Diagnostics("d", diagnostics))) with
-              | Ok(Notification.Diagnostics(id, data)) ->
-                  Expect.equal id "d" "identity"
-                  Expect.equal (data.GetRawText()) (diagnostics.GetRawText()) "data"
-              | other -> failtestf "%A" other
 
           testCase "history metadata round-trips as typed item facts and rejects unknown fields"
           <| fun () ->
@@ -521,6 +504,7 @@ let tests =
                       (Notification.Problem
                           { id = None
                             session = None
+                            code = ProblemCode.InvalidRequest
                             text = "x" })
                       (fun root -> root["id"] <- null)
 
@@ -532,15 +516,14 @@ let tests =
                   Notification.Call(call (CallTargetView.Tool "shell") CallRunState.Running 1L)
 
               let bare =
-                  { call (CallTargetView.Unclassified "shell") CallRunState.Running 1L with
+                  { call (CallTargetView.Tool "shell") CallRunState.Running 1L with
                       arguments = None
                       result = None
                       problem = None
                       summary = None
                       approval = None }
 
-              let optional =
-                  [ "target_kind"; "arguments"; "result"; "problem"; "summary"; "approval" ]
+              let optional = [ "arguments"; "result"; "problem"; "summary"; "approval" ]
 
               let absent (root: JsonObject) =
                   for name in optional do
@@ -559,7 +542,7 @@ let tests =
                   (Error "$.approval.rationale cannot be null")
                   "nested null"
 
-              for name in [ "session"; "call"; "target"; "state"; "sequence" ] do
+              for name in [ "session"; "call"; "target"; "target_kind"; "state"; "sequence" ] do
                   Expect.equal
                       (decode (mutate original (fun root -> root.Remove name |> ignore)))
                       (Error("$." + name + " is required"))
@@ -585,14 +568,6 @@ let tests =
                   Expect.isNone value.question "absent question"
 
                   Expect.all value.active_calls (fun call -> call.approval.IsNone) "calls without optional members"
-
-                  Expect.all
-                      value.active_calls
-                      (fun call ->
-                          match call.target with
-                          | CallTargetView.Unclassified _ -> true
-                          | _ -> false)
-                      "calls without a category stay unclassified"
               | other -> failtestf "%A" other
 
           testCase "a tool summary decodes absent members and rejects null, unknown, and missing members"
@@ -721,7 +696,7 @@ let tests =
           testCase "a host-encoded Call snapshot with absent values contains no null and decodes to an equal value"
           <| fun () ->
               let bare =
-                  { call (CallTargetView.Unclassified "legacy") CallRunState.Running 1L with
+                  { call (CallTargetView.Tool "legacy") CallRunState.Running 1L with
                       arguments = None
                       result = None
                       problem = None
@@ -730,7 +705,6 @@ let tests =
               let encoded = Protocol.encode (Notification.Call bare)
 
               Expect.isFalse (encoded.Contains "null") "the host omits absent members"
-              Expect.isFalse (encoded.Contains "target_kind") "an unclassified Call has no category"
               Expect.equal (decode encoded) (Ok(Notification.Call bare)) "the value survives"
 
           testCase "an unknown member names its path"
@@ -807,7 +781,7 @@ let tests =
               Expect.equal
                   (decode """{"kind":"unknown"}""")
                   (Error
-                      "$.kind must be one of: diagnostics, quitting, host, accepted, session, call, control, reply, delta, problem, history_limit, history, sessions, workspace, settings, renamed")
+                      "$.kind must be one of: quitting, host, accepted, session, call, control, reply, delta, problem, history, sessions, workspace, settings, renamed")
                   "kind"
 
           testCase "Session snapshot rules name their path"
@@ -832,10 +806,6 @@ let tests =
                   "$.active_calls[0].session must match the Session."
 
               check
-                  (fun root -> (child root "goal")["evidence"] <- JsonSerializer.SerializeToNode [ "" ])
-                  "$.goal.evidence[0] must not be empty."
-
-              check
                   (fun root -> (child root "question")["options"] <- JsonSerializer.SerializeToNode [ "x"; "x" ])
                   "$.question is invalid."
 
@@ -844,16 +814,4 @@ let tests =
               Expect.equal
                   (decode """{"kind":"accepted","id":"a","session":"s","input":"i","sequence":"3"}""")
                   (Error "$.sequence has the wrong value type")
-                  "wrong type"
-
-              Expect.equal
-                  (decode """{"kind":"history_limit","retained_bytes":-1}""")
-                  (Error "$.retained_bytes must be nonnegative.")
-                  "negative limit"
-
-              Expect.equal
-                  (decode """{"kind":"history_limit","retained_bytes":null}""")
-                  (Error "$.retained_bytes cannot be null")
-                  "null limit"
-
-              Expect.equal (decode """{"kind":"history_limit"}""") (Ok(Notification.HistoryLimit None)) "absent limit" ]
+                  "wrong type" ]

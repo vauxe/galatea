@@ -15,7 +15,6 @@ type ClientOperation =
     | SessionMetadata
     | Search
     | Detail
-    | Goal
     | QuitAgent
     | RecordText
     | ContentBytes
@@ -43,10 +42,8 @@ type ClientOperation =
         match request with
         | Request.Message _ -> ClientOperation.Message
         | Request.Answer _ -> ClientOperation.Answer
-        | Request.Diagnostics _ -> ClientOperation.History
         | Request.Sessions _ -> ClientOperation.Sessions
         | Request.Rename _ -> ClientOperation.Rename
-        | Request.Control(_, ControlRequest.Goal _) -> ClientOperation.Goal
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
@@ -67,8 +64,6 @@ type RequestSource =
 [<RequireQualifiedAccess>]
 type FeedbackOwner =
     | Connection
-    | Preferences
-    | HistoryLimit
     | Server of session: string option
     | Local of target: string * action: ClientOperation
     | Message of target: string * id: string

@@ -4,7 +4,6 @@ open System
 open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
-open Galatea.Core
 open Galatea.Protocol
 open ResultWorkflow
 
@@ -48,15 +47,13 @@ module internal ClientSettings =
         let choices =
             [ saved.model.model
               effective.model.model
-              yield! project |> Option.map (snd >> _.model) |> Option.toList
-              yield! saved.presets.Values |> Seq.choose _.model ]
+              yield! project |> Option.map (snd >> _.model) |> Option.toList ]
             |> List.distinct
 
         let reasoningChoices =
             [ yield! Option.toList saved.model.reasoningEffort
               yield! Option.toList effective.model.reasoningEffort
-              yield! project |> Option.bind (snd >> _.reasoningEffort) |> Option.toList
-              yield! saved.presets.Values |> Seq.choose _.reasoningEffort ]
+              yield! project |> Option.bind (snd >> _.reasoningEffort) |> Option.toList ]
             |> List.distinct
 
         { version = version
@@ -84,7 +81,7 @@ module internal ClientSettings =
             parent[name] <- created
             created
 
-    let handle directory (effective: HostConfiguration) (request: SettingsRequest) =
+    let private withConfiguration directory body =
         try
             let path = Path.Combine(directory, "config.json")
 
@@ -99,90 +96,127 @@ module internal ClientSettings =
                             Error failure.Message
 
                     let! saved = Config.parse raw
-                    let previous = version bytes
-
-                    match request with
-                    | SettingsRequest.Get workdir ->
-                        let! project =
-                            workdir
-                            |> traverseOption (fun workdir ->
-                                result {
-                                    let! model = Config.projectModel directory workdir effective.model
-                                    let! fullPath = HostFilePath.fullPath workdir
-                                    return fullPath, model
-                                })
-
-                        return settingsView effective saved previous project
-                    | SettingsRequest.SetDefaults(expectedVersion, changes) ->
-                        do!
-                            check
-                                (expectedVersion = previous)
-                                "Configuration changed; refresh settings before applying."
-
-                        do! check (not changes.IsEmpty) "No settings were supplied."
-                        let edits = changes |> List.map SettingEdit.field
-
-                        do!
-                            check
-                                ((edits |> List.map fst |> Set.ofList).Count = edits.Length)
-                                "Duplicate settings edit."
-
-                        let! tree =
-                            match JsonNode.Parse raw with
-                            | :? JsonObject as value -> Ok value
-                            | _ -> Error "Configuration must be an object."
-
-                        for field, value in edits do
-                            let! target, name =
-                                if field.StartsWith("local.", StringComparison.Ordinal) then
-                                    Ok(ensureObject (ensureObject tree "tools") "local", field.Substring(6))
-                                else
-                                    match tree["model"] with
-                                    | :? JsonObject as model -> Ok(model, field)
-                                    | _ -> Error "Model configuration must be an object."
-
-                            if isNull value then
-                                target.Remove name |> ignore
-                            else
-                                target[name] <- value
-
-                        let updated = tree.ToJsonString(JsonSerializerOptions(WriteIndented = true))
-                        let! parsed = Config.parse updated
-                        let encoded = Utf8.encode updated
-
-                        do! check (encoded.Length <= 1_048_576) "Configuration exceeds 1 MiB."
-
-                        let temporary =
-                            Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
-
-                        try
-                            do
-                                use output =
-                                    new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                                output.Write encoded
-                                output.Flush(true)
-
-                            if not (OperatingSystem.IsWindows()) then
-                                File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
-
-                            let latest = BoundedIO.readDirectFile 1_048_576 "configuration" path
-
-                            do!
-                                check
-                                    (version latest = previous)
-                                    "Configuration changed; refresh settings before applying."
-
-                            File.Move(temporary, path, true)
-                        finally
-                            if File.Exists temporary then
-                                File.Delete temporary
-
-                        return settingsView effective parsed (version encoded) None
-                    | SettingsRequest.Capabilities _ -> return invalidOp "Capabilities use the catalog handler."
+                    return! body path raw saved (version bytes)
                 })
         with
         // Reading and atomically replacing the configuration are local file operations.
         | :? IOException as failure -> Error failure.Message
         | :? InvalidDataException as failure -> Error failure.Message
         | :? UnauthorizedAccessException as failure -> Error failure.Message
+
+    /// Validates an edited configuration and replaces the file atomically, unless it changed since `previous`.
+    let private replace (directory: string) (path: string) previous (tree: JsonObject) =
+        result {
+            let updated = tree.ToJsonString(JsonSerializerOptions(WriteIndented = true))
+            let! parsed = Config.parse updated
+            let encoded = Utf8.encode updated
+
+            do! check (encoded.Length <= 1_048_576) "Configuration exceeds 1 MiB."
+
+            let temporary =
+                Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
+
+            try
+                do
+                    use output =
+                        new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+                    output.Write encoded
+                    output.Flush(true)
+
+                if not (OperatingSystem.IsWindows()) then
+                    File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
+
+                let latest = BoundedIO.readDirectFile 1_048_576 "configuration" path
+
+                do! check (version latest = previous) "Configuration changed; refresh settings before applying."
+
+                File.Move(temporary, path, true)
+            finally
+                if File.Exists temporary then
+                    File.Delete temporary
+
+            return parsed, encoded
+        }
+
+    let get directory (effective: HostConfiguration) workdir =
+        withConfiguration directory (fun _ _ saved previous ->
+            result {
+
+                let! project =
+                    workdir
+                    |> traverseOption (fun workdir ->
+                        result {
+                            let! model = Config.projectModel directory workdir effective.model
+                            let! fullPath = HostFilePath.fullPath workdir
+                            return fullPath, model
+                        })
+
+                return settingsView effective saved previous project
+            })
+
+    let setDefaults directory (effective: HostConfiguration) expectedVersion (changes: SettingEdit list) =
+        withConfiguration directory (fun path raw _ previous ->
+            result {
+
+                do! check (expectedVersion = previous) "Configuration changed; refresh settings before applying."
+
+                do! check (not changes.IsEmpty) "No settings were supplied."
+                let edits = changes |> List.map SettingEdit.field
+
+                do! check ((edits |> List.map fst |> Set.ofList).Count = edits.Length) "Duplicate settings edit."
+
+                let! tree =
+                    match JsonNode.Parse raw with
+                    | :? JsonObject as value -> Ok value
+                    | _ -> Error "Configuration must be an object."
+
+                for field, value in edits do
+                    let! target, name =
+                        if field.StartsWith("local.", StringComparison.Ordinal) then
+                            Ok(ensureObject (ensureObject tree "tools") "local", field.Substring(6))
+                        else
+                            match tree["model"] with
+                            | :? JsonObject as model -> Ok(model, field)
+                            | _ -> Error "Model configuration must be an object."
+
+                    if isNull value then
+                        target.Remove name |> ignore
+                    else
+                        target[name] <- value
+
+                let! parsed, encoded = replace directory path previous tree
+                return settingsView effective parsed (version encoded) None
+            })
+
+    /// Appends allow rules to the user configuration's `permissions.allow` and returns the saved rules.
+    /// Only this file grants authority; project configuration cannot.
+    let addAllowRules directory (rules: string list) =
+        withConfiguration directory (fun path raw _ previous ->
+            result {
+                let! tree =
+                    match JsonNode.Parse raw with
+                    | :? JsonObject as value -> Ok value
+                    | _ -> Error "Configuration must be an object."
+
+                let permissions = ensureObject tree "permissions"
+
+                let allow =
+                    match permissions["allow"] with
+                    | :? JsonArray as existing -> existing
+                    | _ ->
+                        let created = JsonArray()
+                        permissions["allow"] <- created
+                        created
+
+                let present =
+                    allow
+                    |> Seq.choose (fun node -> node |> Option.ofObj |> Option.map _.GetValue<string>())
+                    |> Set.ofSeq
+
+                for rule in rules |> List.distinct |> List.filter (present.Contains >> not) do
+                    allow.Add(JsonValue.Create rule)
+
+                let! parsed, _ = replace directory path previous tree
+                return parsed.permissions.rules
+            })

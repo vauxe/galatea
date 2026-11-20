@@ -88,6 +88,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some "shell-looking-id"
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "refused" }
                             ))
                             queued
@@ -386,6 +387,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some "1"
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "creation refused" }
                             ))
                             full
@@ -479,6 +481,7 @@ let tests =
                                         Notification.Problem
                                             { id = Some "request"
                                               session = None
+                                              code = ProblemCode.Refused
                                               text = "refused" }
                                     ))
                                     newer
@@ -580,6 +583,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some "request"
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "refused" }
                             ))
                             typed
@@ -715,6 +719,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some "request"
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "refused" }
                             ))
                             restored
@@ -804,6 +809,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some "request"
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "refused" }
                             ))
                             again

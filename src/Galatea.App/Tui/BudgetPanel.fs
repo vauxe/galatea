@@ -1,11 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
-open System.IO
-open System.Text
-open System.Text.Json
-open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
 
@@ -83,7 +78,7 @@ module internal BudgetPanel =
                         [ button "Open root budget" (fun () ->
                               dispatch (ClientAction.VisitSession(owner, ClientAction.OpenPanel PanelKind.Budget))) ]
                 )
-            elif metadataKnown && selected.state <> SessionRunState.Ended then
+            elif metadataKnown && selected.state <> SessionRunState.Closed then
                 rows.Add(renderSectionHeader frame "Adjust Limit")
                 rows.Add(entry "New total token budget" PanelField.TokenBudget (draftFor PanelField.TokenBudget))
 

@@ -42,7 +42,6 @@ type private TranscriptSnapshot =
       rowIndex: IReadOnlyDictionary<string, struct (int * int)>
       cache: Map<string, TranscriptEntry * int * TranscriptPrepared * TranscriptRow list * Lazy<TranscriptAppendState>>
       rows: TranscriptRow array
-      simpleSymbols: bool
       width: int
       height: int
       top: int
@@ -63,7 +62,6 @@ module private TranscriptSnapshot =
           rowIndex = Dictionary<string, struct (int * int)>()
           cache = Map.empty
           rows = [||]
-          simpleSymbols = false
           width = 80
           height = 20
           top = 0
@@ -84,7 +82,6 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
     let mutable rowIndex = snapshot.rowIndex
     let mutable cache = snapshot.cache
     let mutable rows = snapshot.rows
-    let mutable simpleSymbols = snapshot.simpleSymbols
     let mutable width = snapshot.width
     let mutable height = snapshot.height
     let mutable top = snapshot.top
@@ -197,7 +194,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                         ->
                                         prepared, appendState
                                     | _ ->
-                                        TranscriptLayout.prepareCached simpleSymbols entry,
+                                        TranscriptLayout.prepareCached entry,
                                         lazy (TranscriptLayout.createAppendState entry.text)
 
                                 let incremental =
@@ -210,7 +207,6 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                         && old.kind <> Shell
                                         ->
                                         TranscriptLayout.layoutAppended
-                                            simpleSymbols
                                             width
                                             old
                                             oldAppendState.Value
@@ -222,14 +218,12 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                 let rendered, appendState =
                                     match incremental with
                                     | Some(rendered, nextState) -> rendered, lazy nextState
-                                    | None ->
-                                        TranscriptLayout.layoutPrepared simpleSymbols width entry prepared, appendState
+                                    | None -> TranscriptLayout.layoutPrepared width entry prepared, appendState
 
                                 cache <- cache.Add(entry.id, (entry, width, prepared, rendered, appendState))
                                 rendered
 
-                        let rendered =
-                            TranscriptLayout.presentRows simpleSymbols width (spineRole index) entry rendered
+                        let rendered = TranscriptLayout.presentRows width (spineRole index) entry rendered
 
                         let conversationBlock (item: TranscriptEntry) =
                             match item.kind with
@@ -734,12 +728,6 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
             selection
             |> Option.bind (reconcileSelectionWith transition lookup summaryLookup)
 
-    member _.SetSimpleSymbols(enabled) =
-        if simpleSymbols <> enabled then
-            simpleSymbols <- enabled
-            cache <- Map.empty
-            layoutDirty <- true
-
     member _.Layout(columns, lines) =
         let columns = max 1 columns
         let lines = max 1 lines
@@ -1004,7 +992,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 row.style = DetailHeader
                 && (row.kind = Tool || row.kind = Reasoning || row.kind = Shell)
             then
-                let marker = if simpleSymbols then 4 else 2
+                let marker = 2
 
                 let inset =
                     if (row.kind = Tool || row.kind = Reasoning) && width >= 6 then
@@ -1231,7 +1219,6 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
           rowIndex = rowIndex
           cache = cache
           rows = rows
-          simpleSymbols = simpleSymbols
           width = width
           height = height
           top = top
@@ -1385,7 +1372,6 @@ type TranscriptState
     member this.VisibleRows = this.Read.VisibleRows
     member this.Top = this.Read.Top
     member this.Follow = this.Basis.follow
-    member this.SimpleSymbols = this.Basis.simpleSymbols
     member this.HasNewContent = this.Read.HasNewContent
     member this.Selection = this.Read.Selection
     member this.SelectionRanges = this.Read.SelectionRanges
@@ -1440,12 +1426,6 @@ type TranscriptState
             this
         else
             this.Change(fun working -> working.SetEntries(entries))
-
-    member this.SetSimpleSymbols(enabled) =
-        if this.Basis.simpleSymbols = enabled then
-            this
-        else
-            this.Change(fun working -> working.SetSimpleSymbols(enabled))
 
     member this.Layout(columns, lines) =
         let current = this.Current

@@ -459,7 +459,7 @@ let tests =
                                     let marker = Path.Combine(root, "worker")
                                     let path = Path.Combine(root, "tui.json")
 
-                                    ClientPreferences.save
+                                    ClientPresentationFixture.writePreferences
                                         path
                                         { ClientPreferences.defaults with
                                             avatar = Some options }

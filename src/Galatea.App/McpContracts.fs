@@ -68,4 +68,4 @@ module McpMountOptions =
           string<int64> options.callTimeout.Ticks ]
         @ authFields options.auth
         @ transportFields options.transport
-        |> Galatea.Core.Canonical.encodeFields
+        |> Canonical.encodeFields

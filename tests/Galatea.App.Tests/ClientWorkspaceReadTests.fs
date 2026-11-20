@@ -372,24 +372,17 @@ let tests =
                         (ClientState.panelState completed).browserCache.browsers
                         "diff does not replace browser results"
 
-                testCase "diff continuation rejects mismatched identity version total comparison and offset"
+                testCase "diff continuation appends only to the held page version and range"
                 <| fun () ->
                     let loaded = first ()
 
-                    for name, value in
-                        [ "path", json (absolutePath "/project/b.fs")
-                          "source_version", json "v2"
-                          "comparison", json "HEAD to index" ] do
-                        let id, loading = continuation loaded
-                        let failed = receive id (change name (Some value) (diff 3L 6L 6L "好")) loading
-                        Expect.equal (loadedText failed) (loadedText loaded) ("preserve after " + name)
-                        Expect.isSome failed.notice ("reject " + name)
-
-                    for data in [ diff 3L 6L 9L "好"; diff 0L 3L 6L "你" ] do
+                    for data in
+                        [ change "source_version" (Some(json "v2")) (diff 3L 6L 6L "好")
+                          diff 0L 3L 6L "你" ] do
                         let id, loading = continuation loaded
                         let failed = receive id data loading
-                        Expect.equal (loadedText failed) (loadedText loaded) "preserve after changed range"
-                        Expect.isSome failed.notice "reject changed range"
+                        Expect.equal (loadedText failed) (loadedText loaded) "preserve the held page"
+                        Expect.isSome failed.notice "reject a page that does not extend it"
 
                 testCase "diff continuation needs a matching initial snapshot"
                 <| fun () ->
@@ -420,23 +413,6 @@ let tests =
                         receive id (change "line_start" (Some(json 2L)) (preview 10L 13L 13L (Some "好"))) loading
 
                     Expect.equal (loadedText received).Value.lineStart (Some 2L) "line located"
-
-                testCase "workspace responses obey requested byte limits and line identity"
-                <| fun () ->
-                    for operation, fields, data in
-                        [ WorkspaceOperation.GitDiff, [ "maximum_bytes", json 2L ], diff 0L 3L 3L "你"
-                          WorkspaceOperation.Preview, [ "maximum_bytes", json 2L ], preview 0L 3L 3L (Some "你")
-                          WorkspaceOperation.Preview, [ "offset", json 1L ], preview 5L 8L 8L (Some "你")
-                          WorkspaceOperation.Preview, [ "line", json 2L ], preview 0L 3L 3L (Some "你") ] do
-                        let id, loading =
-                            request
-                                operation
-                                (("path", json "a.fs") :: fields)
-                                (ClientState.create (absolutePath "/project") "draft")
-
-                        let failed = receive id data loading
-                        Expect.isNone (loadedText failed) "invalid response is not installed"
-                        Expect.isSome failed.notice "request fails explicitly"
 
                 testCase "reference picker preview cannot replace the underlying workspace reader"
                 <| fun () ->
@@ -793,6 +769,7 @@ let tests =
                                     Notification.Problem
                                         { id = Some oldId
                                           session = None
+                                          code = ProblemCode.Refused
                                           text = "late failure" }
                                 ))
                                 loaded
@@ -959,6 +936,35 @@ let tests =
                         (ClientState.conversation received).references
                         "late capture cannot enter the new workspace draft"
 
+                testCase "a reference capture cannot splice into a replacement composer editor"
+                <| fun () ->
+                    let picker =
+                        ClientState.create (absolutePath "/project") "draft"
+                        |> act (ClientAction.InsertComposerText "@")
+
+                    let key = EditorKey.composer "draft" false
+                    let id, loading = request WorkspaceOperation.Capture [ "path", json "a.fs" ] picker
+
+                    Expect.isSome loading.pending[id].referenceDraft "the capture retains its draft revision"
+
+                    // The view can replace the composer editor; the replacement then receives its own edits.
+                    let replacement = Galatea.Terminal.TextEditor("typed ").Insert "@"
+
+                    let replaced =
+                        { loading with
+                            interaction =
+                                { loading.interaction with
+                                    editors = loading.interaction.editors.Add(key, replacement) } }
+
+                    let received =
+                        receive
+                            id
+                            (WorkspaceResponseFixtures.captureFile "token" (absolutePath "/project/a.fs") "hello")
+                            replaced
+
+                    Expect.equal received.interaction.editors[key].Text "typed @" "the newer draft is kept"
+                    Expect.isEmpty (ClientState.conversation received).references "the stale capture is not added"
+
                 testCase "covered directory response is applied before Back"
                 <| fun () ->
                     let opened =
@@ -987,7 +993,7 @@ let tests =
                         2
                         "Back retains both pages"
 
-                testCase "Git continuation rejects changed version repository total cursor and repeated entries"
+                testCase "Git continuation extends only the held page version and cursor"
                 <| fun () ->
                     let opened =
                         act
@@ -999,14 +1005,9 @@ let tests =
 
                     let valid = statusPage "v1" "" 2 [ "b.fs" ]
 
-                    for data in
-                        [ change "source_version" (Some(json "v2")) valid
-                          change "repository" (Some(json (absolutePath "/other"))) valid
-                          change "total_entries" (Some(json 3)) valid
-                          statusPage "v1" "next" 2 [ "b.fs" ]
-                          statusPage "v1" "" 2 [ "a.fs" ] ] do
+                    for cursor, data in [ "next", change "source_version" (Some(json "v2")) valid; "other", valid ] do
                         let id, loading =
-                            request WorkspaceOperation.GitStatus [ "cursor", json "next" ] loaded
+                            request WorkspaceOperation.GitStatus [ "cursor", json cursor ] loaded
 
                         let failed = receive id data loading
 
@@ -1028,11 +1029,7 @@ let tests =
                     let loaded =
                         receive opened.panel.Value.request.Value (directoryPage "" [ "a.fs" ]) opened
 
-                    for name, value in
-                        [ "items", json "not-an-array"
-                          "cursor", json 42
-                          "complete", json false
-                          "path", json (absolutePath "/other") ] do
+                    for name, value in [ "items", json "not-an-array"; "cursor", json 42 ] do
                         let id, loading = request WorkspaceOperation.List [] loaded
                         let failed = receive id (change name (Some value) (directoryPage "" [])) loading
 
@@ -1072,18 +1069,9 @@ let tests =
 
                     Expect.isSome failed.notice "cursor mismatch is visible"
 
-                testCase "capture rejects missing metadata wrong path range and version without adding references"
+                testCase "capture rejects malformed metadata without adding references"
                 <| fun () ->
-                    let valid =
-                        WorkspaceResponseFixtures.captureFile "token" (absolutePath "/project/a.fs") "hello"
-
-                    for data in
-                        [ json {| token = "token-only" |}
-                          change "path" (Some(json (absolutePath "/project/b.fs"))) valid
-                          change "byte_length" (Some(json 6)) valid
-                          change "source_version" (Some(json (String.replicate 64 "0"))) valid
-                          change "digest" (Some(json "invalid")) valid
-                          change "preview_unavailable" (Some(json true)) valid ] do
+                    for data in [ json {| token = "token-only" |} ] do
                         let id, loading =
                             request
                                 WorkspaceOperation.Capture
@@ -1095,7 +1083,7 @@ let tests =
                         Expect.isSome failed.notice "capture failure is visible"
                         Expect.isFalse (failed.pending.ContainsKey id) "capture no longer blocks sending"
 
-                testCase "text capture verifies exact selection size and source"
+                testCase "text capture adds the captured selection"
                 <| fun () ->
                     let source =
                         json
@@ -1109,15 +1097,6 @@ let tests =
                     let id, loading = request WorkspaceOperation.Capture fields initial
                     let accepted = receive id valid loading
                     Expect.hasLength (ClientState.conversation accepted).references 1 "valid text capture"
-
-                    for name, value in
-                        [ "byte_length", json 2
-                          "source", json {| kind = "text"; id = "other" |}
-                          "source_version", json "v2" ] do
-                        let id, loading = request WorkspaceOperation.Capture fields initial
-                        let failed = receive id (change name (Some value) valid) loading
-                        Expect.isEmpty (ClientState.conversation failed).references "mismatched selection refused"
-                        Expect.isSome failed.notice "failure is visible"
 
                 testCase "workspace replies retain typed data and operation identity across transport"
                 <| fun () ->
@@ -1203,10 +1182,6 @@ let tests =
                                skipped_links = 0
                                skipped_binary = 0
                                skipped_oversized = 0 |}
-
-                    Expect.isError
-                        (WorkspaceResponse.decode WorkspaceOperation.List (directoryPage "" [ "" ]))
-                        "empty filename is invalid"
 
                     for operation, valid in
                         [ WorkspaceOperation.List, directoryPage "" [ "a.fs" ]

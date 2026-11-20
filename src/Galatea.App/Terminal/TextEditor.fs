@@ -31,6 +31,12 @@ type private EditorSnapshot =
       Undo: EditorHistory list
       Redo: EditorHistory list }
 
+/// Text revisions are unique across all editors. A replacement editor cannot
+/// repeat a revision that a pending result captured from the editor it replaced.
+module private EditorRevision =
+    let mutable private last = 0L
+    let next () = Threading.Interlocked.Increment(&last)
+
 module private EditorBoundaries =
     let create (text: string) =
         lazy (Array.append (StringInfo.ParseCombiningCharacters text) [| text.Length |])
@@ -184,7 +190,7 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
 
         anchor <- None
         preferredColumn <- None
-        version <- version + 1L
+        version <- EditorRevision.next ()
 
     /// Replace `start .. finish` with `value` as one undo step.
     let edit start finish (value: string) isTyping =
@@ -212,7 +218,8 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
     member _.Text = text
     member _.Length = text.Length
 
-    /// Increases on every text change, not on cursor movement.
+    /// Changes on every text change, not on cursor movement. Revisions are
+    /// unique across editors, so a replaced editor never matches an old revision.
     member _.Version = version
     member _.Cursor = cursor
     member _.Anchor = anchor
@@ -397,7 +404,7 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
             text <- undoChanges text previous.Changes
 
             boundaries <- EditorBoundaries.create text
-            version <- version + 1L
+            version <- EditorRevision.next ()
             cursor <- previous.Cursor
             anchor <- previous.Anchor
             preferredColumn <- None
@@ -417,7 +424,7 @@ type private EditorBuffer(snapshot: EditorSnapshot) =
             text <- redoChanges text next.Changes
 
             boundaries <- EditorBoundaries.create text
-            version <- version + 1L
+            version <- EditorRevision.next ()
             cursor <- next.Cursor
             anchor <- next.Anchor
             preferredColumn <- None
@@ -442,7 +449,7 @@ type TextEditor private (snapshot: EditorSnapshot) =
               Cursor = text.Length
               Anchor = None
               PreferredColumn = None
-              Version = 0L
+              Version = EditorRevision.next ()
               Typing = false
               Undo = []
               Redo = [] }

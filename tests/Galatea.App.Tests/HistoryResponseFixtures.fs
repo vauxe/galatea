@@ -27,9 +27,9 @@ let private withItemMembers (data: JsonElement) =
 
         let defaults =
             (JsonNode.Parse(
-                "{\"session\":\"\",\"sequence\":0,\"recorded_at_ms\":0,\"kind\":\"\",\"label\":\"\",\"parts\":[],\"part_count\":"
+                "{\"session\":\"\",\"sequence\":0,\"recorded_at_ms\":0,\"kind\":\"assistant\",\"label\":\"\",\"parts\":[],\"part_count\":"
                 + string count
-                + ",\"availability\":\"\"}"
+                + ",\"availability\":\"exact\"}"
              )
              |> nonNull)
                 .AsObject()
@@ -58,4 +58,5 @@ let notification (id, data: JsonElement) =
         Notification.Problem
             { id = Some id
               session = None
+              code = ProblemCode.Refused
               text = error }

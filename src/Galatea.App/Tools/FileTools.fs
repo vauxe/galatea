@@ -1,0 +1,373 @@
+namespace Galatea.App.Tools
+
+open System
+open System.IO
+open System.Text
+open System.Threading.Tasks
+open Galatea.App
+open Galatea.App.ResultWorkflow
+open Galatea.Agent
+
+/// What the first bytes of a file say about how to show it.
+[<RequireQualifiedAccess>]
+type FileKind =
+    | Image of mediaType: string
+    | Binary
+    | Text
+
+/// The lines a `read` window selects.
+[<RequireQualifiedAccess>]
+type LineWindow =
+    | Empty
+    | PastEnd of lineCount: int
+    /// Numbered lines, and the offset of the next window when more lines follow.
+    | Lines of lines: (int * string) list * next: int option
+
+[<RequireQualifiedAccess>]
+type Occurrences =
+    | Unique
+    | All
+
+[<RequireQualifiedAccess>]
+type EditRefusal =
+    | NotFound
+    | Ambiguous of count: int
+
+/// File text with its byte-order mark recorded, so an edit writes the mark back.
+type Utf8Text = { bom: bool; text: string }
+
+/// Pure decisions for the file tools.
+module FileText =
+    [<Literal>]
+    let defaultLineLimit = 2000
+
+    [<Literal>]
+    let maximumLineCharacters = 2000
+
+    let classify (sample: byte array) =
+        match ContentMedia.detect sample None with
+        | media when media.StartsWith("image/", StringComparison.Ordinal) -> FileKind.Image media
+        | _ when Array.contains 0uy sample -> FileKind.Binary
+        | _ -> FileKind.Text
+
+    /// Selects lines `offset .. offset + limit - 1` (numbered from 1). The sequence is consumed lazily and
+    /// only through the first line after the window, which tells whether more follow.
+    let window (offset: int) (limit: int) (lines: string seq) =
+        let stop = int64 offset + int64 limit
+        let read = int (min stop (int64 Int32.MaxValue))
+
+        let seen, shown =
+            lines
+            |> Seq.truncate read
+            |> Seq.fold
+                (fun (seen, shown) line ->
+                    let number = seen + 1
+
+                    let shown =
+                        if number >= offset && int64 number < stop then
+                            (number, line) :: shown
+                        else
+                            shown
+
+                    number, shown)
+                (0, [])
+
+        match seen, shown with
+        | 0, _ -> LineWindow.Empty
+        | count, [] -> LineWindow.PastEnd count
+        | count, shown ->
+            let next = if int64 count >= stop then Some(int stop) else None
+            LineWindow.Lines(List.rev shown, next)
+
+    let private renderLine (number: int, line: string) =
+        let shown =
+            if line.Length > maximumLineCharacters then
+                line.Substring(0, maximumLineCharacters) + " [line truncated]"
+            else
+                line
+
+        $"%6d{number}\t%s{shown}\n"
+
+    let render offset window =
+        match window with
+        | LineWindow.Empty -> Ok "(The file is empty.)"
+        | LineWindow.PastEnd count -> Error $"The file has %d{count} lines; offset %d{offset} is past the end."
+        | LineWindow.Lines(lines, next) ->
+            let marker =
+                next
+                |> Option.map (fun next -> $"(More lines follow. Continue with offset %d{next}.)\n")
+                |> Option.defaultValue ""
+
+            Ok((lines |> List.map renderLine |> String.concat "") + marker)
+
+    let occurrences (text: string) (value: string) =
+        let rec count from total =
+            match text.IndexOf(value, from, StringComparison.Ordinal) with
+            | -1 -> total
+            | index -> count (index + value.Length) (total + 1)
+
+        if value = "" then 0 else count 0 0
+
+    /// The edited text and replacement count, or why the edit is refused.
+    let replace (text: string) (oldText: string) (newText: string) occurrence =
+        match occurrences text oldText, occurrence with
+        | 0, _ -> Error EditRefusal.NotFound
+        | count, Occurrences.All -> Ok(text.Replace(oldText, newText, StringComparison.Ordinal), count)
+        | 1, Occurrences.Unique ->
+            let index = text.IndexOf(oldText, StringComparison.Ordinal)
+            Ok(text.Substring(0, index) + newText + text.Substring(index + oldText.Length), 1)
+        | count, Occurrences.Unique -> Error(EditRefusal.Ambiguous count)
+
+    let refusalMessage refusal =
+        match refusal with
+        | EditRefusal.NotFound -> "'old_string' was not found in the file."
+        | EditRefusal.Ambiguous count ->
+            $"'old_string' occurs %d{count} times. Include more surrounding text to make it unique, or set replace_all."
+
+    let private preamble = Encoding.UTF8.GetPreamble()
+    let private strictUtf8 = UTF8Encoding(false, true)
+    let private utf8 = UTF8Encoding(false)
+
+    /// Strict UTF-8 decoding; `None` for bytes that are not UTF-8 text.
+    let decode (bytes: byte array) =
+        let bom = bytes.AsSpan().StartsWith(preamble.AsSpan())
+        let start = if bom then preamble.Length else 0
+
+        try
+            Some
+                { bom = bom
+                  text = strictUtf8.GetString(bytes, start, bytes.Length - start) }
+        with :? DecoderFallbackException ->
+            None
+
+    let encode (value: Utf8Text) =
+        let body = utf8.GetBytes value.text
+        if value.bom then Array.append preamble body else body
+
+/// `read`, `edit`, and `write` on host files. Each `run` is a thin I/O shell around `FileText`.
+/// Expected refusals become `Outcome.Failed`; I/O faults propagate and the core records the task's failure.
+module FileTools =
+    let private inlineWait = TimeSpan.FromSeconds 30.
+
+    [<Literal>]
+    let private maximumImageBytes = 20 * 1024 * 1024
+
+    let private outcome result =
+        match result with
+        | Ok parts -> Outcome.Returned parts
+        | Error reason -> Outcome.Failed reason
+
+    let private text value = Ok [ Part.Text value ]
+
+    let private adapter name description schema kind target run : ToolAdapter =
+        { spec =
+            { name = name
+              description = description
+              schema = schema }
+          kind = kind
+          inlineWait = inlineWait
+          target = target
+          run =
+            fun context arguments cancellation ->
+                task {
+                    cancellation.ThrowIfCancellationRequested()
+                    return run context arguments |> outcome
+                } }
+
+    // ---- read ----
+
+    type internal ReadRequest =
+        { path: string
+          offset: int
+          limit: int }
+
+    let internal parseRead arguments =
+        result {
+            let! root = ToolJson.parseObject [ "path"; "offset"; "limit" ] arguments
+            let! path = ToolJson.requiredString root "path"
+            let! offset = ToolJson.optionalInt root "offset" 1 Int32.MaxValue
+            let! limit = ToolJson.optionalInt root "limit" 1 Int32.MaxValue
+
+            return
+                { path = path
+                  offset = Option.defaultValue 1 offset
+                  limit = Option.defaultValue FileText.defaultLineLimit limit }
+        }
+
+    let private imageExtension mediaType =
+        match mediaType with
+        | "image/jpeg" -> ".jpg"
+        | "image/gif" -> ".gif"
+        | "image/webp" -> ".webp"
+        | _ -> ".png"
+
+    let private describeImage path (image: PreparedImage) =
+        let size =
+            if image.width = image.sourceWidth && image.height = image.sourceHeight then
+                $"%d{image.width}x%d{image.height}"
+            else
+                $"%d{image.width}x%d{image.height}, resized from %d{image.sourceWidth}x%d{image.sourceHeight}"
+
+        $"Image %s{path} (%s{image.mediaType}, %s{size})."
+
+    let private readImage imageInput (context: ToolContext) (path: string) =
+        if not imageInput then
+            Error "The selected model does not accept images, so this image file cannot be read."
+        elif FileInfo(path).Length > int64 maximumImageBytes then
+            Error $"The image exceeds the %d{maximumImageBytes}-byte read limit."
+        else
+            File.ReadAllBytes path
+            |> ImagePreparation.tryPrepareHigh
+            |> Result.map (fun image ->
+                let name =
+                    (Path.GetFileNameWithoutExtension path
+                     |> Option.ofObj
+                     |> Option.defaultValue "image")
+                    + imageExtension image.mediaType
+
+                let saved = context.save name image.bytes
+                [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
+
+    let private sample (path: string) =
+        use stream = File.OpenRead path
+        let buffer = Array.zeroCreate<byte> 8192
+        let count = stream.ReadAtLeast(buffer.AsSpan(), buffer.Length, false)
+        Array.truncate count buffer
+
+    let private runRead imageInput (context: ToolContext) arguments =
+        result {
+            let! request = parseRead arguments
+            let! path = ToolPaths.resolveReadable File.Exists (ToolPaths.scopeOf context) request.path
+            do! check (not (Directory.Exists path)) $"%s{path} is a directory, not a file."
+            do! check (File.Exists path) $"File not found: %s{path}"
+
+            match FileText.classify (sample path) with
+            | FileKind.Image _ -> return! readImage imageInput context path
+            | FileKind.Binary -> return! Error $"%s{path} is a binary file and cannot be shown as text."
+            | FileKind.Text ->
+                let! shown =
+                    File.ReadLines path
+                    |> FileText.window request.offset request.limit
+                    |> FileText.render request.offset
+
+                return [ Part.Text shown ]
+        }
+
+    let read (imageInput: bool) : ToolAdapter =
+        adapter
+            "read"
+            ("Read a file. `path` is absolute, relative to the working directory, or a Session file such as "
+             + "tasks/<id>.out (a task's output), results/<id>.txt (a saved result), or files/<name>. "
+             + $"Returns up to %d{FileText.defaultLineLimit} lines numbered from 1; use `offset` (first line) and `limit` "
+             + "(line count) for more. Image files (PNG, JPEG, GIF, WebP) return the image.")
+            """{"type":"object","properties":{"path":{"type":"string","description":"Absolute path, path relative to the working directory, or Session file."},"offset":{"type":"integer","minimum":1,"description":"First line to read, from 1."},"limit":{"type":"integer","minimum":1,"description":"Number of lines to read."}},"required":["path"],"additionalProperties":false}"""
+            ToolKind.Read
+            (fun scope arguments ->
+                parseRead arguments
+                |> Result.bind (fun request -> ToolPaths.resolveReadable File.Exists scope request.path)
+                |> Result.map Target.Path)
+            (runRead imageInput)
+
+    // ---- edit ----
+
+    type internal EditRequest =
+        { path: string
+          oldText: string
+          newText: string
+          occurrences: Occurrences }
+
+    let internal parseEdit arguments =
+        result {
+            let! root = ToolJson.parseObject [ "path"; "old_string"; "new_string"; "replace_all" ] arguments
+            let! path = ToolJson.requiredString root "path"
+            let! oldText = ToolJson.requiredString root "old_string"
+            let! newText = ToolJson.requiredString root "new_string"
+            let! all = ToolJson.optionalBool root "replace_all"
+            do! check (oldText <> "") "'old_string' must not be empty."
+            do! check (oldText <> newText) "'old_string' and 'new_string' are identical."
+
+            return
+                { path = path
+                  oldText = oldText
+                  newText = newText
+                  occurrences =
+                    if all = Some true then
+                        Occurrences.All
+                    else
+                        Occurrences.Unique }
+        }
+
+    let private runEdit (context: ToolContext) arguments =
+        result {
+            let! request = parseEdit arguments
+            let! path = ToolPaths.resolve context.directory request.path
+            do! check (File.Exists path) $"File not found: %s{path}"
+
+            let! current =
+                File.ReadAllBytes path
+                |> FileText.decode
+                |> ofOption $"%s{path} is not UTF-8 text."
+
+            let! edited, count =
+                FileText.replace current.text request.oldText request.newText request.occurrences
+                |> Result.mapError FileText.refusalMessage
+
+            File.WriteAllBytes(path, FileText.encode { current with text = edited })
+            let noun = if count = 1 then "occurrence" else "occurrences"
+            return! text $"Edited %s{path}: replaced %d{count} %s{noun}."
+        }
+
+    let edit: ToolAdapter =
+        adapter
+            "edit"
+            ("Replace exact text in a file. `old_string` must occur exactly once unless `replace_all` is true; "
+             + "include enough surrounding text to make it unique. Read the file first so the text matches exactly.")
+            """{"type":"object","properties":{"path":{"type":"string","description":"Absolute path or path relative to the working directory."},"old_string":{"type":"string","description":"Exact text to replace."},"new_string":{"type":"string","description":"Replacement text."},"replace_all":{"type":"boolean","description":"Replace every occurrence."}},"required":["path","old_string","new_string"],"additionalProperties":false}"""
+            ToolKind.Edit
+            (fun scope arguments ->
+                parseEdit arguments
+                |> Result.bind (fun request -> ToolPaths.resolve scope.directory request.path)
+                |> Result.map Target.Path)
+            runEdit
+
+    // ---- write ----
+
+    type internal WriteRequest = { path: string; content: string }
+
+    let internal parseWrite arguments =
+        result {
+            let! root = ToolJson.parseObject [ "path"; "content" ] arguments
+            let! path = ToolJson.requiredString root "path"
+            let! content = ToolJson.requiredString root "content"
+            return { path = path; content = content }
+        }
+
+    let private runWrite (context: ToolContext) arguments =
+        result {
+            let! request = parseWrite arguments
+            let! path = ToolPaths.resolve context.directory request.path
+            do! check (not (Directory.Exists path)) $"%s{path} is a directory."
+            let existed = File.Exists path
+
+            Path.GetDirectoryName path
+            |> Option.ofObj
+            |> Option.filter (String.IsNullOrEmpty >> not)
+            |> Option.iter (Directory.CreateDirectory >> ignore)
+
+            let bytes = FileText.encode { bom = false; text = request.content }
+            File.WriteAllBytes(path, bytes)
+            let verb = if existed then "Overwrote" else "Created"
+            return! text $"%s{verb} %s{path} (%d{bytes.Length} bytes)."
+        }
+
+    let write: ToolAdapter =
+        adapter
+            "write"
+            "Create or overwrite a file with `content`, creating parent directories. Prefer `edit` for changes to existing files."
+            """{"type":"object","properties":{"path":{"type":"string","description":"Absolute path or path relative to the working directory."},"content":{"type":"string","description":"The complete file content."}},"required":["path","content"],"additionalProperties":false}"""
+            ToolKind.Edit
+            (fun scope arguments ->
+                parseWrite arguments
+                |> Result.bind (fun request -> ToolPaths.resolve scope.directory request.path)
+                |> Result.map Target.Path)
+            runWrite

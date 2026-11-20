@@ -58,12 +58,12 @@ let private withSession sessionState runningCalls blockedCalls =
           preview = ""
           parent = None
           state = sessionState
-          goal = None
           binding =
             { model = "fixture"
               reasoning_effort = None
               workdir = (absolutePath "/project")
-              tools = [] }
+              tools = []
+              permission_mode = SessionPermissionMode.Default }
           question = None
           budget_owner = "session-1"
           budget_limit = None
@@ -76,6 +76,7 @@ let private withSession sessionState runningCalls blockedCalls =
           tokens_charged = 0L
           blocked_calls = blockedCalls
           running_calls = runningCalls
+          owner_host = None
           context =
             { estimated_tokens = None
               window_tokens = 1000L } }
@@ -199,6 +200,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some(sentId firstEffects)
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "old file is gone" }
                             ))
                             second
@@ -308,6 +310,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some(sentId retryEffects)
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "conflict" }
                             ))
                             retrying
@@ -415,52 +418,17 @@ let tests =
                     for entry in ClientCommands.registry do
                         let updated = (CommandCompletion()).UpdateQuery(entry.name, choices)
                         Expect.equal (updated.Selected |> Option.map _.name) (Some entry.name) entry.name
-                testCase "uncreated and ended Sessions explain unavailable controls"
-                <| fun _ ->
-                    let draft = ClientState.create (absolutePath "/project") "first"
-                    let ended = withSession SessionRunState.Ended 0 []
-
-                    for action, inspection in
-                        [ ClientAction.PauseAgent, false
-                          ClientAction.ResumeAgent, false
-                          ClientAction.StopAgent, false
-                          ClientAction.CompactContext, false
-                          ClientAction.OpenPanel PanelKind.Close, false
-                          ClientAction.OpenPanel PanelKind.Goal, true
-                          ClientAction.OpenPanel PanelKind.Budget, true ] do
-                        Expect.equal
-                            (CommandAvailability.reason draft action)
-                            (Some "Send the first message to create this Session.")
-                            "controls need a Session"
-
-                        Expect.equal
-                            (CommandAvailability.reason ended action)
-                            (if inspection then None else Some "This Session has ended.")
-                            "inspection remains available after a Session ends"
-                testCase "resume requires a paused or blocked Session"
-                <| fun _ ->
-                    let resume = ClientAction.ResumeAgent
-
-                    for sessionState in [ "idle"; "runnable"; "running" ] do
-                        Expect.equal
-                            (CommandAvailability.reason (withSession (SessionRunState.ofKey sessionState) 0 []) resume)
-                            (Some "This Session is not paused.")
-                            (sessionState + " has no pause to lift")
-
-                    for sessionState in [ "paused"; "blocked" ] do
-                        Expect.isNone
-                            (CommandAvailability.reason
-                                (withSession (SessionRunState.ofKey sessionState) 1 [ "call-1" ])
-                                resume)
-                            (sessionState + " may also carry a pause")
                 testCase "pause and stop stay available for future or outstanding work"
                 <| fun _ ->
                     for sessionState, runningCalls, blockedCalls in
-                        [ "idle", 0, []; "paused", 1, []; "blocked", 0, [ "call-1" ] ] do
+                        [ "idle", 0, []; "running", 1, []; "waiting", 0, [ "call-1" ] ] do
                         let state =
-                            withSession (SessionRunState.ofKey sessionState) runningCalls blockedCalls
+                            withSession
+                                ((WireCases.tryFind<SessionRunState> sessionState |> Option.get))
+                                runningCalls
+                                blockedCalls
 
-                        for action in [ ClientAction.PauseAgent; ClientAction.StopAgent ] do
+                        for action in [ ClientAction.StopAgent ] do
                             Expect.isNone
                                 (CommandAvailability.reason state action)
                                 ("control remains meaningful for " + sessionState) ] ]

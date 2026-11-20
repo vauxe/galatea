@@ -54,8 +54,7 @@ let private receive notification state =
     |> fst
 
 let private projectedIds state =
-    let presented =
-        ClientPresentationFixture.initialize ClientPreferences.defaults 100 40 state
+    let presented = ClientPresentationFixture.initialize 100 40 state
 
     presented.interaction.readers[(ReaderKey.Conversation "main")].Entries
     |> List.map _.id
@@ -268,6 +267,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some first
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "page failed" }
                             ))
                             queued
@@ -281,6 +281,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some second
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = "jump failed" }
                             ))
                             following
@@ -802,7 +803,7 @@ let tests =
 
                 testCase "late admission preserves a retained input already loaded from history"
                 <| fun _ ->
-                    for inputState in [ "pending"; "included"; "withdrawn" ] do
+                    for inputState in [ "pending"; "included" ] do
                         let initial = seeded "main" "session"
                         let pending, _ = apply (ClientAction.SendMessage("request", "local draft")) initial
 
@@ -839,7 +840,7 @@ let tests =
 
                         Expect.equal
                             item.state
-                            (ItemState.ofKey inputState)
+                            ((WireCases.tryFind<ItemState> inputState |> Option.get))
                             "receipt preserves the retained input state"
 
                 testCase "one history page merges unsorted entries without moving live rows"

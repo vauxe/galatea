@@ -28,10 +28,10 @@ let private runClient directory connection finishInput cancellation =
 
     }
 
-let private attach () =
+let private attach instance =
     task {
         let directory = AgentDirectory.defaultPath ()
-        let! connection = HttpClientConnection.Attach(directory, CancellationToken.None)
+        let! connection = HttpClientConnection.Attach(directory, instance, CancellationToken.None)
 
         match connection with
         | Error detail -> return Error detail
@@ -76,7 +76,8 @@ let private host shared =
     try
         let execution =
             if shared then
-                AgentHost.start
+                AgentBackend.start
+                    Composition.services
                     directory
                     (fun () ->
                         eprintfn "Shared host ready. Application data: %s" directory
@@ -84,7 +85,8 @@ let private host shared =
                         eprintfn "Keep this terminal open. Ctrl+C stops the host and its running work.")
                     shutdown.Token
             else
-                AgentHost.standalone
+                AgentBackend.standalone
+                    Composition.services
                     directory
                     (fun config ->
                         if
@@ -102,12 +104,7 @@ let private host shared =
                     shutdown.Token
 
         match execution.GetAwaiter().GetResult() with
-        | Ok true -> 0
-        | Ok false ->
-            eprintfn "galatea: another process owns the store in %s." directory
-            eprintfn "For a shared host, use galatea open with the same GALATEA_HOME."
-            eprintfn "Otherwise, close the owning Galatea process before starting another."
-            75
+        | Ok() -> 0
         | Error detail ->
             eprintfn "galatea: %s" detail
             2
@@ -117,12 +114,13 @@ let private host shared =
 
 let private usage (output: TextWriter) =
     output.WriteLine
-        "Usage: galatea [open | serve | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
+        "Usage: galatea [open [instance] | serve | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
 
     output.WriteLine ""
     output.WriteLine "  galatea          Start a conversation and its backend. Exiting stops its work."
     output.WriteLine "  galatea serve    Start a shared host in the foreground. Ctrl+C stops its work."
-    output.WriteLine "  galatea open     Attach to a shared host. Exiting leaves the host running."
+    output.WriteLine "  galatea open [instance]  Attach to a shared host. Exiting leaves the host running."
+    output.WriteLine "                           With several shared hosts, name one by its instance prefix."
     output.WriteLine "  galatea backup <destination>  Back up the store while its backend is stopped."
     output.WriteLine "  galatea restore <source>      Restore into a new GALATEA_HOME directory that does not exist."
     output.WriteLine ""
@@ -170,7 +168,7 @@ let private run arguments =
         | Error detail -> complete (Error detail)
         | Ok() ->
             printfn "Backup saved to %s." (Path.GetFullPath destination)
-            printfn "It includes history, retained content, and notes."
+            printfn "It includes every Session's history and Session files."
 
             printfn
                 "Workspace files, configuration, credentials, packages, and user AGENTS.md require separate backups."
@@ -183,12 +181,16 @@ let private run arguments =
         | Error detail -> complete (Error detail)
         | Ok() ->
             printfn "Backup restored to %s." directory
-            printfn "Restored Sessions are paused; interrupted external operations are not replayed."
+
+            printfn
+                "Interrupted work is settled when a host first runs each Session; external operations are not replayed."
+
             printfn "Configure providers and tools in %s before resuming work." (Path.Combine(directory, "config.json"))
             printfn "Restore workspace files, credentials, packages, and user AGENTS.md separately as needed."
             0
     | [||] -> host false
-    | [| "open" |] -> attach () |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | [| "open" |] -> attach None |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | [| "open"; instance |] -> attach (Some instance) |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "serve" |] -> host true
     | _ ->
         usage Console.Error

@@ -3,11 +3,11 @@
 This document defines interaction principles and controls.
 [Client architecture](../src/Galatea.App/Tui/README.md) owns state and rendering;
 [Client protocol](client.md) owns operation fields;
-[Client acceptance](client-acceptance.md) owns component regression cases and real-terminal journeys.
-[Status](status.md#client-architecture) records implementation and acceptance gaps.
+[Client acceptance](testing.md#client-acceptance) owns component regression cases and real-terminal journeys.
+[Status](status.md#client) records implementation and acceptance gaps.
 Use [README](../README.md) to launch and [keys and commands](#keys-and-commands) for controls.
 
-Standalone launch owns Runtime; **Quit** (`Ctrl+P`) stops it. Closing an attached client leaves its shared host running.
+Standalone launch owns its host; **Quit** (`Ctrl+P`) stops it. Closing an attached client leaves its shared host running.
 **Quit agent** (`Ctrl+P`) stops the host and all its Sessions. Each window owns its drafts, selection, and reading position.
 
 ## Scope
@@ -32,7 +32,7 @@ Independence and ownership:
 Explicit effects:
 
 - Require explicit acceptance for sending, capture, configuration, and execution controls. Show the target, effect, pending state, and supported recovery.
-- Pause, Resume, Stop, and Compact execute directly; Close confirms because it ends the Session. Settings applies cyclic options (`Left`/`Right`) immediately and commits inline text edits directly on `Enter`.
+- Stop and Compact execute directly; Close confirms because it ends the Session. Settings applies cyclic options (`Left`/`Right`) immediately and commits inline text edits directly on `Enter`.
 - Distinguish admission, execution, retained content, and model-context inclusion. A receipt, process exit, answered question, or completed child report does not establish task success.
 - Report unknown effects, failed saves, and failed copies honestly, and surface live action confirmations (`✓`) and errors (`!`) both in the supporting footer and inline in open panel headers without shifting control positions. A failed operation never falls back to partial or different content.
 
@@ -63,7 +63,7 @@ Its stdin reaches EOF immediately, and `cd` affects only that invocation. Backen
 Agent Stop does not stop a local command; Esc interrupts it, and client exit cleans up the command and its descendants.
 Sharing with the agent is chosen at launch and delivers one context-only message without waking the model.
 Local only keeps the record outside backend history, model context, and logs; it does not hide the command's effects.
-[Process requirements](sandbox.md#host-side-adapters) define the supported environment.
+[Process requirements](execution.md#process-owner) define the supported environment.
 
 ## Keys and commands
 
@@ -81,8 +81,8 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 | Ctrl+D | Exit from an empty, focused conversation composer with no unsent references or open picker. Otherwise, delete the character at the cursor in a focused editor. |
 | Tab, Shift+Tab | autocomplete the selected `/` command or attach the selected `@` candidate; move between visible controls and reading areas |
 | Up, Down | Select a `/` or omni-palette command when open; inside menus, navigate list items or move vertically between rows (tabs, filter, list, editor, and action buttons); browse history from an empty composer. |
-| Left, Right | Switch submenu tabs directly when focused on the tab bar (`Status · Config · Tools · Goal`), open the focused Session on `Right` in the `Sessions` list, cycle and apply option values (`Config` `Provider`/`Model`/`Reasoning`) directly in place, move between buttons on an action row, or move by a character in an editor. |
-| Alt+Left, Alt+Right (`Alt+[`, `Alt+]`) | Switch between deck tabs (`Status · Config · Tools · Goal` or `Files · Changes`) from any control inside the panel without moving focus to the top tab bar. |
+| Left, Right | Switch submenu tabs directly when focused on the tab bar (`Status · Config · Tools · Budget`), open the focused Session on `Right` in the `Sessions` list, cycle and apply option values (`Config` `Provider`/`Model`/`Reasoning`) directly in place, move between buttons on an action row, or move by a character in an editor. |
+| Alt+Left, Alt+Right (`Alt+[`, `Alt+]`) | Switch between deck tabs (`Status · Config · Tools · Budget` or `Files · Changes`) from any control inside the panel without moving focus to the top tab bar. |
 | Ctrl+Left, Ctrl+Right | move by a word in an editor |
 | Shift+arrows | extend the focused editor or reader selection when the terminal reports the chord; never replace text with a recalled input |
 | Home, End | reach the current logical editor line boundary; Ctrl+Home/End reach the draft boundary |
@@ -118,7 +118,7 @@ Message and Shell histories remain separate, and recall never reattaches referen
   They describe current actions, including `/` command discovery, `@` completion, sending, reference acceptance, dismissal,
   and local-shell interruption. Keep them in the supporting row or owning panel, with the full
   list in Help. Omit unavailable hints; the `Ctrl+P` command palette retains unavailable actions with reasons while `/` omits them.
-- Chrome separates a borderless single-row top header (`◇` emblem, Session identity breadcrumb, problems, history sync progress, Goal badge, active subagent count, working directory, Git branch, host mode, and `!N` attention count) from a full-width composer horizon gauge showing active progress while scrolled, a segmented context-window bar with an explicit `75%` compaction-threshold tick (`╫`), context percentage, model, active reasoning effort, and charged/budgeted token counts without currency estimates. Routine `Idle` and zero-token states remain silent, and `Answer question` appears in the supporting row when a structured `Question` cannot dock.
+- Chrome separates a borderless single-row top header (`◇` emblem, Session identity breadcrumb, problems, history sync progress, waiting, closed, or read-only badge, active subagent count, working directory, Git branch, host mode, and `!N` attention count) from a full-width composer horizon gauge showing active progress while scrolled, a segmented context bar whose full width is the point where automatic compaction runs, context percentage, model, active reasoning effort, and charged/budgeted token counts without currency estimates. Routine `Idle` and zero-token states remain silent, and `Answer question` appears in the supporting row when a structured `Question` cannot dock.
 - No panel uses a centered scrim modal. Structured `Question`, `Rewind`, `Rename`, and `Close` actions dock inline below the visible conversation transcript (`DockedGate`), keeping timeline context readable; user-mode tool approvals display an `Approval required` interlock rejecting bare single-digit shortcuts while confirming via `Up`/`Down` + `Enter`, and `Rewind` highlights the selected prompt, dims subsequent turns, warns that workspace files are not reverted, and offers `Fork before prompt` directly below the list (`Down` + `Enter`). Workspace source and diff views (`Reader`, `Files`, `Changes`, `References`) open in a right sliding drawer on wide terminals (`>= 108` columns and `>= 10` work rows) and expand into a full-height sheet beneath the top header on narrower screens. All control, status, and search menus (`Status`, `Settings`/`Config`, `Tools`, `Goal`, `Budget`, `Model`, `Setup`, `Help`, `Notice`, `Sessions`, `Search`, `Call`, `Item`, `Diagnostics`) open in one unified `74`-column centered sheet (`BottomSheet`) beneath the top header, replacing the conversation splash/composer and footer cleanly without unreachable controls below, with keys aligned on the left and values right-aligned in semantic colors across both read-only tables and interactive lists. `Config` presents all `Session` and `Global` settings on one flat filterable list with full-width titled rounded input boxes (`Filter` and inline field editors), a live contextual description of the focused option, and no extra batch-save buttons: `Up`/`Down` move vertically between rows, `Left`/`Right` switch submenu tabs (`Status · Config · Tools · Goal`) or cycle and immediately apply option values (`Provider`/`Model`/`Reasoning`), `Enter` opens a bordered inline input box beneath the visible list (and `Enter` inside the box saves directly), and `Esc`/`Ctrl+C` cancel uncommitted inline edits or step back one level. Galatea always reuses the native terminal background across all surfaces out of the box, selecting vivid dark or light RGB foregrounds when `OSC 11` reports a background and named ANSI 16 semantic foregrounds when `OSC 11` is absent. On wide screens (`>= 116` columns) when no drawer or sheet is open and active `Goal`, `@file` reference digests, or child Sessions exist, a borderless right Live Rack surfaces them alongside the `74`-column prose lane; `@` `Reference` completion and `/` command completion (filtering out unavailable commands) open as centered popups anchored above the composer (`>= 76` columns showing dual-pane live preview).
 
 ### Slash and omni-palette commands
@@ -142,18 +142,17 @@ Type `/` at the start of the composer (or press `Ctrl+P` to keep an existing dra
 | `Settings` (`config`) | filter, cycle (`Left`/`Right`), and edit `Session` (including token budget) and `Global` (including provider, credentials, and endpoint) settings on one flat screen |
 | `Copy reply` | copy the latest completed agent reply in the current Session |
 | `Shell` / `Message` | switch between local Shell mode and agent messages |
-| `Pause` / `Resume` / `Stop` | pause starting new agent work, resume paused work, or cancel execution |
+| `Stop` | interrupt the current model step; background tasks continue |
 | `Close session` | end this Session after confirmation |
-| `Goal` | inspect and edit the objective directly; resume or clear continued work |
 | `Edit previous prompt` | choose a previous prompt, rewind before its turn, and restore it for editing |
 | `Fork conversation` | create and select a new Session from the current conversation |
 | `Compact context` | request context compaction directly |
+| `Permission mode` | switch the Session to the next mode: default, accept edits, plan, auto; bypass is only set by configuration. A mode other than default stays visible in the horizon. Shift+Tab moves focus in this client, so mode switching is a command |
 | `Help` | show shortcuts and basic interaction guidance |
 | `Quit agent` | shut down the connected host and all its Sessions |
-| `Quit` | exit standalone mode and stop its Runtime, or close an attached TUI without stopping the shared host |
+| `Quit` | exit standalone mode and stop its host, or close an attached client without stopping the shared host |
 
-Goal reactivation remains separate from Session resume. Backend rules remain authoritative after
-selection, including controls for idle Sessions. Read-only Status and Warnings remain usable offline.
+Backend rules remain authoritative after selection, including controls for idle Sessions and Sessions another host runs. Read-only Status and Warnings remain usable offline.
 **New session** does not erase scrollback, cancel execution, or request a model.
 **Copy reply** copies committed agent Markdown without reasoning, tool output, or decoration, and reports
 absent, unfinished, or failed output without claiming success.

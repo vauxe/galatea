@@ -1,7 +1,7 @@
 namespace Galatea.Tui
 
-open System
 open Galatea.Protocol
+open System
 
 open PanelControls
 
@@ -38,7 +38,7 @@ module internal StatusPanel =
                 if conversation.workdir = "" then
                     "Unavailable"
                 else
-                    ClientChrome.directory false 44 conversation.workdir
+                    ClientChrome.directory 44 conversation.workdir
 
             let executionVal =
                 let exec = ClientChrome.execution state
@@ -105,16 +105,6 @@ module internal StatusPanel =
                           yield "Tokens", tokensVal
                           if not (String.IsNullOrEmpty s.budget_owner) && s.budget_owner <> s.session then
                               yield "Budget owner", s.budget_owner
-                          match s.goal with
-                          | Some g ->
-                              let goalText =
-                                  if g.objective = "" then
-                                      sprintf "%s (rev %d)" g.state.key g.revision
-                                  else
-                                      sprintf "%s · %s" g.state.key g.objective
-
-                              yield "Goal", goalText
-                          | None -> ()
                           if s.running_calls > 0 then
                               yield "Running calls", string<int> s.running_calls
                           if not s.binding.tools.IsEmpty then

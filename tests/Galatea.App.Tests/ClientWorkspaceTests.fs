@@ -9,8 +9,6 @@ open System.Threading.Tasks
 open Galatea.Protocol
 open Expecto
 open Galatea.App
-open Galatea.Core
-open Galatea.Runtime
 
 let private ok =
     function
@@ -25,12 +23,6 @@ let private asText (value: JsonElement) =
     |> Option.ofObj
     |> Option.defaultWith (fun () -> failtest "Expected text")
 
-let private limits =
-    { maxParts = 16
-      maxInlineUtf8Bytes = 65_536L
-      maxReferencedBytes = 262_144L
-      maxPreviewUtf8Bytes = 4096L }
-
 let private temporary action =
     task {
         let root =
@@ -44,22 +36,14 @@ let private temporary action =
             Directory.Delete(root, true)
     }
 
-let private invoke store authority root raw =
+let private invoke (_: unit) authority root raw =
     let body = request raw
 
     let decoded =
         JsonFixture.withRequestHead "workspace" [] body |> WorkspaceAction.decode
 
     decoded
-    |> Result.bind (fun action ->
-        ClientWorkspace.handle
-            limits
-            store
-            authority
-            root
-            (fun _ _ -> Ok "host-issued-token")
-            action
-            Threading.CancellationToken.None)
+    |> Result.bind (fun action -> ClientWorkspace.handleFiles authority root action Threading.CancellationToken.None)
 
     |> Result.map (fun reply ->
         let response = WorkspaceReply.toJson reply |> HostJson.serializeToElement
@@ -75,126 +59,7 @@ let private git = Galatea.GitFixture.run
 let tests =
     testList
         "client workspace/integration"
-        [ testSequenced (
-              testCaseTask "Git cancellation covers output held after the command exits"
-              <| fun () ->
-                  task {
-                      if OperatingSystem.IsWindows() then
-                          skiptest "The fixture uses a Unix shell."
-
-                      do!
-                          temporary (fun root ->
-                              task {
-                                  let data = Path.Combine(root, "data")
-                                  Directory.CreateDirectory data |> ignore
-                                  use store = Store.openDirectory data |> ok
-                                  let authority = HostFileAuthority.tryCreate root [ data ] |> ok
-                                  let parentFile = Path.Combine(root, "parent")
-                                  let childFile = Path.Combine(root, "child")
-                                  let cli = Path.Combine(root, "git")
-
-                                  let quote (text: string) =
-                                      "'" + text.Replace("'", "'\"'\"'") + "'"
-
-                                  File.WriteAllText(
-                                      cli,
-                                      "#!/bin/sh\nprintf '%s' $$ > "
-                                      + quote parentFile
-                                      + "\nsleep 30 &\nprintf '%s' $! > "
-                                      + quote childFile
-                                      + "\nprintf ok\nexit 0\n"
-                                  )
-
-                                  File.SetUnixFileMode(
-                                      cli,
-                                      UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                                  )
-
-                                  let previousPath = Environment.GetEnvironmentVariable "PATH"
-
-                                  Environment.SetEnvironmentVariable(
-                                      "PATH",
-                                      root + string Path.PathSeparator + previousPath
-                                  )
-
-                                  use cancellation = new CancellationTokenSource()
-
-                                  let alive pid =
-                                      try
-                                          use child = Process.GetProcessById pid
-                                          not child.HasExited
-                                      with :? ArgumentException ->
-                                          false
-
-                                  let pending =
-                                      Task.Run(fun () ->
-                                          ClientWorkspace.handle
-                                              limits
-                                              store
-                                              authority
-                                              root
-                                              (fun _ _ -> Ok "unused")
-                                              (WorkspaceAction.GitStatus(".", None, 64))
-                                              cancellation.Token)
-
-                                  return!
-                                      (Galatea.TestSupport.withAsyncCleanup
-                                          (fun () ->
-                                              task {
-                                                  let! awaited1 =
-                                                      Galatea.TestSupport.TestWait.Until(
-                                                          (fun () ->
-                                                              File.Exists parentFile
-                                                              && File.Exists childFile
-                                                              && (Int32.TryParse(File.ReadAllText parentFile) |> fst)
-                                                              && (Int32.TryParse(File.ReadAllText childFile) |> fst)
-                                                              && not (alive (int (File.ReadAllText parentFile)))),
-                                                          TimeSpan.FromSeconds 5.
-                                                      )
-
-                                                  Expect.isTrue
-                                                      (awaited1)
-                                                      "the command exits while its child retains output"
-
-                                                  Expect.isFalse pending.IsCompleted "output is still pending"
-                                                  cancellation.Cancel()
-
-                                                  do!
-                                                      (Galatea.TestSupport.throwsTask<OperationCanceledException>
-                                                          (fun () ->
-                                                              task {
-                                                                  let! _ = pending.WaitAsync(TimeSpan.FromSeconds 2.)
-
-                                                                  return ()
-                                                              })
-                                                          "cancellation also interrupts output capture")
-                                              })
-                                          (fun () ->
-                                              task {
-                                                  Environment.SetEnvironmentVariable("PATH", previousPath)
-                                                  cancellation.Cancel()
-
-                                                  if File.Exists childFile then
-                                                      let parsed, pid = Int32.TryParse(File.ReadAllText childFile)
-
-                                                      if parsed && alive pid then
-                                                          use child = Process.GetProcessById pid
-                                                          child.Kill true
-
-                                                  try
-                                                      let! _ = pending.WaitAsync(TimeSpan.FromSeconds 5.)
-                                                      return ()
-                                                  with :? OperationCanceledException ->
-                                                      return ()
-                                              }))
-                              }
-
-                          )
-
-                  }
-          )
-
-          testCaseTask "list, search and preview obey authority and expose limits"
+        [ testCaseTask "list, search and preview obey authority and expose limits"
           <| fun () ->
               task {
                   do!
@@ -211,7 +76,7 @@ let tests =
                               File.WriteAllText(outside, "secret")
 
                               try
-                                  use store = Store.openDirectory data |> ok
+                                  let store = ()
                                   let authority = HostFileAuthority.tryCreate root [ data ] |> ok
                                   let listed = invoke store authority root """{"operation":"list"}""" |> ok
 
@@ -274,7 +139,7 @@ let tests =
                               Directory.CreateDirectory data |> ignore
                               File.WriteAllText(Path.Combine(root, "a.txt"), "a")
                               File.WriteAllText(Path.Combine(root, "b.txt"), "b")
-                              use store = Store.openDirectory data |> ok
+                              let store = ()
                               let authority = HostFileAuthority.tryCreate root [ data ] |> ok
 
                               let first =
@@ -312,14 +177,14 @@ let tests =
                           })
 
               }
-          testCaseTask "preview aligns UTF-8 pages and captures their exact byte ranges"
+          testCaseTask "preview aligns UTF-8 pages to character boundaries"
           <| fun () ->
               task {
                   do!
                       temporary (fun root ->
                           task {
                               let data = Path.Combine(root, "data")
-                              use store = Store.openDirectory data |> ok
+                              let store = ()
                               let authority = HostFileAuthority.tryCreate root [ data ] |> ok
                               let text = String.replicate 4000 "é猫🙂"
                               let bytes = Text.Encoding.UTF8.GetBytes text
@@ -376,26 +241,6 @@ let tests =
                                   offset <- ending
 
                               Expect.equal (combined.ToString()) text "paging preserves every character"
-                              let first = preview 0L 8192 |> ok
-
-                              let captured =
-                                  invoke
-                                      store
-                                      authority
-                                      root
-                                      (JsonSerializer.Serialize
-                                          {| operation = "capture"
-                                             path = "unicode.txt"
-                                             offset = 0L
-                                             maximum_bytes = first.GetProperty("range_end").GetInt64()
-                                             expected_version = first.GetProperty("source_version").GetString() |})
-                                  |> ok
-
-                              Expect.equal
-                                  (captured.GetProperty("digest").GetString())
-                                  (first.GetProperty("source_version").GetString())
-                                  "capture retains the previewed bytes"
-
                               let middle = preview 1L 8192 |> ok
                               let start, _ = verify middle
                               Expect.equal start 2L "byte seek advances to the next character boundary"
@@ -426,7 +271,7 @@ let tests =
                               let data = Path.Combine(root, "data")
                               Directory.CreateDirectory data |> ignore
                               File.WriteAllText(Path.Combine(root, "unicode.txt"), "猫🙂\nsecond\nthird")
-                              use store = Store.openDirectory data |> ok
+                              let store = ()
                               let authority = HostFileAuthority.tryCreate root [ data ] |> ok
 
                               let second =
@@ -510,292 +355,6 @@ let tests =
                           })
 
               }
-          testCaseTask "capture replies bind retained bytes before returning and preserve issuance refusals"
-          <| fun () ->
-              task {
-                  do!
-                      temporary (fun root ->
-                          task {
-                              let data = Path.Combine(root, "data")
-                              use store = Store.openDirectory data |> ok
-                              let authority = HostFileAuthority.tryCreate root [ data ] |> ok
-                              let path = Path.Combine(root, "note.txt")
-                              File.WriteAllText(path, "retained bytes")
-
-                              let source =
-                                  { kind = CaptureKind.Text
-                                    id = "selection"
-                                    version = None
-                                    path = None
-                                    baseVersion = None
-                                    target = None
-                                    rangeStart = None
-                                    rangeEnd = None }
-
-                              let run issue action =
-                                  ClientWorkspace.handle
-                                      limits
-                                      store
-                                      authority
-                                      root
-                                      issue
-                                      action
-                                      Threading.CancellationToken.None
-
-                              for action in
-                                  [ WorkspaceAction.CaptureFile(path, 0L, None, None)
-                                    WorkspaceAction.CaptureText("retained bytes", source) ] do
-                                  let reply =
-                                      run
-                                          (fun digest byteLength ->
-                                              let reference =
-                                                  store.ContentReference(ContentDigest.tryParse digest |> ok)
-                                                  |> ok
-                                                  |> Option.get
-
-                                              Expect.equal
-                                                  (ExactContentRef.byteLength reference)
-                                                  byteLength
-                                                  "bytes exist before issuance"
-
-                                              store.IssueCapture(None, root, digest, byteLength))
-                                          action
-                                      |> ok
-
-                                  match reply with
-                                  | WorkspaceReply.Capture captured ->
-                                      Expect.equal
-                                          (store.RedeemCaptures(None, root, [ captured.token ]))
-                                          (Ok [ captured.digest ])
-                                          "returned token binds the retained bytes"
-
-                                      Expect.isError
-                                          (store.RedeemCaptures(None, data, [ captured.token ]))
-                                          "token remains bound to the selected directory"
-
-                                      Expect.isOk
-                                          (WorkspaceResponse.decode
-                                              WorkspaceOperation.Capture
-                                              (WorkspaceReply.toJson reply |> HostJson.serializeToElement))
-                                          "reply is complete without token replacement"
-                                  | _ -> failtest "Expected capture reply"
-
-                                  Expect.equal
-                                      (run (fun _ _ -> Error "issuance refused") action)
-                                      (Error "issuance refused")
-                                      "issuance refusal produces no capture reply"
-
-                              let unexpectedIssue _ _ =
-                                  failtest "Rejected captures must not issue a token"
-
-                              Expect.isError
-                                  (run unexpectedIssue (WorkspaceAction.CaptureText("", source)))
-                                  "empty selection is refused before issuance"
-
-                              return
-                                  Expect.isError
-                                      (run unexpectedIssue (WorkspaceAction.CaptureFile(path, 0L, None, Some "stale")))
-                                      "stale file is refused before issuance"
-                          })
-
-              }
-          testCaseTask "capture is immutable and user mkdir follows host boundaries"
-          <| fun () ->
-              task {
-                  do!
-                      temporary (fun root ->
-                          task {
-                              let data = Path.Combine(root, "data")
-                              Directory.CreateDirectory data |> ignore
-                              use store = Store.openDirectory data |> ok
-                              let authority = HostFileAuthority.tryCreate root [ data ] |> ok
-
-                              Expect.isError
-                                  (invoke store authority root """{"operation":"mkdir","path":"data/blocked"}""")
-                                  "host exclusions protect application data"
-
-                              Expect.isFalse
-                                  (Directory.Exists(Path.Combine(data, "blocked")))
-                                  "refusal has no filesystem effect"
-
-                              invoke store authority root """{"operation":"mkdir","path":"parent/child"}"""
-                              |> ok
-                              |> ignore
-
-                              Expect.isTrue
-                                  (Directory.Exists(Path.Combine(root, "parent", "child")))
-                                  "user can create directories within the host boundary"
-
-                              let path = Path.Combine(root, "note.txt")
-                              File.WriteAllText(path, "original")
-
-                              let captured =
-                                  invoke store authority root """{"operation":"capture","path":"note.txt"}"""
-                                  |> ok
-
-                              let digest = captured.GetProperty("digest") |> asText
-
-                              Expect.equal
-                                  (captured.GetProperty("preview") |> asText)
-                                  "original"
-                                  "captured file preview comes from retained bytes"
-
-                              Expect.isFalse
-                                  (captured.GetProperty("preview_truncated").GetBoolean())
-                                  "short preview complete"
-
-                              File.WriteAllText(path, "changed")
-                              let body = Content.text limits "use reference" |> ok
-                              let content = ClientWorkspace.attachCaptured limits store body [ digest ] |> ok
-                              let reference = AgentContent.references content |> List.exactlyOne
-
-                              Expect.equal
-                                  (store.ReadContent(reference, 0L, 100, 100) |> ok |> Utf8.decode)
-                                  "original"
-                                  "retained bytes"
-
-                              let created =
-                                  invoke store authority root """{"operation":"mkdir","path":"new"}""" |> ok
-
-                              Expect.isTrue (created.GetProperty("created").GetBoolean()) "created once"
-
-                              let repeated =
-                                  invoke store authority root """{"operation":"mkdir","path":"new"}""" |> ok
-
-                              Expect.isFalse
-                                  (repeated.GetProperty("created").GetBoolean())
-                                  "idempotent directory state"
-
-                              File.WriteAllBytes(Path.Combine(root, "binary.dat"), [| 0xffuy; 0x00uy |])
-
-                              let binary =
-                                  invoke store authority root """{"operation":"capture","path":"binary.dat"}"""
-                                  |> ok
-
-                              Expect.isFalse
-                                  (fst (binary.TryGetProperty "preview"))
-                                  "binary capture has no fabricated text"
-
-                              return
-                                  Expect.isTrue
-                                      (binary.GetProperty("preview_unavailable").GetBoolean())
-                                      "binary preview absence is explicit"
-                          })
-
-              }
-          testCaseTask "selected diff text retains exact bytes and source metadata"
-          <| fun () ->
-              task {
-                  do!
-                      temporary (fun root ->
-                          task {
-                              let data = Path.Combine(root, "data")
-                              Directory.CreateDirectory data |> ignore
-                              use store = Store.openDirectory data |> ok
-                              let authority = HostFileAuthority.tryCreate root [ data ] |> ok
-                              let selected = "+one\n-two\n"
-
-                              let capture =
-                                  JsonSerializer.Serialize
-                                      {| operation = "capture"
-                                         text = selected
-                                         source =
-                                          {| kind = "diff"
-                                             id = "call-1"
-                                             version = "diff-v1"
-                                             ``base`` = "HEAD"
-                                             target = "working-tree" |} |}
-                                  |> invoke store authority root
-                                  |> ok
-
-                              Expect.equal
-                                  (capture.GetProperty("source_version") |> asText)
-                                  "diff-v1"
-                                  "source version retained"
-
-                              Expect.isFalse
-                                  (capture.GetProperty("source_verified").GetBoolean())
-                                  "client supplied provenance is labelled"
-
-                              Expect.equal
-                                  (capture.GetProperty("preview") |> asText)
-                                  selected
-                                  "text snapshot previews exact retained bytes"
-
-                              let digest = capture.GetProperty("digest") |> asText
-                              let body = Content.text limits "review" |> ok
-                              let content = ClientWorkspace.attachCaptured limits store body [ digest ] |> ok
-                              let reference = AgentContent.references content |> List.exactlyOne
-
-                              Expect.equal
-                                  (store.ReadContent(reference, 0L, 100, 100) |> ok |> Utf8.decode)
-                                  selected
-                                  "exact selected bytes"
-
-                              let log =
-                                  invoke
-                                      store
-                                      authority
-                                      root
-                                      """{"operation":"capture","text":"log excerpt","source":{"kind":"log","id":"observation-1"}}"""
-                                  |> ok
-
-                              Expect.isFalse
-                                  (fst (log.TryGetProperty "source_version"))
-                                  "missing source version stays absent"
-
-                              Expect.isError
-                                  (invoke
-                                      store
-                                      authority
-                                      root
-                                      """{"operation":"capture","text":"x","source":{"kind":"diff","id":"one","version":"v"}}""")
-                                  "diff requires both comparison sides"
-
-                              let invalidSource =
-                                  { kind = CaptureKind.Diff
-                                    id = "one"
-                                    version = Some "v"
-                                    path = None
-                                    baseVersion = None
-                                    target = None
-                                    rangeStart = None
-                                    rangeEnd = None }
-
-                              Expect.isError
-                                  (ClientWorkspace.handle
-                                      limits
-                                      store
-                                      authority
-                                      root
-                                      (fun _ _ -> failtest "Invalid provenance must not issue a token")
-                                      (WorkspaceAction.CaptureText("x", invalidSource))
-                                      Threading.CancellationToken.None)
-                                  "direct typed calls enforce the same provenance contract"
-
-                              let longText = String.replicate 1366 "猫"
-
-                              let longRequest =
-                                  JsonSerializer.Serialize
-                                      {| operation = "capture"
-                                         text = longText
-                                         source = {| kind = "text"; id = "long" |} |}
-
-                              let bounded = invoke store authority root longRequest |> ok
-                              let preview = bounded.GetProperty("preview") |> asText
-
-                              Expect.isTrue
-                                  (bounded.GetProperty("preview_truncated").GetBoolean())
-                                  "long preview flags truncation"
-
-                              Expect.isTrue
-                                  (Text.Encoding.UTF8.GetByteCount preview <= 4096)
-                                  "preview including marker stays bounded"
-
-                              return Expect.stringEnds preview "…" "truncation marker is visible"
-                          })
-
-              }
           testCaseTask "Git workspace queries cannot execute repository filters or submodule monitors"
           <| fun () ->
               task {
@@ -850,8 +409,11 @@ let tests =
                               git root [ "config"; "filter.fixture.clean"; filter ]
                               File.WriteAllText(Path.Combine(root, ".gitattributes"), "tracked.txt filter=fixture\n")
                               File.WriteAllText(Path.Combine(root, "tracked.txt"), "after\n")
-                              use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
-                              let authority = HostFileAuthority.tryCreate root [ store.Directory ] |> ok
+                              let store = ()
+
+                              let authority =
+                                  HostFileAuthority.tryCreate root [ Path.Combine(root, "data") ] |> ok
+
                               invoke store authority root """{"operation":"git_status"}""" |> ok |> ignore
 
                               let diff =
@@ -914,8 +476,11 @@ let tests =
                                   File.WriteAllText(Path.Combine(working, "tracked.txt"), "after\n")
                                   File.WriteAllText(Path.Combine(working, "local-ignored"), "ignored")
                                   File.WriteAllText(Path.Combine(working, "global-ignored"), "ignored")
-                                  use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
-                                  let authority = HostFileAuthority.tryCreate root [ store.Directory ] |> ok
+                                  let store = ()
+
+                                  let authority =
+                                      HostFileAuthority.tryCreate root [ Path.Combine(root, "data") ] |> ok
+
                                   let status = invoke store authority working """{"operation":"git_status"}""" |> ok
 
                                   Expect.equal
@@ -959,7 +524,7 @@ let tests =
 
                               let data = Path.Combine(root, "data")
                               Directory.CreateDirectory data |> ignore
-                              use store = Store.openDirectory data |> ok
+                              let store = ()
                               let authority = HostFileAuthority.tryCreate root [ data ] |> ok
                               let started = Diagnostics.Stopwatch.StartNew()
 
@@ -991,7 +556,7 @@ let tests =
                               File.WriteAllText(Path.Combine(root, "tracked.txt"), "after\n")
                               let data = Path.Combine(root, "data")
                               Directory.CreateDirectory data |> ignore
-                              use store = Store.openDirectory data |> ok
+                              let store = ()
                               let authority = HostFileAuthority.tryCreate root [ data ] |> ok
                               let status = invoke store authority root """{"operation":"git_status"}""" |> ok
 
@@ -1088,7 +653,7 @@ let tests =
                               git root [ "commit"; "-qm"; "base" ]
                               let data = Path.Combine(root, "data")
                               Directory.CreateDirectory data |> ignore
-                              use store = Store.openDirectory data |> ok
+                              let store = ()
                               let authority = HostFileAuthority.tryCreate root [ data ] |> ok
                               let clean = invoke store authority root """{"operation":"git_status"}""" |> ok
 

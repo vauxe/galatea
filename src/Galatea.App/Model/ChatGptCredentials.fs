@@ -7,7 +7,6 @@ open System.Security.Principal
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 open ChatGptOAuth
 
 /// One protected registration per file. A stable sidecar locks the complete read/exchange/write transaction.

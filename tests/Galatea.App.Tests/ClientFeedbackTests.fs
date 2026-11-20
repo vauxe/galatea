@@ -50,6 +50,13 @@ let private captured id token state =
             WorkspaceResponseFixtures.captureFile token path "content"
         | _ -> failtest "Expected capture request."
 
+    // An empty token stands for a malformed reply.
+    let payload =
+        if token = "" then
+            JsonSerializer.SerializeToElement {| token = token |}
+        else
+            payload
+
     event (WorkspaceResponseFixtures.notification WorkspaceOperation.Capture (id) (payload)) state
 
 let tests =
@@ -128,6 +135,7 @@ let tests =
                                 Notification.Problem
                                     { id = None
                                       session = session
+                                      code = ProblemCode.Refused
                                       text = text }
                             )
 
@@ -240,49 +248,6 @@ let tests =
                         (retried.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Budget)))
                         "another action retains its failure"
 
-                testCase "goal controls share edit feedback without clearing unrelated failures"
-                <| fun () ->
-                    let failed =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> act (ClientAction.ValidationFailed(ClientOperation.Goal, "Review the objective"))
-                        |> act (ClientAction.ValidationFailed(ClientOperation.Budget, "Enter a number"))
-
-                    let pending =
-                        failed
-                        |> act (
-                            ClientAction.SendControl(
-                                ControlRequest.Goal
-                                    { session = "s"
-                                      expected_revision = 0L
-                                      definition = None }
-                            )
-                        )
-
-                    Expect.isFalse
-                        (pending.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Goal)))
-                        "clearing the Goal retires the same Goal validation"
-
-                    Expect.isTrue
-                        (pending.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Budget)))
-                        "an unrelated budget validation remains"
-
-                    let id = pending.pending |> Map.keys |> Seq.exactlyOne
-
-                    let rejected =
-                        pending
-                        |> event (
-                            Notification.Problem
-                                { id = Some id
-                                  session = None
-                                  text = "Goal changed" }
-                        )
-
-                    Expect.isTrue
-                        (rejected.feedback.conditions.ContainsKey(
-                            FeedbackOwner.Request("main", ClientOperation.Goal, RequestSource.Operation)
-                        ))
-                        "Goal rejection retains its semantic owner"
-
                 testCase "history and workspace searches cannot supersede each other"
                 <| fun () ->
                     let history =
@@ -308,12 +273,14 @@ let tests =
                             Notification.Problem
                                 { id = Some historyId
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "history failed" }
                         )
                         |> event (
                             Notification.Problem
                                 { id = Some workspaceId
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "workspace failed" }
                         )
 
@@ -326,6 +293,7 @@ let tests =
                             Notification.Problem
                                 { id = Some retryId
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "workspace failed again" }
                         )
 
@@ -358,6 +326,7 @@ let tests =
                             Notification.Problem
                                 { id = Some "first"
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "directory a failed" }
                         )
 
@@ -365,53 +334,6 @@ let tests =
                         (failed.feedback.conditions
                          |> Map.exists (fun _ condition -> condition.text = "directory a failed"))
                         "another directory cannot supersede this failure"
-
-                testCase "history budget condition updates while hidden and clears on recovery"
-                <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let warned = event (Notification.HistoryLimit(Some 120L)) initial
-                    Expect.stringContains warned.notice.Value "120 bytes" "budget condition is visible"
-                    let hidden = act ClientAction.DismissNotice warned
-                    let updated = event (Notification.HistoryLimit(Some 240L)) hidden
-                    Expect.isNone updated.notice "updates preserve explicit dismissal"
-                    Expect.stringContains (ClientState.noticeDetails updated) "240 bytes" "Warnings shows current size"
-                    Expect.equal updated.feedback.conditions.Count 1 "one condition survives repeated reports"
-                    let recovered = event (Notification.HistoryLimit None) updated
-                    Expect.isEmpty recovered.feedback.conditions "recovery removes condition from Warnings"
-                    let recurring = event (Notification.HistoryLimit(Some 360L)) recovered
-                    Expect.stringContains recurring.notice.Value "360 bytes" "a later incident is announced"
-
-                testCase "reconnect snapshot clears resolved history budget without hiding other failures"
-                <| fun () ->
-                    let warned =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> event (Notification.HistoryLimit(Some 120L))
-
-                    let disconnected =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "offline") warned
-                        |> fst
-
-                    let reconnected =
-                        (ClientTransition.update 120 40) ClientEvent.Reconnected disconnected |> fst
-
-                    let failed =
-                        event
-                            (Notification.Problem
-                                { id = None
-                                  session = None
-                                  text = "Independent failure" })
-                            reconnected
-
-                    let synced = event (Notification.HistoryLimit None) failed
-
-                    Expect.isFalse
-                        (synced.feedback.conditions.ContainsKey FeedbackOwner.HistoryLimit)
-                        "snapshot resolves missed recovery"
-
-                    Expect.stringContains
-                        (ClientState.noticeDetails synced)
-                        "Independent failure"
-                        "other conditions remain"
 
                 testCase "capture validation failure retains its target through progress and resolves on retry"
                 <| fun _ ->
@@ -425,7 +347,7 @@ let tests =
 
                     Expect.stringContains
                         condition.text
-                        "$.items.token must not be empty."
+                        "$.items.digest is required"
                         "validation failure remains inspectable"
 
                     let progressed = failed |> act (ClientAction.Progress "Loading another view")
@@ -482,6 +404,7 @@ let tests =
                             Notification.Problem
                                 { id = Some "a"
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "A failed" }
                         )
                         |> captured "b" ""
@@ -492,7 +415,7 @@ let tests =
                         failed |> captureFile "a-retry" "a.txt" |> captured "a-retry" "token-a"
 
                     Expect.equal retried.feedback.conditions.Count 1 "retry resolves only A"
-                    Expect.stringContains retried.notice.Value "$.items.token must not be empty." "B remains unresolved"
+                    Expect.stringContains retried.notice.Value "$.items.digest is required" "B remains unresolved"
 
                     let captureText id version reversed state =
                         let fields =
@@ -525,7 +448,7 @@ let tests =
 
                     Expect.stringContains
                         textRetried.notice.Value
-                        "$.items.token must not be empty."
+                        "$.items.digest is required"
                         "B remains after C retry"
 
                 testCase "successful rename clears its validation without clearing unrelated feedback"
@@ -601,6 +524,7 @@ let tests =
                             (Notification.Problem
                                 { id = Some secondId
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "beta refused" })
                             second
 
@@ -609,6 +533,7 @@ let tests =
                             (Notification.Problem
                                 { id = Some firstId
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "alpha refused" })
                             failed
 
@@ -677,6 +602,7 @@ let tests =
                             (Notification.Problem
                                 { id = Some id
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "current query refused" })
                             requested
 
@@ -735,69 +661,4 @@ let tests =
                             repeat
 
                     let selected = ClientFeedback.select "main" next
-                    Expect.equal selected.notice (Some "blocked again") "new operation may announce a failure"
-
-                testCase "preference results correlate to latest save without rolling back local preferences"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
-
-                    let avatarPrefs fps =
-                        { avatar =
-                            Some
-                                { Galatea.Avatar.AvatarOptions.Model = "/model.pmx"
-                                  Toons = None
-                                  Materials = None
-                                  Motion = None
-                                  Font = None
-                                  Graphics = Galatea.Avatar.AvatarGraphics.Off
-                                  Glyphs = Galatea.Avatar.AvatarGlyphMode.Full
-                                  Layout = Galatea.Avatar.AvatarStageMode.Split
-                                  Gpu = None
-                                  Lighting = Galatea.Avatar.AvatarLighting.Studio
-                                  RenderFps = fps
-                                  OutputFps = fps } }
-
-                    let firstPrefs = avatarPrefs 30.
-                    let secondPrefs = avatarPrefs 60.
-
-                    let first = initial |> act (ClientAction.ChangePreferences(firstPrefs, true))
-                    let firstId = first.interaction.preferencesPending.Value
-                    let second = first |> act (ClientAction.ChangePreferences(secondPrefs, true))
-                    let secondId = second.interaction.preferencesPending.Value
-
-                    let late =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.PreferencesSaved(firstId, Error "old error"))
-                            second
-                        |> fst
-
-                    Expect.equal
-                        late.interaction.preferencesPending
-                        (Some secondId)
-                        "old result cannot end current pending save"
-
-                    Expect.isEmpty late.feedback.conditions "obsolete save failure is not announced"
-
-                    let failed =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.PreferencesSaved(secondId, Error "disk full"))
-                            late
-                        |> fst
-
-                    Expect.equal failed.interaction.preferences secondPrefs "local preferences stay applied"
-
-                    Expect.stringContains
-                        failed.interaction.preferencesNotice.Value
-                        "save failed"
-                        "persistence failure is explicit"
-
-                    let retry = failed |> act (ClientAction.ChangePreferences(secondPrefs, true))
-
-                    let doneState =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.PreferencesSaved(retry.interaction.preferencesPending.Value, Ok()))
-                            retry
-                        |> fst
-
-                    Expect.isEmpty doneState.feedback.conditions "current successful save resolves error"
-                    Expect.isNone doneState.interaction.preferencesPending "save completion retires pending state" ] ]
+                    Expect.equal selected.notice (Some "blocked again") "new operation may announce a failure" ] ]

@@ -40,12 +40,12 @@ let private snapshot id state =
       preview = ""
       parent = None
       state = state
-      goal = None
       binding =
         { model = "test"
           reasoning_effort = None
           workdir = (absolutePath "/project")
-          tools = [] }
+          tools = []
+          permission_mode = SessionPermissionMode.Default }
       question = None
       budget_owner = id
       budget_limit = None
@@ -58,6 +58,7 @@ let private snapshot id state =
       tokens_charged = 0L
       blocked_calls = []
       running_calls = 0
+      owner_host = None
       context =
         { estimated_tokens = None
           window_tokens = 1000L } }
@@ -103,7 +104,7 @@ let private withSessionPanel entries check =
                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                     state <- next
                     invalidate ())
-              palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+              palette = (fun () -> TerminalTheme.createForBackground None)
               openLink = ignore
               reconnect = ignore
               revealResult = ignore }
@@ -219,7 +220,7 @@ let tests =
                 <| fun () ->
                     let initial =
                         ClientState.create (absolutePath "/project") "draft"
-                        |> ClientPresentationFixture.initialize ClientPreferences.defaults 100 24
+                        |> ClientPresentationFixture.initialize 100 24
 
                     let source =
                         TranscriptState().SetEntries
@@ -282,8 +283,7 @@ let tests =
                         (obj.ReferenceEquals(file.Rows[0], (file.Layout(47, 15)).Rows[0]))
                         "file drawing reuses completed rows at the arranged width"
 
-                    let updated =
-                        ClientPresentationFixture.initialize ClientPreferences.defaults 100 24 prepared
+                    let updated = ClientPresentationFixture.initialize 100 24 prepared
 
                     Expect.isTrue
                         (obj.ReferenceEquals(
@@ -300,8 +300,7 @@ let tests =
                         { target = "draft"
                           current = (fun () -> initial)
                           dispatch = (fun action -> dispatched <- action :: dispatched)
-                          palette =
-                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                          palette = (fun () -> TerminalTheme.createForBackground None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }
@@ -494,15 +493,9 @@ let tests =
                     Expect.equal (collapsed |> List.map _.id) [ "root-b"; "root-c"; "root-a" ] "collapse hides child"
                     Expect.stringStarts collapsed[2].label "▸ Project A" "parent shows collapsed state"
 
-                    let simple =
-                        SessionListPresentation.rowsWithSymbols true live loaded (Set.singleton "root-a")
+                    Expect.stringStarts updated[2].label "▾ Project A" "parent shows expanded state"
 
-                    Expect.stringStarts simple[2].label "[-] Project A" "simple mode replaces disclosure glyphs"
-
-                    Expect.stringStarts
-                        simple[3].label
-                        " '- New session"
-                        "live snapshot overrides the loaded title and simple mode omits the child glyph"
+                    Expect.stringStarts updated[3].label " ╰─ New session" "live snapshot overrides the loaded title"
 
                 testCase "pagination intent is preserved until a correlated response arrives"
                 <| fun () ->
@@ -667,8 +660,7 @@ let tests =
                                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                     state <- next
                                     invalidate ())
-                              palette =
-                                (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                              palette = (fun () -> TerminalTheme.createForBackground None)
                               openLink = ignore
                               reconnect = ignore
                               revealResult = ignore }
@@ -775,8 +767,7 @@ let tests =
                                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                     state <- next
                                     invalidate ())
-                              palette =
-                                (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                              palette = (fun () -> TerminalTheme.createForBackground None)
                               openLink = ignore
                               reconnect = ignore
                               revealResult = ignore }

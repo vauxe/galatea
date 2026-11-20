@@ -7,13 +7,7 @@ open Galatea.Json
 
 /// Shapes of the host notifications. Field names are the JSON member names.
 /// A reply keeps its `items` as a `JsonElement`, because the reply decoders choose its shape by `view` or `operation`.
-/// A diagnostics `data` object is free-form.
 module NotificationWire =
-    type Diagnostics =
-        { kind: string
-          id: string
-          data: JsonElement option }
-
     type Quitting = { kind: string; id: string }
 
     type Host =
@@ -55,11 +49,8 @@ module NotificationWire =
         { kind: string
           id: string option
           session: string option
+          code: ProblemCode
           text: string }
-
-    type HistoryLimit =
-        { kind: string
-          retained_bytes: int64 option }
 
     type History =
         { kind: string
@@ -84,13 +75,6 @@ module NotificationWire =
 module ClientProtocol =
     let encode request =
         match request with
-        | Request.Diagnostics(id, session, call) ->
-            let root = JsonObject()
-            JsonOut.text root "kind" "diagnostics"
-            JsonOut.text root "id" id
-            JsonOut.text root "session_id" session
-            JsonOut.optText root "call_id" call
-            root.ToJsonString()
         | Request.Answer(id, session, question, answer) ->
             JsonSerializer.Serialize
                 {| kind = "answer"
@@ -147,6 +131,7 @@ module ClientProtocol =
                 Notification.Problem
                     { id = Some id
                       session = None
+                      code = ProblemCode.InvalidRequest
                       text = text }
             )
         | Error text, None -> Error text
@@ -245,14 +230,7 @@ module ClientProtocol =
         )
 
     let private cases =
-        [ "diagnostics",
-          (fun root ->
-              StrictJson.decodeElement<NotificationWire.Diagnostics> root
-              |> Result.bind (fun w ->
-                  w.data
-                  |> ofOption "$.data is required"
-                  |> Result.map (fun d -> Notification.Diagnostics(w.id, d))))
-          "quitting",
+        [ "quitting",
           (fun root ->
               StrictJson.decodeElement<NotificationWire.Quitting> root
               |> Result.bind (fun w -> RequestChecks.identity "$.id" w.id)
@@ -284,15 +262,8 @@ module ClientProtocol =
                   Notification.Problem
                       { id = w.id
                         session = w.session
+                        code = w.code
                         text = w.text }))
-          "history_limit",
-          (fun root ->
-              StrictJson.decodeElement<NotificationWire.HistoryLimit> root
-              |> Result.bind (fun w ->
-                  check
-                      (w.retained_bytes |> Option.forall (fun count -> count >= 0L))
-                      "$.retained_bytes must be nonnegative."
-                  |> Result.map (fun () -> Notification.HistoryLimit w.retained_bytes)))
           "history", history
           "sessions",
           correlated (

@@ -1,6 +1,5 @@
 namespace Galatea.App
 
-open Galatea.Runtime
 
 open System
 open System.IO
@@ -9,7 +8,6 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Protocol
-open Galatea.Core
 
 type internal ClientHandlers =
     { request: Request -> CancellationToken -> Task<Notification>
@@ -18,18 +16,28 @@ type internal ClientHandlers =
       snapshots: unit -> Notification list }
 
 module internal ClientHandlers =
-    let respond handle request cancellation =
+    /// Applies the host fault policy to one request. Expected refusals and unexpected handler
+    /// faults answer that request with a problem; only a storage failure (SqliteException) or the request's own
+    /// cancellation escapes, so the caller can stop the host or drop the response.
+    let respond handle request (cancellation: CancellationToken) =
         task {
-            let! result = handle request cancellation
+            let problem code text =
+                Notification.Problem
+                    { id = Some(Request.id request)
+                      session = None
+                      code = code
+                      text = text }
 
-            return
-                match result with
-                | Ok notification -> notification
-                | Error detail ->
-                    Notification.Problem
-                        { id = Some(Request.id request)
-                          session = None
-                          text = detail }
+            try
+                match! handle request cancellation with
+                | Ok notification -> return notification
+                | Error detail -> return problem ProblemCode.Refused detail
+            with
+            | :? Microsoft.Data.Sqlite.SqliteException as failure -> return raise failure
+            | :? OperationCanceledException as failure when cancellation.IsCancellationRequested -> return raise failure
+            // boundary: One request's unexpected fault answers that request; the shared host keeps serving.
+            | failure ->
+                return problem ProblemCode.Internal ("The host could not complete the request: " + failure.Message)
         }
 
 type internal ClientTransport =
@@ -66,6 +74,7 @@ module internal NotificationLine =
                 Notification.Problem
                     { id = id
                       session = None
+                      code = ProblemCode.TooLarge
                       text = "Notification exceeds the client line limit; narrow or page the query." }
             )
 

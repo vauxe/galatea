@@ -5,7 +5,7 @@ open Galatea.Protocol
 /// Explain local prerequisites without hiding commands or predicting backend admission.
 module CommandAvailability =
     let messageReason (state: ClientSnapshot) =
-        ClientState.messageReason state.selected state
+        ClientDrafts.messageReason state.selected state
 
     let reason (state: ClientSnapshot) action =
         let view = ClientState.conversation state
@@ -13,18 +13,16 @@ module CommandAvailability =
         let controlsSession =
             List.contains
                 action
-                [ ClientAction.PauseAgent
-                  ClientAction.ResumeAgent
-                  ClientAction.StopAgent
+                [ ClientAction.StopAgent
                   ClientAction.CompactContext
+                  ClientAction.CyclePermissionMode
                   ClientAction.OpenPanel PanelKind.Close ]
 
         let needsSession =
             controlsSession
             || List.contains
                 action
-                [ ClientAction.OpenPanel PanelKind.Goal
-                  ClientAction.OpenPanel PanelKind.Budget
+                [ ClientAction.OpenPanel PanelKind.Budget
                   ClientAction.OpenPanel PanelKind.Rewind ]
 
         match action with
@@ -53,16 +51,8 @@ module CommandAvailability =
         | _ when
             controlsSession
             && (ClientState.selectedSession state
-                |> Option.exists (fun session -> session.state = SessionRunState.Ended))
+                |> Option.exists (fun session -> session.state = SessionRunState.Closed))
             ->
             Some "This Session has ended."
         | _ when not state.connected -> Some "Reconnect to the backend first."
-        | ClientAction.ResumeAgent when
-            ClientState.selectedSession state
-            |> Option.exists (fun session ->
-                session.state <> SessionRunState.Paused
-                && session.state <> SessionRunState.Stopped
-                && session.state <> SessionRunState.Blocked)
-            ->
-            Some "This Session is not paused."
         | _ -> None

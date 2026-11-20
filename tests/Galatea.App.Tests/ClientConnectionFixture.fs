@@ -48,6 +48,7 @@ type ClientConnectionFixture(?reconnect: CancellationToken -> Task<Result<IClien
                         Error
                             { id = Some(Request.id request)
                               session = None
+                              code = ProblemCode.Refused
                               text = "Connection closed." }
             }
 

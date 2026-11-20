@@ -5,7 +5,6 @@ open System.Collections.Generic
 open System.IO
 open System.Text
 open System.Text.Json
-open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
 
@@ -56,7 +55,7 @@ module internal PanelControls =
 
         let shownVal =
             if TextWidth.measure cleanVal > maxValCols then
-                ClientChrome.abbreviateWithSymbols false maxValCols cleanVal
+                ClientChrome.abbreviate maxValCols cleanVal
             else
                 cleanVal
 
@@ -152,7 +151,6 @@ module internal PanelControls =
         let actions = frame.actions
 
         let state = frame.state
-
 
         let fallback =
             match field with
@@ -580,7 +578,6 @@ module internal PanelControls =
         let panel = frame.panel
         let settings = panel.data |> Option.bind ClientPanelData.settings
 
-
         settings
         |> Option.map (fun settings -> select settings)
         |> Option.defaultValue []
@@ -604,7 +601,6 @@ module internal PanelControls =
             |> Option.bind (function
                 | WorkspaceReply.Search page -> Some page
                 | _ -> None)
-
 
         match panel.name with
         | PanelKind.Files when searchPage.IsSome -> dispatch (ClientAction.SearchReferences actions.target)
@@ -658,10 +654,7 @@ module internal PanelControls =
                   expanded = true }
 
         let reader () =
-            let saved =
-                savedReader key
-                |> Option.defaultWith (fun () -> TranscriptState())
-                |> fun value -> value.SetSimpleSymbols false
+            let saved = savedReader key |> Option.defaultWith (fun () -> TranscriptState())
 
             let changedSource =
                 saved.Entries
@@ -734,7 +727,7 @@ module internal PanelControls =
 
         if
             selectedMetadataMissing
-            && List.contains panel.name [ PanelKind.Status; PanelKind.Goal; PanelKind.Budget; PanelKind.Tools ]
+            && List.contains panel.name [ PanelKind.Status; PanelKind.Budget; PanelKind.Tools ]
         then
             let status =
                 if ClientState.hasPendingMetadata (Some state.selected) state then
@@ -927,14 +920,12 @@ module internal PanelControls =
             || v = "not set"
             || v = "default"
             || v = "Default"
-            || v = "No goal"
             || v = "No limit"
             || v = "Not configured"
             || v = "No configured budget"
             || v = "No configured limit"
             || v = "0"
             || v = "0 sessions"
-            || v.StartsWith("No goal is recorded", StringComparison.Ordinal)
         then
             palette.Muted
         elif
@@ -945,7 +936,6 @@ module internal PanelControls =
         elif
             v.Equals("disconnected", StringComparison.OrdinalIgnoreCase)
             || v.Equals("unavailable", StringComparison.OrdinalIgnoreCase)
-            || v.Equals("paused", StringComparison.OrdinalIgnoreCase)
             || v.Equals("stopped", StringComparison.OrdinalIgnoreCase)
             || v.Equals("blocked", StringComparison.OrdinalIgnoreCase)
             || v.Equals("waiting", StringComparison.OrdinalIgnoreCase)
@@ -1088,7 +1078,7 @@ module internal PanelControls =
             || panel.name = PanelKind.Setup
 
         let isTools = panel.name = PanelKind.Tools
-        let isGoal = panel.name = PanelKind.Goal || panel.name = PanelKind.Budget
+        let isBudget = panel.name = PanelKind.Budget
 
         renderTabDeck
             frame
@@ -1110,12 +1100,12 @@ module internal PanelControls =
               (fun () ->
                   if panel.name <> PanelKind.Tools then
                       dispatch (ClientAction.SwitchPanel PanelKind.Tools))
-              "Goal",
-              "Goal",
-              isGoal,
+              "Budget",
+              "Budget",
+              isBudget,
               (fun () ->
-                  if panel.name <> PanelKind.Goal then
-                      dispatch (ClientAction.SwitchPanel PanelKind.Goal)) ]
+                  if panel.name <> PanelKind.Budget then
+                      dispatch (ClientAction.SwitchPanel PanelKind.Budget)) ]
 
     let renderWorkspaceDeck (frame: PanelRenderFrame) (onResetFiles: unit -> unit) =
         let panel = frame.panel

@@ -74,8 +74,7 @@ module ClientNavigation =
         | PanelKind.Model
         | PanelKind.Setup -> Some(PanelControlKey.button name "Config")
         | PanelKind.Tools -> Some(PanelControlKey.button PanelKind.Tools "Tools")
-        | PanelKind.Goal
-        | PanelKind.Budget -> Some(PanelControlKey.button name "Goal")
+        | PanelKind.Budget -> Some(PanelControlKey.button name "Budget")
         | PanelKind.Files -> Some(PanelControlKey.button PanelKind.Files "Files")
         | PanelKind.Changes -> Some(PanelControlKey.button PanelKind.Changes "Changes")
         | _ -> None
@@ -181,9 +180,7 @@ module ClientNavigation =
                         searchReturn =
                             before.activePanel
                             |> Option.map (fun panel ->
-                                let reader =
-                                    before.interaction.readers.TryFind(ReaderKey.Conversation before.selected)
-                                    |> Option.defaultWith (fun () -> TranscriptState())
+                                let reader = before.interaction.reader (ReaderKey.Conversation before.selected)
 
                                 { target = before.selected
                                   pageId = panel
@@ -337,15 +334,6 @@ module ClientNavigation =
                             { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
                               region = FocusRegion.Panel }
                             next
-                    elif
-                        newPanel = Some PanelKind.Goal
-                        && not (ClientState.panelState before).goalEdit.isEditing
-                        && (ClientState.panelState next).goalEdit.isEditing
-                    then
-                        requestFocus
-                            { key = Some(PanelControlKey.entry PanelKind.Goal "Objective")
-                              region = FocusRegion.Panel }
-                            next
                     else
                         next
 
@@ -358,7 +346,7 @@ module ClientNavigation =
                 before.panel.IsNone
                 && next.panel.IsNone
                 && obj.ReferenceEquals(before.interaction.readers, next.interaction.readers)
-                && not (ClientDispatch.composerFocused result)
+                && not (ClientState.composerFocused result)
                 ->
                 region FocusRegion.Composer result
             | _ -> result
@@ -381,7 +369,6 @@ module ClientNavigation =
                       PanelKind.Reference
                       PanelKind.Files
                       PanelKind.Setup
-                      PanelKind.Goal
                       PanelKind.Budget
                       PanelKind.Rename ])
 

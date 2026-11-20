@@ -1,11 +1,8 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
 open System.IO
 open System.Text
-open System.Text.Json
-open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
 
@@ -354,7 +351,6 @@ module internal WorkspacePanel =
         let directory = renderDirectory frame
         let openDirectory = renderOpenDirectory frame
 
-
         if depth > 12 then
             []
         else
@@ -452,7 +448,6 @@ module internal WorkspacePanel =
             |> Option.bind (function
                 | WorkspaceReply.Search page -> Some page
                 | _ -> None)
-
 
         let tree = renderDirectoryTree frame
 

@@ -6,16 +6,6 @@ open Galatea.Terminal
 
 /// Snapshot queries shared by input routing, frame composition, and reader preparation.
 module ClientComposer =
-    let key (state: ClientSnapshot) = ClientDispatch.composerKey state
-
-    let editor (state: ClientSnapshot) = ClientDispatch.composerEditor state
-
-    let focused state = ClientDispatch.composerFocused state
-
-    let executionActive state = ClientDispatch.executionActive state
-
-    let omniPaletteVisible state = ClientDispatch.omniPaletteVisible state
-
     let jumpVisible state =
         let conversation = ClientState.conversation state
 
@@ -65,7 +55,7 @@ module ClientComposer =
 
     let layout columns rows state =
         let conversation = ClientState.conversation state
-        let current = editor state
+        let current = ClientState.composerEditor state
         // The editor prompt occupies two cells. Use exactly the same width as UiLayout.
         let draftRows = (EditorLayout.rows current.Text (max 1 (columns - 2)) true).Length
         // Focus changes must not move the editor in short windows.
@@ -77,7 +67,7 @@ module ClientComposer =
             || state.panel.IsSome
             || ClientState.hasQuestions state
             || conversation.shellMode
-            || executionActive state
+            || ClientState.executionActive state
             || ((current.Length > 0 || not conversation.references.IsEmpty)
                 && (CommandAvailability.messageReason state).IsSome)
 

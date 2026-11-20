@@ -3,49 +3,34 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text
-open Galatea.Core
 open Galatea.Json
-open Galatea.Runtime
 
-type DelegationPreset =
-    { model: string option
-      reasoningEffort: string option
-      tools: string list option
-      workingDirectory: string option }
+/// Permission mode and rules for the agent core. Only user and host configuration supply them.
+type PermissionPolicy =
+    { mode: Galatea.Agent.PermissionMode
+      rules: Galatea.Agent.Rules }
+
+module PermissionPolicy =
+    let defaults =
+        { mode = Galatea.Agent.PermissionMode.Default
+          rules = Galatea.Agent.Permissions.empty }
 
 type HostConfiguration =
-    { context: ContextPolicy
-      model: ProviderConfiguration
-      presets: Map<string, DelegationPreset>
+    { model: ProviderConfiguration
       maxClients: int
-      limits: ExecutionLimits
-      historyBytes: int64 option
-      contentBytes: int64 option
-      operationTimeout: TimeSpan
-      inlineResultBytes: int64
-      notesRoot: string option
       localRoot: string option
       localExcluded: string list
       mcp: McpMountOptions list
       sandbox: DockerSandboxConfig option
-      toolAccess: Map<string, ToolAccess>
-      hostExecution: bool
-      approvalMode: ApprovalMode
-      reviewLimits: ApprovalLimits
+      permissions: PermissionPolicy
       plugins: string list }
 
 /// Fixed host bounds. They protect memory, storage, and responsiveness and are not user configuration.
 module HostLimits =
     // Bound simultaneous local clients.
     let maxClients = 32
-    // Limit one ordinary external operation.
-    let operationTimeout = TimeSpan.FromMinutes 2.
-    // Keep ordinary inline tool results within context bounds.
-    let inlineResultBytes = 16_384L
     // Bound buffered provider responses.
     let providerResponseBytes = 4_194_304
-    // Bound retained native replay data.
-    let modelEnvelopeBytes = 262_144
     // Bound each MCP protocol message.
     let mcpMessageBytes = 4_194_304
     // Limit optional server activation latency.
@@ -63,20 +48,11 @@ type ModelDto =
       context_window: int64 option
       reasoning_effort: string option }
 
-type LimitsDto =
-    { max_history_bytes: int64 option
-      max_content_bytes: int64 option }
-
 type LocalDto =
     { root: string option
-      excluded: string list option
-      notes: string option }
+      excluded: string list option }
 
-type ToolsDto =
-    { local: LocalDto option
-      host_execution: bool option
-      approval: string option
-      authorization: Map<string, string> option }
+type ToolsDto = { local: LocalDto option }
 
 type McpAuthDto =
     { env: string option
@@ -90,20 +66,19 @@ type McpMountDto =
       args: string list option
       url: string option }
 
-type PresetDto =
-    { model: string option
-      reasoning_effort: string option
-      tools: string list option
-      workdir: string option }
+type PermissionsDto =
+    { mode: string option
+      allow: string list option
+      ask: string list option
+      deny: string list option }
 
 type ConfigDto =
     { model: ModelDto
-      limits: LimitsDto option
       tools: ToolsDto option
       mcp: McpMountDto list option
       sandbox: DockerSandboxConfig option
       plugins: string list option
-      presets: Map<string, PresetDto> option }
+      permissions: PermissionsDto option }
 
 type ProjectConfigDto =
     { model: string option
@@ -220,35 +195,8 @@ module Config =
                   maxOutputTokens = maxTokens
                   contextWindow = contextWindow
                   reasoningEffort = model.reasoning_effort
-                  maxResponseBytes = HostLimits.providerResponseBytes
-                  maxEnvelopeBytes = HostLimits.modelEnvelopeBytes }
+                  maxResponseBytes = HostLimits.providerResponseBytes }
         }
-
-    let private validateAuthorization entries =
-        validateMap entries (fun (name, value) ->
-            let path = "$.tools.authorization." + name
-
-            result {
-                do! nonBlank "$.tools.authorization" name
-
-                let! mode =
-                    match value with
-                    | "allow" -> Ok ToolAccess.Allow
-                    | "deny" -> Ok ToolAccess.Deny
-                    | "call" -> Ok ToolAccess.ReviewCall
-                    | "task" -> Ok ToolAccess.ReviewTask
-                    | _ -> fail path "must be allow, deny, call, or task."
-
-                do!
-                    require
-                        path
-                        "must be allow or deny; shell and user questions use their own control contracts."
-                        ((name <> "shell" && name <> UserQuestions.toolName)
-                         || mode = ToolAccess.Allow
-                         || mode = ToolAccess.Deny)
-
-                return name, mode
-            })
 
     let private validateMount (index: int) (mount: McpMountDto) =
         let path = $"$.mcp[%d{index}]"
@@ -299,51 +247,44 @@ module Config =
                   callTimeout = HostLimits.mcpCallTimeout }
         }
 
-    let private validatePresets (provider: ProviderConfiguration) presets =
-        validateMap presets (fun (name, preset: PresetDto) ->
-            let path = "$.presets." + name
+    let private validatePermissions (dto: PermissionsDto option) =
+        let rules name (values: string list option) =
+            values
+            |> Option.defaultValue []
+            |> List.indexed
+            |> traverse (fun (index, text) ->
+                Galatea.Agent.Rule.parse text
+                |> Result.mapError (fun reason -> $"$.permissions.%s{name}[%d{index}] %s{reason}"))
 
-            result {
-                do! nonBlank "$.presets" name
+        result {
+            let! mode =
+                match dto |> Option.bind _.mode with
+                | None
+                | Some "default" -> Ok Galatea.Agent.PermissionMode.Default
+                | Some "acceptEdits" -> Ok Galatea.Agent.PermissionMode.AcceptEdits
+                | Some "plan" -> Ok Galatea.Agent.PermissionMode.Plan
+                | Some "auto" -> Ok Galatea.Agent.PermissionMode.Auto
+                | Some "bypass" -> Ok Galatea.Agent.PermissionMode.Bypass
+                | Some _ -> fail "$.permissions.mode" "must be default, acceptEdits, plan, auto, or bypass."
 
-                do!
-                    require
-                        (path + ".model")
-                        "must select a model on the configured provider."
-                        (preset.model
-                         |> Option.forall (fun model ->
-                             not (String.IsNullOrWhiteSpace model)
-                             && (provider.kind <> ProviderKind.Stub || model = "stub")))
+            let! allow = rules "allow" (dto |> Option.bind _.allow)
+            let! ask = rules "ask" (dto |> Option.bind _.ask)
+            let! deny = rules "deny" (dto |> Option.bind _.deny)
 
-                do! optionalAbsolute (path + ".workdir") preset.workdir
-
-                return
-                    name,
-                    { model = preset.model
-                      reasoningEffort = preset.reasoning_effort
-                      tools = preset.tools
-                      workingDirectory = preset.workdir }
-            })
+            return
+                { mode = mode
+                  rules =
+                    { allow = allow
+                      ask = ask
+                      deny = deny } }
+        }
 
     let private validate (dto: ConfigDto) : Result<HostConfiguration, string> =
         result {
             let! provider = validateModel dto.model
-            let! historyBytes = nonnegative "$.limits.max_history_bytes" (dto.limits |> Option.bind _.max_history_bytes)
-            let! contentBytes = nonnegative "$.limits.max_content_bytes" (dto.limits |> Option.bind _.max_content_bytes)
-            let! access = validateAuthorization (dto.tools |> Option.bind _.authorization)
-
-            let! approval =
-                match dto.tools |> Option.bind _.approval with
-                | None
-                | Some "model" -> Ok ApprovalMode.Model
-                | Some "user" -> Ok ApprovalMode.User
-                | Some _ -> fail "$.tools.approval" "must be model or user."
-
             let local = dto.tools |> Option.bind _.local
-            let notesRoot = local |> Option.bind _.notes
             let localRoot = local |> Option.bind _.root
             let excluded = local |> Option.bind _.excluded |> Option.defaultValue []
-            do! optionalAbsolute "$.tools.local.notes" notesRoot
             do! optionalAbsolute "$.tools.local.root" localRoot
 
             for index, path in List.indexed excluded do
@@ -373,35 +314,17 @@ module Config =
 
             let plugins = dto.plugins |> Option.defaultValue []
             do! require "$.plugins" "must select at most 64 plugins." (plugins.Length <= 64)
-            let! presets = validatePresets provider dto.presets
+            let! permissions = validatePermissions dto.permissions
 
             return
-                { context =
-                    { windowTokens = provider.contextWindow
-                      thresholdTokens =
-                        min
-                            (provider.contextWindow / 4L * 3L + provider.contextWindow % 4L * 3L / 4L)
-                            (provider.contextWindow - provider.maxOutputTokens) }
-                  model = provider
-                  presets = presets
+                { model = provider
                   maxClients = HostLimits.maxClients
-                  limits =
-                    { ExecutionLimits.defaults with
-                        maxOutputTokens = provider.maxOutputTokens }
                   plugins = plugins
                   sandbox = sandbox
-                  toolAccess = access
-                  hostExecution = dto.tools |> Option.bind _.host_execution |> Option.defaultValue false
-                  reviewLimits = ApprovalLimits.defaults
-                  approvalMode = approval
+                  permissions = permissions
                   mcp = mounts
-                  notesRoot = notesRoot
                   localRoot = localRoot
-                  localExcluded = excluded
-                  historyBytes = historyBytes
-                  contentBytes = contentBytes
-                  operationTimeout = HostLimits.operationTimeout
-                  inlineResultBytes = HostLimits.inlineResultBytes }
+                  localExcluded = excluded }
         }
 
     let parse (raw: string) : Result<HostConfiguration, string> =

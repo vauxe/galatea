@@ -9,10 +9,8 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 open Galatea.Json
 open Galatea.Protocol
-open Galatea.Runtime
 open ResultWorkflow
 
 type DirectoryCursor =
@@ -31,8 +29,7 @@ type GitStatusCursor =
 /// configured host boundary; Session tool selections do not constrain user operations.
 module internal ClientWorkspace =
     let private resolve authority workdir path =
-        HostFilePath.resolve HostFileLimits.defaults authority workdir path
-        |> Result.mapError _.Message
+        HostFileLocation.resolve authority workdir path |> Result.mapError _.Message
 
     let private runGit (cancellation: CancellationToken) environment accepted workdir arguments input =
         result {
@@ -333,7 +330,7 @@ module internal ClientWorkspace =
 
                 let visible candidate =
                     HostFilePath.within (HostFileAuthority.root authority) candidate
-                    && not (HostFilePath.excluded authority candidate)
+                    && not (HostFileLocation.excluded authority candidate)
 
                 if visible full then
                     entries.Add
@@ -451,7 +448,7 @@ module internal ClientWorkspace =
             return page, int64 ending
         }
 
-    let private capturePreview (bytes: byte[]) =
+    let capturePreview (bytes: byte[]) =
         try
             let value = Utf8.decode bytes
             let truncated = bytes.Length > 4096
@@ -461,28 +458,8 @@ module internal ClientWorkspace =
         with :? DecoderFallbackException ->
             None, false
 
-    let private captured limits (store: Store) authority workdir issueCapture request =
-        use captureScope = store.BeginContentCapture()
-
-        let retain media bytes origin =
-            result {
-                let! reference = store.RetainContent(limits.maxReferencedBytes, media, None, bytes)
-                let digest = ContentDigest.toText (ExactContentRef.digest reference)
-                let byteLength = ExactContentRef.byteLength reference
-                let! token = issueCapture digest byteLength
-                let preview, previewTruncated = capturePreview bytes
-
-                return
-                    WorkspaceReply.Capture
-                        { token = token
-                          digest = digest
-                          media_type = ExactContentRef.mediaType reference
-                          byte_length = byteLength
-                          preview = preview
-                          preview_truncated = previewTruncated
-                          origin = origin }
-            }
-
+    /// Reads the bytes a capture request selects: its media type, bytes, and origin.
+    let private readCapture (maximumBytes: int64) authority workdir request =
         result {
             match request with
             | WorkspaceAction.CaptureText(text, source) ->
@@ -491,20 +468,16 @@ module internal ClientWorkspace =
 
                 do!
                     check
-                        (bytes.Length > 0 && int64 bytes.Length <= limits.maxReferencedBytes)
+                        (bytes.Length > 0 && int64 bytes.Length <= maximumBytes)
                         "Selected text is empty or exceeds the content byte limit."
 
-                return! retain "text/plain; charset=utf-8" bytes (CaptureOrigin.Text source)
+                return "text/plain; charset=utf-8", bytes, CaptureOrigin.Text source
             | WorkspaceAction.CaptureFile(path, offset, maximum, expected) ->
                 let! path = resolve authority workdir path
 
-                let maximum =
-                    maximum |> Option.defaultValue (int (min limits.maxReferencedBytes 262_144L))
+                let maximum = maximum |> Option.defaultValue (int (min maximumBytes 262_144L))
 
-                do!
-                    check
-                        (maximum >= 1 && int64 maximum <= limits.maxReferencedBytes)
-                        "Capture exceeds the content byte limit."
+                do! check (maximum >= 1 && int64 maximum <= maximumBytes) "Capture exceeds the content byte limit."
 
                 let! opened =
                     HostFileRead.readPath
@@ -522,7 +495,6 @@ module internal ClientWorkspace =
                          || HostFileReadResult.complete opened)
                         "Capture range is incomplete."
 
-                let bytes = HostFileReadResult.bytes opened
                 let version = ContentDigest.toText (HostFileReadResult.digest opened)
 
                 do!
@@ -530,67 +502,34 @@ module internal ClientWorkspace =
                         (expected |> Option.forall ((=) version))
                         "The selected file changed since preview; refresh before capture."
 
-                return!
-                    retain
-                        (HostFileReadResult.mediaType opened)
-                        bytes
-                        (CaptureOrigin.File(
-                            path,
-                            HostFileReadResult.rangeStart opened,
-                            HostFileReadResult.rangeEnd opened
-                        ))
+                return
+                    HostFileReadResult.mediaType opened,
+                    HostFileReadResult.bytes opened,
+                    CaptureOrigin.File(path, HostFileReadResult.rangeStart opened, HostFileReadResult.rangeEnd opened)
 
             | _ -> return invalidOp "Expected a capture operation."
         }
 
-    /// Digest strings here must have been redeemed from host-issued capture tokens.
-    let attachCaptured limits (store: Store) (body: AgentContent) digests =
-        result {
-            let reference text =
-                result {
-                    let! digest = ContentDigest.tryParse text |> Result.mapError _.Message
-                    let! retained = store.ContentReference digest
-                    let! reference = retained |> ofOption "Captured content is unavailable."
-
-                    return
-                        if
-                            ExactContentRef.mediaType reference
-                            |> _.StartsWith("image/", StringComparison.Ordinal)
-                        then
-                            ContentPart.Media reference
-                        else
-                            ContentPart.Reference reference
-                }
-
-            let! parts = traverse reference digests
-
-            return!
-                AgentContent.tryCreate limits (AgentContent.parts body @ parts)
-                |> Result.mapError _.Message
-        }
-
-    let private previewLineOffset (path: string) line =
+    let private previewLineOffset authority workdir (path: string) line =
         result {
             do! check (line >= 1) "Preview line must be positive."
 
             if line = 1 then
                 return 0L, None
             else
-                let attributes = File.GetAttributes path
+                let! scanned =
+                    HostFileRead.readPath
+                        { HostFileLimits.defaults with
+                            maximumOpenBytes = 16_777_216 }
+                        authority
+                        workdir
+                        { path = path
+                          offset = 0L
+                          maximumBytes = None }
+                    |> Result.mapError _.Message
 
-                do!
-                    check
-                        (not (
-                            attributes.HasFlag FileAttributes.ReparsePoint
-                            || attributes.HasFlag FileAttributes.Directory
-                            || attributes.HasFlag FileAttributes.Device
-                        ))
-                        "Preview line requires a regular file."
-
-                let scanLimit = 16_777_216
-
-                let length, bytes =
-                    BoundedIO.readDirectFileRange scanLimit "preview line scan" path 0L scanLimit
+                let length = HostFileReadResult.fileByteLength scanned
+                let bytes = HostFileReadResult.bytes scanned
 
                 let mutable currentLine = 1
                 let mutable found = None
@@ -629,7 +568,7 @@ module internal ClientWorkspace =
 
             let scoped =
                 discovered
-                |> Array.filter (fun entry -> not (HostFilePath.excluded authority entry))
+                |> Array.filter (fun entry -> not (HostFileLocation.excluded authority entry))
                 |> Array.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
 
             let! repository = tryGitRoot cancellation authority directory
@@ -797,7 +736,7 @@ module internal ClientWorkspace =
 
             let! offset, scannedLength =
                 match position with
-                | PreviewPosition.Line line -> previewLineOffset full line
+                | PreviewPosition.Line line -> previewLineOffset authority workdir full line
                 | PreviewPosition.Offset offset -> Ok(offset, None)
 
             let! opened =
@@ -968,33 +907,10 @@ module internal ClientWorkspace =
             return WorkspaceReply.Mkdir(full, not existed)
         }
 
-    let handle
-        limits
-        (store: Store)
-        authority
-        workdir
-        issueCapture
-        (request: WorkspaceAction)
-        (cancellation: CancellationToken)
-        =
+    /// Filesystem and Git I/O failures of one operation answer that operation.
+    let private guarded (body: unit -> Result<'T, string>) =
         try
-            result {
-                match request with
-                | WorkspaceAction.List(path, cursor, pageSize, showIgnored) ->
-                    return! listDirectory authority workdir cancellation path cursor pageSize showIgnored
-                | WorkspaceAction.Search(path, query, mode, continuation, pageSize) ->
-                    return! searchWorkspace authority workdir cancellation path query mode continuation pageSize
-                | WorkspaceAction.Preview(path, position, maximum) ->
-                    return! previewFile authority workdir path position maximum
-                | WorkspaceAction.GitStatus(path, cursor, pageSize) ->
-                    return! gitStatus authority workdir cancellation path cursor pageSize
-                | WorkspaceAction.GitDiff(path, staged, offset, maximum, expected) ->
-                    return! gitDiff authority workdir cancellation path staged offset maximum expected
-                | WorkspaceAction.Mkdir path -> return! makeDirectory authority workdir path
-                | WorkspaceAction.CaptureFile _
-                | WorkspaceAction.CaptureText _ -> return! captured limits store authority workdir issueCapture request
-
-            }
+            body ()
         with
         // This adapter owns filesystem and Git I/O. Store failures remain fatal.
         | :? IOException as failure -> Error failure.Message
@@ -1002,3 +918,24 @@ module internal ClientWorkspace =
         | :? UnauthorizedAccessException as failure -> Error failure.Message
         | :? ComponentModel.Win32Exception as failure -> Error failure.Message
         | :? DecoderFallbackException as failure -> Error failure.Message
+
+    /// Every workspace operation except captures, which need a content owner.
+    let handleFiles authority workdir (request: WorkspaceAction) (cancellation: CancellationToken) =
+        guarded (fun () ->
+            match request with
+            | WorkspaceAction.List(path, cursor, pageSize, showIgnored) ->
+                listDirectory authority workdir cancellation path cursor pageSize showIgnored
+            | WorkspaceAction.Search(path, query, mode, continuation, pageSize) ->
+                searchWorkspace authority workdir cancellation path query mode continuation pageSize
+            | WorkspaceAction.Preview(path, position, maximum) -> previewFile authority workdir path position maximum
+            | WorkspaceAction.GitStatus(path, cursor, pageSize) ->
+                gitStatus authority workdir cancellation path cursor pageSize
+            | WorkspaceAction.GitDiff(path, staged, offset, maximum, expected) ->
+                gitDiff authority workdir cancellation path staged offset maximum expected
+            | WorkspaceAction.Mkdir path -> makeDirectory authority workdir path
+            | WorkspaceAction.CaptureFile _
+            | WorkspaceAction.CaptureText _ -> Error "Captures need a content owner.")
+
+    /// Reads a capture request's selection without retaining it: media type, bytes, and origin.
+    let readSelection maximumBytes authority workdir (request: WorkspaceAction) =
+        guarded (fun () -> readCapture maximumBytes authority workdir request)

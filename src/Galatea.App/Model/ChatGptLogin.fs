@@ -9,7 +9,6 @@ open System.Net.Sockets
 open System.Text
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 open ChatGptOAuth
 
 module internal ChatGptLogin =
@@ -176,6 +175,7 @@ module internal ChatGptLogin =
             | Rejected error ->
                 return
                     raise (ProviderErrors.Failure(error, ExecutionEvidence.NotStarted, "ChatGPT sign-in was rejected."))
+            | NotSent failure -> return raise failure
             | Granted root ->
                 let credentials = tokens DateTimeOffset.UtcNow None root
                 let! keys = services.signingKeys exchangeDeadline.Token
@@ -328,8 +328,8 @@ module internal ChatGptLogin =
                 ChatGptAuth.createSource path
                 |> Option.defaultWith (fun () -> fail "Run galatea auth login first.")
 
-            let! authorization = source.authorize cancellation
-            let! root = getJsonWith authorization.headers None (resource + "/models") cancellation
+            let! headers = source.authorize cancellation
+            let! root = getJsonWith headers None (resource + "/models") cancellation
 
             return
                 root.GetProperty("models").EnumerateArray()

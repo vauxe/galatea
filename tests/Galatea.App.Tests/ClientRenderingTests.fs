@@ -1,0 +1,565 @@
+module Galatea.App.ClientRenderingTests
+
+open System
+open Expecto
+open Galatea.App.TestPaths
+open Galatea.Avatar
+open Galatea.Protocol
+open Galatea.Terminal
+open Galatea.Tui
+
+let private spanText (spans: Span list) =
+    spans |> List.map _.Text |> String.concat ""
+
+let private rowText width (row: TranscriptRow) =
+    row.VisibleCells(0, width)
+    |> Seq.map (fun (_, cell) -> cell.text)
+    |> String.concat ""
+
+let private makeSession state tokensCharged budgetLimit balance estimatedTokens windowTokens : SessionSnapshot =
+    { session = "sess-01"
+      selector = "sess-01"
+      title = Some "Alpha task"
+      preview = ""
+      parent = None
+      state = state
+      binding =
+        { model = "claude-sonnet"
+          reasoning_effort = Some "high"
+          workdir = absolutePath "/project"
+          tools = []
+          permission_mode = SessionPermissionMode.Default }
+      question = None
+      budget_owner = "sess-01"
+      budget_limit = budgetLimit
+      balance = balance
+      instance = "inst-1"
+      revision = 1L
+      history_position = 0L
+      path_position = 0L
+      active_calls = []
+      tokens_charged = tokensCharged
+      blocked_calls = []
+      running_calls = if state = SessionRunState.Running then 1 else 0
+      owner_host = None
+      context =
+        { estimated_tokens = estimatedTokens
+          window_tokens = windowTokens } }
+
+let private makeState (session: SessionSnapshot) (calls: CallSnapshot list) (items: ClientItem list) =
+    let workdir = absolutePath "/project"
+    let baseState = ClientState.create workdir "main"
+    let conversation = baseState.conversations["main"]
+
+    let itemMap = items |> List.map (fun item -> item.id, item) |> Map.ofList
+    let callMap = calls |> List.map (fun call -> call.call, call) |> Map.ofList
+
+    { baseState with
+        connected = true
+        sessionInstance = Some session.instance
+        sessions = Map.ofList [ session.session, session ]
+        calls = callMap
+        conversations =
+            baseState.conversations.Add(
+                "main",
+                { conversation with
+                    session = Some session.session
+                    modelChoice = BindingChoice.Inherited(Some session.binding.model)
+                    items = itemMap }
+            ) }
+
+let private toolEntry id action subject outcome body =
+    { id = id
+      kind = TranscriptKind.Tool
+      summary = { parts = [ ActionPart, action; SubjectPart, subject; OutcomePart, outcome ] }
+      text = body
+      state = ItemState.Complete
+      complete = true
+      expanded = false }
+
+let private stubRenderer () =
+    { new IAvatarRenderer with
+        member _.Description = "Stub GPU"
+        member _.ModelHeight = 10.f
+
+        member _.Render(request, _) =
+            new CellFrame(request.Columns, request.Rows)
+
+        member _.Pan(_, _, _, _, state) = state
+        member _.Dispose() = () }
+
+let private stubFocusControl () =
+    { new IFocusControl with
+        member _.FocusNext() = ()
+        member _.FocusPrevious() = ()
+        member _.FocusVertical _ = ()
+        member _.FocusHorizontal _ = ()
+        member _.Focus _ = () }
+
+let private renderStageBuffer (avatar: AvatarView) width height (palette: TerminalPalette) =
+    let element = avatar.RenderStage(width, height, palette)
+    let buffer = CellBuffer(width, height)
+
+    let bounds =
+        { X = 0
+          Y = 0
+          Width = width
+          Height = height }
+
+    match element.Node with
+    | Canvas spec -> spec.Draw(Painter(buffer, bounds, bounds))
+    | _ -> failtest "Expected AvatarView.RenderStage to return a Canvas element"
+
+    seq {
+        for y in 0 .. height - 1 do
+            yield buffer.RowText y
+    }
+    |> String.concat "\n"
+
+let tests =
+    testList
+        "client rendering"
+        [ testList
+              "unit"
+              [ testCase "native-background surface hierarchy contrast SelectionTint and CellBuffer Dim"
+                <| fun () ->
+                    let cases =
+                        [ "Auto dark", Some(18uy, 20uy, 26uy)
+                          "Auto nord-dark", Some(46uy, 52uy, 64uy)
+                          "Auto light", Some(248uy, 249uy, 250uy) ]
+
+                    for label, bg in cases do
+                        let palette = TerminalTheme.createForBackground bg
+
+                        let canvasBg =
+                            if palette.Background = Color.Default then
+                                palette.Scrim
+                            else
+                                palette.Background
+
+                        Expect.equal
+                            palette.Background
+                            Color.Default
+                            (sprintf "%s keeps main canvas and drawers on native terminal background" label)
+
+                        Expect.notEqual canvasBg palette.RecessedWell (sprintf "%s has distinct RecessedWell" label)
+
+                        Expect.notEqual canvasBg palette.Surface (sprintf "%s has distinct Surface" label)
+
+                        Expect.notEqual
+                            palette.Surface
+                            palette.FloatingSurface
+                            (sprintf "%s has distinct FloatingSurface" label)
+
+                        Expect.notEqual
+                            palette.Accent
+                            palette.Foreground
+                            (sprintf "%s distinguishes Accent from Foreground" label)
+
+                        Expect.notEqual
+                            palette.SecondaryAccent
+                            palette.Foreground
+                            (sprintf "%s distinguishes SecondaryAccent from Foreground" label)
+
+                        Expect.notEqual
+                            palette.Muted
+                            palette.Foreground
+                            (sprintf "%s distinguishes Muted from Foreground" label)
+
+                        let selectedKeyword =
+                            TerminalTheme.selectionStyle palette (TerminalTheme.foreground palette.Keyword)
+
+                        Expect.isFalse
+                            (selectedKeyword.Attributes.HasFlag TextAttributes.Reverse)
+                            (sprintf "%s selection uses translucent wash instead of reverse-video" label)
+
+                    let buffer = CellBuffer(4, 1)
+
+                    let rgbStyle =
+                        { Style.Default with
+                            Foreground = Rgb(220uy, 230uy, 240uy)
+                            Background = Rgb(30uy, 35uy, 45uy) }
+
+                    buffer.Write(0, 0, "A", rgbStyle) |> ignore
+                    buffer.Write(1, 0, "B", Style.Default) |> ignore
+                    buffer.Dim(Rgb(8uy, 10uy, 14uy), 0.52)
+
+                    Expect.notEqual
+                        buffer[0, 0].Style.Foreground
+                        (Rgb(220uy, 230uy, 240uy))
+                        "CellBuffer.Dim blends true-color foregrounds toward scrim tint"
+
+                    Expect.notEqual
+                        buffer[0, 0].Style.Background
+                        (Rgb(30uy, 35uy, 45uy))
+                        "CellBuffer.Dim blends true-color backgrounds toward scrim tint"
+
+                    Expect.isTrue
+                        (buffer[1, 0].Style.Attributes.HasFlag TextAttributes.Dim)
+                        "CellBuffer.Dim marks Default/Indexed cells with TextAttributes.Dim"
+
+                testCase "top ribbon horizon gauge zero-state silence and zero USD"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+
+                    let idleZero =
+                        makeState (makeSession SessionRunState.Idle 0L None (Some 500000L) (Some 850L) 1000L) [] []
+
+                    let ribbon = ClientChrome.topRibbonSpans palette 96 idleZero |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 96 0 false idleZero |> spanText
+
+                    Expect.stringContains ribbon "◇ Alpha task" "top ribbon displays VFD emblem and session identity"
+                    Expect.stringContains ribbon "project" "top ribbon displays project directory"
+
+                    Expect.isFalse
+                        (ribbon.Contains("Idle", StringComparison.OrdinalIgnoreCase))
+                        "top ribbon is silent when idle"
+
+                    Expect.isFalse (ribbon.Contains("$", StringComparison.Ordinal)) "top ribbon emits no USD"
+
+                    Expect.stringContains horizon "85%" "horizon renders context gauge percentage"
+
+                    Expect.isFalse
+                        (horizon.Contains "╫")
+                        "the track ends at the compaction point, so it has no separate tick"
+
+                    Expect.stringContains horizon "claude-sonnet" "horizon displays active model"
+                    Expect.stringContains horizon "effort high" "horizon displays reasoning effort"
+
+                    let childSession =
+                        { makeSession SessionRunState.Running 0L None None None 1000L with
+                            session = "child-01"
+                            selector = "child-01"
+                            title = Some "Verifier"
+                            parent = Some "sess-01" }
+
+                    let withSubagent =
+                        { idleZero with
+                            sessions = idleZero.sessions.Add("child-01", childSession) }
+
+                    Expect.stringContains
+                        (ClientChrome.topRibbonSpans palette 120 withSubagent |> spanText)
+                        "◈ 1 subagent"
+                        "top ribbon surfaces active child Session count"
+
+                    Expect.isFalse
+                        (horizon.Contains("0 tok", StringComparison.Ordinal))
+                        "zero unbudgeted tokens stay silent"
+
+                    Expect.isFalse
+                        (horizon.Contains("$", StringComparison.Ordinal))
+                        "horizon emits no USD despite balance"
+
+                    let metered =
+                        makeState
+                            (makeSession SessionRunState.Running 1240L (Some 50000L) (Some 500000L) (Some 850L) 1000L)
+                            []
+                            []
+
+                    let meteredHorizon =
+                        ClientChrome.horizonSpans palette 96 1 false metered |> spanText
+
+                    Expect.stringContains meteredHorizon "1.2k/50k tok" "horizon formats token usage and budget"
+
+                    Expect.isFalse
+                        (meteredHorizon.Contains("$", StringComparison.Ordinal))
+                        "metered horizon omits currency"
+
+                    let activeHorizon = ClientChrome.horizonSpans palette 96 1 true metered |> spanText
+
+                    Expect.stringContains
+                        activeHorizon
+                        "Working"
+                        "horizon shows live pulse when main activity is hidden"
+
+                    let historyGap =
+                        makeState
+                            { makeSession SessionRunState.Idle 0L None None (Some 100L) 1000L with
+                                history_position = 5L }
+                            []
+                            []
+
+                    let gapRibbon = ClientChrome.topRibbonSpans palette 96 historyGap |> spanText
+                    Expect.stringContains gapRibbon "History gap" "top ribbon shows history sync gap badge"
+
+                    let noEffortSession = makeSession SessionRunState.Idle 0L None None None 1000L
+
+                    let idleSilent =
+                        makeState
+                            { noEffortSession with
+                                binding =
+                                    { noEffortSession.binding with
+                                        reasoning_effort = None } }
+                            []
+                            []
+
+                    Expect.isFalse
+                        ((ClientChrome.horizonSpans palette 96 0 false idleSilent |> spanText).Contains("effort"))
+                        "horizon stays free of effort label when reasoning effort is unset"
+
+                    Expect.stringContains
+                        (ClientBottomPane.supporting 80 idleZero).text
+                        "/ commands"
+                        "supporting row advertises / commands"
+
+                testCase "connected tabular audit spine renders without copy pollution"
+                <| fun () ->
+                    let entries =
+                        [ toolEntry "t1" "Read" "src/A.fs" "10 lines" "alpha"
+                          toolEntry "t2" "Search" "Terminal" "4 hits" "beta"
+                          toolEntry "t3" "Edit" "src/B.fs" "ok" "gamma" ]
+
+                    let unicodeRows = TranscriptState().SetEntries(entries).Layout(80, 20).Rows
+                    let unicodeText = unicodeRows |> Array.map (rowText 80)
+
+                    Expect.isTrue
+                        (unicodeText
+                         |> Array.exists (fun s -> s.StartsWith("╭─ ", StringComparison.Ordinal)))
+                        "spine group opens with ╭─"
+
+                    Expect.isTrue
+                        (unicodeText
+                         |> Array.exists (fun s -> s.StartsWith("├─ ", StringComparison.Ordinal)))
+                        "interior spine node uses ├─"
+
+                    Expect.isTrue
+                        (unicodeText
+                         |> Array.exists (fun s -> s.StartsWith("╰─ ", StringComparison.Ordinal)))
+                        "spine group closes with ╰─"
+
+                    let firstRowCells = unicodeRows[0].VisibleCells(0, 3) |> Seq.toList
+
+                    Expect.isTrue
+                        (firstRowCells
+                         |> List.forall (fun (_, cell) -> cell.sourceStart < 0 && cell.copyText = ""))
+                        "spine glyphs stay excluded from source-based copying"
+
+                    let singletonUnicode =
+                        TranscriptState().SetEntries([ List.head entries ]).Layout(80, 20).Rows
+                        |> Array.map (rowText 80)
+
+                    Expect.isTrue
+                        (singletonUnicode
+                         |> Array.exists (fun s -> s.StartsWith("╶─ ", StringComparison.Ordinal)))
+                        "isolated tool entry uses ╶─ single cap"
+
+                testCase "fuzzy command ranking and Ctrl+P omni-palette preserve composer draft"
+                <| fun () ->
+                    let choice name =
+                        { name = name
+                          description = name
+                          disabledReason = None
+                          run = ignore }
+
+                    let choices =
+                        [ choice "Model"; choice "Sessions"; choice "Rewind"; choice "Status" ]
+
+                    let ssMatches = CommandCompletion.FilterChoices("ss", choices)
+                    Expect.isNonEmpty ssMatches "subsequence ss matches sessions"
+                    Expect.equal ssMatches[0].name "Sessions" "ss ranks sessions first"
+
+                    let rwMatches = CommandCompletion.FilterChoices("rw", choices)
+
+                    Expect.equal (rwMatches |> Array.tryHead |> Option.map _.name) (Some "Rewind") "rw matches rewind"
+
+                    let modMatches = CommandCompletion.FilterChoices("mod", choices)
+
+                    Expect.equal
+                        (modMatches |> Array.tryHead |> Option.map _.name)
+                        (Some "Model")
+                        "mod ranks prefix match"
+
+                    let initial = ClientState.create (absolutePath "/project") "main"
+                    let key = EditorKey.Message "main"
+
+                    let drafted, _ =
+                        ClientTransition.update
+                            120
+                            36
+                            (ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "unsent draft")))
+                            initial
+
+                    let opened, _ =
+                        ClientTransition.update 120 36 (ClientEvent.Act ClientAction.OpenOmniPalette) drafted
+
+                    Expect.isSome opened.interaction.omniPalette "Ctrl+P opens omniPalette"
+
+                    Expect.equal opened.focusOrigin.region FocusRegion.Omni "omni-palette captures modal focus"
+
+                    Expect.equal
+                        (ClientEditors.editor key "" opened).Text
+                        "unsent draft"
+                        "opening omni-palette leaves composer draft untouched"
+
+                    let closed, _ =
+                        ClientTransition.update 120 36 (ClientEvent.Act ClientAction.CloseOmniPalette) opened
+
+                    Expect.isNone closed.interaction.omniPalette "closing clears omniPalette"
+                    Expect.equal closed.focusOrigin.region FocusRegion.Composer "closing restores composer focus"
+
+                    Expect.equal
+                        (ClientEditors.editor key "" closed).Text
+                        "unsent draft"
+                        "closing omni-palette retains composer draft"
+
+                    let literalState, _ =
+                        makeState (makeSession SessionRunState.Idle 0L None None None 200000L) [] []
+                        |> ClientTransition.update
+                            120
+                            36
+                            (ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "/etc/hosts\\")))
+
+                    let afterSubmit, submitEffects =
+                        ClientTransition.update 120 36 (ClientEvent.Act ClientAction.SubmitComposer) literalState
+
+                    Expect.equal
+                        (ClientEditors.editor key "" afterSubmit).Text
+                        ""
+                        "submitting literal path and backslash clears composer draft"
+
+                    Expect.isTrue
+                        (submitEffects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Message message) -> message.text = "/etc/hosts\\"
+                             | _ -> false))
+                        "leading slash and trailing backslash submit literal message text"
+
+                testCase "74ch vocal lane dynamic envelope spine compacted seam and rewind scrub"
+                <| fun () ->
+                    let longProse = String.replicate 25 "word "
+                    let longCode = "```text\n" + String.replicate 22 "code " + "\n```"
+
+                    let assistantEntry =
+                        { id = "asst-lane"
+                          kind = TranscriptKind.AssistantMessage
+                          summary = TranscriptSummary.plain ""
+                          text = longProse + "\n\n" + longCode
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = false }
+
+                    let laneRows = TranscriptState().SetEntries([ assistantEntry ]).Layout(110, 20).Rows
+
+                    let proseRows =
+                        laneRows |> Array.filter (fun r -> r.style = Prose && r.text.Trim() <> "")
+
+                    let codeRows = laneRows |> Array.filter (fun r -> r.style = Code)
+
+                    Expect.all
+                        proseRows
+                        (fun r -> r.DisplayWidth <= 76)
+                        "AssistantMessage prose wraps within 74ch Vocal Lane (+2 indent)"
+
+                    Expect.exists
+                        codeRows
+                        (fun r -> r.DisplayWidth > 80)
+                        "Code blocks retain full viewport width beyond the 74ch prose lane"
+
+                    let sixLines = [ 1..6 ] |> List.map (sprintf "trace line %d") |> String.concat "\n"
+
+                    let activeReasoning =
+                        { id = "r-live"
+                          kind = TranscriptKind.Reasoning
+                          summary = TranscriptSummary.plain "Thinking"
+                          text = sixLines
+                          state = ItemState.Streaming
+                          complete = false
+                          expanded = false }
+
+                    let liveRows =
+                        TranscriptState().SetEntries([ activeReasoning ]).Layout(80, 20).Rows
+                        |> Array.map (rowText 80)
+
+                    Expect.equal liveRows.Length 6 "active unexpanded Reasoning shows header + omission + 4 tail lines"
+                    Expect.stringContains liveRows[1] "2 earlier lines" "omission row reports hidden earlier lines"
+                    Expect.stringContains liveRows[2] "⋮ trace line 3" "rolling window starts at line 3 with ⋮ trace"
+                    Expect.stringContains liveRows[5] "⋮ trace line 6" "rolling window ends at latest line 6"
+
+                    let completedReasoning =
+                        { activeReasoning with
+                            complete = true
+                            state = ItemState.Complete }
+
+                    let foldedRows =
+                        TranscriptState().SetEntries([ completedReasoning ]).Layout(80, 20).Rows
+                        |> Array.map (rowText 80)
+
+                    Expect.equal foldedRows.Length 1 "completed unexpanded Reasoning folds to a single summary row"
+                    Expect.stringContains foldedRows[0] "▸ Thinking" "folded Reasoning displays disclosure marker"
+
+                    let compacted =
+                        { id = "comp-1"
+                          kind = TranscriptKind.Compacted
+                          summary = TranscriptSummary.plain "Context compacted · through #12"
+                          text = "Conversation summary through position 12.\nRetained architecture notes."
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = false }
+
+                    let userAfter =
+                        { id = "u-after"
+                          kind = TranscriptKind.UserMessage
+                          summary = TranscriptSummary.plain ""
+                          text = "Next prompt"
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = false }
+
+                    let compState =
+                        TranscriptState().SetEntries([ compacted; userAfter ]).Layout(80, 12)
+
+                    let compText = compState.Rows |> Array.map (rowText 80)
+
+                    Expect.stringContains
+                        compText[0]
+                        "✦ ▸ Context compacted · through #12"
+                        "compacted summary renders decorative rule seam"
+
+                    let copiedAcross =
+                        compState
+                            .BeginSelectionAt(TranscriptPosition.Summary { entryId = "comp-1"; offset = 0 })
+                            .ExtendSelectionAt(TranscriptPosition.Text { entryId = "u-after"; offset = 11 })
+                            .SelectedText
+
+                    Expect.equal
+                        copiedAcross
+                        "Next prompt"
+                        "unexpanded compacted seam stays excluded from copied transcript text"
+
+                testCase "hardware keycap buttons contrast on Surface drawers and Settings sub-deck stays unified"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
+
+                    let uiTheme = TerminalTheme.theme palette
+
+                    let drawerButton =
+                        Ui.paint
+                            { Style.Default with
+                                Background = palette.Surface }
+                            (Ui.button "Tools" ignore |> Ui.key "btn")
+
+                    let bounds = { X = 0; Y = 0; Width = 20; Height = 1 }
+
+                    let arranged = UiLayout.arrange UiViewState.Empty "" drawerButton bounds bounds
+                    let buffer = CellBuffer(20, 1)
+                    let focusSet = System.Collections.Generic.HashSet<Arranged>(HashIdentity.Reference)
+
+                    UiDraw.draw uiTheme UiViewState.Empty "" focusSet ValueNone uiTheme.Text buffer arranged
+                    |> ignore
+
+                    Expect.equal buffer[0, 0].Text "[" "unfocused drawer button renders left keycap bracket"
+                    Expect.equal buffer[6, 0].Text "]" "unfocused drawer button renders right keycap bracket"
+
+                    Expect.equal
+                        buffer[1, 0].Style.Background
+                        palette.FloatingSurface
+                        "button inside a Surface drawer elevates onto FloatingSurface pill"
+
+                    Expect.equal
+                        buffer[1, 0].Style.Foreground
+                        palette.Accent
+                        "unfocused keycap label uses Accent foreground"
+
+                    let commandNames = ClientCommands.registry |> List.map _.name
+                    Expect.isFalse (List.contains "Preferences" commandNames) "pruned Preferences command"
+                    Expect.isFalse (List.contains "Connection setup" commandNames) "pruned Connection setup command" ] ]

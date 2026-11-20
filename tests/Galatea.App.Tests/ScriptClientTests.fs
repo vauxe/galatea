@@ -60,6 +60,7 @@ let tests =
                                           Notification.Problem
                                               { id = None
                                                 session = None
+                                                code = ProblemCode.Refused
                                                 text = "notice" }
                                       )
                                   )
@@ -238,6 +239,7 @@ let tests =
                             Notification.Problem
                                 { id = Some "quit"
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "quit refused" }
                         )
                         false, Some(Notification.Quitting "another-client") ] do
@@ -259,6 +261,7 @@ let tests =
                                               Error
                                                   { id = Some "quit"
                                                     session = None
+                                                    code = ProblemCode.Refused
                                                     text = "quit refused" }
                                           else
                                               sent
@@ -388,6 +391,7 @@ let tests =
                           Notification.Problem
                               { id = Some(Request.id first)
                                 session = None
+                                code = ProblemCode.Refused
                                 text = "capacity full" },
                           stop.Token
                       )
@@ -491,6 +495,7 @@ let tests =
                                   Notification.Problem
                                       { id = None
                                         session = None
+                                        code = ProblemCode.Refused
                                         text = "status" },
                                   stop.Token
                               )
@@ -544,6 +549,7 @@ let tests =
                           Notification.Problem
                               { id = None
                                 session = None
+                                code = ProblemCode.Refused
                                 text = "late event" },
                           stop.Token
                       )

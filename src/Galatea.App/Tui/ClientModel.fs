@@ -252,6 +252,9 @@ type Conversation =
 
 /// Record revisions determine freshness; first presentation determines live order.
 module ConversationItems =
+    /// The header of a compaction summary's text, followed by the position it covers.
+    let compactionSummaryPrefix = "Conversation summary through position "
+
     let private key (item: ClientItem) =
         item.recordPosition.IsNone, item.recordPosition, (if item.kind = ItemKind.Reasoning then 0 else 1), item.id
 
@@ -285,33 +288,20 @@ module ConversationItems =
 
             merge existing incoming
 
-    let applyWithdrawals (items: Map<string, ClientItem>) =
-        let targets =
-            items
-            |> Map.toSeq
-            |> Seq.choose (fun (_, item) -> item.metadata |> Option.bind _.withdrawn_input |> Option.map ((+) "input:"))
-            |> Set.ofSeq
-
-        items
-        |> Map.map (fun id item ->
-            if targets.Contains id then
-                { item with
-                    state = ItemState.Withdrawn }
-            else
-                item)
+    let private settle included (item: ClientItem) =
+        if
+            item.kind = ItemKind.User
+            && item.state = ItemState.Pending
+            && Set.contains item.id included
+        then
+            { item with state = ItemState.Included }
+        else
+            item
 
     let private applyIncluded included (items: Map<string, ClientItem>) =
-        items
-        |> Map.map (fun id item ->
-            if
-                item.kind = ItemKind.User
-                && item.state = ItemState.Pending
-                && Set.contains id included
-            then
-                { item with state = ItemState.Included }
-            else
-                item)
+        items |> Map.map (fun _ -> settle included)
 
+    /// Changing one item settles only that item, so a streaming delta costs a constant number of map operations.
     let put (item: ClientItem) (view: Conversation) =
         let order =
             if view.items.ContainsKey item.id then
@@ -319,15 +309,11 @@ module ConversationItems =
             else
                 (ordered view |> List.map _.id) @ [ item.id ]
 
-        { view with
-            items =
-                let updated = view.items.Add(item.id, item)
+        let item = settle view.includedInputs item
+        let items = view.items.Add(item.id, item)
 
-                (if item.kind = ItemKind.User || item.metadata.IsSome then
-                     applyWithdrawals updated
-                 else
-                     updated)
-                |> applyIncluded view.includedInputs
+        { view with
+            items = items
             displayOrder = order }
 
     let remove ids (view: Conversation) =
@@ -339,7 +325,7 @@ module ConversationItems =
     let mergeHistory items (view: Conversation) =
         let updated =
             { view with
-                items = applyWithdrawals items |> applyIncluded view.includedInputs }
+                items = applyIncluded view.includedInputs items }
 
         { updated with
             displayOrder = ordered updated |> List.map _.id }
@@ -352,7 +338,11 @@ module ConversationItems =
                 items =
                     view.items
                         .Remove(oldId)
-                        .Add(newId, view.items.TryFind newId |> Option.defaultValue { item with id = newId })
+                        .Add(
+                            newId,
+                            view.items.TryFind newId
+                            |> Option.defaultValue (settle view.includedInputs { item with id = newId })
+                        )
                 displayOrder =
                     view.displayOrder
                     |> List.map (fun id -> if id = oldId then newId else id)
@@ -449,7 +439,6 @@ type PanelState =
     | References
     | Sessions of SessionPage option
     | Status
-    | Goal
     | Budget
     | Tools
     | Call
@@ -475,7 +464,6 @@ type PanelState =
         | PanelState.References -> PanelKind.References
         | PanelState.Sessions _ -> PanelKind.Sessions
         | PanelState.Status -> PanelKind.Status
-        | PanelState.Goal -> PanelKind.Goal
         | PanelState.Budget -> PanelKind.Budget
         | PanelState.Tools -> PanelKind.Tools
         | PanelState.Call -> PanelKind.Call
@@ -502,7 +490,6 @@ module PanelState =
         | PanelKind.References -> PanelState.References
         | PanelKind.Sessions -> PanelState.Sessions None
         | PanelKind.Status -> PanelState.Status
-        | PanelKind.Goal -> PanelState.Goal
         | PanelKind.Budget -> PanelState.Budget
         | PanelKind.Tools -> PanelState.Tools
         | PanelKind.Call -> PanelState.Call
@@ -528,35 +515,41 @@ module PanelState =
         | PanelState.Reader value -> value.data |> Option.map ClientPanelData.Workspace
         | _ -> None
 
+    /// Replies reach a panel through its request identity, so data of another
+    /// kind is a routing bug rather than a reply to discard.
     let withData value state =
-        let settings = value |> Option.bind ClientPanelData.settings
-        let workspace = value |> Option.bind ClientPanelData.workspace
+        match state, value with
+        | (PanelState.Settings _ | PanelState.Model _ | PanelState.Setup _), (None | Some(ClientPanelData.Settings _)) ->
+            let settings = value |> Option.bind ClientPanelData.settings
 
-        let history =
-            value
-            |> Option.bind (function
-                | ClientPanelData.History page -> Some page
-                | _ -> None)
+            match state with
+            | PanelState.Model _ -> PanelState.Model settings
+            | PanelState.Setup _ -> PanelState.Setup settings
+            | _ -> PanelState.Settings settings
+        | (PanelState.Files current | PanelState.Changes current | PanelState.Reference current),
+          (None | Some(ClientPanelData.Workspace _)) ->
+            let current =
+                { current with
+                    data = value |> Option.bind ClientPanelData.workspace }
 
-        match state with
-        | PanelState.Settings _ -> PanelState.Settings settings
-        | PanelState.Model _ -> PanelState.Model settings
-        | PanelState.Setup _ -> PanelState.Setup settings
-        | PanelState.Files current -> PanelState.Files { current with data = workspace }
-        | PanelState.Changes current -> PanelState.Changes { current with data = workspace }
-        | PanelState.Reference current -> PanelState.Reference { current with data = workspace }
-        | PanelState.Search _ -> PanelState.Search history
-        | PanelState.Rewind _ -> PanelState.Rewind history
-        | PanelState.Question _ ->
-            PanelState.Question(
-                value
-                |> Option.bind (function
-                    | ClientPanelData.Question question -> Some question
-                    | _ -> None)
-            )
-        | PanelState.Sessions _ -> PanelState.Sessions(value |> Option.bind ClientPanelData.sessions)
-        | PanelState.Reader current -> PanelState.Reader { current with data = workspace }
-        | _ -> state
+            match state with
+            | PanelState.Changes _ -> PanelState.Changes current
+            | PanelState.Reference _ -> PanelState.Reference current
+            | _ -> PanelState.Files current
+        | PanelState.Reader current, (None | Some(ClientPanelData.Workspace _)) ->
+            PanelState.Reader
+                { current with
+                    data = value |> Option.bind ClientPanelData.workspace }
+        | PanelState.Search _, None -> PanelState.Search None
+        | PanelState.Search _, Some(ClientPanelData.History page) -> PanelState.Search(Some page)
+        | PanelState.Rewind _, None -> PanelState.Rewind None
+        | PanelState.Rewind _, Some(ClientPanelData.History page) -> PanelState.Rewind(Some page)
+        | PanelState.Question _, None -> PanelState.Question None
+        | PanelState.Question _, Some(ClientPanelData.Question question) -> PanelState.Question(Some question)
+        | PanelState.Sessions _, None -> PanelState.Sessions None
+        | PanelState.Sessions _, Some(ClientPanelData.Sessions page) -> PanelState.Sessions(Some page)
+        | _, None -> state
+        | _, Some _ -> invalidOp ("The " + state.kind.key + " panel cannot hold reply data of another kind.")
 
     let reader =
         function
@@ -713,24 +706,6 @@ module ClientPanel =
             panel |> withData (Some data) |> withSearchSource (Some(query, path))
         | _ -> panel |> withData (Some data)
 
-[<RequireQualifiedAccess>]
-type GoalEdit =
-    | Viewing
-    | Editing of baseRevision: int64 option
-
-    member this.isEditing =
-        match this with
-        | GoalEdit.Editing _ -> true
-        | _ -> false
-
-    member this.baseRevision =
-        match this with
-        | GoalEdit.Editing revision -> revision
-        | _ -> None
-
-    member this.NeedsReview(revision) =
-        this.isEditing && this.baseRevision <> revision
-
 module internal SettingFields =
     let field name (value: ProviderSettings option) =
         match value with
@@ -814,7 +789,7 @@ module ConfigurationDraft =
                 |> Result.bind (fun edits -> edit name value |> Result.map (fun edit -> edit :: edits)))
             |> Result.map (fun edits -> SettingsRequest.SetDefaults(draft.version, List.rev edits))
 
-/// Conversation panel state for item inspection, settings drafts, Goal edits, and cached browsers.
+/// Conversation panel state for item inspection, settings drafts, and cached browsers.
 type ItemInspectionState =
     { itemId: string
       text: string
@@ -879,7 +854,6 @@ module SavedBrowserCache =
 type ConversationPanelState =
     { item: ItemInspectionState
       selectedCall: string
-      goalEdit: GoalEdit
       settings: SettingsPanelDraftState
       browserCache: SavedBrowserCache }
 
@@ -896,7 +870,6 @@ type PanelAction =
     | SelectSessionBudget of string
     | SelectSessionField of SettingField * string
     | ClearSelectedField
-    | CancelGoalEdit
     | SelectList of PanelListKey * string
     | SetAttentionOnly of bool
     | SetStateFilter of SessionRunState option
@@ -944,7 +917,6 @@ module ConversationPanelState =
     let empty =
         { item = ItemInspectionState.empty
           selectedCall = ""
-          goalEdit = GoalEdit.Viewing
           settings = SettingsPanelDraftState.empty
           browserCache = SavedBrowserCache.empty }
 
@@ -1104,12 +1076,12 @@ type OmniPaletteState =
     { editor: TextEditor
       completion: CommandCompletion }
 
+module internal EmptyEditor =
+    let value = TextEditor()
+
 type TerminalInteractionState =
     { backtrackPrimed: bool
-      preferences: ClientPreferences
       clipboardPending: ClipboardPending option
-      preferencesPending: string option
-      preferencesNotice: string option
       terminal: UiInteractionState
       editors: Map<EditorKey, TextEditor>
       omniPalette: OmniPaletteState option
@@ -1121,7 +1093,6 @@ type TerminalInteractionState =
       shellHistory: Map<string, string list>
       unreadConversations: Set<string>
       navigation: PanelReturn list
-      preferencesDraft: ClientPreferences option
       panelOrigin: ClientFocus option
       browserFocus: Map<string * PanelKind, ClientFocus>
       searchReturn: SearchReturn option
@@ -1129,13 +1100,18 @@ type TerminalInteractionState =
 
     member this.panelReturn = List.tryHead this.navigation
 
+    /// The stored reader, or an empty reader that has not been presented.
+    member this.reader key =
+        this.readers.TryFind key |> Option.defaultWith (fun () -> TranscriptState())
+
+    /// The stored editor, or one shared empty editor whose revision stays stable.
+    member this.editor key =
+        this.editors.TryFind key |> Option.defaultValue EmptyEditor.value
+
 module TerminalInteractionState =
     let empty =
         { backtrackPrimed = false
-          preferences = ClientPreferences.defaults
           clipboardPending = None
-          preferencesPending = None
-          preferencesNotice = None
           terminal = UiInteractionState.Empty
           editors = Map.empty
           omniPalette = None
@@ -1147,7 +1123,6 @@ module TerminalInteractionState =
           shellHistory = Map.empty
           unreadConversations = Set.empty
           navigation = []
-          preferencesDraft = None
           panelOrigin = None
           browserFocus = Map.empty
           searchReturn = None
@@ -1236,7 +1211,6 @@ type ClientAction =
     | CloseOmniPalette
     | MoveSlash of int
     | DismissSlash of string
-    | LoadPreferences of Result<ClientPreferences, string>
     | RevealSearchResult of HistoryTarget
     | ReturnToSearch
     | InsertComposerText of string
@@ -1261,9 +1235,6 @@ type ClientAction =
     | RefreshGitBranch
     | CopyRecovered of id: string
     | RefreshCapabilities of query: string * cursor: string option
-    | BeginGoalEdit
-    | ReviewGoalEdit
-    | ApplyGoalEdit
     | QuerySessions of SessionsQuery
     | QueryWorkspace of WorkspaceRequest
     | QuerySettings of SettingsRequest
@@ -1284,10 +1255,10 @@ type ClientAction =
     | SetShellSharing of bool
     | RunShell of id: string * command: string
     | Interrupt
-    | PauseAgent
-    | ResumeAgent
     | StopAgent
     | CompactContext
+    /// Switches the selected Session to the next permission mode: default, accept edits, plan, auto.
+    | CyclePermissionMode
     | RemoveReference of string
     | CopyLatest
     | CopySelection of readerKey: ReaderKey
@@ -1297,7 +1268,6 @@ type ClientAction =
     | Notice of string
     | Progress of string
     | DismissNotice
-    | ChangePreferences of ClientPreferences * persist: bool
     | Quit
     | QuitAgent
 
@@ -1305,15 +1275,12 @@ type ClientAction =
 type ClientEvent =
     | Act of ClientAction
     | Received of Notification
-    | ViewChanged of UiInteractionState
-    | ReadersPrepared of Map<ReaderKey, TranscriptState>
     | Disconnected of string
     | Reconnected
     | ReferenceSearchDue of target: string * editorKey: EditorKey * version: int64 * query: string
     | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
     | ClipboardFinished of operation: string * target: string * result: Result<unit, string>
     | SelectionCopied of readerKey: ReaderKey * snapshot: TranscriptState
-    | PreferencesSaved of operation: string * Result<unit, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
     | GitBranchRead of target: string * id: string * directory: string * branch: string option
@@ -1321,7 +1288,6 @@ type ClientEvent =
 [<RequireQualifiedAccess>]
 type ClientEffect =
     | DelayReferenceSearch of target: string * editorKey: EditorKey * version: int64 * query: string
-    | SavePreferences of operation: string * ClientPreferences
     | Send of Request
     | Copy of string
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
@@ -1343,6 +1309,40 @@ module internal ClientPanels =
     let update id transform (state: ClientSnapshot) =
         { state with
             panels = state.panels |> Map.change id (Option.map transform) }
+
+    /// A conversation's reader page lives in exactly one place: the active page,
+    /// another retained page, or the conversation's saved browser snapshot.
+    let readerPanel target (state: ClientSnapshot) =
+        state.panel
+        |> Option.filter (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
+        |> Option.orElseWith (fun () ->
+            state.panels
+            |> Map.values
+            |> Seq.tryFind (fun panel -> panel.owner = target && panel.name = PanelKind.Reader))
+        |> Option.orElseWith (fun () ->
+            state.panelStates.TryFind target
+            |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader))
+
+    /// Apply one change to every reader page, wherever it is retained.
+    let mapReaders transform (state: ClientSnapshot) =
+        { state with
+            panels =
+                state.panels
+                |> Map.map (fun _ panel ->
+                    if panel.name = PanelKind.Reader then
+                        transform panel
+                    else
+                        panel)
+            panelStates =
+                state.panelStates
+                |> Map.map (fun _ model ->
+                    match model.browserCache.browsers.TryFind PanelKind.Reader with
+                    | Some panel ->
+                        { model with
+                            browserCache =
+                                { model.browserCache with
+                                    browsers = model.browserCache.browsers.Add(PanelKind.Reader, transform panel) } }
+                    | None -> model) }
 
     let private openWith reuse name data (state: ClientSnapshot) =
         let id = state.viewSequence + 1L
@@ -1576,9 +1576,6 @@ module ClientCommands =
           { name = "Workspace"
             purpose = "Workspace files & diffs"
             action = ClientAction.OpenWorkspace }
-          { name = "Goal"
-            purpose = "Autonomous continuation goal"
-            action = ClientAction.OpenPanel PanelKind.Goal }
           { name = "Tools"
             purpose = "Allowed tools & host capabilities"
             action = ClientAction.OpenPanel PanelKind.Tools }
@@ -1597,6 +1594,9 @@ module ClientCommands =
           { name = "Compact context"
             purpose = "Compact model context"
             action = ClientAction.CompactContext }
+          { name = "Permission mode"
+            purpose = "Cycle default, accept edits, plan, auto"
+            action = ClientAction.CyclePermissionMode }
           { name = "Copy reply"
             purpose = "Copy last reply"
             action = ClientAction.CopyLatest }
@@ -1615,12 +1615,6 @@ module ClientCommands =
           { name = "Rename session"
             purpose = "Session title"
             action = ClientAction.OpenPanel PanelKind.Rename }
-          { name = "Pause"
-            purpose = "Pause new turns"
-            action = ClientAction.PauseAgent }
-          { name = "Resume"
-            purpose = "Resume turns"
-            action = ClientAction.ResumeAgent }
           { name = "Stop"
             purpose = "Stop execution"
             action = ClientAction.StopAgent }

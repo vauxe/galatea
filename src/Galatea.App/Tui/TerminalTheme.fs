@@ -198,11 +198,10 @@ module TerminalTheme =
               RemovedBackground = removedBackground
               Hunk = accent }
 
-    let createForCapabilities (_: ClientPreferences) (capabilities: TerminalCapabilities) =
+    let createForCapabilities (capabilities: TerminalCapabilities) =
         createPalette capabilities.Background capabilities.Foreground
 
-    let createForPreferences (_: ClientPreferences) (_: ColorDepth) reportedBackground =
-        createPalette reportedBackground None
+    let createForBackground reportedBackground = createPalette reportedBackground None
 
     let foreground color = Style.foreground color
 
@@ -233,7 +232,7 @@ module TerminalTheme =
                     Attributes = baseStyle.Attributes &&& ~~~TextAttributes.Reverse }
 
     /// Control styles for the runtime.
-    let theme (simpleSymbols: bool) (palette: TerminalPalette) =
+    let theme (palette: TerminalPalette) =
         let unknown = palette.Foreground = Default && palette.Background = Default
         let noColor = unknown && palette.Accent = Default && palette.Muted = Default
 
@@ -288,8 +287,7 @@ module TerminalTheme =
             if noColor then
                 Style.Default |> Style.withAttributes TextAttributes.Dim
             else
-                foreground palette.Muted
-          SimpleSymbols = simpleSymbols }
+                foreground palette.Muted }
 
     let strong palette (text: string) =
         Ui.span text (foreground palette.Foreground |> Style.withAttributes TextAttributes.Bold)

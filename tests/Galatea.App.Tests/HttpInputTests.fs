@@ -11,7 +11,6 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
-open Galatea.Runtime
 open Galatea.Tui
 
 let private ok =
@@ -25,7 +24,7 @@ let private ready directory (server: Task<Result<'a, string>>) =
     task {
         let until = DateTime.UtcNow.AddSeconds 5.
 
-        while ((BackendDiscovery.read directory |> ok)).IsNone
+        while (Fixtures.sharedEndpoint directory).IsNone
               && not server.IsCompleted
               && DateTime.UtcNow < until do
             do! System.Threading.Tasks.Task.Delay(5)
@@ -35,7 +34,7 @@ let private ready directory (server: Task<Result<'a, string>>) =
             awaited1 |> ok |> ignore
 
         return
-            (BackendDiscovery.read directory |> ok)
+            (Fixtures.sharedEndpoint directory)
             |> Option.defaultWith (fun () -> failtest "backend did not publish discovery")
     }
 
@@ -50,7 +49,11 @@ let private withBackend maximum action =
         use stop = new CancellationTokenSource()
 
         let server =
-            AgentHost.standalone directory (fun _ -> HttpInput.create directory maximum ignore) stop.Token
+            AgentBackend.standalone
+                Composition.services
+                directory
+                (fun _ -> HttpInput.create directory maximum ignore)
+                stop.Token
 
         return!
             (Galatea.TestSupport.withAsyncCleanup
@@ -121,115 +124,82 @@ let tests =
         "HTTP input"
         [ testList
               "integration"
-              [ testCaseTask "request faults stop the host without another connection"
+              [ testCaseTask "handlers outlive the body deadline and stopped handlers never answer as empty success"
                 <| fun () ->
                     task {
-                        for fault in
-                            ([ StoreFailure(InvalidOperationException "injected ledger fault")
-                               IOException "injected ledger fault"
-                               InvalidDataException "injected ledger fault"
-                               ArgumentException "injected ledger fault"
-                               JsonException "injected ledger fault" ]
-                            : exn list) do
-                            let directory =
-                                Path.Combine(Path.GetTempPath(), "galatea-http-fatal-" + Guid.NewGuid().ToString("N"))
+                        let directory =
+                            Path.Combine(Path.GetTempPath(), "galatea-http-deadline-" + Guid.NewGuid().ToString("N"))
 
-                            Directory.CreateDirectory directory |> ignore
-                            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                            use entered = new ManualResetEventSlim()
-                            use release = new ManualResetEventSlim()
+                        Directory.CreateDirectory directory |> ignore
+                        use stop = new CancellationTokenSource()
+                        use entered = new ManualResetEventSlim()
 
-                            try
-                                use transport = HttpInput.create directory 2 ignore
-                                let mutable joined = false
+                        try
+                            use transport =
+                                HttpInput.createWithReadTimeout directory 2 (TimeSpan.FromMilliseconds 100.) ignore
 
-                                let handlers =
-                                    { request =
-                                        ClientHandlers.respond (fun request _ ->
-                                            if Request.id request = "hold" then
-                                                entered.Set()
-
-                                                if not (release.Wait(TimeSpan.FromSeconds 5.)) then
-                                                    failtest "scheduler was not cancelled before transport cleanup"
-
-                                                Task.FromResult(Error "stopped")
-                                            else
-                                                raise fault)
-                                      failed = ignore
-                                      waitForCompletion = fun _ _ -> Task.FromResult(Ok())
-                                      snapshots = fun () -> [] }
-
-                                let scheduler token =
-                                    task {
-                                        try
-                                            do! Task.Delay(Timeout.Infinite, token)
-                                        with :? OperationCanceledException ->
-                                            ()
-
-                                        joined <- true
-                                        release.Set()
-                                    }
-
-                                let server =
-                                    AgentHost.runLifecycle
-                                        scheduler
-                                        (fun failed token -> transport.Run({ handlers with failed = failed }, token))
-                                        (fun _ -> Task.FromResult())
-                                        ignore
-                                        stop.Token
-
-                                let! endpoint = ready directory server
-                                use caller = client endpoint endpoint.accessKey
-
-                                let held =
-                                    Task.Run<unit>(fun () ->
+                            let handlers =
+                                { request =
+                                    fun request token ->
                                         task {
-                                            try
-                                                let! _ =
-                                                    postRaw
-                                                        caller
-                                                        """{"kind":"control","id":"hold","control":"pause","session":"main"}"""
+                                            match Request.id request with
+                                            | "slow" ->
+                                                do! Task.Delay(TimeSpan.FromMilliseconds 600., token)
 
-                                                return ()
-                                            with :? HttpRequestException ->
-                                                return ()
-                                        })
+                                                return
+                                                    QueryResponseFixtures.notification (
+                                                        "sessions",
+                                                        "slow",
+                                                        HostJson.serializeToElement {| entries = [||] |}
+                                                    )
+                                            | id ->
+                                                entered.Set()
+                                                do! Task.Delay(Timeout.Infinite, token)
+                                                return failtestf "request %s was not cancelled" id
+                                        }
+                                  failed = ignore
+                                  waitForCompletion = fun _ _ -> Task.FromResult(Ok())
+                                  snapshots = fun () -> [] }
 
-                                let! awaited2 =
-                                    Galatea.TestSupport.TestWait.ForSignal(entered.WaitHandle, TimeSpan.FromSeconds 3.)
+                            let running = transport.Run(handlers, stop.Token)
+                            let endpoint = (Fixtures.sharedEndpoint directory) |> Option.get
+                            use caller = client endpoint endpoint.accessKey
+                            let! status, response = post caller """{"kind":"sessions","id":"slow"}"""
+                            Expect.equal status HttpStatusCode.OK "the handler may run past the body deadline"
+                            Expect.equal (kind response) "sessions" "the slow handler's answer arrives"
 
-                                Expect.isTrue (awaited2) "another request is still running"
+                            let pending =
+                                task {
+                                    try
+                                        let! answer = postRaw caller """{"kind":"sessions","id":"held"}"""
+                                        return Some answer
+                                    with :? HttpRequestException ->
+                                        return None
+                                }
 
-                                try
-                                    let! awaited10 =
-                                        postRaw
-                                            caller
-                                            """{"kind":"control","id":"fault","control":"pause","session":"main"}"""
+                            let! awaited =
+                                Galatea.TestSupport.TestWait.ForSignal(entered.WaitHandle, TimeSpan.FromSeconds 3.)
 
-                                    awaited10 |> ignore
-                                with :? HttpRequestException ->
-                                    ()
+                            Expect.isTrue awaited "the held handler is running"
+                            stop.Cancel()
+                            let! outcome = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                            Expect.equal outcome (Ok()) "the shared host stops serving cleanly"
 
-                                let! result = server.WaitAsync(TimeSpan.FromSeconds 3.)
+                            match! pending.WaitAsync(TimeSpan.FromSeconds 5.) with
+                            | None -> failtest "the stopped request lost its answer"
+                            | Some(status, text) ->
+                                Expect.equal
+                                    status
+                                    HttpStatusCode.ServiceUnavailable
+                                    "a cancelled handler is not a success"
 
-                                match result with
-                                | Error message ->
-                                    Expect.stringContains
-                                        message
-                                        "injected ledger fault"
-                                        "the original failure survives shutdown"
-                                | Ok() -> failtest "handler failure was hidden"
-
-                                do! held.WaitAsync(TimeSpan.FromSeconds 3.)
-                                Expect.isTrue joined "host cancels and joins its scheduler"
-                                Expect.isNone ((BackendDiscovery.read directory |> ok)) "failed endpoint is removed"
-                            finally
-                                release.Set()
-                                stop.Cancel()
-                                Directory.Delete(directory, true)
+                                Expect.stringContains text "\"held\"" "a stopped answer keeps its correlation"
+                        finally
+                            stop.Cancel()
+                            Directory.Delete(directory, true)
                     }
 
-                testCaseTask "authorized quit stops the shared host and preserves unfinished Goals"
+                testCaseTask "authorized quit stops the shared host and preserves its Sessions"
                 <| fun () ->
                     task {
                         do!
@@ -259,18 +229,7 @@ let tests =
                                     Expect.equal (kind admitted) "accepted" "Session exists"
 
                                     let session =
-                                        admitted.GetProperty("session").GetString()
-                                        |> Option.ofObj
-                                        |> Option.get
-                                        |> Galatea.Core.SessionId.tryParse
-                                        |> ok
-
-                                    let! _, goal =
-                                        post
-                                            caller
-                                            """{"kind":"control","id":"goal","session":"main","control":"goal","expected_revision":0,"objective":"Finish later"}"""
-
-                                    Expect.equal (kind goal) "accepted" "Goal accepted"
+                                        admitted.GetProperty("session").GetString() |> Option.ofObj |> Option.get
 
                                     try
                                         use body =
@@ -300,24 +259,21 @@ let tests =
                                     | :? InvalidDataException -> ()
 
                                     let! awaited18 = server.WaitAsync(TimeSpan.FromSeconds 8.)
-                                    Expect.isTrue (awaited18 |> ok) "shared host exits without external cancellation"
+                                    awaited18 |> ok // the shared host exits without external cancellation
 
                                     Expect.isNone
-                                        ((BackendDiscovery.read directory |> ok))
+                                        (Fixtures.sharedEndpoint directory)
                                         "discovery removed after shutdown"
 
-                                    use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
-                                    let saved = store.Goal session |> ok |> Option.get
+                                    use store = Galatea.Agent.Store.Open(Path.Combine(directory, "agent"))
+                                    let saved = store.Session(Galatea.Agent.SessionId session)
+                                    Expect.isSome saved "quit keeps the Session"
 
-                                    Expect.equal
-                                        saved.state
-                                        Galatea.Core.GoalState.Active
-                                        "quit does not decide the Goal"
+                                    use _owned =
+                                        Galatea.Agent.Ownership.TryClaim(store, saved.Value.root)
+                                        |> Option.defaultWith (fun () -> failtest "quit releases execution ownership")
 
-                                    return
-                                        Expect.isTrue
-                                            (store.Controls session |> ok).paused
-                                            "unfinished work remains suspended"
+                                    return Expect.isFalse saved.Value.closed "quit does not close the Session"
                                 })
 
                     }
@@ -330,7 +286,7 @@ let tests =
                                 task {
                                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
                                     use writer = client endpoint endpoint.accessKey
-                                    let! awaited20 = HttpClientConnection.Attach(directory, deadline.Token)
+                                    let! awaited20 = HttpClientConnection.Attach(directory, None, deadline.Token)
                                     let awaited20 = awaited20 |> Result.defaultWith failtest
                                     let mutable connection = awaited20
                                     let mutable state = ClientState.create root "main"
@@ -374,7 +330,9 @@ let tests =
 
                                     let hasMessage message =
                                         (ClientState.conversation state).items
-                                        |> Map.exists (fun _ item -> item.kind = ItemKind.User && item.text = message)
+                                        |> Map.exists (fun _ item ->
+                                            (item.kind = ItemKind.User || item.kind = ItemKind.Context)
+                                            && item.text = message)
 
                                     let submit id text =
                                         task {
@@ -390,10 +348,13 @@ let tests =
                                                                text = text |}
                                                             |> HostJson.serializeToNode
                                                         else
+                                                            // Context-only input accumulates without starting steps,
+                                                            // so history grows by pages while the client is away.
                                                             {| kind = "message"
                                                                id = id
                                                                session = "main"
-                                                               text = text |}
+                                                               text = text
+                                                               context_only = true |}
                                                             |> HostJson.serializeToNode
                                                     ))
 
@@ -429,17 +390,6 @@ let tests =
                                                     do! apply (ClientEvent.Disconnected "test gap")
                                                     do! connection.Close()
 
-                                                    let! _, paused =
-                                                        post
-                                                            writer
-                                                            """{"kind":"control","id":"pause-gap","session":"main","control":"pause"}"""
-
-
-                                                    Expect.equal
-                                                        (kind paused)
-                                                        "accepted"
-                                                        "execution paused while messages accumulate"
-
                                                     let mutable lastPosition = 0L
 
                                                     for index in 1..45 do
@@ -453,7 +403,7 @@ let tests =
                                                     queries.Clear()
 
                                                     let! awaited32 =
-                                                        HttpClientConnection.Attach(directory, deadline.Token)
+                                                        HttpClientConnection.Attach(directory, None, deadline.Token)
 
                                                     connection <- awaited32 |> ok
                                                     do! apply ClientEvent.Reconnected
@@ -488,7 +438,8 @@ let tests =
                                                             (ClientState.conversation state).items
                                                             |> Map.toList
                                                             |> List.filter (fun (_, item) ->
-                                                                item.kind = ItemKind.User
+                                                                (item.kind = ItemKind.User
+                                                                 || item.kind = ItemKind.Context)
                                                                 && item.text = "gap message " + string index)
                                                             |> List.length
 
@@ -637,7 +588,7 @@ let tests =
                                     let! _, paused =
                                         post
                                             second
-                                            """{"kind":"control","id":"pause","session":"main","control":"pause"}"""
+                                            """{"kind":"control","id":"cancel","session":"main","control":"cancel"}"""
 
                                     Expect.equal (kind paused) "accepted" "another client can control the same Session"
                                     let! malformed, _ = post first "{broken"
@@ -691,7 +642,7 @@ let tests =
                                     let! _, resumed =
                                         post
                                             second
-                                            """{"kind":"control","id":"resume","session":"main","control":"resume"}"""
+                                            """{"kind":"control","id":"cancel-again","session":"main","control":"cancel"}"""
 
                                     Expect.equal (kind resumed) "accepted" "controls remain available during streaming"
 
@@ -716,11 +667,13 @@ let tests =
                                     awaited58 |> ok |> ignore
 
                                     Expect.isNone
-                                        ((BackendDiscovery.read directory |> ok))
+                                        (Fixtures.sharedEndpoint directory)
                                         "shutdown removes only its discovery record"
 
                                     use restartStop = new CancellationTokenSource()
-                                    let restarted = AgentHost.start directory ignore restartStop.Token
+
+                                    let restarted =
+                                        AgentBackend.start Composition.services directory ignore restartStop.Token
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -764,18 +717,20 @@ let tests =
                                                     return awaited62 |> ok |> ignore
                                                 }))
 
-                                    use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
+                                    use store = Galatea.Agent.Store.Open(Path.Combine(directory, "agent"))
 
                                     let sources =
                                         store.Sessions()
-                                        |> ok
-                                        |> List.collect (fun session -> store.PendingInputs session.id |> ok)
-                                        |> List.map _.source
+                                        |> List.collect (fun session -> store.Log session.id)
+                                        |> List.choose (fun stored ->
+                                            match stored.message.body with
+                                            | Galatea.Agent.MessageBody.Input(source, _) -> Some source
+                                            | _ -> None)
                                         |> Set.ofList
 
                                     return
                                         Expect.isTrue
-                                            (Set.isSubset sources (set [ Galatea.Core.InputSource.User ]))
+                                            (Set.isSubset sources (set [ Galatea.Agent.Source.User ]))
                                             "user records keep one fixed source"
                                 })
 
@@ -845,7 +800,7 @@ let tests =
                         use stop = new CancellationTokenSource()
 
                         try
-                            use _store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
+                            use _store = Galatea.Agent.Store.Open(Path.Combine(directory, "agent"))
                             use transport = HttpInput.create directory 1 ignore
 
                             let handler =
@@ -873,7 +828,7 @@ let tests =
                                 (Galatea.TestSupport.withAsyncCleanup
                                     (fun () ->
                                         task {
-                                            let endpoint = (BackendDiscovery.read directory |> ok) |> Option.get
+                                            let endpoint = (Fixtures.sharedEndpoint directory) |> Option.get
                                             use caller = client endpoint endpoint.accessKey
 
                                             use body =
@@ -939,12 +894,11 @@ let tests =
                                     Expect.isFalse server.IsCompleted "idle owner stays available"
                                     stop.Cancel()
                                     let! awaited72 = server.WaitAsync(TimeSpan.FromSeconds 4.)
-                                    let result = awaited72 |> ok
-                                    Expect.isTrue result "the owner exits after explicit shutdown"
+                                    awaited72 |> ok // the owner exits after explicit shutdown
 
                                     return
                                         Expect.isNone
-                                            ((BackendDiscovery.read directory |> ok))
+                                            (Fixtures.sharedEndpoint directory)
                                             "pooled HTTP connections do not prevent explicit shutdown"
                                 })
 

@@ -6,8 +6,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="StrictJson.fs" />
+    <Compile Include="Text.fs" />
     <Compile Include="LinuxChildProcesses.fs" />
     <Compile Include="HelperProcess.fs" />
+    <Compile Include="ResourceCleanup.fs" />
     <Compile Include="OwnedProcess.fs" />
     <Compile Include="WindowsProcessJob.fs" />
     <Compile Include="ResultWorkflow.fs" />
@@ -71,6 +74,7 @@
     <Compile Include="Tui/UserShell.fs" />
     <Compile Include="Tui/TerminalInput.fs" />
     <Compile Include="Tui/ClientPreferences.fs" />
+    <Compile Include="Tui/ClientClipboard.fs" />
     <Compile Include="Tui/TerminalKeys.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
     <Compile Include="Tui/ClientIdentity.fs" />
@@ -94,10 +98,10 @@
     <Compile Include="Tui/ClientRequests.fs" />
     <Compile Include="Tui/ClientReads.fs" />
     <Compile Include="Tui/ClientWorkspaceReads.fs" />
-    <Compile Include="Tui/ClientDispatch.fs" />
+    <Compile Include="Tui/ClientState.fs" />
     <Compile Include="Tui/ClientDrafts.fs" />
     <Compile Include="Tui/ClientNotifications.fs" />
-    <Compile Include="Tui/ClientState.fs" />
+    <Compile Include="Tui/ClientActions.fs" />
     <Compile Include="Tui/ClientNavigation.fs" />
     <Compile Include="Tui/CommandAvailability.fs" />
     <Compile Include="Tui/ClientComposer.fs" />
@@ -127,7 +131,6 @@
     <Compile Include="Tui/RewindPanel.fs" />
     <Compile Include="Tui/ClosePanel.fs" />
     <Compile Include="Tui/CallPanel.fs" />
-    <Compile Include="Tui/GoalPanel.fs" />
     <Compile Include="Tui/BudgetPanel.fs" />
     <Compile Include="Tui/ToolsPanel.fs" />
     <Compile Include="Tui/TerminalPanels.fs" />
@@ -137,10 +140,9 @@
     <Compile Include="Tui/TerminalClientRuntime.fs" />
     <Compile Include="Tui/TerminalClientView.fs" />
     <Compile Include="Tui/TerminalClient.fs" />
-    <Compile Include="ResourceCleanup.fs" />
     <Compile Include="UnicodeText.fs" />
-    <Compile Include="HostFileContracts.fs" />
     <Compile Include="HostFilePath.fs" />
+    <Compile Include="HostFileContracts.fs" />
     <Compile Include="ContentMedia.fs" />
     <Compile Include="ImageColorProfile.fs" />
     <Compile Include="ImagePreparation.fs" />
@@ -152,60 +154,51 @@
     <Compile Include="Model/ModelCapabilities.fs" />
     <Compile Include="Model/ProviderErrors.fs" />
     <Compile Include="Model/ProviderHttp.fs" />
-    <Compile Include="Model/ProviderMedia.fs" />
-    <Compile Include="Model/ResponsesCodec.fs" />
-    <Compile Include="Model/MessagesCodec.fs" />
-    <Compile Include="Model/ChatCodec.fs" />
     <Compile Include="Model/ChatGptOAuth.fs" />
     <Compile Include="Model/ChatGptCredentials.fs" />
     <Compile Include="Model/ChatGptAuth.fs" />
     <Compile Include="Model/ChatGptLogin.fs" />
-    <Compile Include="Model/ResponsesTransport.fs" />
-    <Compile Include="Model/ProviderFactory.fs" />
+    <Compile Include="Providers/ProviderWire.fs" />
+    <Compile Include="Providers/ResponsesDialect.fs" />
+    <Compile Include="Providers/MessagesDialect.fs" />
+    <Compile Include="Providers/ChatDialect.fs" />
+    <Compile Include="Providers/ProviderTransport.fs" />
+    <Compile Include="Providers/LegacyAuth.fs" />
+    <Compile Include="Providers/ProviderAdapters.fs" />
     <Compile Include="McpContracts.fs" />
     <Compile Include="McpStdioTransport.fs" />
     <Compile Include="McpJsonRpcClient.fs" />
     <Compile Include="McpHandshake.fs" />
     <Compile Include="McpHttpClient.fs" />
-    <Compile Include="ToolContracts.fs" />
     <Compile Include="McpDiscovery.fs" />
-    <Compile Include="GoalPresentation.fs" />
     <Compile Include="DockerSandbox.fs" />
     <Compile Include="ExecutionEnvironment.fs" />
-    <Compile Include="ShellContracts.fs" />
-    <Compile Include="ShellCommands.fs" />
-    <Compile Include="ReviewFiles.fs" />
-    <Compile Include="ToolApprovalReviewer.fs" />
-    <Compile Include="ToolAuthorizationCoordinator.fs" />
-    <Compile Include="Shell.fs" />
-    <Compile Include="ViewImageTool.fs" />
+    <Compile Include="ShellProcess.fs" />
     <Compile Include="Config.fs" />
-    <Compile Include="HostFileAccess.fs" />
-    <Compile Include="ContentTool.fs" />
-    <Compile Include="DelegateTool.fs" />
-    <Compile Include="QuestionTool.fs" />
     <Compile Include="AgentPlugins.fs" />
     <Compile Include="Skills.fs" />
-    <Compile Include="McpTools.fs" />
-    <Compile Include="BindingValidation.fs" />
-    <Compile Include="ClientControl.fs" />
-    <Compile Include="ClientProjection.fs" />
-    <Compile Include="ClientHistory.fs" />
-    <Compile Include="AgentContext.fs" />
+    <Compile Include="Tools/ToolInput.fs" />
+    <Compile Include="Tools/FileTools.fs" />
+    <Compile Include="Tools/ShellTool.fs" />
+    <Compile Include="Tools/McpToolAdapters.fs" />
+    <Compile Include="Tools/SkillTool.fs" />
+    <Compile Include="Tools/ToolSet.fs" />
     <Compile Include="BackendDiscovery.fs" />
     <Compile Include="ClientTransport.fs" />
     <Compile Include="InProcessTransport.fs" />
     <Compile Include="HttpInput.fs" />
-    <Compile Include="Attachments.fs" />
     <Compile Include="ClientWorkspace.fs" />
     <Compile Include="ClientSettings.fs" />
-    <Compile Include="ClientCapabilities.fs" />
-    <Compile Include="BackendRequests.fs" />
-    <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="HttpClientConnection.fs" />
     <Compile Include="ScriptClient.fs" />
     <Compile Include="AuthCommands.fs" />
+    <Compile Include="Backend/AgentInstructions.fs" />
+    <Compile Include="Backend/BackendContent.fs" />
+    <Compile Include="Backend/BackendProjection.fs" />
+    <Compile Include="Backend/BackendPresentation.fs" />
+    <Compile Include="Backend/Composition.fs" />
+    <Compile Include="Backend/AgentBackend.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -223,6 +216,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="FSharp.SystemTextJson" />
     <PackageReference Include="YamlDotNet" />
     <PackageReference Include="Markdig" />
     <PackageReference Include="SkiaSharp" />
@@ -232,7 +226,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Galatea.Runtime\Galatea.Runtime.fsproj" />
+    <ProjectReference Include="..\Galatea.Agent\Galatea.Agent.fsproj" />
   </ItemGroup>
 
   <ItemGroup>

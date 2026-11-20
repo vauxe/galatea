@@ -5,6 +5,7 @@ open System.IO
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
+open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Json
@@ -12,7 +13,7 @@ open Galatea.App.ResultWorkflow
 
 /// The host and its clients must run the same protocol version.
 module WireProtocol =
-    let version = 5L
+    let version = 7L
 
 /// Where a message goes. A selector names a root Session; a new Session needs `workdir`
 /// and can choose its model. An existing Session is addressed by its ID alone.
@@ -53,7 +54,6 @@ type RenameRequest = { session_id: string; title: string }
 [<RequireQualifiedAccess>]
 type Request =
     | Message of Message
-    | Diagnostics of id: string * session: string * call: string option
     | Answer of id: string * session: string * question: string * text: string
     | Sessions of id: string * query: SessionsQuery
     | Rename of id: string * request: RenameRequest
@@ -67,7 +67,6 @@ module Request =
     let id =
         function
         | Request.Message message -> message.id
-        | Request.Diagnostics(id, _, _)
         | Request.Answer(id, _, _, _)
         | Request.Sessions(id, _)
         | Request.Rename(id, _)
@@ -82,7 +81,6 @@ module Request =
         | Request.Answer _
         | Request.Control _
         | Request.Message _ -> "accepted"
-        | Request.Diagnostics _ -> "diagnostics"
         | Request.ReadHistory _ -> "history"
         | Request.Settings _ -> "settings"
         | Request.Workspace _ -> "workspace"
@@ -90,14 +88,42 @@ module Request =
         | Request.Rename _ -> "renamed"
         | Request.QuitAgent _ -> "quitting"
 
+/// What kind of failure a `problem` reports. Clients branch on the code; `text` is for people.
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type ProblemCode =
+    /// The request could not be decoded or failed validation.
+    | InvalidRequest
+    /// The host declined the request because of current state, ownership, or a rule.
+    | Refused
+    /// A request or a reply exceeds a size limit.
+    | TooLarge
+    /// The host is stopping, or the request did not arrive in time.
+    | Unavailable
+    /// An unexpected host fault; the host keeps serving other requests.
+    | Internal
+
+    member this.key =
+        match this with
+        | ProblemCode.InvalidRequest -> "invalid_request"
+        | ProblemCode.Refused -> "refused"
+        | ProblemCode.TooLarge -> "too_large"
+        | ProblemCode.Unavailable -> "unavailable"
+        | ProblemCode.Internal -> "internal"
+
+    interface IWireValue<ProblemCode> with
+        member this.key = this.key
+
+        static member parse value =
+            WireCases.tryParse<ProblemCode> "is not a known problem code." value
+
 type ProtocolProblem =
     { id: string option
       session: string option
+      code: ProblemCode
       text: string }
 
 [<RequireQualifiedAccess>]
 type Notification =
-    | Diagnostics of id: string * data: JsonElement
     | History of id: string * reply: HistoryReply
     | Workspace of id: string * reply: WorkspaceReply
     | Settings of id: string * snapshot: SettingsSnapshot
@@ -111,7 +137,6 @@ type Notification =
     | Delta of session: string * turn: string * reasoning: bool * text: string
     | Problem of ProtocolProblem
     | Quitting of id: string
-    | HistoryLimit of retainedBytes: int64 option
     | Sessions of id: string * page: SessionPage
     | Capabilities of id: string * page: CapabilityPage
     | Renamed of id: string * session: string
@@ -119,7 +144,6 @@ type Notification =
 module Response =
     let key =
         function
-        | Notification.Diagnostics(id, _) -> Some(id, Some "diagnostics")
         | Notification.History(id, _) -> Some(id, Some "history")
         | Notification.Accepted(id, _, _, _) -> Some(id, Some "accepted")
         | Notification.Settings(id, _) -> Some(id, Some "settings")
@@ -152,17 +176,6 @@ module Response =
                 | _, Notification.History _ -> false
                 | Request.Rename(_, req), Notification.Renamed(_, session) -> req.session_id = session
                 | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
-                | Request.Diagnostics(_, session, call), Notification.Diagnostics(_, data) ->
-                    let text (name: string) =
-                        if data.ValueKind = JsonValueKind.Object then
-                            match data.TryGetProperty name with
-                            | true, value when value.ValueKind = JsonValueKind.String ->
-                                value.GetString() |> Option.ofObj
-                            | _ -> None
-                        else
-                            None
-
-                    text "session_id" = Some session && (call.IsNone || text "call_id" = call)
                 | _ -> true
 
             id = Request.id request
@@ -177,12 +190,6 @@ type IClientConnection =
 
 /// Shapes of the single-object client requests. Field names are the JSON member names.
 module RequestWire =
-    type Diagnostics =
-        { kind: string
-          id: string
-          session_id: string
-          call_id: string option }
-
     type Answer =
         { kind: string
           id: string
@@ -214,13 +221,6 @@ module RequestWire =
 
 module Protocol =
     let private identity = RequestChecks.identity
-
-    let private diagnostics id root =
-        result {
-            let! wire = StrictJson.decodeElement<RequestWire.Diagnostics> root
-            let! session = identity "$.session_id" wire.session_id
-            return Request.Diagnostics(id, session, wire.call_id)
-        }
 
     let private answer id root =
         result {
@@ -300,8 +300,7 @@ module Protocol =
         }
 
     let private requestCases id =
-        [ "diagnostics", diagnostics id
-          "answer", answer id
+        [ "answer", answer id
           "quit_agent",
           (fun root ->
               StrictJson.decodeElement<RequestWire.Quit> root
@@ -333,7 +332,11 @@ module Protocol =
         | _ -> Error "$.id is repeated"
 
     let private problem id text =
-        Error { id = id; session = None; text = text }
+        Error
+            { id = id
+              session = None
+              code = ProblemCode.InvalidRequest
+              text = text }
 
     /// Reads `id` first, so that every later failure names the request it belongs to.
     let private decodeRoot (root: JsonElement) =
@@ -370,10 +373,6 @@ module Protocol =
         let optional = JsonOut.optText root
 
         match notification with
-        | Notification.Diagnostics(id, data) ->
-            text "kind" "diagnostics"
-            text "id" id
-            root.Add("data", HostJson.serializeToNode data)
         | Notification.Quitting id ->
             text "kind" "quitting"
             text "id" id
@@ -445,10 +444,8 @@ module Protocol =
             text "kind" "problem"
             optional "id" problem.id
             optional "session" problem.session
+            text "code" problem.code.key
             text "text" problem.text
-        | Notification.HistoryLimit retainedBytes ->
-            text "kind" "history_limit"
-            JsonOut.optInt64 root "retained_bytes" retainedBytes
 
         root.ToJsonString()
 

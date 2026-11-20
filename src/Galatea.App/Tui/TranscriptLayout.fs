@@ -16,11 +16,20 @@ module internal TranscriptLayout =
         TranscriptRow(entry.id, entry.kind, glyphs, 0, hardBreak, horizontal, style, start, finish)
 
     // Capture values here rather than the mutable update workspace.
-    let prepareCached simpleSymbols (entry: TranscriptEntry) =
-        TranscriptPrepared(entry.text, fun () -> prepareEntry simpleSymbols entry)
+    let prepareCached (entry: TranscriptEntry) =
+        TranscriptPrepared(entry.text, fun () -> prepareEntry entry)
 
     let private preparePlainTail (entry: TranscriptEntry) =
-        TranscriptPrepared(entry.text, fun () -> [ clusters entry.text 0, false, false, Prose, 0, entry.text.Length ])
+        TranscriptPrepared(
+            entry.text,
+            fun () ->
+                [ { cells = clusters entry.text 0
+                    breakAfter = false
+                    horizontal = false
+                    style = Prose
+                    lineStart = 0
+                    lineEnd = entry.text.Length } ]
+        )
 
     let private bodyIndent width kind =
         match kind with
@@ -41,7 +50,7 @@ module internal TranscriptLayout =
                 sourceEnd = -1 })
         |> TranscriptSlice.Direct
 
-    let private headerRows simpleSymbols width spineRole (entry: TranscriptEntry) showDisclosure =
+    let private headerRows width spineRole (entry: TranscriptEntry) showDisclosure =
         if String.IsNullOrWhiteSpace entry.label then
             []
         else
@@ -57,10 +66,10 @@ module internal TranscriptLayout =
             let firstPrefix =
                 if inset = 3 then
                     match spineRole with
-                    | SpineRole.Start -> if simpleSymbols then "+- " else "╭─ "
-                    | SpineRole.Middle -> if simpleSymbols then "|- " else "├─ "
-                    | SpineRole.End -> if simpleSymbols then "+- " else "╰─ "
-                    | SpineRole.Single -> if simpleSymbols then "-- " else "╶─ "
+                    | SpineRole.Start -> "╭─ "
+                    | SpineRole.Middle -> "├─ "
+                    | SpineRole.End -> "╰─ "
+                    | SpineRole.Single -> "╶─ "
                     | SpineRole.None -> "   "
                     |> decoration
                 else
@@ -69,7 +78,7 @@ module internal TranscriptLayout =
             let continuationPrefix =
                 if inset = 3 then
                     if spineRole = SpineRole.Start || spineRole = SpineRole.Middle then
-                        decoration (if simpleSymbols then "|  " else "│  ")
+                        decoration "│  "
                     else
                         decoration "   "
                 else
@@ -81,14 +90,9 @@ module internal TranscriptLayout =
 
             let marker =
                 if showDisclosure then
-                    if entry.expanded then
-                        if simpleSymbols then "[-] " else "▾ "
-                    else if simpleSymbols then
-                        "[+] "
-                    else
-                        "▸ "
+                    if entry.expanded then "▾ " else "▸ "
                 elif isSubagentMessage then
-                    if simpleSymbols then "* " else "◇ "
+                    "◇ "
                 else
                     ""
 
@@ -100,7 +104,7 @@ module internal TranscriptLayout =
                         sourceStart = -1
                         sourceEnd = -1 })
 
-            let labelCells = summaryGlyphs simpleSymbols width marker entry
+            let labelCells = summaryGlyphs width marker entry
             let cells = Array.append markerCells labelCells
             let rows = ResizeArray<TranscriptRow>()
             let mutable first = 0
@@ -130,7 +134,7 @@ module internal TranscriptLayout =
             rows |> Seq.toList
 
 
-    let private omissionRow simpleSymbols width entry label =
+    let private omissionRow width entry label =
         let label =
             if label = "Recent output" && width < 13 then
                 "Recent"
@@ -138,8 +142,6 @@ module internal TranscriptLayout =
                 if width < 6 then "…" else "…more"
             else
                 label
-
-        let label = if simpleSymbols then label.Replace("…", "...") else label
 
         let label =
             if label.Length > width then
@@ -157,7 +159,7 @@ module internal TranscriptLayout =
         row entry (TranscriptSlice.Direct cells) true false Omission -1 -1
 
 
-    let layoutPrepared simpleSymbols width (entry: TranscriptEntry) (prepared: TranscriptPrepared) =
+    let layoutPrepared width (entry: TranscriptEntry) (prepared: TranscriptPrepared) =
         let width = max 1 (width - bodyIndent width entry.kind)
 
         let rendered = ResizeArray<TranscriptRow>()
@@ -165,7 +167,13 @@ module internal TranscriptLayout =
         let lines = prepared.Geometry
 
         for lineIndex = 0 to lines.Length - 1 do
-            let cells, hardBreak, horizontal, style, start, finish = lines[lineIndex]
+            let { cells = cells
+                  breakAfter = hardBreak
+                  horizontal = horizontal
+                  style = style
+                  lineStart = start
+                  lineEnd = finish } =
+                lines[lineIndex]
 
             let glyphs () = prepared.Glyphs lineIndex
 
@@ -189,11 +197,7 @@ module internal TranscriptLayout =
                     else
                         vocalMeasure
 
-                let quoteRail =
-                    if quotePrefix then
-                        Some(decoration (if simpleSymbols then "| " else "▎ "))
-                    else
-                        None
+                let quoteRail = if quotePrefix then Some(decoration "▎ ") else None
 
                 let emitSlice content breakAfter sStart sFinish =
                     let item = row entry content breakAfter false style sStart sFinish
@@ -259,9 +263,9 @@ module internal TranscriptLayout =
             if entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted then
                 []
             else
-                headerRows simpleSymbols width SpineRole.None entry (entry.kind = Shell)
+                headerRows width SpineRole.None entry (entry.kind = Shell)
 
-        let notice = omissionRow simpleSymbols width entry
+        let notice = omissionRow width entry
 
         if entry.kind = Shell && not entry.expanded then
             if String.IsNullOrEmpty entry.text then
@@ -284,24 +288,18 @@ module internal TranscriptLayout =
         else
             header @ body
 
-    let private compactedSeamRow simpleSymbols width (entry: TranscriptEntry) hasBody =
+    let private compactedSeamRow width (entry: TranscriptEntry) hasBody =
         let width = max 1 width
 
         let marker =
             if hasBody then
-                if entry.expanded then
-                    if simpleSymbols then "[-] " else "▾ "
-                elif simpleSymbols then
-                    "[+] "
-                else
-                    "▸ "
+                if entry.expanded then "▾ " else "▸ "
             else
                 ""
 
-        let emblem = if simpleSymbols then "* " else "✦ "
+        let emblem = "✦ "
 
-        let labelCells =
-            summaryGlyphs simpleSymbols (max 1 (width - 8)) (emblem + marker) entry
+        let labelCells = summaryGlyphs (max 1 (width - 8)) (emblem + marker) entry
 
         let labelWidth = labelCells |> Array.sumBy _.width
 
@@ -316,7 +314,7 @@ module internal TranscriptLayout =
                 labelCells
 
         let centerWidth = centerCells |> Array.sumBy _.width
-        let ruleChar = if simpleSymbols then "-" else "─"
+        let ruleChar = "─"
 
         let fullCells =
             if width >= centerWidth + 6 && labelWidth > 0 then
@@ -343,7 +341,7 @@ module internal TranscriptLayout =
 
     // Cache the full body so streaming appends reuse geometry. Apply the display
     // limit afterwards, including when an append first crosses the limit.
-    let presentRows simpleSymbols width spineRole (entry: TranscriptEntry) (body: TranscriptRow list) =
+    let presentRows width spineRole (entry: TranscriptEntry) (body: TranscriptRow list) =
         let indent = bodyIndent width entry.kind
         let continuation = decoration (String.replicate indent " ")
 
@@ -359,28 +357,20 @@ module internal TranscriptLayout =
 
             let showDisclosure = hasBody && (autoFolds || List.length body > 4)
 
-            let header = headerRows simpleSymbols width spineRole entry showDisclosure
+            let header = headerRows width spineRole entry showDisclosure
             let continues = spineRole = SpineRole.Start || spineRole = SpineRole.Middle
 
             let first, bodyCont =
                 if indent = 4 then
                     if entry.kind = Reasoning then
-                        let trace =
-                            decoration (
-                                if continues then
-                                    if simpleSymbols then "| : " else "│ ⋮ "
-                                elif simpleSymbols then
-                                    "  : "
-                                else
-                                    "  ⋮ "
-                            )
+                        let trace = decoration (if continues then "│ ⋮ " else "  ⋮ ")
 
                         trace, trace
                     elif continues then
-                        let trunk = decoration (if simpleSymbols then "|   " else "│   ")
+                        let trunk = decoration "│   "
                         trunk, trunk
                     else
-                        decoration (if simpleSymbols then "  | " else "  └ "), continuation
+                        decoration "  └ ", continuation
                 else
                     continuation, continuation
 
@@ -398,29 +388,21 @@ module internal TranscriptLayout =
                 let noun = if hidden = 1 then "line" else "lines"
 
                 let omitted =
-                    (omissionRow
-                        simpleSymbols
-                        (max 1 (width - indent))
-                        entry
-                        (sprintf "… %d earlier %s (expand)" hidden noun))
+                    (omissionRow (max 1 (width - indent)) entry (sprintf "… %d earlier %s (expand)" hidden noun))
                         .WithPrefix
                         first
 
                 header @ [ omitted ] @ withIndent bodyCont bodyCont (List.skip hidden body)
         elif entry.kind = Compacted then
             let hasBody = not body.IsEmpty
-            let seam = compactedSeamRow simpleSymbols width entry hasBody
+            let seam = compactedSeamRow width entry hasBody
 
             if entry.expanded && hasBody then
                 seam :: withIndent continuation continuation body
             else
                 [ seam ]
         elif entry.kind = UserMessage then
-            let beam =
-                if indent = 0 then
-                    continuation
-                else
-                    decoration (if simpleSymbols then "| " else "▐ ")
+            let beam = if indent = 0 then continuation else decoration "▐ "
 
             // Delivery labels remain above the literal input; its body gets a left beam.
             let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)
@@ -429,7 +411,7 @@ module internal TranscriptLayout =
             withIndent continuation continuation body
         elif entry.kind = Source && not (CodeHighlight.isDiff entry.text) && width >= 16 then
             let digits = max 2 (string<int> body.Length).Length
-            let sep = if simpleSymbols then "| " else "│ "
+            let sep = "│ "
 
             body
             |> List.mapi (fun index (row: TranscriptRow) ->
@@ -761,7 +743,6 @@ module internal TranscriptLayout =
               fenceTail = false }
 
     let layoutAppended
-        simpleSymbols
         width
         (before: TranscriptEntry)
         (beforeState: TranscriptAppendState)
@@ -900,7 +881,7 @@ module internal TranscriptLayout =
                     if plainAppend then
                         preparePlainTail suffixEntry
                     else
-                        prepareCached simpleSymbols suffixEntry
+                        prepareCached suffixEntry
 
                 let retained =
                     previous
@@ -908,7 +889,7 @@ module internal TranscriptLayout =
                         row.sourceStart < 0 || (row.sourceStart < cut && row.sourceEnd <= cut))
 
                 let shifted =
-                    layoutPrepared simpleSymbols width suffixEntry suffixPrepared
+                    layoutPrepared width suffixEntry suffixPrepared
                     |> List.map (fun row -> row.Shift cut)
 
                 let finalSuffixState =

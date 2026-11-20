@@ -201,12 +201,12 @@ let tests =
                                       preview = "shared"
                                       parent = None
                                       state = SessionRunState.Running
-                                      goal = None
                                       binding =
                                         { model = "echo"
                                           reasoning_effort = None
                                           workdir = Path.GetTempPath()
-                                          tools = [] }
+                                          tools = []
+                                          permission_mode = SessionPermissionMode.Default }
                                       question = None
                                       budget_owner = "shared-session"
                                       budget_limit = None
@@ -219,6 +219,7 @@ let tests =
                                       tokens_charged = 0L
                                       blocked_calls = []
                                       running_calls = 1
+                                      owner_host = None
                                       context =
                                         { estimated_tokens = None
                                           window_tokens = 10000L } }
@@ -420,7 +421,7 @@ let tests =
                                                     original.text
                                                     "explicit retry preserves the original text"
 
-                                                do! presentation.TabToMetric("composer", cancellation.Token)
+                                                do! presentation.TabToMetric("composer:editor", cancellation.Token)
                                                 do! presentation.WaitForEditorCursor(17, cancellation.Token)
 
 

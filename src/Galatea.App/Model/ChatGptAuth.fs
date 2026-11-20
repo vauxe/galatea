@@ -3,7 +3,6 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Threading
-open Galatea.Core
 open ChatGptOAuth
 
 module internal ChatGptAuth =
@@ -12,7 +11,9 @@ module internal ChatGptAuth =
 
     type RefreshResult =
         | Refreshed of Tokens
-        | Rejected of ProviderError
+        | Rejected of ProviderFault
+        /// The refresh token never left this process, so the server cannot have consumed the grant.
+        | NotSent of exn
 
     let private refresh (registration: Registration) (current: Tokens) cancellation =
         task {
@@ -30,6 +31,7 @@ module internal ChatGptAuth =
 
             match result with
             | ChatGptOAuth.Rejected error -> return Rejected error
+            | ChatGptOAuth.NotSent failure -> return NotSent failure
             | Granted root ->
                 let next = tokens DateTimeOffset.UtcNow (Some current) root
 
@@ -80,7 +82,8 @@ module internal ChatGptAuth =
                             ensure current.refreshToken.IsSome "ChatGPT sign-in expired. Run galatea auth login."
                             cancellation.ThrowIfCancellationRequested()
                             // A rotating grant can succeed after caller cancellation. Finish and persist under this lock.
-                            // The journal prevents another process from reusing an uncertain grant after a crash/save failure.
+                            // The marker prevents reuse of a grant whose outcome is uncertain after a crash or failure.
+                            // It is removed when the outcome is known, including a failure before the request was sent.
                             ChatGptCredentials.writeText
                                 marker
                                 "Refresh in progress; sign in again if this file remains."
@@ -107,6 +110,9 @@ module internal ChatGptAuth =
                                         "ChatGPT token refresh was rejected."
 
                                 raise (ProviderErrors.Failure(error, ExecutionEvidence.NotStarted, detail))
+                            | NotSent failure ->
+                                File.Delete marker
+                                raise failure
 
                         cancellation.ThrowIfCancellationRequested()
 
@@ -114,10 +120,7 @@ module internal ChatGptAuth =
                             (List.contains permission current.scopes)
                             "ChatGPT plan permission is no longer granted. Run galatea auth consent."
 
-                        return
-                            ({ headers = [ "Authorization", "Bearer " + current.accessToken ]
-                               onUnauthorized = None }
-                            : ProviderHttp.RequestAuthorization)
+                        return [ "Authorization", "Bearer " + current.accessToken ]
                     } })
 
     let createSource path = createSourceWith refresh path

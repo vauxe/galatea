@@ -222,6 +222,7 @@ let tests =
                                                 Notification.Problem
                                                     { id = None
                                                       session = None
+                                                      code = ProblemCode.Refused
                                                       text = "notice while blocked" }
                                             )
 

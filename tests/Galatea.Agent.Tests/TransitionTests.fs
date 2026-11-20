@@ -1,0 +1,257 @@
+module Galatea.Agent.TransitionTests
+
+open System
+open Expecto
+open FsCheck
+open FsCheck.FSharp
+open Galatea.Agent
+
+let private config =
+    Config.QuickThrowOnFailure.WithMaxTest(400).WithEndSize(40).WithQuietOnSuccess(true)
+
+/// Events that can reach one task in any order.
+type private TaskEvent =
+    | Finish
+    | WaitEnds
+
+let private outcome = Outcome.Returned [ Part.Text "done" ]
+
+let private reports (background: bool) (events: TaskEvent list) =
+    let id = TaskId "t"
+
+    events
+    |> List.fold
+        (fun (state, reports) event ->
+            match event with
+            | Finish ->
+                let next, report = HostState.taskFinished id outcome state
+                next, report :: reports
+            | WaitEnds ->
+                let next, report = HostState.waitEnded id state
+                next, report :: reports)
+        (HostState.taskStarted id background HostState.empty, [])
+    |> fun (state, reports) -> state, List.rev reports
+
+/// Every task delivers its result exactly once: inline to the waiting step, or as one notification.
+let private deliveredOnce (reports: Report list) =
+    let inlineCount =
+        reports
+        |> List.filter (function
+            | Report.Inline _ -> true
+            | _ -> false)
+        |> List.length
+
+    let notifyCount =
+        reports
+        |> List.filter (function
+            | Report.Notify _ -> true
+            | _ -> false)
+        |> List.length
+
+    let handed =
+        reports
+        |> List.exists (function
+            | Report.Background -> true
+            | _ -> false)
+
+    (inlineCount = 1 && notifyCount = 0 && not handed)
+    || (inlineCount = 0 && notifyCount = 1 && handed)
+
+let private session = SessionId "s"
+
+let private message id parent body : Message =
+    { id = MessageId id
+      session = session
+      parent = parent |> Option.map MessageId
+      at = DateTimeOffset.UnixEpoch
+      body = body }
+
+let private task id callId state : TaskRecord =
+    { id = TaskId id
+      session = session
+      callId = callId
+      name = "run"
+      arguments = ""
+      state = state
+      output = FileRef("tasks/" + id)
+      startedAt = None
+      finishedAt = None }
+
+let private stateGen =
+    Gen.elements
+        [ TaskState.Pending
+          TaskState.Waiting
+          TaskState.Running
+          TaskState.Done(Outcome.Returned []) ]
+
+let tests =
+    testList
+        "transitions"
+        [ testList
+              "properties/unit"
+              [ testCase "a task finishing in any order relative to its wait reports exactly once"
+                <| fun () ->
+                    let events =
+                        Gen.elements [ [ Finish; WaitEnds ]; [ WaitEnds; Finish ] ] |> Arb.fromGen
+
+                    Check.One(
+                        config,
+                        Prop.forAll events (fun order ->
+                            let state, reported = reports false order
+                            deliveredOnce reported && state.tasks.IsEmpty)
+                    )
+
+                testCase "a task started in the background always notifies once"
+                <| fun () ->
+                    let state, reported = reports true [ Finish ]
+                    Expect.equal reported [ Report.Notify outcome ] "notified"
+                    Expect.isTrue state.tasks.IsEmpty "slot released"
+
+                testCase "a Session never runs two loops and a wake during a loop reruns once"
+                <| fun () ->
+                    let operations =
+                        Gen.listOf (Gen.elements [ "wake"; "end"; "interrupt" ]) |> Arb.fromGen
+
+                    Check.One(
+                        config,
+                        Prop.forAll operations (fun ops ->
+                            let id = SessionId "s"
+
+                            // Model: `running` follows the transitions; ending only happens while running.
+                            let folded =
+                                ops
+                                |> List.fold
+                                    (fun (state: HostState, running, ok) op ->
+                                        match op with
+                                        | "wake" ->
+                                            let next, start = HostState.wake id state
+                                            next, running || start, ok && not (running && start)
+                                        | "end" when running ->
+                                            let next, again = HostState.loopEnded id state
+                                            // A rerun restarts through wake, as the host does.
+                                            let next, start = if again then HostState.wake id next else next, false
+                                            next, start, ok && (not again || start)
+                                        | "interrupt" -> HostState.interrupt id state, running, ok
+                                        | _ -> state, running, ok)
+                                    (HostState.empty, false, true)
+
+                            let state, running, ok = folded
+                            ok && (state.stepping.Contains id = running))
+                    )
+
+                testCase "recovery settles every unfinished task and answers each unpaired call once"
+                <| fun () ->
+                    let cases =
+                        gen {
+                            let! states = Gen.listOfLength 4 stateGen
+                            let! answered = Gen.listOfLength 4 (Gen.elements [ true; false ])
+                            return List.zip states answered
+                        }
+                        |> Arb.fromGen
+
+                    Check.One(
+                        config,
+                        Prop.forAll cases (fun specs ->
+                            let calls =
+                                specs
+                                |> List.mapi (fun i _ ->
+                                    { id = $"c%d{i}"
+                                      name = "run"
+                                      arguments = "" })
+
+                            let tasks = specs |> List.mapi (fun i (state, _) -> task $"t%d{i}" $"c%d{i}" state)
+
+                            let assistant =
+                                MessageBody.Assistant
+                                    { model = "m"
+                                      parts = []
+                                      calls = calls
+                                      reasoning = None
+                                      native = None
+                                      usage = Usage.zero
+                                      stop = StopReason.ToolUse }
+
+                            let results =
+                                specs
+                                |> List.mapi (fun i (_, answered) -> i, answered)
+                                |> List.filter snd
+                                |> List.map (fun (i, _) ->
+                                    message
+                                        $"r%d{i}"
+                                        (Some "a")
+                                        (MessageBody.Result(
+                                            $"c%d{i}",
+                                            TaskReply.Started(TaskId $"t%d{i}", FileRef "x")
+                                        )))
+
+                            let path = message "a" None assistant :: results
+                            let plan = Recovery.plan tasks path
+
+                            let unfinished =
+                                tasks
+                                |> List.filter (fun t ->
+                                    match t.state with
+                                    | TaskState.Done _ -> false
+                                    | _ -> true)
+                                |> List.map _.id
+                                |> Set.ofList
+
+                            let answeredCalls =
+                                specs
+                                |> List.mapi (fun i (_, answered) -> $"c%d{i}", answered)
+                                |> List.filter snd
+                                |> List.map fst
+                                |> Set.ofList
+
+                            Set.ofList (List.map fst plan.settle) = unfinished
+                            && Set.ofList (List.map fst plan.results) = (Set.ofList (
+                                                                             calls
+                                                                             |> List.map (fun (c: ToolCall) -> c.id)
+                                                                         )
+                                                                         - answeredCalls)
+                            && List.length plan.results = Set.count (Set.ofList (List.map fst plan.results))
+                            && plan.notices
+                               |> List.forall (fun (id, _) ->
+                                   unfinished.Contains id
+                                   && (tasks |> List.exists (fun t -> t.id = id && answeredCalls.Contains t.callId))))
+                    )
+
+                testCase "large text results are saved with a preview and small ones stay inline"
+                <| fun () ->
+                    let outcome, files =
+                        Loop.saveLarge
+                            10
+                            (TaskId "t")
+                            (Outcome.Returned [ Part.Text "short"; Part.Text(String('x', 25)) ])
+
+                    match outcome with
+                    | Outcome.Returned [ Part.Text "short"; Part.Saved(FileRef path, preview) ] ->
+                        Expect.equal preview (String('x', 25)) "preview keeps up to 2,000 characters"
+                        Expect.equal files [ path, String('x', 25) ] "saved file"
+                    | other -> failtestf "unexpected %A" other
+
+                testCase "only rate limits and outages that did not start are retried"
+                <| fun () ->
+                    let error kind started =
+                        { kind = kind
+                          message = ""
+                          started = started
+                          retryAfter = None }
+
+                    let delay = TimeSpan.FromSeconds 1.
+
+                    Expect.equal
+                        (Loop.retryWait (error ProviderErrorKind.RateLimit false) delay)
+                        (Some delay)
+                        "rate limit"
+
+                    Expect.isNone (Loop.retryWait (error ProviderErrorKind.RateLimit true) delay) "started"
+                    Expect.isNone (Loop.retryWait (error ProviderErrorKind.Authentication false) delay) "auth"
+
+                    Expect.equal
+                        (Loop.retryWait
+                            { error ProviderErrorKind.Unavailable false with
+                                retryAfter = Some(TimeSpan.FromMinutes 5.) }
+                            delay)
+                        (Some(TimeSpan.FromSeconds 60.))
+                        "Retry-After is capped" ] ]

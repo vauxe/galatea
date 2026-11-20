@@ -12,20 +12,16 @@ This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defin
 
 | change area | owning document |
 |---|---|
-| CLI, directories, configuration, limits, budgets, backup | [Layout and configuration](docs/layout-and-config.md) |
-| request composition, compaction, notes, history access, retention | [Context and memory](docs/memory.md) |
-| model adapters, dialects, operating instruction | [Provider boundary](docs/providers.md) |
-| Call lifecycle, authority, tools, checks, packages, MCP client | [Tool interface](docs/tool-interface.md) |
-| Docker Sandbox shell | [Shell](docs/shell.md) |
-| child Sessions and briefs | [Delegation](docs/subagents.md) |
+| CLI, directories, configuration, limits, permissions settings, backup | [Configuration and operation](docs/configuration.md) |
+| Sessions, store, ownership, context and compaction, loop, tasks, permission rules, delegation, recovery | [Agent core](docs/agent.md) |
+| model adapters, dialects, operating instruction | [Providers](docs/providers.md) |
+| tools, shell, Docker Sandbox, MCP, Skills, process and network authority | [Execution](docs/execution.md) |
 | client wire messages and transports | [Client protocol](docs/client.md) |
 | client state, effects, and rendering | [Client architecture](src/Galatea.App/Tui/README.md) |
 | terminal interaction | [Terminal client](docs/terminal-client.md) |
 | avatar assets, rendering, lifecycle, and native builds | [Terminal avatar](docs/avatar.md) |
-| test organization, runner, and process fixtures | [Testing](docs/testing.md) |
-| client regression tests and terminal acceptance | [Client testing and acceptance](docs/client-acceptance.md) |
+| test organization, runner, process fixtures, and client acceptance | [Testing](docs/testing.md) |
 | the gap between design and code | [Implementation status](docs/status.md) |
-| process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
 
 [Architecture](ARCHITECTURE.md#responsibilities-and-dependencies) owns module boundaries.
 The [source maps](README.md#documentation) identify implementation files.
@@ -87,7 +83,7 @@ Report any missing acceptance explicitly; describe partial completion at its act
 
 A compatibility baseline is a stored format whose data must remain usable, including internal-use data.
 Before changing persisted data, identify the compatibility baseline.
-Increment `Schema.formatVersion` when SQL, stored records, or codecs become incompatible with that baseline.
+Increment `schemaVersion` in `src/Galatea.Agent/Store.fs` (SQLite `user_version`) when SQL, stored records, or codecs become incompatible with that baseline.
 Keep the version unchanged for compatible changes.
 
 Within one unpublished change, use one new version while no intermediate format requires continued use.
@@ -98,7 +94,7 @@ Do not reuse a version that identifies a compatibility baseline.
 Before the first public release, define the supported storage baseline.
 Add migrations only for formats that need continued use with newer builds.
 Keep strict format and record validation instead of guessing missing fields.
-[Store and backup](docs/layout-and-config.md#store-and-backup) defines current compatibility checks and preservation procedures.
+[Store and backup](docs/configuration.md#store-and-backup) defines current compatibility checks and preservation procedures.
 
 ## Build, test, and run
 
@@ -118,7 +114,7 @@ dotnet run --project tools/Build -- --target check
 | `format` | Tool restore and Fantomas formatting of `src`, `tests`, and `tools` |
 
 Use `dotnet run --project tools/Build -- --list` to list all targets.
-See [README](README.md#quick-start) for first launch and [commands](docs/layout-and-config.md#commands) for host and client modes.
+See [README](README.md#quick-start) for first launch and [commands](docs/configuration.md#commands) for host and client modes.
 During an edit loop, build the owning project and run its affected tests:
 
 ```sh
@@ -133,7 +129,7 @@ Choose verification for the changed contract:
 | Documentation only | Check local links, anchors, and agreement with owning documents and code. A full application build is unnecessary. |
 | Managed code or build configuration | Run affected tests during editing and `check` before handoff. |
 | Avatar native code, shaders, or glyph assets | Also run the relevant [avatar build and hardware checks](docs/avatar.md#resources-and-builds). |
-| Terminal interaction | Also follow [client acceptance](docs/client-acceptance.md). |
+| Terminal interaction | Also follow [client acceptance](docs/testing.md#client-acceptance). |
 
 `check` excludes `avatar-glyphs` and `avatar-native`.
 [CI](.github/workflows/ci.yml) runs native builds and glyph reproduction separately; platform jobs do not establish hardware or live-provider acceptance.
@@ -142,7 +138,7 @@ Report checks that were not run and their effect on acceptance.
 Read [Testing](docs/testing.md) when adding tests or changing their runner.
 It defines kind labels, parallelism, process ownership, timeouts, logs, and platform fixtures.
 Keep independent tests parallel; serialize shared process state and restore it in `finally`.
-Use bounded FsCheck properties for Core contracts, preserving shrinking and replay diagnostics.
+Use bounded FsCheck properties for core contracts, preserving shrinking and replay diagnostics.
 Keep interruption and recovery scenarios as examples.
 Ordinary suites use fake providers; live-provider checks require separate authorization.
 
@@ -160,8 +156,8 @@ Ordinary suites use fake providers; live-provider checks require separate author
 
 ## Secrets and configuration
 
-Follow [credential policy](SECURITY.md#credentials-and-provider-data) and [model configuration](docs/layout-and-config.md#model-providers).
-Preserve the [workspace configuration boundary](docs/layout-and-config.md#project-configuration); project files cannot grant provider or tool authority.
+Follow [credential policy](SECURITY.md#credentials-and-provider-data) and [model configuration](docs/configuration.md#model-providers).
+Preserve the [workspace configuration boundary](docs/configuration.md#project-configuration); project files cannot grant provider or tool authority.
 
 Keep development caches and generated workspace copies under `artifacts/`, outside project `.galatea`.
 Do not commit application data, authentication files, or a generated store.

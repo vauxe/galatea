@@ -1,10 +1,7 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
 open System.IO
-open System.Text
-open System.Text.Json
 open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
@@ -19,7 +16,6 @@ module internal SessionsPanel =
 
         let sessionRows =
             panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
-
 
         focusedSessionId
         |> Option.filter valueIds.Contains
@@ -83,7 +79,7 @@ module internal SessionsPanel =
                       if preview <> "" then
                           let columns = if width >= 100 then 120 else max 12 (width - 12)
 
-                          let excerpt = ClientChrome.abbreviateWithSymbols false columns preview
+                          let excerpt = ClientChrome.abbreviate columns preview
 
                           "Excerpt", excerpt ]
 
@@ -183,25 +179,16 @@ module internal SessionsPanel =
                 |> Seq.tryFind (fun call -> call.session = id && call.state = CallRunState.Blocked)
                 |> Option.map _.call)
 
-        let waiting =
-            snapshot
-            |> Option.bind _.goal
-            |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting)
-
         let needsAttention =
             blocked.IsSome
-            || waiting
             || (snapshot
-                |> Option.exists (fun selected ->
-                    selected.state = SessionRunState.Paused
-                    || selected.state = SessionRunState.Stopped))
+                |> Option.exists (fun selected -> selected.state = SessionRunState.Waiting))
             || (listed |> Option.exists (fun row -> row.priority = 0L))
 
         if needsAttention then
             Some(
                 match blocked with
                 | Some call -> ClientAction.OpenCall call
-                | None when waiting -> ClientAction.OpenPanel PanelKind.Goal
                 | None -> ClientAction.OpenPanel PanelKind.Status
             )
         else
@@ -349,14 +336,10 @@ module internal SessionsPanel =
                   button ("State: " + (stateFilter |> Option.map _.key |> Option.defaultValue "all")) (fun () ->
                       let choices =
                           [ None
-                            Some SessionRunState.Blocked
-                            Some SessionRunState.Running
-                            Some SessionRunState.Runnable
-                            Some SessionRunState.Paused
-                            Some SessionRunState.Stopped
                             Some SessionRunState.Waiting
+                            Some SessionRunState.Running
                             Some SessionRunState.Idle
-                            Some SessionRunState.Ended ]
+                            Some SessionRunState.Closed ]
 
                       let index = choices |> List.findIndex ((=) (pageModel ()).stateFilter)
                       changePage (PanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
@@ -365,7 +348,7 @@ module internal SessionsPanel =
 
         // The retained set records disclosures the user has opened.
         let values =
-            SessionListPresentation.rowsWithSymbols false state sessionRows expandedSessions
+            SessionListPresentation.rows state sessionRows expandedSessions
             |> List.map (fun row ->
                 { row with
                     label = safeDisplay row.label })
@@ -388,7 +371,7 @@ module internal SessionsPanel =
 
         let followUpParent =
             ClientState.selectedSession state
-            |> Option.filter (fun selected -> selected.parent.IsSome && selected.state = SessionRunState.Ended)
+            |> Option.filter (fun selected -> selected.parent.IsSome && selected.state = SessionRunState.Closed)
 
         let cursor = sessionPage |> Option.bind _.cursor |> Option.defaultValue ""
 
@@ -432,7 +415,6 @@ module internal SessionsPanel =
                 |> Option.map (fun index -> index + unavailable.Length)
                 |> Option.defaultValue 0
             | None -> 0
-
 
         let sessionList =
             renderSessionList frame displayedValues focusedIndex sessionListHeight focusedSessionId

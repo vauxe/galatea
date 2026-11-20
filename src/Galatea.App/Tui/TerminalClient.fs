@@ -31,10 +31,6 @@ module TerminalClient =
                 ClientRun(
                     device,
                     copyText,
-                    (fun value ->
-                        match preferencesPath with
-                        | Some path -> ClientPreferences.save path value
-                        | None -> Ok()),
                     preferencesPath,
                     workdir,
                     selector,
@@ -81,7 +77,7 @@ module TerminalClient =
                     runWithPreferences
                         device
                         ignore
-                        ClientPreferences.copyText
+                        ClientClipboard.copyText
                         (Some preferencesPath)
                         workdir
                         selector

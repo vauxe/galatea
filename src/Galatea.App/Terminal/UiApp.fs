@@ -1505,9 +1505,9 @@ type UiApp
                                     while reading && not stop.IsCancellationRequested do
                                         let read = device.Read stop.Token
 
-                                        // A lone Escape becomes a key after a short quiet period.
+                                        // An ambiguous Escape prefix becomes a key after a short quiet period.
                                         let! ready =
-                                            if decoder.HasLoneEscape then
+                                            if decoder.HasAmbiguousEscape then
                                                 Task.WhenAny(read, Task.Delay(30, stop.Token))
                                             else
                                                 Task.FromResult(read :> Task)

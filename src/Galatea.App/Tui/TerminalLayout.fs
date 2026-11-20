@@ -53,7 +53,6 @@ module TerminalLayout =
         | PanelKind.Sessions
         | PanelKind.Search
         | PanelKind.Status
-        | PanelKind.Goal
         | PanelKind.Budget
         | PanelKind.Tools
         | PanelKind.Help

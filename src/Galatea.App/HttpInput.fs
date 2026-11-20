@@ -9,13 +9,12 @@ open System.Security.Cryptography
 open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 open Galatea.Protocol
 
 module internal HttpInput =
     let private maximumInput = ClientLimits.maxObjectUtf8Bytes
 
-    type private HttpTransport(directory: string, maximumClients: int, ready: unit -> unit) =
+    type private HttpTransport(directory: string, maximumClients: int, readTimeout: TimeSpan, ready: unit -> unit) =
         let instance = Guid.NewGuid().ToString("N")
         let accessKey = Convert.ToHexString(RandomNumberGenerator.GetBytes 32)
         let credential = SHA256.HashData(Utf8.encode accessKey)
@@ -32,7 +31,7 @@ module internal HttpInput =
         let mutable requests = 0
         let mutable streams = 0
         let mutable closing = false
-        let mutable published = false
+        let mutable publication: IDisposable option = None
 
         let authenticate (request: HttpListenerRequest) =
             let supplied =
@@ -45,7 +44,9 @@ module internal HttpInput =
                 ReadOnlySpan<byte>(credential)
             )
 
-        let write (context: HttpListenerContext) status notification cancellation =
+        /// Writes one response, even after the request was cancelled, because a response closed
+        /// without a body reaches the client as an empty success. False means the client did not receive it.
+        let write (context: HttpListenerContext) status notification =
             task {
                 let bytes = Utf8.encode (NotificationLine.encode notification)
 
@@ -56,62 +57,68 @@ module internal HttpInput =
 
                     do!
                         context.Response.OutputStream
-                            .WriteAsync(bytes.AsMemory(), cancellation)
+                            .WriteAsync(bytes.AsMemory())
                             .AsTask()
-                            .WaitAsync(TimeSpan.FromSeconds 10., shutdown.Token)
+                            .WaitAsync(TimeSpan.FromSeconds 10.)
+
+                    return true
                 with
-                | :? OperationCanceledException
                 | :? TimeoutException
                 | :? HttpListenerException
                 | :? IOException
-                | :? ObjectDisposedException -> ()
+                | :? ObjectDisposedException -> return false
             }
 
-        let problem context status detail cancellation =
-            write
-                context
-                status
-                (Notification.Problem
-                    { id = None
-                      session = None
-                      text = detail })
-                cancellation
+        let problem code id text =
+            Notification.Problem
+                { id = id
+                  session = None
+                  code = code
+                  text = text }
 
         let fail (handlers: ClientHandlers) failure =
             fatal.TrySetResult failure |> ignore
             handlers.failed failure
             shutdown.Cancel()
 
-        // Handler failures are host faults, even when their type also describes transport I/O.
-        let invoke handlers (cancellation: CancellationToken) action =
-            try
-                Some(action ())
-            with
-            | :? OperationCanceledException when cancellation.IsCancellationRequested -> None
-            // boundary: Synchronous host callback faults escalate to fatal host shutdown instead of transport error.
-            | failure ->
-                fail handlers failure
-                None
+        /// Only storage faults stop the shared host; another fault ends this connection alone.
+        let fault handlers (failure: exn) =
+            match failure with
+            | :? Microsoft.Data.Sqlite.SqliteException -> fail handlers failure
+            | _ -> ()
 
-        // Requests can fault after yielding; these failures still belong to the host boundary,
-        // including IOException and StoreFailure, rather than the HTTP connection's read/write path.
-        let invokeRequest (handlers: ClientHandlers) request (cancellation: CancellationToken) =
+        let readBody (context: HttpListenerContext) (cancellation: CancellationToken) =
             task {
-                try
-                    let! response = handlers.request request cancellation
-                    return Some response
-                with
-                | :? OperationCanceledException when cancellation.IsCancellationRequested -> return None
-                // boundary: Asynchronous host request faults escalate to fatal host shutdown instead of HTTP 500.
-                | failure ->
-                    fail handlers failure
-                    return None
+                use captured = new MemoryStream()
+                let buffer = Array.zeroCreate<byte> 8192
+                let mutable reading = true
+
+                while reading do
+                    let! count = context.Request.InputStream.ReadAsync(buffer.AsMemory(), cancellation)
+
+                    if count = 0 then
+                        reading <- false
+                    elif captured.Length + int64 count > int64 maximumInput then
+                        raise (InvalidDataException "Request exceeds input limit.")
+                    else
+                        captured.Write(buffer, 0, count)
+
+                return Utf8.decode (captured.ToArray())
             }
 
         let handle (handlers: ClientHandlers) (context: HttpListenerContext) cancellation id isEvent =
             task {
-                use timeout =
+                use connection =
                     CancellationTokenSource.CreateLinkedTokenSource(cancellation, shutdown.Token)
+
+                // Every request path answers; a connection whose answer could not be written is aborted.
+                let answered = ref false
+
+                let answer status notification =
+                    task {
+                        let! sent = write context status notification
+                        answered.Value <- sent
+                    }
 
                 try
                     context.Response.Headers["Cache-Control"] <- "no-store"
@@ -119,7 +126,7 @@ module internal HttpInput =
                     try
                         if not (authenticate context.Request) then
                             context.Response.Headers["WWW-Authenticate"] <- "Bearer"
-                            do! problem context 401 "Authentication required." timeout.Token
+                            do! answer 401 (problem ProblemCode.InvalidRequest None "Authentication required.")
                         else
                             let path =
                                 context.Request.Url
@@ -129,37 +136,43 @@ module internal HttpInput =
 
                             match context.Request.HttpMethod, path with
                             | "POST", "/request" ->
-                                timeout.CancelAfter(TimeSpan.FromSeconds 10.)
-
                                 if context.Request.ContentLength64 > int64 maximumInput then
                                     context.Response.KeepAlive <- false
-                                    do! problem context 413 "Request exceeds input limit." timeout.Token
+                                    do! answer 413 (problem ProblemCode.TooLarge None "Request exceeds input limit.")
                                 else
-                                    use captured = new MemoryStream()
-                                    let buffer = Array.zeroCreate<byte> 8192
-                                    let mutable reading = true
-
-                                    while reading do
-                                        let! count =
-                                            context.Request.InputStream.ReadAsync(buffer.AsMemory(), timeout.Token)
-
-                                        if count = 0 then
-                                            reading <- false
-                                        elif captured.Length + int64 count > int64 maximumInput then
-                                            raise (InvalidDataException "Request exceeds input limit.")
-                                        else
-                                            captured.Write(buffer, 0, count)
-
-                                    let raw = Utf8.decode (captured.ToArray())
+                                    // Only the body read has a deadline; the handler runs until it answers or the host stops.
+                                    use reading = CancellationTokenSource.CreateLinkedTokenSource connection.Token
+                                    reading.CancelAfter readTimeout
+                                    let! raw = readBody context reading.Token
 
                                     match Protocol.decode maximumInput raw with
-                                    | Error error -> do! write context 400 (Notification.Problem error) timeout.Token
+                                    | Error error -> do! answer 400 (Notification.Problem error)
                                     | Ok request ->
-                                        timeout.Token.ThrowIfCancellationRequested()
+                                        let requestId = Some(Request.id request)
 
-                                        match! invokeRequest handlers request timeout.Token with
-                                        | Some response -> do! write context 200 response timeout.Token
-                                        | None -> ()
+                                        try
+                                            let! response = handlers.request request connection.Token
+                                            do! answer 200 response
+                                        with
+                                        | :? OperationCanceledException when connection.IsCancellationRequested ->
+                                            do!
+                                                answer
+                                                    503
+                                                    (problem
+                                                        ProblemCode.Unavailable
+                                                        requestId
+                                                        "The host stopped before answering the request.")
+                                        // boundary: ClientHandlers.respond answers handler faults; an escaping storage failure stops the host.
+                                        | failure ->
+                                            fault handlers failure
+
+                                            do!
+                                                answer
+                                                    500
+                                                    (problem
+                                                        ProblemCode.Internal
+                                                        requestId
+                                                        ("The host could not complete the request: " + failure.Message))
                             | "GET", "/events" ->
                                 context.Response.ContentType <- "application/x-ndjson; charset=utf-8"
                                 context.Response.SendChunked <- true
@@ -171,17 +184,21 @@ module internal HttpInput =
                                     new ClientOutput(
                                         output,
                                         ClientTransports.outputBytes,
-                                        (fun () -> timeout.Cancel()),
-                                        timeout.Token
+                                        (fun () -> connection.Cancel()),
+                                        connection.Token
                                     )
 
                                 lock publicationGate (fun () ->
                                     clients[id] <- writer
 
-                                    invoke handlers timeout.Token handlers.snapshots
-                                    |> Option.iter (List.iter (NotificationLine.encode >> writer.Send))
-                                    // Flush headers even when the initial Session set is empty.
-                                    writer.Heartbeat())
+                                    try
+                                        handlers.snapshots () |> List.iter (NotificationLine.encode >> writer.Send)
+                                        // Flush headers even when the initial Session set is empty.
+                                        writer.Heartbeat()
+                                    // boundary: A snapshot fault closes this stream; a storage failure also stops the host.
+                                    with failure ->
+                                        fault handlers failure
+                                        writer.Disconnect())
 
                                 try
                                     while not writer.Cancellation.IsCancellationRequested do
@@ -192,18 +209,32 @@ module internal HttpInput =
 
                                 lock publicationGate (fun () -> clients.TryRemove id |> ignore)
                                 do! writer.Complete()
-                            | _ -> do! problem context 404 "Use POST /request or GET /events." timeout.Token
+                            | _ ->
+                                do!
+                                    answer
+                                        404
+                                        (problem ProblemCode.InvalidRequest None "Use POST /request or GET /events.")
                     with
                     | :? InvalidDataException ->
-                        do! problem context 413 "Request exceeds input limit." CancellationToken.None
+                        do! answer 413 (problem ProblemCode.TooLarge None "Request exceeds input limit.")
                     | :? DecoderFallbackException ->
-                        do! problem context 400 "Request must be UTF-8." CancellationToken.None
-                    | :? OperationCanceledException when timeout.IsCancellationRequested -> ()
+                        do! answer 400 (problem ProblemCode.InvalidRequest None "Request must be UTF-8.")
+                    | :? OperationCanceledException when isEvent -> ()
+                    | :? OperationCanceledException when connection.IsCancellationRequested ->
+                        do!
+                            answer
+                                503
+                                (problem ProblemCode.Unavailable None "The host stopped before reading the request.")
+                    | :? OperationCanceledException ->
+                        do!
+                            answer
+                                408
+                                (problem ProblemCode.Unavailable None "The request body was not received in time.")
                     | :? HttpListenerException
                     | :? IOException
                     | :? ObjectDisposedException -> ()
-                    // boundary: Per-connection worker escalates unexpected non-transport exceptions to host shutdown.
-                    | failure -> fail handlers failure
+                    // boundary: An unexpected connection fault ends this connection; a storage failure also stops the host.
+                    | failure -> fault handlers failure
                 finally
                     lock publicationGate (fun () -> clients.TryRemove id |> ignore)
 
@@ -213,14 +244,16 @@ module internal HttpInput =
                         else
                             requests <- requests - 1)
 
-                    context.Response.Close()
+                    if isEvent || answered.Value then
+                        context.Response.Close()
+                    else
+                        context.Response.Abort()
             }
 
         let complete () =
             task {
                 lock admissionGate (fun () -> closing <- true)
                 shutdown.Cancel()
-                listener.Stop()
 
                 lock publicationGate (fun () ->
                     for writer in clients.Values do
@@ -231,9 +264,11 @@ module internal HttpInput =
                 if tasks.Length > 0 then
                     do! Task.WhenAll tasks
 
-                if published then
-                    BackendDiscovery.remove directory instance
-                    published <- false
+                // Stopping the listener closes open responses as empty successes, so it waits for every answer.
+                listener.Stop()
+
+                publication |> Option.iter _.Dispose()
+                publication <- None
             }
 
         interface ClientTransport with
@@ -274,19 +309,19 @@ module internal HttpInput =
                         with :? HttpListenerException when observations < 9 ->
                             observations <- observations + 1
 
-                    let publication =
+                    let published =
                         BackendDiscovery.publish
                             directory
-                            { instance = instance
-                              endpoint = endpoint
-                              accessKey = accessKey }
+                            (HostRecord.Shared
+                                { instance = instance
+                                  endpoint = endpoint
+                                  accessKey = accessKey })
 
-                    match publication with
+                    match published with
                     | Error detail -> return Error detail
-                    | Ok() ->
-                        published <- true
+                    | Ok record ->
+                        publication <- Some(record :> IDisposable)
                         ready ()
-                        use _stop = linked.Token.Register(fun () -> listener.Stop())
 
                         let! failure =
                             task {
@@ -356,11 +391,14 @@ module internal HttpInput =
             member _.Dispose() =
                 shutdown.Cancel()
                 listener.Close()
-
-                if published then
-                    BackendDiscovery.remove directory instance
+                publication |> Option.iter _.Dispose()
+                publication <- None
 
                 shutdown.Dispose()
 
+    let createWithReadTimeout directory maximumClients readTimeout ready =
+        new HttpTransport(directory, maximumClients, readTimeout, ready) :> ClientTransport
+
+    /// Bounds each request body read; handlers are bounded only by host cancellation.
     let create directory maximumClients ready =
-        new HttpTransport(directory, maximumClients, ready) :> ClientTransport
+        createWithReadTimeout directory maximumClients (TimeSpan.FromSeconds 10.) ready

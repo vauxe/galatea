@@ -1,0 +1,151 @@
+namespace Galatea.Agent
+
+open System
+
+type SessionId = SessionId of string
+type MessageId = MessageId of string
+type TaskId = TaskId of string
+
+/// A file stored under a Session directory, named relative to that directory.
+type FileRef = FileRef of string
+
+/// Who produced an input. The model sees this provenance with the content.
+[<RequireQualifiedAccess>]
+type Source =
+    | User
+    | Agent of SessionId
+    | Task of TaskId
+    | Harness of string
+
+[<RequireQualifiedAccess>]
+type Part =
+    | Text of string
+    | Image of FileRef * mediaType: string
+    /// Output too large to inline: a preview for the model and the saved full text.
+    | Saved of FileRef * preview: string
+
+/// One tool call as the provider issued it.
+type ToolCall =
+    { id: string
+      name: string
+      arguments: string }
+
+[<RequireQualifiedAccess>]
+type Outcome =
+    | Returned of Part list
+    | Failed of string
+    | Denied of string
+    /// Never started, or stopped before it started.
+    | Cancelled
+    /// Started, but its result was not observed.
+    | Unknown of string
+
+[<RequireQualifiedAccess>]
+type TaskState =
+    | Pending
+    /// A permission prompt is open.
+    | Waiting
+    | Running
+    | Done of Outcome
+
+[<RequireQualifiedAccess>]
+type StopReason =
+    | Natural
+    | ToolUse
+    | OutputLimit
+    | ContextLimit
+    | Other of string
+
+/// Token counts as providers report them. `input` counts all input tokens, including cached
+/// ones; `cacheRead` and `cacheWrite` are subsets of it.
+type Usage =
+    { input: int64
+      output: int64
+      cacheRead: int64
+      cacheWrite: int64 }
+
+module Usage =
+    let zero =
+        { input = 0L
+          output = 0L
+          cacheRead = 0L
+          cacheWrite = 0L }
+
+    let add a b =
+        { input = a.input + b.input
+          output = a.output + b.output
+          cacheRead = a.cacheRead + b.cacheRead
+          cacheWrite = a.cacheWrite + b.cacheWrite }
+
+    /// Tokens charged against a Session budget.
+    let spent usage = usage.input + usage.output
+
+type AssistantTurn =
+    {
+        model: string
+        parts: Part list
+        calls: ToolCall list
+        reasoning: string option
+        /// Provider replay data, opaque to the core.
+        native: string option
+        usage: Usage
+        stop: StopReason
+    }
+
+/// The reply paired with a tool call before the next model request.
+[<RequireQualifiedAccess>]
+type TaskReply =
+    /// The task completed within its inline wait.
+    | Finished of Outcome
+    /// The task continues in the background; a notification follows its completion.
+    | Started of TaskId * output: FileRef
+
+[<RequireQualifiedAccess>]
+type MessageBody =
+    | Input of Source * Part list
+    | Assistant of AssistantTurn
+    | Result of callId: string * TaskReply
+    /// A compaction boundary. Context starts here.
+    | Summary of string
+    | Notice of string
+
+type Message =
+    { id: MessageId
+      session: SessionId
+      parent: MessageId option
+      at: DateTimeOffset
+      body: MessageBody }
+
+[<RequireQualifiedAccess>]
+type PermissionMode =
+    | Default
+    | AcceptEdits
+    | Plan
+    | Auto
+    | Bypass
+
+type Settings =
+    { model: string
+      effort: string option
+      directory: string
+      tools: Set<string>
+      mode: PermissionMode }
+
+type Session =
+    { id: SessionId
+      parent: SessionId option
+      root: SessionId
+      title: string option
+      head: MessageId option
+      settings: Settings
+      spent: Usage
+      budget: int64 option
+      closed: bool }
+
+/// Display state derived from the Session, its tasks, and its loop. It is never stored.
+[<RequireQualifiedAccess>]
+type SessionState =
+    | Idle
+    | Running
+    | WaitingForUser of TaskId list
+    | Closed

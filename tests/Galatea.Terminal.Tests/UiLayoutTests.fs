@@ -34,12 +34,8 @@ let tests =
         "ui layout"
         [ testList
               "unit"
-              [ testCase "simple symbols change border and selection markers while preserving user text"
+              [ testCase "border and selection markers preserve user text"
                 <| fun () ->
-                    let simple =
-                        { Theme.Plain with
-                            SimpleSymbols = true }
-
                     let border =
                         Ui.border
                             { Style = Style.Default
@@ -49,7 +45,6 @@ let tests =
                         |> Ui.fixedWidth 8
                         |> Ui.fixedHeight 3
 
-                    Expect.equal (render simple 8 3 "" border) [ "+------+"; "|      |"; "+------+" ] "ASCII border"
                     Expect.equal (firstRow Theme.Plain 8 3 "" border) "╭──────╮" "normal border"
 
                     let list =
@@ -63,8 +58,8 @@ let tests =
                               OnActivate = ignore }
                         |> Ui.key "list"
 
-                    let selectedRow = render simple 16 1 "list" list |> List.head
-                    Expect.equal (selectedRow.TrimEnd()) "> › … literal" "only marker changes"
+                    let selectedRow = render Theme.Plain 16 1 "list" list |> List.head
+                    Expect.stringEnds (selectedRow.TrimEnd()) "› … literal" "only the marker precedes user text"
 
                 testCase "pages sharing a list control retain independent selection and scroll"
                 <| fun () ->
@@ -94,17 +89,11 @@ let tests =
                     Expect.equal state.Scrolls["first"] 10 "first page scroll survives"
                     Expect.equal state.Scrolls["second"] 2 "second page scroll survives"
 
-                testCase "simple ellipsis reserves three cells without splitting wide graphemes"
+                testCase "ellipsis reserves one cell without splitting wide graphemes"
                 <| fun () ->
                     let text = Ui.spans Ellipsis [ [ Ui.span "中👍🏽abcd" Style.Default ] ]
 
-                    let simple =
-                        { Theme.Plain with
-                            SimpleSymbols = true }
-
-                    Expect.equal (firstRow simple 7 1 "" text) "中👍🏽..." "whole wide clusters precede ASCII marker"
                     Expect.equal (firstRow Theme.Plain 7 1 "" text) "中👍🏽ab…" "normal marker uses one cell"
-                    Expect.equal (firstRow simple 2 1 "" text) ".." "marker adapts to a two-cell viewport"
 
                 testCase "a long border title keeps the right border and whole graphemes"
                 <| fun () ->
@@ -117,11 +106,10 @@ let tests =
                         |> Ui.fixedWidth 8
                         |> Ui.fixedHeight 3
 
-                    let simple =
-                        { Theme.Plain with
-                            SimpleSymbols = true }
-
-                    Expect.equal (firstRow simple 8 3 "" border) "+- ...-+" "title clipping reserves the closing border"
+                    let top = firstRow Theme.Plain 8 3 "" border
+                    Expect.stringStarts top "╭─" "title clipping keeps the opening border"
+                    Expect.stringEnds top "─╮" "title clipping reserves the closing border"
+                    Expect.stringContains top "…" "a clipped title is marked"
 
                 testCase "prose wraps at complete graphemes and keeps Chinese punctuation with text"
                 <| fun () ->

@@ -2,10 +2,7 @@ namespace Galatea.Tui
 
 open System
 open System.Collections.Generic
-open System.IO
-open System.Text
 open System.Text.Json
-open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
 
@@ -53,7 +50,7 @@ module TerminalHelp =
         + "Exit or delete forward: "
         + configured KeyActionId.ComposerExit
         + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. Use /quit to exit explicitly.\n\n"
-        + "Move between controls and reading areas: Up/Down switch rows, Left/Right switch tabs (Status, Config, Tools, Goal) or cycle values directly in Config, Enter edits boxed text fields inline, and "
+        + "Move between controls and reading areas: Up/Down switch rows, Left/Right switch tabs (Status, Config, Tools, Budget) or cycle values directly in Config, Enter edits boxed text fields inline, and "
         + configured KeyActionId.PanelNextControl
         + " / "
         + configured KeyActionId.PanelPreviousControl
@@ -76,7 +73,7 @@ module TerminalHelp =
         + shortcuts
 
 module SessionListPresentation =
-    let rowsWithSymbols simpleSymbols (state: ClientSnapshot) (loaded: SessionListEntry list) (expanded: Set<string>) =
+    let rows (state: ClientSnapshot) (loaded: SessionListEntry list) (expanded: Set<string>) =
         let callsBySession =
             state.calls
             |> Map.toSeq
@@ -117,16 +114,12 @@ module SessionListPresentation =
                     |> Seq.tryHead
 
                 let priority, activity =
-                    match active, snapshot.goal with
-                    | Some call, _ when call.state = CallRunState.Blocked -> 0L, "Needs resolution: " + call.target.name
-                    | _ when snapshot.state = SessionRunState.Blocked -> 0L, "Needs resolution"
-                    | _ when snapshot.state = SessionRunState.Paused -> 0L, "Paused"
-                    | _ when snapshot.state = SessionRunState.Stopped -> 0L, "Stopped"
-                    | _, Some goal when goal.state = GoalRunState.Waiting -> 0L, "Goal waiting: " + goal.reason
-                    | _ when snapshot.state = SessionRunState.Ended -> 2L, "Ended"
-                    | Some call, _ -> 1L, "Running " + call.target.name
-                    | _ when snapshot.state = SessionRunState.Running -> 1L, "Running model request"
-                    | _ when snapshot.state = SessionRunState.Runnable -> 1L, "Ready to respond"
+                    match active with
+                    | Some call when call.state = CallRunState.Blocked -> 0L, "Needs resolution: " + call.target.name
+                    | _ when snapshot.state = SessionRunState.Waiting -> 0L, "Waiting for you"
+                    | _ when snapshot.state = SessionRunState.Closed -> 2L, "Closed"
+                    | Some call -> 1L, "Running " + call.target.name
+                    | _ when snapshot.state = SessionRunState.Running -> 1L, "Running"
                     | _ -> 2L, "Idle"
 
                 let lastActivity =
@@ -211,19 +204,9 @@ module SessionListPresentation =
 
             let childCount = children id |> List.length
 
-            let marker =
-                if Set.contains id expanded then
-                    if simpleSymbols then "[-]" else "▾"
-                elif simpleSymbols then
-                    "[+]"
-                else
-                    "▸"
+            let marker = if Set.contains id expanded then "▾" else "▸"
 
-            let branch =
-                if simpleSymbols then
-                    (if isLast then "'- " else "|- ")
-                else
-                    (if isLast then "╰─ " else "├─ ")
+            let branch = (if isLast then "╰─ " else "├─ ")
 
             let prefix =
                 if parent <> "" then
@@ -240,14 +223,11 @@ module SessionListPresentation =
               label =
                 prefix
                 + SessionDisplay.listed item
-                + (if simpleSymbols then "; " else " · ")
+                + " · "
                 + item.activity
-                + (if simpleSymbols then "; " else " · ")
+                + " · "
                 + binding.workdir
               hasChildren = childCount > 0 })
-
-    let rows state loaded expanded =
-        rowsWithSymbols false state loaded expanded
 
 /// Reconcile accepted reader source changes before constructing the view.
 module TerminalPanelState =
@@ -288,28 +268,14 @@ module TerminalPanelState =
                             | _ -> readers.Add(key, value)) } }
 
     let presentReader target (state: ClientSnapshot) =
-        let readerState =
-            state.panel
-            |> Option.filter (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
-            |> Option.bind _.reader
-            |> Option.orElseWith (fun () ->
-                state.panels
-                |> Map.values
-                |> Seq.tryFind (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
-                |> Option.bind _.reader)
-            |> Option.orElseWith (fun () ->
-                state.panelStates.TryFind target
-                |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader)
-                |> Option.bind _.reader)
+        let readerState = ClientPanels.readerPanel target state |> Option.bind _.reader
 
         match readerState |> Option.bind sourceEntry with
         | None -> state
         | Some entry ->
             let key = ReaderKey.Panel(target, PanelKind.Reader, None)
 
-            let saved =
-                state.interaction.readers.TryFind key
-                |> Option.defaultWith (fun () -> TranscriptState())
+            let saved = state.interaction.reader key
 
             let changedSource =
                 saved.Entries
@@ -326,7 +292,6 @@ module TerminalPanelState =
                     interaction =
                         { state.interaction with
                             readers = state.interaction.readers.Add(key, next) } }
-
 
 type private ToolDetailsRenderCache =
     { detailsItem: ClientItem
@@ -348,15 +313,7 @@ module ItemCaptureSource =
 
         origin
         |> Option.orElseWith (fun () ->
-            state.panel
-            |> Option.filter (fun panel -> panel.owner = state.selected && panel.name = PanelKind.Reader)
-            |> Option.orElseWith (fun () ->
-                state.panels
-                |> Map.values
-                |> Seq.tryFind (fun panel -> panel.owner = state.selected && panel.name = PanelKind.Reader))
-            |> Option.orElseWith (fun () ->
-                state.panelStates.TryFind state.selected
-                |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader))
+            ClientPanels.readerPanel state.selected state
             |> Option.bind _.data
             |> Option.bind ClientPanelData.workspaceText)
 

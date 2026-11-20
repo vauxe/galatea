@@ -9,8 +9,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open Galatea.Core
-open Galatea.Runtime
 
 let ok =
     function
@@ -21,18 +19,6 @@ let requireOk label =
     function
     | Ok value -> value
     | Error error -> failtestf "%s failed: %A" label error
-
-let limits =
-    { maxParts = 16
-      maxInlineUtf8Bytes = 65_536L
-      maxReferencedBytes = 1_048_576L
-      maxPreviewUtf8Bytes = 4096L }
-
-let body text = Content.text limits text |> ok
-let exact text = ExactText.tryCreate 65_536L text |> ok
-
-let now () =
-    Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
 let json (value: 'T) = JsonSerializer.Serialize value
 
@@ -71,13 +57,25 @@ let eventually (seconds: float) label predicate =
             do! Task.Delay 20
     }
 
-let executePrepared
-    contentLimits
-    (adapter: ToolAdapter)
-    (context: OperationContext)
-    request
-    (cancellation: CancellationToken)
-    =
-    match adapter.prepare context.callId request with
-    | Ok prepared -> prepared.run context cancellation
-    | Error reason -> Task.FromResult(CallOutcome.Refused(Problem.create (Content.text contentLimits reason |> ok)))
+/// The endpoint `galatea open` would choose: the only live shared host, or None when there is none.
+let internal sharedEndpoint directory =
+    match
+        BackendDiscovery.list directory
+        |> Result.defaultWith failtest
+        |> BackendDiscovery.select None
+    with
+    | Ok endpoint -> Some endpoint
+    | Error None -> None
+    | Error(Some listing) -> failtestf "several shared hosts are running:\n%s" listing
+
+/// Whether a shared host of `directory` is live and listening.
+let internal hasSharedHost directory =
+    sharedEndpoint directory |> Option.isSome
+
+/// The registry record of the only live shared host.
+let internal sharedRecordPath directory =
+    let endpoint =
+        sharedEndpoint directory
+        |> Option.defaultWith (fun () -> failtest "no shared host is running")
+
+    Path.Combine(directory, "hosts", endpoint.instance + ".json")

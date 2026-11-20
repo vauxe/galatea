@@ -11,13 +11,13 @@ let private session id title =
       title = Some title
       preview = ""
       parent = None
-      state = SessionRunState.Working
-      goal = None
+      state = SessionRunState.Running
       binding =
         { model = "fixture"
           reasoning_effort = None
           workdir = "/project"
-          tools = [] }
+          tools = []
+          permission_mode = SessionPermissionMode.Default }
       question = None
       budget_owner = id
       budget_limit = None
@@ -30,6 +30,7 @@ let private session id title =
       tokens_charged = 4L
       blocked_calls = []
       running_calls = 1
+      owner_host = None
       context =
         { estimated_tokens = None
           window_tokens = 1000L } }
@@ -74,7 +75,7 @@ let tests =
 
                     Expect.equal
                         (ClientChrome.execution running)
-                        "Shell running; working"
+                        "Shell running; running"
                         "agent activity remains visible"
 
                     let missing = { running with sessions = Map.empty }
@@ -123,10 +124,7 @@ let tests =
 
                         for width in [ 32; 80; 120 ] do
                             let ribbon =
-                                ClientChrome.topRibbonSpans
-                                    (TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
-                                    width
-                                    current
+                                ClientChrome.topRibbonSpans (TerminalTheme.createForBackground None) width current
                                 |> List.map _.Text
                                 |> String.concat ""
 
@@ -171,8 +169,7 @@ let tests =
                 <| fun _ ->
                     let current = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
                     let ribbon = ClientChrome.topRibbonSpans palette 100 current
                     let horizon = ClientChrome.horizonSpans palette 100 0 true current
@@ -224,8 +221,7 @@ let tests =
                                         gitBranchCache = Some("/project", Some "abcd-one", Some "topic") }
                                 ) }
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
                     let horizon = ClientChrome.horizonSpans palette 180 0 false current
                     let ribbon = ClientChrome.topRibbonSpans palette 180 current
@@ -268,8 +264,7 @@ let tests =
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
                     for estimated, displayed, color in
                         [ 690L, "69%", palette.Muted
@@ -295,29 +290,17 @@ let tests =
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor (Some(18uy, 20uy, 26uy))
+                    let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                    let waiting =
-                        { revision = 1L
-                          state = GoalRunState.Waiting
-                          objective = "Wait"
-
-                          reason = ""
-                          evidence = [] }
-
-                    for stateName, blockedCalls, goal, connected, label, color in
-                        [ "failed", [], None, true, "Failed", palette.Error
-                          "paused", [], None, true, "Paused", palette.Attention
-                          "stopped", [], None, true, "Stopped", palette.Attention
-                          "working", [ "call-one" ], None, true, "Blocked", palette.Attention
-                          "working", [], Some waiting, true, "◎ Wait", palette.Attention
-                          "failed", [], None, false, "Disconnected", palette.Attention ] do
+                    for stateName, blockedCalls, connected, label, color in
+                        [ "waiting", [], true, "Waiting for you", palette.Attention
+                          "running", [ "call-one" ], true, "Waiting for you", palette.Attention
+                          "closed", [], true, "Closed", palette.Muted
+                          "idle", [], false, "Disconnected", palette.Attention ] do
                         let snapshot =
                             { original.sessions["abcd-one"] with
-                                state = SessionRunState.ofKey stateName
+                                state = (WireCases.tryFind<SessionRunState> stateName |> Option.get)
                                 blocked_calls = blockedCalls
-                                goal = goal
                                 context =
                                     { estimated_tokens = Some 960L
                                       window_tokens = 1000L } }
@@ -338,8 +321,7 @@ let tests =
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     for connected in [ true; false ] do
                         let current =
@@ -406,10 +388,7 @@ let tests =
                         "charges and remaining balance never fabricate a total"
                 testCase "directory abbreviation preserves the final component"
                 <| fun _ ->
-                    Expect.equal
-                        (ClientChrome.directory false 16 "/very/long/parent/project")
-                        "…/project"
-                        "basename survives"
+                    Expect.equal (ClientChrome.directory 16 "/very/long/parent/project") "…/project" "basename survives"
                 testCase "duplicate titles have distinct stable identities"
                 <| fun _ ->
                     let original = state ()
@@ -472,8 +451,7 @@ let tests =
                 <| fun _ ->
                     let disconnected = { state () with connected = false }
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     for width in [ 18; 38; 78; 118 ] do
                         let line = ClientChrome.topRibbonSpans palette width disconnected |> spanText
@@ -486,14 +464,13 @@ let tests =
 
                     Expect.stringContains
                         (ClientChrome.details disconnected)
-                        "Last known execution: working"
+                        "Last known execution: running"
                         "execution is not asserted current"
                 testCase "long unicode paths fit without displacing target or horizon metrics"
                 <| fun _ ->
                     let initial = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let updated =
                         { initial with
@@ -519,8 +496,7 @@ let tests =
                 <| fun _ ->
                     let current = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let ribbon = ClientChrome.topRibbonSpans palette 80 current |> spanText
                     let shownHorizon = ClientChrome.horizonSpans palette 80 0 true current |> spanText
@@ -552,8 +528,7 @@ let tests =
                 <| fun _ ->
                     let draft = ClientState.create "/project" "main"
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let ribbon =
                         ClientChrome.topRibbonSpans palette 78 draft
@@ -568,8 +543,7 @@ let tests =
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let fullModel = "vendor/gpt-6-luna-2026-09-29"
 
@@ -596,12 +570,11 @@ let tests =
                     Expect.stringContains narrow "62%" "context survives an ordinary horizon"
                     Expect.isFalse (narrow.Contains "working") "main activity stays in the conversation"
                     Expect.stringContains (ClientChrome.details current) fullModel "full ID is inspectable in Status"
-                testCase "unknown context stays hidden and failures keep priority"
+                testCase "unknown context stays hidden and known context fits compact rows"
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let unknown = ClientChrome.horizonSpans palette 80 0 false original |> spanText
                     Expect.isFalse (unknown.Contains "%") "unknown estimate creates no percentage"
@@ -621,30 +594,27 @@ let tests =
                         ((ClientChrome.horizonSpans palette 80 0 false zeroWindow |> spanText).Contains "%")
                         "a zero window never creates a percentage"
 
-                    let failed =
+                    let known =
                         { original with
                             sessions =
                                 original.sessions.Add(
                                     "abcd-one",
                                     { original.sessions["abcd-one"] with
-                                        state = SessionRunState.Failed
                                         context =
                                             { estimated_tokens = Some 620L
                                               window_tokens = 1000L } }
                                 ) }
 
-                    let ribbon = ClientChrome.topRibbonSpans palette 38 failed |> spanText
-                    let horizon = ClientChrome.horizonSpans palette 38 0 false failed |> spanText
-                    Expect.stringContains ribbon "Failed" "failure is visible at compact width"
-                    Expect.stringContains horizon "62%" "context remains visible with the failure"
+                    let ribbon = ClientChrome.topRibbonSpans palette 38 known |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 38 0 false known |> spanText
+                    Expect.stringContains horizon "62%" "known context is visible at compact width"
                     Expect.isLessThanOrEqual (TextWidth.measure ribbon) 38 "ribbon fits the row"
                     Expect.isLessThanOrEqual (TextWidth.measure horizon) 38 "horizon fits the row"
                 testCase "model, reasoning, and context render in a fixed order in horizon"
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let current =
                         { original with
@@ -664,25 +634,82 @@ let tests =
                     Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("effort high")) "model precedes reasoning"
                     Expect.isTrue (line.IndexOf("effort high") < line.IndexOf("62%")) "reasoning precedes context"
 
-                    let ended =
+                    let closed =
                         { current with
                             sessions =
                                 current.sessions.Add(
                                     "abcd-one",
                                     { current.sessions["abcd-one"] with
-                                        state = SessionRunState.Ended }
+                                        state = SessionRunState.Closed }
                                 ) }
 
                     Expect.stringContains
-                        (ClientChrome.topRibbonSpans palette 80 ended |> spanText)
-                        "Ended"
-                        "ended state remains explicit in top ribbon"
+                        (ClientChrome.topRibbonSpans palette 80 closed |> spanText)
+                        "Closed"
+                        "closed state remains explicit in top ribbon"
+                testCase "a non-default permission mode stays visible in the horizon"
+                <| fun _ ->
+                    let palette = TerminalTheme.createForBackground None
+                    let initial = state ()
+
+                    let withMode mode =
+                        { initial with
+                            sessions =
+                                initial.sessions.Add(
+                                    "abcd-one",
+                                    { initial.sessions["abcd-one"] with
+                                        binding =
+                                            { initial.sessions["abcd-one"].binding with
+                                                permission_mode = mode } }
+                                ) }
+
+                    let horizon mode =
+                        ClientChrome.horizonSpans palette 120 0 false (withMode mode) |> spanText
+
+                    Expect.stringContains (horizon SessionPermissionMode.Plan) "plan mode" "plan is labeled"
+
+                    Expect.stringContains
+                        (horizon SessionPermissionMode.Bypass)
+                        "bypass permissions"
+                        "bypass is labeled"
+
+                    Expect.isFalse ((horizon SessionPermissionMode.Default).Contains " mode") "default needs no label"
+
+                testCase "a Session another host runs is marked read-only with its owner"
+                <| fun _ ->
+                    let palette = TerminalTheme.createForBackground None
+                    let initial = state ()
+
+                    let elsewhere =
+                        { initial with
+                            sessions =
+                                initial.sessions.Add(
+                                    "abcd-one",
+                                    { initial.sessions["abcd-one"] with
+                                        state = SessionRunState.Idle
+                                        running_calls = 0
+                                        owner_host = Some "0123abcd" }
+                                ) }
+
+                    Expect.stringContains
+                        (ClientChrome.topRibbonSpans palette 100 elsewhere |> spanText)
+                        "Runs in another host"
+                        "the ribbon marks the Session"
+
+                    Expect.stringContains
+                        (ClientChrome.topRibbonSpans palette 50 elsewhere |> spanText)
+                        "Read-only"
+                        "compact ribbons keep a short mark"
+
+                    Expect.stringContains
+                        (ClientChrome.details elsewhere)
+                        "Owner: host 0123abcd"
+                        "details name the owner"
                 testCase "long title and path keep session identity and fit within 80 columns"
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let fullModel = "vendor/gpt-6-luna-2026-09-29"
 
@@ -720,8 +747,7 @@ let tests =
                 <| fun _ ->
                     let original = state ()
 
-                    let palette =
-                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+                    let palette = TerminalTheme.createForBackground None
 
                     let current =
                         { original with
@@ -744,14 +770,14 @@ let tests =
                     let home =
                         System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile)
 
-                    Expect.equal (ClientChrome.directory false 80 (home + "/project")) "~/project" "home is abbreviated"
+                    Expect.equal (ClientChrome.directory 80 (home + "/project")) "~/project" "home is abbreviated"
 
                     Expect.equal
-                        (ClientChrome.directory false 80 (home + "mate/project"))
+                        (ClientChrome.directory 80 (home + "mate/project"))
                         (home + "mate/project")
                         "a sibling prefix is not home"
 
                     Expect.equal
-                        (ClientChrome.directory false 12 (home + "/deep/parent/project"))
+                        (ClientChrome.directory 12 (home + "/deep/parent/project"))
                         "…/project"
                         "middle collapses and preserves basename" ] ]

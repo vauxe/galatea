@@ -7,19 +7,44 @@ open System.Runtime.InteropServices
 open System.Security.AccessControl
 open System.Security.Principal
 open System.Text.Json
-open Galatea.Core
 open Galatea.Json
 open ResultWorkflow
 
 type DiscoveryDto =
     { instance: string
-      endpoint: string
-      access_key: string }
+      endpoint: string option
+      access_key: string option }
 
+/// A shared host's private endpoint.
 type internal BackendEndpoint =
     { instance: string
       endpoint: string
       accessKey: string }
+
+/// One live host of an application data directory. Only shared hosts accept client connections.
+[<RequireQualifiedAccess>]
+type internal HostRecord =
+    | Standalone of instance: string
+    | Shared of BackendEndpoint
+
+    member this.Instance =
+        match this with
+        | Standalone instance -> instance
+        | Shared endpoint -> endpoint.instance
+
+/// A published host record. The host holds its liveness lock until disposal, which removes the record;
+/// a crashed host's lock is released by the operating system and readers remove its record.
+type internal Publication(record: string, lockPath: string, held: FileStream) =
+    interface IDisposable with
+        member _.Dispose() =
+            File.Delete record
+            held.Dispose()
+
+            try
+                File.Delete lockPath
+            with :? IOException ->
+                // A reader holds the released lock for a moment; it removes the file itself.
+                ()
 
 module internal BackendDiscovery =
     // Fixed native prefixes; the unused tail accommodates the complete OS structure.
@@ -214,9 +239,11 @@ module internal BackendDiscovery =
             return! requirePrivate path true
         }
 
-    let private validate (value: BackendEndpoint) =
-        let parsed, _ = Guid.TryParseExact(value.instance, "N")
+    let private validInstance (instance: string) =
+        let parsed, _ = Guid.TryParseExact(instance, "N")
+        parsed
 
+    let private validate (value: BackendEndpoint) =
         let validKey =
             value.accessKey.Length = 64 && Seq.forall Char.IsAsciiHexDigit value.accessKey
 
@@ -237,7 +264,7 @@ module internal BackendDiscovery =
                         | _ -> false))
             | _ -> false
 
-        if not (parsed && validKey && validEndpoint) then
+        if not (validInstance value.instance && validKey && validEndpoint) then
             invalidRecord ()
 
         value
@@ -261,108 +288,217 @@ module internal BackendDiscovery =
         else
             BoundedIO.readDirectFile 16_384 "Backend discovery record" path
 
-    let read directory =
-        result {
-            let! directory = directoryPath directory
-            let path = Path.Combine(directory, "backend.json")
+    let private hostsPath directory = Path.Combine(directory, "hosts")
 
+    /// Whether the host that wrote a record still holds its lock. The probe opens an existing lock only, so it
+    /// never creates one, and a host takes its lock before it writes its record.
+    let private live (hosts: string) (instance: string) =
+        try
+            use _probe =
+                new FileStream(
+                    Path.Combine(hosts, instance + ".lock"),
+                    FileMode.Open,
+                    FileAccess.ReadWrite,
+                    FileShare.None
+                )
+
+            false
+        with
+        | :? FileNotFoundException -> false
+        | :? IOException -> true
+
+    let private removeStale (hosts: string) (instance: string) =
+        for path in
+            [ Path.Combine(hosts, instance + ".json")
+              Path.Combine(hosts, instance + ".lock") ] do
             try
-                let! found = attributes directory
-                do! check (found.HasFlag FileAttributes.Directory) "The application directory is not a directory."
-                let! record = attributes path
+                File.Delete path
+            with :? IOException ->
+                ()
 
-                if record.HasFlag FileAttributes.Directory then
-                    invalidRecord ()
+    let private decodeRecord instance path =
+        result {
+            let! record = attributes path
 
-                do! requirePrivate directory true
-                do! requirePrivate path false
-                let bytes = readBytes path
+            if record.HasFlag FileAttributes.Directory then
+                invalidRecord ()
 
-                let dto =
-                    StrictJson.decode<DiscoveryDto> (Utf8.decode bytes)
-                    |> Result.defaultWith (fun _ -> invalidRecord ())
+            do! requirePrivate path false
 
-                return
-                    Some(
+            let dto =
+                StrictJson.decode<DiscoveryDto> (Utf8.decode (readBytes path))
+                |> Result.defaultWith (fun _ -> invalidRecord ())
+
+            if not (validInstance dto.instance) || dto.instance <> instance then
+                invalidRecord ()
+
+            return
+                match dto.endpoint, dto.access_key with
+                | Some endpoint, Some key ->
+                    HostRecord.Shared(
                         validate
                             { instance = dto.instance
-                              endpoint = dto.endpoint
-                              accessKey = dto.access_key }
+                              endpoint = endpoint
+                              accessKey = key }
                     )
-            with
-            | :? FileNotFoundException
-            | :? DirectoryNotFoundException -> return None
+                | None, None -> HostRecord.Standalone dto.instance
+                | _ -> invalidRecord ()
         }
 
-    let publish directory value =
+    let private liveRecords (hosts: string) =
         result {
-            validate value |> ignore
-            let! directory = directoryPath directory
-            do! secureDirectory directory
-            let path = Path.Combine(directory, "backend.json")
+            let! found = attributes hosts
+            do! check (found.HasFlag FileAttributes.Directory) "The host registry is not a directory."
+            do! requirePrivate hosts true
 
-            do!
-                result {
-                    try
-                        let! _ = attributes path
-                        return! requirePrivate path false
-                    with :? FileNotFoundException ->
-                        return ()
-                }
-
-            let temporary = Path.Combine(directory, ".backend-" + Guid.NewGuid().ToString("N"))
-
-            try
-                do
-                    use output =
-                        if OperatingSystem.IsWindows() then
-                            let security = FileSecurity()
-                            let user = userSid ()
-                            security.SetOwner user
-                            security.SetAccessRuleProtection(true, false)
-
-                            security.AddAccessRule(
-                                FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow)
-                            )
-
-                            FileSystemAclExtensions.Create(
-                                FileInfo temporary,
-                                FileMode.CreateNew,
-                                FileSystemRights.Write,
-                                FileShare.None,
-                                4096,
-                                FileOptions.None,
-                                security
-                            )
-                        else
-                            new FileStream(
-                                temporary,
-                                FileStreamOptions(
-                                    Mode = FileMode.CreateNew,
-                                    Access = FileAccess.Write,
-                                    Share = FileShare.None,
-                                    UnixCreateMode = fileMode
-                                )
-                            )
-
-                    let bytes =
-                        JsonSerializer.SerializeToUtf8Bytes
-                            {| instance = value.instance
-                               endpoint = value.endpoint
-                               access_key = value.accessKey |}
-
-                    output.Write bytes
-                    output.Flush true
-
-                File.Move(temporary, path, true)
-            finally
-                if File.Exists temporary then
-                    File.Delete temporary
-
+            return!
+                Directory.EnumerateFiles(hosts, "*.json")
+                |> Seq.map (fun path -> Path.GetFileNameWithoutExtension path |> nonNull, path)
+                |> Seq.sortBy fst
+                |> Seq.toList
+                |> List.choose (fun (instance, path) ->
+                    if not (live hosts instance) then
+                        removeStale hosts instance
+                        None
+                    else
+                        try
+                            Some(decodeRecord instance path)
+                        with :? FileNotFoundException ->
+                            // The host removed its record after the probe.
+                            None)
+                |> traverse id
         }
 
-    let remove directory instance =
-        match read directory with
-        | Error detail -> raise (IOException detail)
-        | Ok(Some value) when value.instance = instance -> File.Delete(Path.Combine(directory, "backend.json"))
-        | Ok _ -> ()
+    /// Every live host of an application data directory. Records of stopped hosts are removed.
+    let list directory =
+        result {
+            let! directory = directoryPath directory
+            let hosts = hostsPath directory
+
+            if Directory.Exists directory || File.Exists directory then
+                let! application = attributes directory
+
+                do! check (application.HasFlag FileAttributes.Directory) "The application directory is not a directory."
+
+            if Directory.Exists hosts || File.Exists hosts then
+                return! liveRecords hosts
+            else
+                return []
+        }
+
+    /// Pure: the shared host a client attaches to. An instance prefix selects one; without it, exactly one
+    /// shared host must be running.
+    let select (instance: string option) (records: HostRecord list) =
+        let shared =
+            records
+            |> List.choose (function
+                | HostRecord.Shared endpoint -> Some endpoint
+                | HostRecord.Standalone _ -> None)
+
+        let candidates =
+            match instance with
+            | Some prefix -> shared |> List.filter _.instance.StartsWith(prefix, StringComparison.Ordinal)
+            | None -> shared
+
+        match candidates with
+        | [ endpoint ] -> Ok endpoint
+        | [] -> Error None
+        | many ->
+            many
+            |> List.map (fun endpoint -> "  " + endpoint.instance + "  " + endpoint.endpoint)
+            |> String.concat "\n"
+            |> Some
+            |> Error
+
+    let private writePrivate (path: string) (bytes: byte[]) =
+        let temporary =
+            Path.Combine(Path.GetDirectoryName path |> nonNull, ".record-" + Guid.NewGuid().ToString("N"))
+
+        try
+            do
+                use output =
+                    if OperatingSystem.IsWindows() then
+                        let security = FileSecurity()
+                        let user = userSid ()
+                        security.SetOwner user
+                        security.SetAccessRuleProtection(true, false)
+
+                        security.AddAccessRule(
+                            FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow)
+                        )
+
+                        FileSystemAclExtensions.Create(
+                            FileInfo temporary,
+                            FileMode.CreateNew,
+                            FileSystemRights.Write,
+                            FileShare.None,
+                            4096,
+                            FileOptions.None,
+                            security
+                        )
+                    else
+                        new FileStream(
+                            temporary,
+                            FileStreamOptions(
+                                Mode = FileMode.CreateNew,
+                                Access = FileAccess.Write,
+                                Share = FileShare.None,
+                                UnixCreateMode = fileMode
+                            )
+                        )
+
+                output.Write bytes
+                output.Flush true
+
+            File.Move(temporary, path, true)
+        finally
+            if File.Exists temporary then
+                File.Delete temporary
+
+    /// Takes the liveness lock, then writes the record; a failed write releases the lock.
+    let private create (hosts: string) (record: HostRecord) =
+        let lockPath = Path.Combine(hosts, record.Instance + ".lock")
+        let path = Path.Combine(hosts, record.Instance + ".json")
+
+        let options =
+            FileStreamOptions(Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None)
+
+        if not (OperatingSystem.IsWindows()) then
+            options.UnixCreateMode <- fileMode
+
+        let held = new FileStream(lockPath, options)
+
+        // Absent members, not nulls: readers decode strictly.
+        let bytes =
+            match record with
+            | HostRecord.Shared endpoint ->
+                JsonSerializer.SerializeToUtf8Bytes
+                    {| instance = endpoint.instance
+                       endpoint = endpoint.endpoint
+                       access_key = endpoint.accessKey |}
+            | HostRecord.Standalone instance -> JsonSerializer.SerializeToUtf8Bytes {| instance = instance |}
+
+        try
+            writePrivate path bytes
+        with _ ->
+            held.Dispose()
+            File.Delete lockPath
+            reraise ()
+
+        new Publication(path, lockPath, held)
+
+    /// Publishes this host's record. The returned publication owns the record and its liveness lock.
+    let publish directory (record: HostRecord) =
+        result {
+            match record with
+            | HostRecord.Shared endpoint -> validate endpoint |> ignore
+            | HostRecord.Standalone instance ->
+                if not (validInstance instance) then
+                    invalidRecord ()
+
+            let! directory = directoryPath directory
+            let hosts = hostsPath directory
+            do! secureDirectory directory
+            do! secureDirectory hosts
+            return create hosts record
+        }

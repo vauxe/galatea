@@ -64,7 +64,7 @@ let tests =
                     let decoder = InputDecoder()
                     Expect.equal (decoder.Feed(ReadOnlySpan [| 0x1buy |])) [] "an Escape alone is ambiguous"
                     Expect.isTrue decoder.HasPending "the Escape is held"
-                    Expect.isTrue decoder.HasLoneEscape "only a lone Escape needs a quiet-period timer"
+                    Expect.isTrue decoder.HasAmbiguousEscape "a lone Escape needs a quiet-period timer"
                     Expect.equal (decoder.Flush()) [ press Key.Escape Modifiers.None ] "the quiet period resolves it"
 
                     Expect.equal
@@ -77,6 +77,36 @@ let tests =
                         (decode "\u001bx\u001b\r")
                         [ press (Key.Character "X") Modifiers.Alt; press Key.Enter Modifiers.Alt ]
                         "Alt keys"
+
+                testCase "Alt+[ and Alt+O resolve after a quiet period instead of absorbing the next key"
+                <| fun () ->
+                    for introducer, expected in [ '[', "["; 'O', "O" ] do
+                        let decoder = InputDecoder()
+
+                        Expect.equal
+                            (decoder.Feed(ReadOnlySpan [| 0x1buy; byte introducer |]))
+                            []
+                            "the prefix is ambiguous with a sequence"
+
+                        Expect.isTrue decoder.HasAmbiguousEscape "the prefix needs a quiet-period timer"
+
+                        Expect.equal
+                            (decoder.Flush())
+                            [ press (Key.Character expected) Modifiers.Alt ]
+                            "the quiet period resolves the Alt key"
+
+                        Expect.equal
+                            (decoder.Feed(Encoding.UTF8.GetBytes("A").AsSpan()))
+                            [ TextInput "A" ]
+                            "the next key stays a separate key"
+
+                    let partial = InputDecoder()
+                    partial.Feed(Encoding.UTF8.GetBytes("\u001b[1;").AsSpan()) |> ignore
+                    Expect.isFalse partial.HasAmbiguousEscape "a partial sequence with parameters waits for its bytes"
+
+                    let utf8 = InputDecoder()
+                    utf8.Feed(ReadOnlySpan [| 0xe4uy |]) |> ignore
+                    Expect.isFalse utf8.HasAmbiguousEscape "a split UTF-8 character waits for its bytes"
 
                 testCase "enhanced keyboard reports distinguish modified Enter and keep typed text as text"
                 <| fun () ->
@@ -192,7 +222,7 @@ let tests =
                         []
                         "waits briefly for G"
 
-                    Expect.isTrue loneAltUnderscore.HasLoneEscape "marks ESC _ for 30ms quiet-period flush"
+                    Expect.isTrue loneAltUnderscore.HasAmbiguousEscape "marks ESC _ for 30ms quiet-period flush"
 
                     Expect.equal
                         (loneAltUnderscore.Flush())

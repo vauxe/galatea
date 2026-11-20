@@ -13,6 +13,9 @@ module ClientLimits =
 
     let maxObjectUtf8Bytes = 1_048_576
 
+    /// History reply budget, leaving room within `maxObjectUtf8Bytes` for the notification envelope.
+    let maxReplyUtf8Bytes = 900_000
+
     /// Maximum UTF-8 bytes in one approval or user question prompt.
     let maxQuestionUtf8Bytes = 32_768
 
@@ -37,7 +40,7 @@ module HostJson =
     let serializeToUtf8Bytes (value: 'T) =
         JsonSerializer.SerializeToUtf8Bytes(value, options)
 
-module private WireCases =
+module internal WireCases =
     let private cache = ConcurrentDictionary<Type, Dictionary<string, obj>>()
 
     let tryFind<'T when 'T :> IWireValue<'T> and 'T: not null> (text: string) : 'T option =
@@ -58,9 +61,6 @@ module private WireCases =
         match table.TryGetValue text with
         | true, value -> Some(value :?> 'T)
         | false, _ -> None
-
-    let ofKey<'T when 'T :> IWireValue<'T> and 'T: not null> (other: string -> 'T) (text: string) : 'T =
-        tryFind<'T> text |> Option.defaultWith (fun () -> other text)
 
     let tryParse<'T when 'T :> IWireValue<'T> and 'T: not null> (error: string) (text: string) : Result<'T, string> =
         match tryFind<'T> text with
@@ -106,9 +106,9 @@ type ItemKind =
     | Observation
     | Message
     | Control
-    | System
+    /// A compaction summary that starts the model's active context.
+    | Summary
     | Notice
-    | Other of string
 
     member this.key =
         match this with
@@ -125,15 +125,14 @@ type ItemKind =
         | ItemKind.Observation -> "observation"
         | ItemKind.Message -> "message"
         | ItemKind.Control -> "control"
-        | ItemKind.System -> "system"
+        | ItemKind.Summary -> "summary"
         | ItemKind.Notice -> "notice"
-        | ItemKind.Other value -> value
-
-    static member ofKey value = WireCases.ofKey ItemKind.Other value
 
     interface IWireValue<ItemKind> with
         member this.key = this.key
-        static member parse value = Ok(ItemKind.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<ItemKind> "is not a known item kind." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ItemState =
@@ -144,7 +143,6 @@ type ItemState =
     | Admitted
     | Pending
     | Included
-    | Withdrawn
     | Running
     | Streaming
     | Sending
@@ -161,7 +159,6 @@ type ItemState =
     | Refused
     | Indeterminate
     | NeedsAttention
-    | Other of string
 
     member this.key =
         match this with
@@ -172,7 +169,6 @@ type ItemState =
         | ItemState.Admitted -> "admitted"
         | ItemState.Pending -> "pending"
         | ItemState.Included -> "included"
-        | ItemState.Withdrawn -> "withdrawn"
         | ItemState.Running -> "running"
         | ItemState.Streaming -> "streaming"
         | ItemState.Sending -> "sending"
@@ -189,13 +185,12 @@ type ItemState =
         | ItemState.Refused -> "refused"
         | ItemState.Indeterminate -> "indeterminate"
         | ItemState.NeedsAttention -> "needs_attention"
-        | ItemState.Other value -> value
-
-    static member ofKey value = WireCases.ofKey ItemState.Other value
 
     interface IWireValue<ItemState> with
         member this.key = this.key
-        static member parse value = Ok(ItemState.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<ItemState> "is not a known item state." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ContentAvailability =
@@ -204,7 +199,6 @@ type ContentAvailability =
     | Provisional
     | Unavailable
     | Partial
-    | Other of string
 
     member this.key =
         match this with
@@ -213,101 +207,74 @@ type ContentAvailability =
         | ContentAvailability.Provisional -> "provisional"
         | ContentAvailability.Unavailable -> "unavailable"
         | ContentAvailability.Partial -> "partial"
-        | ContentAvailability.Other value -> value
-
-    static member ofKey value =
-        WireCases.ofKey ContentAvailability.Other value
 
     interface IWireValue<ContentAvailability> with
         member this.key = this.key
-        static member parse value = Ok(ContentAvailability.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<ContentAvailability> "is not a known content availability." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ContentPartKind =
     | Text
     | Media
     | Reference
-    | Other of string
 
     member this.key =
         match this with
         | ContentPartKind.Media -> "media"
         | ContentPartKind.Reference -> "reference"
         | ContentPartKind.Text -> "text"
-        | ContentPartKind.Other value -> value
-
-    static member ofKey value =
-        WireCases.ofKey ContentPartKind.Other value
 
     interface IWireValue<ContentPartKind> with
         member this.key = this.key
-        static member parse value = Ok(ContentPartKind.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<ContentPartKind> "is not a known content part kind." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+/// A Session's display state: idle, running a step or task, waiting for a permission answer, or closed.
 type SessionRunState =
     | Idle
     | Running
-    | Runnable
-    | Working
-    | Paused
-    | Stopped
-    | Blocked
-    | Ended
     | Waiting
-    | Completed
-    | Failed
     | Closed
-    | Other of string
 
     member this.key =
         match this with
         | SessionRunState.Idle -> "idle"
         | SessionRunState.Running -> "running"
-        | SessionRunState.Runnable -> "runnable"
-        | SessionRunState.Working -> "working"
-        | SessionRunState.Paused -> "paused"
-        | SessionRunState.Stopped -> "stopped"
-        | SessionRunState.Blocked -> "blocked"
-        | SessionRunState.Ended -> "ended"
         | SessionRunState.Waiting -> "waiting"
-        | SessionRunState.Completed -> "completed"
-        | SessionRunState.Failed -> "failed"
         | SessionRunState.Closed -> "closed"
-        | SessionRunState.Other value -> value
-
-    static member ofKey value =
-        WireCases.ofKey SessionRunState.Other value
 
     interface IWireValue<SessionRunState> with
         member this.key = this.key
-        static member parse value = Ok(SessionRunState.ofKey value)
 
+        static member parse value =
+            WireCases.tryParse<SessionRunState> "is not a known Session state." value
+
+/// How a Session's tool calls are permitted: the same modes as the agent core and `permissions.mode`.
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type GoalRunState =
-    | Active
-    | Waiting
-    | Completed
-    | Failed
-    | Cancelled
-    | Verifying
-    | Other of string
+type SessionPermissionMode =
+    | Default
+    | AcceptEdits
+    | Plan
+    | Auto
+    | Bypass
 
     member this.key =
         match this with
-        | GoalRunState.Active -> "active"
-        | GoalRunState.Waiting -> "waiting"
-        | GoalRunState.Completed -> "completed"
-        | GoalRunState.Failed -> "failed"
-        | GoalRunState.Cancelled -> "cancelled"
-        | GoalRunState.Verifying -> "verifying"
-        | GoalRunState.Other value -> value
+        | SessionPermissionMode.Default -> "default"
+        | SessionPermissionMode.AcceptEdits -> "acceptEdits"
+        | SessionPermissionMode.Plan -> "plan"
+        | SessionPermissionMode.Auto -> "auto"
+        | SessionPermissionMode.Bypass -> "bypass"
 
-    static member ofKey value =
-        WireCases.ofKey GoalRunState.Other value
-
-    interface IWireValue<GoalRunState> with
+    interface IWireValue<SessionPermissionMode> with
         member this.key = this.key
-        static member parse value = Ok(GoalRunState.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<SessionPermissionMode> "is not a known permission mode." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type CallRunState =
@@ -315,7 +282,6 @@ type CallRunState =
     | Running
     | Settled
     | Blocked
-    | Other of string
 
     member this.key =
         match this with
@@ -323,14 +289,12 @@ type CallRunState =
         | CallRunState.Running -> "running"
         | CallRunState.Settled -> "settled"
         | CallRunState.Blocked -> "blocked"
-        | CallRunState.Other value -> value
-
-    static member ofKey value =
-        WireCases.ofKey CallRunState.Other value
 
     interface IWireValue<CallRunState> with
         member this.key = this.key
-        static member parse value = Ok(CallRunState.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<CallRunState> "is not a known Call state." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type RecordField =
@@ -450,20 +414,18 @@ type ProviderKind =
         static member parse value =
             WireCases.tryParse<ProviderKind> "is not a known model dialect." value
 
-/// Names remain open for tools. Legacy snapshots without a category remain unclassified.
+/// Tool names remain open; the category is closed.
 [<RequireQualifiedAccess>]
 type CallTargetView =
     | Model
     | Compaction
     | Tool of name: string
-    | Unclassified of name: string
 
     member this.name =
         match this with
         | CallTargetView.Model -> "model"
         | CallTargetView.Compaction -> "compact"
-        | CallTargetView.Tool name
-        | CallTargetView.Unclassified name -> name
+        | CallTargetView.Tool name -> name
 
     member this.isModel =
         match this with
@@ -476,39 +438,33 @@ type CapabilityKind =
     | Tool
     | Skill
     | Mcp
-    | Other of string
 
     member this.key =
         match this with
         | CapabilityKind.Tool -> "tool"
         | CapabilityKind.Skill -> "skill"
         | CapabilityKind.Mcp -> "mcp"
-        | CapabilityKind.Other value -> value
-
-    static member ofKey value =
-        WireCases.ofKey CapabilityKind.Other value
 
     interface IWireValue<CapabilityKind> with
         member this.key = this.key
-        static member parse value = Ok(CapabilityKind.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<CapabilityKind> "is not a known capability kind." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ActivationState =
     | Activated
     | Notice
     | Unavailable
-    | Other of string
 
     member this.key =
         match this with
         | ActivationState.Activated -> "activated"
         | ActivationState.Notice -> "notice"
         | ActivationState.Unavailable -> "unavailable"
-        | ActivationState.Other value -> value
-
-    static member ofKey value =
-        WireCases.ofKey ActivationState.Other value
 
     interface IWireValue<ActivationState> with
         member this.key = this.key
-        static member parse value = Ok(ActivationState.ofKey value)
+
+        static member parse value =
+            WireCases.tryParse<ActivationState> "is not a known activation state." value

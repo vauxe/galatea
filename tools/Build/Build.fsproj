@@ -11,6 +11,7 @@
     <Compile Include="AvatarNative.fs" />
     <Compile Include="../../src/Galatea.App/HelperProcess.fs" Link="HelperProcess.fs" />
     <Compile Include="../../src/Galatea.App/LinuxChildProcesses.fs" Link="LinuxChildProcesses.fs" />
+    <Compile Include="../../src/Galatea.App/ResourceCleanup.fs" Link="ResourceCleanup.fs" />
     <Compile Include="../../src/Galatea.App/OwnedProcess.fs" Link="OwnedProcess.fs" />
     <Compile Include="../../src/Galatea.App/WindowsProcessJob.fs" Link="WindowsProcessJob.fs" />
     <Compile Include="TestProcess.fs" />

@@ -207,11 +207,7 @@ module internal ClientConversations =
           arguments = entry.arguments |> Option.bind nonempty
           summary = entry.summary
           parts = entry.parts
-          availability =
-            if entry.availability = ContentAvailability.Other "" then
-                None
-            else
-                Some entry.availability
+          availability = Some entry.availability
           partCount = Some(int64 entry.part_count)
           fullText = Map.empty
           contentSlices = Map.empty

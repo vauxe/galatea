@@ -217,182 +217,84 @@ module WorkspaceReplyWire =
     type Mkdir = { path: string; created: bool }
 
 /// Decode workspace replies once, before client state accepts their fields.
+/// Host and client share one binary, so decoding checks shape and leaves host invariants to the host.
 module WorkspaceResponse =
     open ReplyChecks
 
-    let private page (complete: bool) (cursor: string option) (paths: string list) =
-        let cursor = cursor |> Option.filter ((<>) "")
+    let private cursor (value: string option) = value |> Option.filter ((<>) "")
 
-        result {
-            do! check (complete = cursor.IsNone) "$.complete must agree with $.cursor."
-            do! check (cursor.IsNone || not (List.isEmpty paths)) "$ is an incomplete page that makes no progress."
-            do! check ((Set.ofList paths).Count = paths.Length) "$ repeats a page entry."
-            return cursor
-        }
+    let private directory (wire: WorkspaceReplyWire.Directory) : DirectoryPage =
+        { path = wire.path
+          items = wire.items
+          cursor = cursor wire.cursor
+          repository = wire.repository }
 
-    let private directoryEntry (path: string) (entry: DirectoryEntry) : Result<DirectoryEntry, string> =
-        result {
-            do! check (entry.name <> "") (at path "name" + " must not be empty.")
-            let! _ = nonBlank path "path" entry.path
-            return entry
-        }
+    let private gitStatus (wire: WorkspaceReplyWire.Status) : GitStatusPage =
+        { repository = wire.repository
+          entries = wire.entries
+          cursor = cursor wire.cursor
+          total_entries = wire.total_entries
+          source_version = wire.source_version }
 
-    let private directory (wire: WorkspaceReplyWire.Directory) : Result<DirectoryPage, string> =
-        result {
-            let! items = traverseAt "$" "items" directoryEntry wire.items
-            let! root = nonBlank "$" "path" wire.path
-            let! cursor = page wire.complete wire.cursor (items |> List.map _.path)
+    let private search (wire: WorkspaceReplyWire.Search) : FileSearchPage =
+        { hits = wire.hits
+          continuation = wire.continuation
+          skipped_excluded = wire.skipped_excluded
+          skipped_links = wire.skipped_links
+          skipped_binary = wire.skipped_binary
+          skipped_oversized = wire.skipped_oversized }
 
-            return
-                { path = root
-                  items = items
-                  cursor = cursor
-                  repository = wire.repository }
-        }
-
-    let private statusEntry (path: string) (entry: GitStatusEntry) : Result<GitStatusEntry, string> =
-        result {
-            let! _ = nonBlank path "path" entry.path
-            do! check (entry.index.Length = 1) (at path "index" + " must be one character.")
-            do! check (entry.worktree.Length = 1) (at path "worktree" + " must be one character.")
-            return entry
-        }
-
-    let private gitStatus (wire: WorkspaceReplyWire.Status) : Result<GitStatusPage, string> =
-        result {
-            let! total = nonnegative "$" "total_entries" wire.total_entries
-            let! entries = traverseAt "$" "entries" statusEntry wire.entries
-            do! check (int64 entries.Length <= total) "$.entries exceeds $.total_entries."
-            let! repository = nonBlank "$" "repository" wire.repository
-            let! version = nonBlank "$" "source_version" wire.source_version
-            let! cursor = page wire.complete wire.cursor (entries |> List.map _.path)
-
-            return
-                { repository = repository
-                  entries = entries
-                  cursor = cursor
-                  total_entries = total
-                  source_version = version }
-        }
-
-    let private hit (path: string) (item: FileSearchHit) : Result<FileSearchHit, string> =
-        result {
-            let! _ = nonBlank path "path" item.path
-            do! check (item.line |> Option.forall (fun n -> n > 0L)) (at path "line" + " must start at one.")
-            do! check (item.column |> Option.forall (fun n -> n > 0L)) (at path "column" + " must start at one.")
-            return item
-        }
-
-    let private search (wire: WorkspaceReplyWire.Search) : Result<FileSearchPage, string> =
-        result {
-            let! hits = traverseAt "$" "hits" hit wire.hits
-            let! excluded = nonnegative "$" "skipped_excluded" wire.skipped_excluded
-            let! links = nonnegative "$" "skipped_links" wire.skipped_links
-            let! binary = nonnegative "$" "skipped_binary" wire.skipped_binary
-            let! oversized = nonnegative "$" "skipped_oversized" wire.skipped_oversized
-
-            let page =
-                { hits = hits
-                  continuation = wire.continuation
-                  skipped_excluded = excluded
-                  skipped_links = links
-                  skipped_binary = binary
-                  skipped_oversized = oversized }
-
-            do! check (wire.complete = page.complete) "$.complete must agree with the skipped content."
-            return page
-        }
-
-    let private isDigest (digest: string) =
-        digest.Length = 64
-        && digest
-           |> Seq.forall (fun ch -> (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))
-
-    let private fileOrigin (wire: WorkspaceReplyWire.Capture) (version: string option) =
-        result {
-            do! check wire.source.IsNone "$.source is not a known field"
-            let! path = wire.path |> ofOption "$.path is required"
-            let! start = wire.range_start |> ofOption "$.range_start is required"
-            let! ending = wire.range_end |> ofOption "$.range_end is required"
-            let! start = nonnegative "$" "range_start" start
-            let! ending = nonnegative "$" "range_end" ending
-
-            do! check (ending >= start && ending - start = wire.byte_length) "$.range_end disagrees with $.byte_length."
-
-            do! check (version = Some wire.digest) "$.source_version disagrees with $.digest."
-            let! path = nonBlank "$" "path" path
-            return CaptureOrigin.File(path, start, ending)
-        }
-
-    let private textOrigin (wire: WorkspaceReplyWire.Capture) (version: string option) =
-        result {
-            do! check wire.path.IsNone "$.path is not a known field"
-            do! check wire.range_start.IsNone "$.range_start is not a known field"
-            do! check wire.range_end.IsNone "$.range_end is not a known field"
-            let! element = wire.source |> ofOption "$.source is required"
-
-            let! source = CaptureSource.decode element |> Result.mapError (StrictJson.under "$.source")
-
-            do! check (version = source.version) "$.source_version differs from $.source.version."
-            return CaptureOrigin.Text source
-        }
+    /// A verified file capture carries a path and range; a text capture carries its source instead.
+    let private origin (wire: WorkspaceReplyWire.Capture) =
+        if wire.source_verified then
+            result {
+                do! check wire.source.IsNone "$.source is not a known field"
+                let! path = wire.path |> ofOption "$.path is required"
+                let! start = wire.range_start |> ofOption "$.range_start is required"
+                let! ending = wire.range_end |> ofOption "$.range_end is required"
+                return CaptureOrigin.File(path, start, ending)
+            }
+        else
+            result {
+                do! check wire.path.IsNone "$.path is not a known field"
+                do! check wire.range_start.IsNone "$.range_start is not a known field"
+                do! check wire.range_end.IsNone "$.range_end is not a known field"
+                let! element = wire.source |> ofOption "$.source is required"
+                let! source = CaptureSource.decode element |> Result.mapError (StrictJson.under "$.source")
+                return CaptureOrigin.Text source
+            }
 
     /// Maps a decoded capture reference to its value. Error paths start at `$`.
     let internal capture (wire: WorkspaceReplyWire.Capture) : Result<CapturedContent, string> =
-        result {
-            let! digest = nonBlank "$" "digest" wire.digest
-            do! check (isDigest digest) "$.digest must be a 64-character lowercase hexadecimal digest."
-            let! length = nonnegative "$" "byte_length" wire.byte_length
-
-            do!
-                check
-                    (wire.preview_unavailable = wire.preview.IsNone
-                     && not (wire.preview_unavailable && wire.preview_truncated))
-                    "$.preview_unavailable disagrees with $.preview."
-
-            let! origin =
-                if wire.source_verified then
-                    fileOrigin wire wire.source_version
-                else
-                    textOrigin wire wire.source_version
-
-            let! token = nonBlank "$" "token" wire.token
-            let! mediaType = nonBlank "$" "media_type" wire.media_type
-
-            return
-                { token = token
-                  digest = digest
-                  media_type = mediaType
-                  byte_length = length
-                  preview = wire.preview
-                  preview_truncated = wire.preview_truncated
-                  origin = origin }
-        }
+        origin wire
+        |> Result.map (fun origin ->
+            { token = wire.token
+              digest = wire.digest
+              media_type = wire.media_type
+              byte_length = wire.byte_length
+              preview = wire.preview
+              preview_truncated = wire.preview_truncated
+              origin = origin })
 
     /// Decodes a workspace reply for its operation. Error paths start at `$`.
     let decode operation (root: JsonElement) : Result<WorkspaceReply, string> =
         match operation with
         | WorkspaceOperation.List ->
             wire<WorkspaceReplyWire.Directory> "$" root
-            |> Result.bind directory
-            |> Result.map WorkspaceReply.List
+            |> Result.map (directory >> WorkspaceReply.List)
         | WorkspaceOperation.GitStatus ->
             wire<WorkspaceReplyWire.Status> "$" root
-            |> Result.bind gitStatus
-            |> Result.map WorkspaceReply.GitStatus
+            |> Result.map (gitStatus >> WorkspaceReply.GitStatus)
         | WorkspaceOperation.Search ->
             wire<WorkspaceReplyWire.Search> "$" root
-            |> Result.bind search
-            |> Result.map WorkspaceReply.Search
+            |> Result.map (search >> WorkspaceReply.Search)
         | WorkspaceOperation.Capture ->
             wire<WorkspaceReplyWire.Capture> "$" root
             |> Result.bind capture
             |> Result.map WorkspaceReply.Capture
         | WorkspaceOperation.Mkdir ->
             wire<WorkspaceReplyWire.Mkdir> "$" root
-            |> Result.bind (fun reply ->
-                nonBlank "$" "path" reply.path
-                |> Result.map (fun path -> WorkspaceReply.Mkdir(path, reply.created)))
+            |> Result.map (fun reply -> WorkspaceReply.Mkdir(reply.path, reply.created))
         | WorkspaceOperation.Preview -> WorkspaceText.decodePreview root |> Result.map WorkspaceReply.Preview
         | WorkspaceOperation.GitDiff ->
             WorkspaceText.decodeDiff root

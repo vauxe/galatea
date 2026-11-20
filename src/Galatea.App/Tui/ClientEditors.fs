@@ -245,11 +245,6 @@ module ClientPanelUpdate =
                                 model.settings.defaultsDraft
                                 |> Option.map (fun draft -> { draft with selectedField = None }) } }
                 state
-        | PanelAction.CancelGoalEdit ->
-            writeModel
-                { model with
-                    goalEdit = GoalEdit.Viewing }
-                state
         | _ -> state
 
     let update owner action state =

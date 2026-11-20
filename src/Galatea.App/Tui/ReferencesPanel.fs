@@ -1,13 +1,7 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
-open System.IO
-open System.Text
-open System.Text.Json
-open System.Text.RegularExpressions
 open Galatea.Terminal
-open Galatea.Protocol
 
 open PanelControls
 

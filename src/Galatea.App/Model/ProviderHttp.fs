@@ -4,8 +4,6 @@ open System
 open System.IO
 open System.Net.Http
 open System.Threading.Tasks
-open Galatea.Core
-open Galatea.Runtime
 
 module ProviderHttp =
 
@@ -23,46 +21,8 @@ module ProviderHttp =
             Timeout = Threading.Timeout.InfiniteTimeSpan
         )
 
-    type UnauthorizedAction =
-        | RecordRejection
-        | RecoverRejection
-
-    // Authorization and its 401 marker belong to the same HTTP request. Keeping them together prevents a concurrent
-    // credential rotation from marking a different request's bearer as rejected.
-    type RequestAuthorization =
-        { headers: (string * string) list
-          onUnauthorized: (UnauthorizedAction -> Threading.CancellationToken -> Task<bool>) option }
-
-    type RequestAuthorizer = Threading.CancellationToken -> Task<RequestAuthorization>
-
-    // HTTP and WebSocket share one recovery allowance, including transport fallback.
-    // Only an explicit rejection can resend a request here; streaming/network failures belong to Runtime.
-    let withAuthorizationRecovery (authorize: RequestAuthorizer) send (cancellation: Threading.CancellationToken) =
-        let rec observation canRecover =
-            task {
-                cancellation.ThrowIfCancellationRequested()
-                let! authorization = authorize cancellation
-
-                try
-                    return! send authorization
-                with ProviderErrors.Failure(error, ExecutionEvidence.NotStarted, _) as failure when
-                    error.kind = ProviderErrorKind.Authentication ->
-                    cancellation.ThrowIfCancellationRequested()
-
-                    match authorization.onUnauthorized with
-                    | Some recover ->
-                        let! recovered = recover (if canRecover then RecoverRejection else RecordRejection) cancellation
-
-                        cancellation.ThrowIfCancellationRequested()
-
-                        if canRecover && recovered then
-                            return! observation false
-                        else
-                            return raise failure
-                    | None -> return raise failure
-            }
-
-        observation true
+    /// Produces the headers for one provider request, including any credential refresh.
+    type RequestAuthorizer = Threading.CancellationToken -> Task<(string * string) list>
 
     let private failureDetails maxResponseBytes (content: HttpContent) cancellation =
         task {
@@ -80,7 +40,7 @@ module ProviderHttp =
     let private sendOnce
         maxResponseBytes
         (url: string)
-        (authorization: RequestAuthorization)
+        (headers: (string * string) list)
         body
         (cancellation: Threading.CancellationToken)
         =
@@ -90,7 +50,7 @@ module ProviderHttp =
                 content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
                 use request = new HttpRequestMessage(HttpMethod.Post, url, Content = content)
 
-                for name, value in authorization.headers do
+                for name, value in headers do
                     let valid = value |> Seq.forall (fun c -> c >= '\u0020' && c <= '\u007e')
 
                     if
@@ -112,24 +72,21 @@ module ProviderHttp =
                 return raise (OperationCanceledException cancellation)
         }
 
+    /// Parses each SSE data payload once and passes the object to `onEvent`. `[DONE]` ends the stream.
     let readSse
         maxResponseBytes
         url
-        (authorization: RequestAuthorization)
+        (headers: (string * string) list)
         body
-        onData
+        (onEvent: Text.Json.JsonElement -> bool)
         finish
         (cancellation: Threading.CancellationToken)
         =
         task {
-            use! response =
-                sendOnce
-                    maxResponseBytes
-                    url
-                    { authorization with
-                        headers = ("Accept", "text/event-stream") :: authorization.headers }
-                    body
-                    cancellation
+            use! response = sendOnce maxResponseBytes url (("Accept", "text/event-stream") :: headers) body cancellation
+
+            let onData raw =
+                raw <> "[DONE]" && onEvent (ProviderJson.parse raw)
 
             try
                 match response.Content.Headers.ContentType |> Option.ofObj with

@@ -8,14 +8,6 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 
-/// One render worker owns Render; the UI owns camera updates and presentation.
-type internal IAvatarRenderer =
-    inherit IDisposable
-    abstract Description: string
-    abstract ModelHeight: float32
-    abstract Render: FrameRequest * CancellationToken -> CellFrame
-    abstract Pan: int * int * int * int * SceneState -> SceneState
-
 /// Client-owned presentation. It cannot submit messages or change Runtime state.
 type internal AvatarView
     (options: AvatarOptions, renderer: IAvatarRenderer, invalidate: unit -> unit, ?measurements: FrameMeasurements) =
@@ -214,7 +206,6 @@ type internal AvatarView
 
                 let expr, baseGaze, actionOpt =
                     match choreographyState with
-                    | ChoreographyState.Failed -> Expression.Surprise, Vector2(-0.12f, -0.18f), None
                     | ChoreographyState.Question ->
                         Expression.Happy, Vector2(0.0f, 0.14f), Some Galatea.Avatar.Action.Nod
                     | ChoreographyState.Streaming -> Expression.Happy, Vector2(0.0f, 0.08f), None
@@ -561,7 +552,7 @@ type internal AvatarView
                                         if TextWidth.measure subText <= bodyBudget then
                                             subText
                                         else
-                                            ClientChrome.abbreviateWithSymbols false bodyBudget subText
+                                            ClientChrome.abbreviate bodyBudget subText
 
                                     let x2 = painter.Write(x1, stripY, clipped, bodyStyle)
 
@@ -587,7 +578,7 @@ type internal AvatarView
                                     painter.Write(
                                         1,
                                         stripY,
-                                        ClientChrome.abbreviateWithSymbols false maxLeftCols promptText,
+                                        ClientChrome.abbreviate maxLeftCols promptText,
                                         Style.foreground muted |> Style.withBackground background
                                     )
                                     |> ignore
@@ -823,19 +814,7 @@ type internal AvatarView
 
 module internal AvatarView =
     let create options invalidate =
-        let renderer = new WorkerRenderer(options)
-
-        let adapter =
-            { new IAvatarRenderer with
-                member _.Description = renderer.Description
-                member _.ModelHeight = renderer.ModelHeight
-
-                member _.Render(request, token) = renderer.Render(request, token)
-
-                member _.Pan(width, height, dx, dy, state) =
-                    renderer.Pan(width, height, dx, dy, state)
-
-                member _.Dispose() = (renderer :> IDisposable).Dispose() }
+        let adapter = new WorkerRenderer(options) :> IAvatarRenderer
 
         try
             let measurements =

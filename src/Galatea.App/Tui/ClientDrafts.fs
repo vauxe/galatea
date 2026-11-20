@@ -8,7 +8,7 @@ open Galatea.Terminal
 module internal ClientDrafts =
     open ClientConversations
     open ClientRequests
-    open ClientDispatch
+    open ClientState
 
     let recoverMessage target (message: Message) admission (state: ClientSnapshot) =
         if message.context_only then
@@ -96,7 +96,7 @@ module internal ClientDrafts =
             Some "Disconnected; reconnect before sending."
         elif
             selectedSession { state with selected = target }
-            |> Option.exists (fun session -> session.state = SessionRunState.Ended)
+            |> Option.exists (fun session -> session.state = SessionRunState.Closed)
         then
             Some "This Session has ended. Start a new conversation to send a message."
         else
@@ -311,9 +311,7 @@ module internal ClientDrafts =
                 |> Option.exists (List.exists (fun queued -> queued.message.id = id)))
 
         if accepted then
-            let editor =
-                state.interaction.editors.TryFind editorKey
-                |> Option.defaultWith (fun () -> TextEditor())
+            let editor = state.interaction.editor editorKey
 
             let next, submittedEditor =
                 if editor.Version = editorVersion && editor.Text = text then
@@ -401,7 +399,7 @@ module internal ClientDrafts =
             | Some view ->
                 let newer =
                     { recovered = recovered
-                      editor = state.interaction.editors.TryFind key |> Option.defaultValue (TextEditor())
+                      editor = state.interaction.editor key
                       references = view.references }
 
                 let state =
@@ -442,8 +440,7 @@ module internal ClientDrafts =
                         localFeedback ClientOperation.Recovery "The originating conversation is unavailable." state },
                 []
             | Some view ->
-                let current =
-                    state.interaction.editors.TryFind key |> Option.defaultValue (TextEditor())
+                let current = state.interaction.editor key
 
                 let recovered =
                     { retained.recovered with

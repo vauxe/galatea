@@ -6,11 +6,10 @@ open System.Globalization
 open System.IO
 open System.Text
 open System.Threading
-open Galatea.Core
 
 module internal HostFileSearch =
 
-    open HostFilePath
+    open HostFileLocation
 
     type private SearchEntry =
         { fullPath: string
@@ -105,7 +104,7 @@ module internal HostFileSearch =
 
             let children =
                 try
-                    let remaining = HostFileLimits.maximumSearchEntries limits - observedCount
+                    let remaining = limits.maximumSearchEntries - observedCount
 
                     use enumerator = (Directory.EnumerateFileSystemEntries directory).GetEnumerator()
 
@@ -137,9 +136,9 @@ module internal HostFileSearch =
 
             for path in children do
                 if Option.isNone failure then
-                    if observedCount >= HostFileLimits.maximumSearchEntries limits then
+                    if observedCount >= limits.maximumSearchEntries then
                         failure <- Some HostFileFailure.LimitExceeded
-                    elif int64 (Utf8.byteCount path) > HostFileLimits.maximumPathUtf8Bytes limits then
+                    elif int64 (Utf8.byteCount path) > limits.maximumPathUtf8Bytes then
                         failure <- Some HostFileFailure.LimitExceeded
                     elif excluded authority path then
                         observedCount <- observedCount + 1
@@ -250,7 +249,7 @@ module internal HostFileSearch =
                     fingerprint.Add(entry.relativePath + "|link")
                 elif entry.kind = HostFileSearchHitKind.Directory then
                     fingerprint.Add(entry.relativePath + "|directory")
-                elif entry.length > int64 (HostFileLimits.maximumOpenBytes limits) then
+                elif entry.length > int64 (limits.maximumOpenBytes) then
                     skippedOversized <- skippedOversized + 1
 
                     fingerprint.Add(
@@ -260,17 +259,14 @@ module internal HostFileSearch =
                         + "|"
                         + entry.lastWriteTicks.ToString(CultureInfo.InvariantCulture)
                     )
-                elif readBytes > HostFileLimits.maximumSearchUtf8Bytes limits - entry.length then
+                elif readBytes > limits.maximumSearchUtf8Bytes - entry.length then
                     failure <- Some HostFileFailure.LimitExceeded
                 else
                     try
                         let bytes =
-                            BoundedIO.readDirectFile
-                                (HostFileLimits.maximumOpenBytes limits)
-                                "local search value"
-                                entry.fullPath
+                            BoundedIO.readDirectFile (limits.maximumOpenBytes) "local search value" entry.fullPath
 
-                        if bytes.LongLength > HostFileLimits.maximumSearchUtf8Bytes limits - readBytes then
+                        if bytes.LongLength > limits.maximumSearchUtf8Bytes - readBytes then
                             failure <- Some HostFileFailure.LimitExceeded
                         else
                             readBytes <- readBytes + bytes.LongLength
@@ -299,11 +295,10 @@ module internal HostFileSearch =
 
                                     let found = line.IndexOf(query, StringComparison.Ordinal)
 
-                                    if found >= 0 && hits.Count = HostFileLimits.maximumSearchHits limits then
+                                    if found >= 0 && hits.Count = limits.maximumSearchHits then
                                         failure <- Some HostFileFailure.LimitExceeded
                                     elif found >= 0 then
-                                        let value, truncated =
-                                            preview (HostFileLimits.maximumPreviewUtf8Bytes limits) line
+                                        let value, truncated = preview (limits.maximumPreviewUtf8Bytes) line
 
                                         let prefix = if found = 0 then "" else line.Substring(0, found)
 
@@ -338,13 +333,13 @@ module internal HostFileSearch =
     let search limits authority workingDirectory (request: HostFileSearchRequest) cancellation =
         if
             request.pageSize < 1
-            || request.pageSize > HostFileLimits.maximumSearchPageSize limits
+            || request.pageSize > limits.maximumSearchPageSize
             || String.IsNullOrWhiteSpace request.query
-            || int64 (Utf8.byteCount request.query) > HostFileLimits.maximumPathUtf8Bytes limits
+            || int64 (Utf8.byteCount request.query) > limits.maximumPathUtf8Bytes
         then
             error None HostFileFailure.InvalidRequest
         else
-            match resolve limits authority workingDirectory request.path with
+            match resolve authority workingDirectory request.path with
             | Error failure -> Error failure
             | Ok root when not (Directory.Exists root) -> error (Some root) HostFileFailure.Missing
             | Ok root ->
@@ -358,7 +353,7 @@ module internal HostFileSearch =
 
                     match snapshot with
                     | Error reason -> error (Some root) reason
-                    | Ok snapshot when snapshot.hits.Length > HostFileLimits.maximumSearchHits limits ->
+                    | Ok snapshot when snapshot.hits.Length > limits.maximumSearchHits ->
                         error (Some root) HostFileFailure.LimitExceeded
                     | Ok snapshot ->
                         let filterSignature = signature root request.mode request.query

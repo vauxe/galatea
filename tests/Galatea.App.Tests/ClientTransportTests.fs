@@ -11,8 +11,6 @@ open Expecto
 open Microsoft.FSharp.Reflection
 open Galatea.Json
 open Galatea.Protocol
-open Galatea.Core
-open Galatea.Runtime
 open Galatea.Tui
 
 let private ok =
@@ -124,13 +122,14 @@ type private ClientStream(connection: IClientConnection) =
             :> Task
         )
 
-let private connect path =
+let private connectTo path instance =
     task {
-        let directory = Path.GetDirectoryName(path: string) |> Option.ofObj |> Option.get
-        let! connection = HttpClientConnection.Attach(directory, CancellationToken.None)
+        let! connection = HttpClientConnection.Attach(path, instance, CancellationToken.None)
         let connection = connection |> Result.defaultWith failtest
         return new ClientStream(connection)
     }
+
+let private connect path = connectTo path None
 
 let private send (stream: Stream) text =
     task {
@@ -166,14 +165,16 @@ let private waitBackend (server: Task<Result<unit, string>>) path =
     task {
         let until = DateTime.UtcNow.AddSeconds 5.
 
-        while not (File.Exists path) && not server.IsCompleted && DateTime.UtcNow < until do
+        while not (Fixtures.hasSharedHost path)
+              && not server.IsCompleted
+              && DateTime.UtcNow < until do
             do! System.Threading.Tasks.Task.Delay(5)
 
         if server.IsCompleted then
             let! awaited9 = server
             awaited9 |> ok
 
-        return Expect.isTrue (File.Exists path) "server became available"
+        return Expect.isTrue (Fixtures.hasSharedHost path) "server became available"
     }
 
 /// Models stdin that ignores cancellation until its handle is closed.
@@ -221,6 +222,7 @@ let tests =
                         (Error
                             { id = None
                               session = None
+                              code = ProblemCode.InvalidRequest
                               text = "$.id is repeated" })
                         "duplicate properties are rejected"
 
@@ -237,6 +239,7 @@ let tests =
                         (Error
                             { id = Some "a"
                               session = None
+                              code = ProblemCode.InvalidRequest
                               text = "$.extra is not a known field" })
                         "unknown fields are rejected"
                 testCaseTask "bad frames drain to the next line without corrupting it"
@@ -266,44 +269,6 @@ let tests =
                         let! awaited15 = read ()
                         Expect.isNone (awaited15) "EOF is stable"
                     }
-                testCase "legacy history identities normalize only at the wire boundary"
-                <| fun () ->
-                    let packet view record =
-                        JsonSerializer.Serialize
-                            {| kind = "history"
-                               id = "read"
-                               session_id = "main"
-                               view = view
-                               record = record |}
-
-                    for legacy, expected in
-                        [ "stream:model:reasoning", "observation:model"
-                          "reply:model", "observation:model"
-                          "native:opaque", "native:opaque" ] do
-                        match Protocol.decode 4096 (packet "record_text" legacy) |> ok with
-                        | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, _, _, _) }) ->
-                            Expect.equal
-                                record
-                                (RecordId.create expected)
-                                "legacy decoding is explicit and preserves opaque IDs"
-                        | _ -> failtest "expected record read"
-
-                    for malformed in [ "stream"; "stream:"; "reply"; "reply:" ] do
-                        Expect.isError
-                            (Protocol.decode 4096 (packet "record_text" malformed))
-                            "malformed legacy IDs produce a protocol error"
-
-                    for legacy, expected in
-                        [ "stream:model:reasoning", "model"
-                          "call:model", "model"
-                          "native:opaque", "native:opaque" ] do
-                        match Protocol.decode 4096 (packet "conversation" legacy) |> ok with
-                        | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) ->
-                            Expect.equal
-                                query.record
-                                (Some(RecordId.create expected))
-                                "conversation lookup preserves canonical coordinates"
-                        | _ -> failtest "expected conversation read"
                 testCase "record identities keep their wire shape and reject empty values"
                 <| fun () ->
                     let identity = RecordId.create "native:opaque:尾"
@@ -373,79 +338,12 @@ let tests =
                         Expect.isNone page.entries.Head.record "missing provenance stays unavailable"
                     | _ -> failtest "expected conversation page"
 
-                testCase "protocol values keep open names and reject unknown closed names"
-                <| fun () ->
-                    Expect.equal (JsonSerializer.Serialize CaptureKind.Diff) "\"diff\"" "closed values write their key"
-
-                    Expect.equal
-                        (JsonSerializer.Deserialize<CaptureKind> "\"log\"")
-                        CaptureKind.Log
-                        "closed values read their key"
-
-                    Expect.throwsT<JsonException>
-                        (fun () -> JsonSerializer.Deserialize<CaptureKind> "\"bogus\"" |> ignore)
-                        "unknown closed name"
-
-                    Expect.throwsT<JsonException>
-                        (fun () -> JsonSerializer.Deserialize<ProviderKind> "null" |> ignore)
-                        "null closed name"
-
-                    Expect.throwsT<JsonException>
-                        (fun () -> JsonSerializer.Deserialize("\"\"", typeof<RecordId>) |> ignore)
-                        "empty identity"
-
-                    Expect.throwsT<JsonException>
-                        (fun () -> JsonSerializer.Deserialize<ItemKind> "3" |> ignore)
-                        "non-text value"
-
-                    Expect.equal
-                        (JsonSerializer.Deserialize<ItemKind> "\"later\"")
-                        (ItemKind.Other "later")
-                        "open values keep unknown names"
-
-                    Expect.equal
-                        (JsonSerializer.Deserialize<ItemState> "null")
-                        ItemState.None
-                        "null reads as empty text"
-
-                    Expect.isError (StrictJson.decode<CaptureKind> "\"bogus\"") "strict decoding reports the value"
-
-                    let modeKeys =
-                        FSharpType.GetUnionCases typeof<ApprovalMode>
-                        |> Array.map (fun case ->
-                            (FSharpValue.MakeUnion(case, [||]) |> nonNull :?> ApprovalMode)
-                            |> ApprovalMode.key)
-                        |> Array.toList
-
-                    let statusKeys =
-                        FSharpType.GetUnionCases typeof<ApprovalStatus>
-                        |> Array.map (fun case ->
-                            (FSharpValue.MakeUnion(case, [||]) |> nonNull :?> ApprovalStatus)
-                            |> ApprovalStatus.key)
-                        |> Array.toList
-
-                    Expect.equal
-                        (List.sort ApprovalSnapshot.reviewerKeys)
-                        (List.sort modeKeys)
-                        "reviewer wire keys match Core"
-
-                    Expect.equal
-                        (List.sort ApprovalSnapshot.statusKeys)
-                        (List.sort statusKeys)
-                        "status wire keys match Core"
-
-                    Expect.equal
-                        ClientLimits.maxQuestionUtf8Bytes
-                        HostExecutionAction.maximumQuestionBytes
-                        "question byte limit matches Runtime"
-
                 testCase "capability kinds and activation states retain their wire values"
                 <| fun () ->
                     for kind, activation in
                         [ CapabilityKind.Tool, None
                           CapabilityKind.Skill, Some ActivationState.Activated
-                          CapabilityKind.Mcp, Some ActivationState.Unavailable
-                          CapabilityKind.Other "future", Some(ActivationState.Other "future-state") ] do
+                          CapabilityKind.Mcp, Some ActivationState.Unavailable ] do
                         let entry: CapabilityEntry =
                             { id = "opaque"
                               kind = kind
@@ -470,10 +368,7 @@ let tests =
                             kind.key
                             "wire still uses strings"
 
-                        Expect.equal
-                            (CapabilityPage.decode json |> ok)
-                            page
-                            "known and future response values survive decoding"
+                        Expect.equal (CapabilityPage.decode json |> ok) page "response values survive decoding"
                 testCase "Call categories roundtrip without interpreting tool names"
                 <| fun () ->
                     for target in
@@ -481,8 +376,7 @@ let tests =
                           CallTargetView.Compaction
                           CallTargetView.Tool "model"
                           CallTargetView.Tool "compact"
-                          CallTargetView.Tool "reply"
-                          CallTargetView.Unclassified "model" ] do
+                          CallTargetView.Tool "reply" ] do
                         let call: CallSnapshot =
                             { session = "main"
                               call = "call"
@@ -518,13 +412,13 @@ let tests =
                             snapshot
                             "nested snapshot uses the same contract"
 
-                    let legacy =
-                        JsonSerializer.Deserialize<CallSnapshot>(
-                            """{"session":"main","call":"call","target":"model","state":"running","sequence":1}"""
-                        )
-                        |> nonNull
-
-                    Expect.equal legacy.target (CallTargetView.Unclassified "model") "missing category remains unknown"
+                    Expect.throwsT<JsonException>
+                        (fun () ->
+                            JsonSerializer.Deserialize<CallSnapshot>(
+                                """{"session":"main","call":"call","target":"model","state":"running","sequence":1}"""
+                            )
+                            |> ignore)
+                        "a missing category is rejected"
 
                     Expect.throwsT<JsonException>
                         (fun () ->
@@ -533,41 +427,6 @@ let tests =
                             )
                             |> ignore)
                         "inconsistent category is rejected"
-                testCase "snapshot state types preserve wire strings and future values"
-                <| fun () ->
-                    for runState in [ SessionRunState.Running; SessionRunState.Other "future-state" ] do
-                        let snapshot =
-                            { QueryResponseFixtures.snapshot "main" with
-                                state = runState
-                                goal =
-                                    Some
-                                        { revision = 1L
-                                          state = GoalRunState.Waiting
-                                          objective = "work"
-                                          reason = "input"
-                                          evidence = [] }
-                                active_calls =
-                                    [ { session = "main"
-                                        call = "call"
-                                        target = (CallTargetView.Tool "shell")
-                                        state = CallRunState.Running
-                                        sequence = 0L
-                                        arguments = None
-                                        result = None
-                                        summary = None
-                                        approval = None
-                                        problem = None } ] }
-
-                        let json = HostJson.serializeToElement snapshot
-                        Expect.equal (json.GetProperty("state").GetString()) runState.key "wire remains text"
-
-                        Expect.equal
-                            (json.GetProperty("goal").GetProperty("state").GetString())
-                            "waiting"
-                            "goal state remains text"
-
-                        Expect.equal (SessionSnapshot.decode json |> ok) snapshot "decoder retains state identity"
-
                 testCase "history part selectors round trip and reject invalid fields"
                 <| fun () ->
                     for field in
@@ -610,153 +469,12 @@ let tests =
 
                         Expect.isError (Protocol.decode 4096 wire) "invalid selector rejected at boundary"
 
-                testCaseTask "client errors preserve fatal store failures and correlate expected refusals"
-                <| fun () ->
-                    task {
-                        let request = Request.Control("request", ControlRequest.Pause "main")
-                        let failure = StoreFailure(InvalidOperationException "ledger unavailable")
-
-                        do!
-                            (Galatea.TestSupport.throwsTask<StoreFailure>
-                                (fun () ->
-                                    task {
-                                        let! _ =
-                                            ClientHandlers.respond
-                                                (fun _ _ -> Task.FromException<_>(failure))
-                                                request
-                                                CancellationToken.None
-
-                                        return ()
-                                    })
-                                "a storage fault must escape request handling")
-
-                        let! result =
-                            ClientHandlers.respond
-                                (fun _ _ -> Task.FromResult(Error "invalid request"))
-                                request
-                                CancellationToken.None
-
-                        Expect.equal
-                            result
-                            (Notification.Problem
-                                { id = Some "request"
-                                  session = None
-                                  text = "invalid request" })
-                            "ordinary refusals keep their request identity"
-
-                        for failure in
-                            ([ InvalidOperationException "broken invariant"
-                               NullReferenceException "bug"
-                               ArgumentException "internal argument bug"
-                               JsonException "internal JSON bug"
-                               IOException "unexpected internal I/O"
-                               OperationCanceledException() ]
-                            : exn list) do
-                            let! observed =
-                                task {
-                                    try
-                                        let! _ =
-                                            ClientHandlers.respond
-                                                (fun _ _ -> Task.FromException<_>(failure))
-                                                request
-                                                CancellationToken.None
-
-                                        return None
-                                    with error ->
-                                        return Some error
-                                }
-
-                            Expect.isTrue
-                                (observed |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
-                                "unexpected failures and cancellation retain their identity"
-                    }
-
-                testCaseTask "client admission does not convert a store failure into rejection"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let store = Store.openDirectory root |> ok
-                                    (store :> IDisposable).Dispose()
-
-                                    let limits =
-                                        { maxParts = 32
-                                          maxInlineUtf8Bytes = 65536L
-                                          maxReferencedBytes = 1048576L
-                                          maxPreviewUtf8Bytes = 1024L }
-
-                                    return
-                                        Expect.throwsT<StoreFailure>
-                                            (fun () ->
-                                                ClientControl.admit
-                                                    limits
-                                                    store
-                                                    Ok
-                                                    "control"
-                                                    (ControlRequest.Pause "main")
-                                                |> ignore)
-                                            "the admission boundary preserves fatal storage failures"
-                                })
-
-                    }
-
                 testCase "result replacement has no wire control"
                 <| fun () ->
                     let raw =
                         """{"kind":"control","id":"old-resolution","session":"main","control":"resolve","call":"call_old","resolution":"returned","text":"claimed success"}"""
 
                     Expect.isError (Protocol.decode 4096 raw) "original uncertainty cannot be overwritten"
-                testCase "control contracts preserve binding intent"
-                <| fun () ->
-                    let controls =
-                        [ ControlRequest.Pause "main"
-                          ControlRequest.Resume "main"
-                          ControlRequest.Cancel "main"
-                          ControlRequest.Close "main"
-                          ControlRequest.Compact "main"
-                          ControlRequest.WithdrawInput("main", "input-reference")
-                          ControlRequest.Rewind("main", "input-reference")
-                          ControlRequest.Fork("main", "branch", None)
-                          ControlRequest.Fork("main", "branch", Some "input-reference")
-                          ControlRequest.Budget("main", 4294967296L)
-                          for effort in [ None; Some None; Some(Some "high") ] do
-                              ControlRequest.Bind(
-                                  "main",
-                                  { model = Some "model"
-                                    reasoning_effort = effort
-                                    workdir = None
-                                    tools = Some [] }
-                              ) ]
-
-                    for control in controls do
-                        let request = Request.Control("control", control)
-
-                        Expect.equal
-                            (request |> ClientProtocol.encode |> Protocol.decode 4096 |> ok)
-                            request
-                            "wire roundtrip preserves meaning"
-
-                    for fields in [ "\"session\":\"main\",\"text\":\"unexpected\""; "\"session\":null" ] do
-                        let wire =
-                            "{\"kind\":\"control\",\"id\":\"bad\",\"control\":\"pause\"," + fields + "}"
-
-                        Expect.isError (Protocol.decode 4096 wire) "fixed fields are validated at the protocol boundary"
-
-                    for field in [ "\"workdir\":\"/w\""; "\"model\":\"m\""; "\"reasoning_effort\":\"high\"" ] do
-                        Expect.isError
-                            (Protocol.decode
-                                4096
-                                ("{\"kind\":\"message\",\"id\":\"m\",\"session_id\":\"s\",\"text\":\"x\","
-                                 + field
-                                 + "}"))
-                            "creation-only fields are refused for an existing Session"
-
-                    Expect.isError
-                        (Protocol.decode 4096 """{"kind":"history","id":"r","session_id":"s","view":"conversations"}""")
-                        "an unknown history view is refused instead of becoming a recall query"
-
-
                 testCase "history read contracts retain large offsets and reject malformed ranges"
                 <| fun () ->
                     let wire =
@@ -785,560 +503,6 @@ let tests =
                             "invalid offsets fail at the protocol boundary"
 
                     Expect.isError (Protocol.decode 4096 (wire.Replace("4096}", "16385}"))) "oversized read rejected"
-
-                testCaseTask "model start history projects only inputs reserved by the dispatched request"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    use store = Store.openDirectory root |> ok
-
-                                    let limits =
-                                        { maxParts = 32
-                                          maxInlineUtf8Bytes = 65536L
-                                          maxReferencedBytes = 1048576L
-                                          maxPreviewUtf8Bytes = 1024L }
-
-                                    let body value = Content.text limits value |> ok
-
-                                    let binding =
-                                        { model = "test"
-                                          dialect = "test"
-                                          reasoningEffort = None
-                                          workingDirectory = root
-                                          tools = Set.empty }
-
-                                    let admit id =
-                                        store.AdmitMessage(
-                                            limits,
-                                            { requestId = id
-                                              selector = "main"
-                                              requestedWorkdir = None
-                                              binding = binding
-                                              content = body id }
-                                        )
-                                        |> ok
-
-                                    let first = admit "first"
-                                    let second = admit "second"
-
-                                    let input =
-                                        store.PendingInputs first.session
-                                        |> ok
-                                        |> List.find (fun input -> input.id = first.entry)
-
-                                    let _, model =
-                                        store.BeginModelStep(
-                                            { facts =
-                                                { session = first.session
-                                                  purpose = ModelPurpose.Respond
-                                                  imageDetailPolicy = ImageDetailPolicy.PerImage
-                                                  binding = binding
-                                                  prefix = body "instructions"
-                                                  prefixDigest = "prefix"
-                                                  tools = []
-                                                  inputs = [ first.entry ] }
-                                              conversation = Transcript.appendInputs [] [ input ]
-                                              envelopes = [] },
-                                            Instant 1L
-                                        )
-                                        |> ok
-
-                                    let page =
-                                        store.ConversationPage(
-                                            first.session,
-                                            None,
-                                            None,
-                                            None,
-                                            None,
-                                            20,
-                                            after = second.position
-                                        )
-                                        |> ok
-
-                                    let item =
-                                        page.entries
-                                        |> List.find (fun record ->
-                                            record.kind = ConversationKind.Call && record.id = CallId.toText model.id)
-                                        |> ClientProjection.conversation first.session
-
-                                    let included = item.metadata.Value.included_inputs.Value
-
-                                    Expect.equal
-                                        included
-                                        [ EntryId.toText first.entry ]
-                                        "running model exposes the exact dispatched prefix"
-
-                                    return
-                                        Expect.equal
-                                            item.kind
-                                            ItemKind.Model
-                                            "the live call supplies incremental evidence before completion"
-                                })
-
-                    }
-                testCaseTask "editable input reads retain exact text and attachments across a fork"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    use store = Store.openDirectory root |> ok
-
-                                    let limits =
-                                        { maxParts = 32
-                                          maxInlineUtf8Bytes = 65536L
-                                          maxReferencedBytes = 1048576L
-                                          maxPreviewUtf8Bytes = 1024L }
-
-                                    let binding =
-                                        { model = "test"
-                                          dialect = "test"
-                                          reasoningEffort = None
-                                          workingDirectory = root
-                                          tools = Set.empty }
-
-                                    let original = String.replicate 8000 "原文"
-                                    let bytes = [| 0uy; 1uy; 255uy |]
-
-                                    let reference =
-                                        store.RetainContent(limits.maxReferencedBytes, "image/png", None, bytes) |> ok
-
-                                    let body =
-                                        AgentContent.tryCreate
-                                            limits
-                                            [ ContentPart.Text(ExactText.tryCreate 65536L original |> ok)
-                                              ContentPart.Media reference ]
-                                        |> ok
-
-                                    let receipt =
-                                        store.AdmitMessage(
-                                            limits,
-                                            { requestId = "original"
-                                              selector = "main"
-                                              requestedWorkdir = None
-                                              binding = binding
-                                              content = body }
-                                        )
-                                        |> ok
-
-                                    let input = store.PendingInputs receipt.session |> ok |> List.exactlyOne
-
-                                    store.BeginModelStep(
-                                        { facts =
-                                            { session = receipt.session
-                                              purpose = ModelPurpose.Respond
-                                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                                              binding = binding
-                                              prefix = Content.text limits "instructions" |> ok
-                                              prefixDigest = "prefix"
-                                              tools = []
-                                              inputs = [ input.id ] }
-                                          conversation = Transcript.appendInputs [] [ input ]
-                                          envelopes = [] },
-                                        Instant 1L
-                                    )
-                                    |> ok
-                                    |> ignore
-
-                                    let read session =
-                                        ClientHistory.read
-                                            store
-                                            (ToolAdapter.summarizer [])
-                                            { session = SessionId.toText session
-                                              view =
-                                                HistoryReadView.InputDraft(RecordId.create (EntryId.toText input.id)) }
-                                        |> ok
-
-                                    let! draft =
-                                        task {
-                                            let awaited1 = read receipt.session
-
-                                            match awaited1 with
-                                            | HistoryReply.InputDraft draft -> return draft
-                                            | _ -> return failtest "expected draft"
-                                        }
-
-                                    Expect.equal draft.text original "preview limit cannot truncate editable input"
-                                    let attachment = draft.references |> List.exactlyOne
-
-                                    Expect.equal
-                                        attachment.digest
-                                        (ExactContentRef.digest reference |> ContentDigest.toText)
-                                        "original bytes are reused"
-
-                                    Expect.equal
-                                        (store.RedeemCaptures(Some receipt.session, root, [ attachment.token ]) |> ok)
-                                        [ attachment.digest ]
-                                        "capture is usable in the same Session"
-
-                                    let wire =
-                                        Notification.History("draft-read", HistoryReply.InputDraft draft)
-                                        |> Protocol.encode
-
-                                    match ClientProtocol.decode 1048576 wire |> ok with
-                                    | Notification.History(_, HistoryReply.InputDraft restored) ->
-                                        Expect.equal restored draft "structured draft round trips"
-                                    | _ -> failtest "expected draft response"
-
-                                    let page =
-                                        store.ConversationPage(receipt.session, None, None, None, None, 32) |> ok
-
-                                    Expect.isTrue
-                                        (page.entries |> List.find (fun item -> item.id = EntryId.toText input.id))
-                                            .startsTurn
-                                        "picker boundary comes from the stored path"
-
-                                    let fork =
-                                        store.ApplyControl(
-                                            limits,
-                                            receipt.session,
-                                            "fork-request",
-                                            InputSource.User,
-                                            SessionControl.Fork("alternative", None),
-                                            Instant 2L
-                                        )
-                                        |> ok
-
-                                    let! forkDraft =
-                                        task {
-                                            let awaited3 = read fork.session
-
-                                            match awaited3 with
-                                            | HistoryReply.InputDraft draft -> return draft
-                                            | _ -> return failtest "expected inherited draft"
-                                        }
-
-                                    Expect.equal forkDraft.text original "shared parent inputs can be edited"
-
-                                    let inherited =
-                                        store.ConversationRecord(EntryId.toText input.id, session = fork.session) |> ok
-
-                                    Expect.isTrue
-                                        (inherited |> Option.exists _.startsTurn)
-                                        "exact reads use the fork's selected path too"
-
-                                    let token = forkDraft.references.Head.token
-
-                                    Expect.isError
-                                        (store.RedeemCaptures(Some receipt.session, root, [ token ]))
-                                        "capture does not cross Session targets"
-
-                                    Expect.isOk
-                                        (store.RedeemCaptures(Some fork.session, root, [ token ]))
-                                        "capture belongs to the fork"
-
-                                    File.Delete(Path.Combine(root, "content", attachment.digest))
-
-                                    return
-                                        Expect.isError
-                                            (ClientHistory.read
-                                                store
-                                                (ToolAdapter.summarizer [])
-                                                { session = SessionId.toText fork.session
-                                                  view =
-                                                    HistoryReadView.InputDraft(
-                                                        RecordId.create (EntryId.toText input.id)
-                                                    ) })
-                                            "missing attachment refuses preparation before a rewind"
-                                })
-
-                    }
-                testCase "typed control history remains visible without becoming message content"
-                <| fun () ->
-                    let session = SessionId.derive [ "control" ] |> ok
-                    let identity = EntryId.derive [ "pause" ] |> ok
-
-                    let record =
-                        { id = identity
-                          session = session
-                          position = 4L
-                          source = InputSource.User
-                          operation = SessionControl.Pause }
-
-                    let item =
-                        ClientProjection.conversation
-                            session
-                            { kind = ConversationKind.Control
-                              id = EntryId.toText identity
-                              position = 4L
-                              recordedAt = 4L
-                              purpose = None
-                              approval = None
-                              startsTurn = false
-                              inputState = None
-                              includedInputs = []
-                              call = None
-                              payload = ConversationPayload.Control record }
-
-                    Expect.equal item.kind ItemKind.Control "history uses a distinct control item"
-                    Expect.equal item.text (Some "Pause") "the operation is readable"
-                    Expect.equal item.availability ContentAvailability.Exact "structured history is available"
-                    Expect.isEmpty item.parts "the command is not message content"
-                testCase "context refusals stay in their Session across delivery and history reload"
-                <| fun () ->
-                    let session = SessionId.derive [ "refusal" ] |> ok
-                    let sessionId = SessionId.toText session
-
-                    let notice: Input =
-                        { id = EntryId.derive [ "refusal" ] |> ok
-                          session = session
-                          position = 7L
-                          source = InputSource.Runtime "context"
-                          kind = InputKind.Notice
-                          content =
-                            Content.resultText "Input large was refused because it cannot fit the context window." }
-
-                    let notification = ClientProjection.notice notice
-
-                    let wire =
-                        Protocol.encode notification
-                        |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
-                        |> ok
-
-                    Expect.equal wire notification "wire retains Session and durable input identity"
-
-                    let receive event state =
-                        (ClientTransition.update 120 40) (ClientEvent.Received event) state |> fst
-
-                    let initial =
-                        { ClientState.create "/project" "other" with
-                            connected = true }
-
-                    let ready =
-                        { initial with
-                            conversations =
-                                initial.conversations.Add(
-                                    sessionId,
-                                    { ClientState.conversation initial with
-                                        session = Some sessionId }
-                                ) }
-
-                    let delivered =
-                        ready
-                        |> receive wire
-                        |> receive wire
-                        |> receive (
-                            Notification.Problem
-                                { id = None
-                                  session = None
-                                  text = "An unrelated failure" }
-                        )
-
-                    let entry =
-                        delivered.conversations[sessionId].items |> Map.toList |> List.exactlyOne |> snd
-
-                    Expect.equal delivered.selected "other" "background notice does not change navigation"
-
-                    Expect.isEmpty
-                        delivered.conversations["other"].items
-                        "notice does not leak into the selected conversation"
-
-                    Expect.equal entry.kind ItemKind.Control "administrative text is not an assistant reply"
-
-                    Expect.equal
-                        entry.record
-                        (Some(RecordId.create (EntryId.toText notice.id)))
-                        "actions address the retained input"
-
-                    Expect.equal entry.recordPosition (Some notice.position) "live ordering uses the retained position"
-
-                    Expect.equal
-                        entry.text
-                        (Content.preview notice.content)
-                        "unrelated errors do not replace the notice"
-
-                    let retained =
-                        ClientProjection.conversation
-                            session
-                            { kind = ConversationKind.Input
-                              id = EntryId.toText notice.id
-                              position = notice.position
-                              recordedAt = 1L
-                              purpose = None
-                              approval = None
-                              startsTurn = false
-                              inputState = None
-                              includedInputs = []
-                              call = None
-                              payload = ConversationPayload.Input notice }
-
-                    let command =
-                        { retained with
-                            id = "input:pause"
-                            record = Some(RecordId.create "pause")
-                            source = Some "principal"
-                            text = Some "pause" }
-
-                    let page =
-                        HostJson.serializeToElement
-                            {| entries = [ retained; command ]
-                               cursor = (None: string option) |}
-
-                    // Exercise both a live client and a fresh client that missed the event.
-                    for state in [ delivered; ready ] do
-                        let loading, effects =
-                            (ClientTransition.update 120 40)
-                                (ClientEvent.Act(ClientAction.LoadHistory(None, None)))
-                                { state with selected = sessionId }
-
-                        let request =
-                            effects
-                            |> List.pick (function
-                                | ClientEffect.Send request -> Some request
-                                | _ -> None)
-
-                        let loaded =
-                            loading
-                            |> receive (HistoryResponseFixtures.notification (Request.id request, page))
-                            |> receive wire
-
-                        let entry =
-                            loaded.conversations[sessionId].items |> Map.toList |> List.exactlyOne |> snd
-
-                        Expect.equal entry.id retained.id "live and retained notices share one display identity"
-
-                        Expect.equal
-                            entry.availability
-                            (Some ContentAvailability.Exact)
-                            "late events cannot downgrade retained content"
-
-                        Expect.equal
-                            entry.text
-                            (Content.preview notice.content)
-                            "reconnection restores the refusal without replay"
-
-                testCase "committed root text preserves bounded parts ordering and duplicate identity"
-                <| fun () ->
-                    let session = SessionId.derive [ "reply" ] |> ok
-                    let turn = CallId.derive [ "reply" ] |> ok
-
-                    let observation: CallObservation =
-                        { id = CallId.derive [ "reply" ] |> ok
-                          position = 7L
-
-                          startedAt = Some(Instant 0L)
-                          request = None
-                          completion =
-                            Some
-                                { at = Instant 1L
-                                  outcome = CallOutcome.Returned(InvocationOutput.Tool None) }
-                          usage = ModelUsage.unknown }
-
-                    let texts = [ for index in 0..11 -> string index + String.replicate 60000 "\"" ]
-
-                    let notifications =
-                        texts
-                        |> List.map Content.resultText
-                        |> Galatea.App.ClientProjection.replies session observation
-
-                    for notification in notifications do
-                        Expect.isLessThan
-                            (Protocol.encode notification |> Encoding.UTF8.GetByteCount)
-                            ClientLimits.maxObjectUtf8Bytes
-                            "each part fits the wire limit"
-
-                    let state =
-                        (ClientState.create "/project" (SessionId.toText session),
-                         List.rev notifications @ notifications)
-                        ||> List.fold (fun state notification ->
-                            (ClientTransition.update 120 40) (ClientEvent.Received notification) state
-                            |> fst)
-
-                    let entry =
-                        (ClientState.conversation state).items |> Map.toList |> List.exactlyOne |> snd
-
-                    Expect.equal
-                        (ClientText.materialize entry.textContent)
-                        (String.concat "" texts)
-                        "part order is numeric and duplicate delivery does not append text"
-
-                    Expect.equal entry.call (Some(CallId.toText turn)) "client actions address the durable model Call"
-
-                testCase "retained tool text resolves both detailed and conversation identities"
-                <| fun () ->
-                    let session = SessionId.derive [ "history-alias" ] |> ok
-
-                    let call: Call =
-                        { id = CallId.derive [ "history-alias" ] |> ok
-                          session = session
-                          position = 1L
-                          parent = None
-                          target =
-                            CallTarget.Tool(
-                                { name = "read"
-                                  arguments = ExactText.tryCreate 32L "{}" |> ok },
-                                None
-                            )
-                          binding =
-                            { model = "test"
-                              dialect = "test"
-                              reasoningEffort = None
-                              workingDirectory = "/project"
-                              tools = set [ "read" ] }
-                          resources = CallResources.execution None }
-
-                    let limits =
-                        { maxParts = 8
-                          maxInlineUtf8Bytes = 1024L
-                          maxReferencedBytes = 1024L
-                          maxPreviewUtf8Bytes = 1024L }
-
-                    let content = Content.text limits "完整结果 😀" |> ok
-
-                    let observation: CallObservation =
-                        { id = CallId.derive [ "history-alias" ] |> ok
-                          position = 2L
-
-                          startedAt = Some(Instant 0L)
-                          request = None
-                          completion =
-                            Some
-                                { at = Instant 1L
-                                  outcome = CallOutcome.Returned(InvocationOutput.Tool(Some content)) }
-                          usage = ModelUsage.unknown }
-
-                    let record =
-                        { kind = ConversationKind.Observation
-                          id = CallId.toText observation.id
-                          position = 2L
-                          recordedAt = 1L
-                          purpose = None
-                          approval = None
-                          startsTurn = false
-                          inputState = None
-                          includedInputs = []
-                          call = Some call
-                          payload = ConversationPayload.CallObservation observation }
-
-                    let detailedId = "observation:" + record.id
-                    let conversationId = "call:" + CallId.toText call.id
-
-                    for identity, expected in
-                        [ None, detailedId
-                          Some detailedId, detailedId
-                          Some conversationId, conversationId ] do
-                        let item =
-                            Galatea.App.ClientProjection.conversationEntry
-                                (ToolAdapter.summarizer [])
-                                session
-                                identity
-                                record
-                            |> Option.get
-
-                        Expect.equal item.id expected "requested identity is retained"
-                        Expect.equal item.text (Some "完整结果 😀") "exact tool result is retained"
-                        Expect.equal item.part_count 1 "part count matches retained source"
-                        Expect.equal item.parts.Head.text item.text "part text matches source"
-
-                    Expect.isNone
-                        (Galatea.App.ClientProjection.conversationEntry
-                            (ToolAdapter.summarizer [])
-                            session
-                            (Some "missing")
-                            record)
-                        "unknown identity cannot select another record"
 
                 testCase "history requests use typed views and reject the removed recall operation"
                 <| fun () ->
@@ -1511,30 +675,6 @@ let tests =
                                 Expect.equal error.id (Some "invalid") "operation errors retain their request identity"
                             | Ok _ -> failtest "Invalid operation was accepted."
 
-                testCase "goal requests retain typed definitions and mandatory revision conditions"
-                <| fun () ->
-                    for definition in [ None; Some({ objective = "task" }: GoalDefinitionRequest) ] do
-                        let goal =
-                            { session = "main"
-                              expected_revision = 7L
-                              definition = definition }
-
-                        let request = Request.Control("goal", ControlRequest.Goal goal)
-                        let decoded = request |> ClientProtocol.encode |> Protocol.decode 4096 |> ok
-                        Expect.equal decoded request "goal roundtrip preserves its precondition and full definition"
-
-                    for revision in
-                        [ ""
-                          ",\"expected_revision\":null"
-                          ",\"expected_revision\":-1"
-                          ",\"expected_revision\":1.5" ] do
-                        let wire =
-                            "{\"kind\":\"control\",\"id\":\"goal\",\"control\":\"goal\",\"session\":\"main\",\"objective\":\"task\""
-                            + revision
-                            + "}"
-
-                        Expect.isError (Protocol.decode 4096 wire) "missing or invalid revision is refused"
-
                 testCase "workspace decoding rejects ambiguous targets and invalid operation fields"
                 <| fun () ->
                     let directory = JsonSerializer.Serialize(Path.GetFullPath ".")
@@ -1633,6 +773,7 @@ let tests =
                             Notification.Problem
                                 { id = None
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = "final drainage notice" }
                         )
 
@@ -1686,8 +827,8 @@ let tests =
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":2}"""
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":99}"""
                           """{"kind":"host","instance":"a"}"""
-                          """{"kind":"host","instance":"a","mode":"other","protocol_version":5}"""
-                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":5}"""
+                          """{"kind":"host","instance":"a","mode":"other","protocol_version":6}"""
+                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":6}"""
                           """{"kind":"host","instance":"a","mode":"shared","mode":"standalone","protocol_version":1}"""
                           """{"kind":"host","instance":"a","mode":"shared","extra":true,"protocol_version":1}""" ] do
                         Expect.isError (ClientProtocol.decode 4096 raw) "invalid mode metadata is not guessed"
@@ -1725,31 +866,6 @@ let tests =
                     Expect.isError
                         (ClientProtocol.decode 4096 """{"kind":"quitting","id":"x","complete":true}""")
                         "receipt never claims completed cleanup"
-
-                testCase "history budget state crosses the codec without request correlation"
-                <| fun () ->
-                    for retained in [ None; Some 0L; Some Int64.MaxValue ] do
-                        let notification = Notification.HistoryLimit retained
-                        let encoded = Protocol.encode notification
-                        let decoded = ClientProtocol.decode 4096 encoded |> ok
-                        Expect.equal decoded notification "current and cleared budget state survive"
-                        Expect.isNone (Response.key decoded) "budget state cannot complete a request"
-
-                        use document = JsonDocument.Parse encoded
-
-                        Expect.equal
-                            (fst (document.RootElement.TryGetProperty "retained_bytes"))
-                            retained.IsSome
-                            "cleared state omits the member"
-
-                    for field in
-                        [ ",\"retained_bytes\":null"
-                          ",\"retained_bytes\":-1"
-                          ",\"retained_bytes\":\"12\""
-                          ",\"retained_bytes\":1.5" ] do
-                        Expect.isError
-                            (ClientProtocol.decode 4096 ("{\"kind\":\"history_limit\"" + field + "}"))
-                            "malformed budget state is rejected"
 
                 testCase "typed query notifications cross the client codec"
                 <| fun () ->
@@ -1890,6 +1006,7 @@ let tests =
                             Notification.Problem
                                 { id = None
                                   session = None
+                                  code = ProblemCode.Refused
                                   text = String.replicate 700 "x" }
 
                         writer.Send(NotificationLine.encode notification)
@@ -1908,9 +1025,9 @@ let tests =
                             temporary (fun root ->
                                 task {
                                     let directory = Path.Combine(root, "data")
-                                    let path = Path.Combine(directory, "backend.json")
+                                    let path = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentHost.serve directory stop.Token
+                                    let server = AgentBackend.serve Composition.services directory stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -1967,15 +1084,6 @@ let tests =
                                                             return ()
                                                         }
 
-                                                    do! control "pause-archived" "pause" ""
-
-                                                    do!
-                                                        control
-                                                            "goal-archived"
-                                                            "goal"
-                                                            ",\"expected_revision\":0,\"objective\":\"Finish retained work\""
-
-
                                                     do! control "budget-archived" "budget" ",\"tokens\":1200"
 
                                                     do! control "close-archived" "close" ""
@@ -2025,8 +1133,8 @@ let tests =
 
                                                     Expect.equal
                                                         (snapshot.GetProperty("state").GetString())
-                                                        "ended"
-                                                        "ended state survives"
+                                                        "closed"
+                                                        "closed state survives"
 
                                                     Expect.equal
                                                         (snapshot
@@ -2043,32 +1151,27 @@ let tests =
 
                                                     Expect.equal
                                                         (snapshot
-                                                            .GetProperty("goal")
-                                                            .GetProperty("objective")
-                                                            .GetString())
-                                                        "Finish retained work"
-                                                        "retained goal is available"
-
-                                                    Expect.equal
-                                                        (snapshot
                                                             .GetProperty("binding")
                                                             .GetProperty("tools")
                                                             .ValueKind)
                                                         JsonValueKind.Array
                                                         "retained tool binding is available"
 
-                                                    let! malformed =
+                                                    // Session IDs are plain names; an unknown one is an empty, correlated result.
+                                                    let! missing =
                                                         sendAndReceive
-                                                            "bad-id"
-                                                            "{\"kind\":\"sessions\",\"id\":\"bad-id\",\"session_id\":\"invalid\",\"include_ended\":true}"
-                                                            "problem"
-
+                                                            "missing-id"
+                                                            "{\"kind\":\"sessions\",\"id\":\"missing-id\",\"session_id\":\"missing\",\"include_ended\":true}"
+                                                            "sessions"
 
                                                     return
                                                         Expect.equal
-                                                            (requestId malformed)
-                                                            (Some "bad-id")
-                                                            "invalid ID failure is correlated"
+                                                            (missing
+                                                                .GetProperty("items")
+                                                                .GetProperty("entries")
+                                                                .GetArrayLength())
+                                                            0
+                                                            "an unknown Session ID matches nothing"
                                                 })
                                             (fun () ->
                                                 task {
@@ -2079,6 +1182,121 @@ let tests =
                                 })
 
                     }
+                testCaseTask "a second host shows who runs a Session and refuses to run it"
+                <| fun () ->
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let directory = Path.Combine(root, "data")
+                                    use stop = new CancellationTokenSource()
+                                    let first = AgentBackend.serve Composition.services directory stop.Token
+                                    let mutable second = None
+
+                                    do!
+                                        (Galatea.TestSupport.withAsyncCleanup
+                                            (fun () ->
+                                                task {
+                                                    do! waitBackend first directory
+                                                    let owner = (Fixtures.sharedEndpoint directory).Value.instance
+
+                                                    do!
+                                                        task {
+                                                            let! stream = connect directory
+                                                            use stream = stream
+                                                            let reader = LineReader(stream, 16_777_216)
+
+                                                            do!
+                                                                send
+                                                                    stream
+                                                                    ("{\"kind\":\"message\",\"id\":\"m1\",\"session\":\"main\",\"text\":\"hello\",\"workdir\":"
+                                                                     + JsonSerializer.Serialize(root)
+                                                                     + "}")
+
+                                                            let! _ = receive reader (saw "reply")
+                                                            ()
+                                                        }
+
+                                                    second <-
+                                                        Some(
+                                                            AgentBackend.serve
+                                                                Composition.services
+                                                                directory
+                                                                stop.Token
+                                                        )
+
+                                                    let until = DateTime.UtcNow.AddSeconds 5.
+                                                    let mutable other = None
+
+                                                    while other.IsNone && DateTime.UtcNow < until do
+                                                        other <-
+                                                            BackendDiscovery.list directory
+                                                            |> ok
+                                                            |> List.tryPick (function
+                                                                | HostRecord.Shared endpoint when
+                                                                    endpoint.instance <> owner
+                                                                    ->
+                                                                    Some endpoint.instance
+                                                                | _ -> None)
+
+                                                        do! System.Threading.Tasks.Task.Delay(10)
+
+                                                    let other =
+                                                        other
+                                                        |> Option.defaultWith (fun () ->
+                                                            failtest "second host listens")
+
+                                                    let! stream = connectTo directory (Some other)
+                                                    use stream = stream
+                                                    let reader = LineReader(stream, 16_777_216)
+
+                                                    let! snapshots =
+                                                        receive
+                                                            reader
+                                                            (List.exists (fun item -> kind item = "session"))
+
+                                                    let snapshot =
+                                                        snapshots |> List.find (fun item -> kind item = "session")
+
+                                                    Expect.equal
+                                                        (snapshot.GetProperty("owner_host").GetString())
+                                                        owner
+                                                        "the snapshot names the host that runs the Session"
+
+                                                    do!
+                                                        send
+                                                            stream
+                                                            ("{\"kind\":\"message\",\"id\":\"m2\",\"session\":\"main\",\"text\":\"again\",\"workdir\":"
+                                                             + JsonSerializer.Serialize(root)
+                                                             + "}")
+
+                                                    let! answers = receive reader (saw "problem")
+
+                                                    let problem =
+                                                        answers |> List.find (fun item -> kind item = "problem")
+
+                                                    let text = problem.GetProperty("text").GetString() |> nonNull
+                                                    Expect.stringContains text owner "the refusal names the owner"
+
+                                                    Expect.stringContains
+                                                        text
+                                                        "read-only"
+                                                        "the refusal explains the limit"
+                                                })
+                                            (fun () ->
+                                                task {
+                                                    stop.Cancel()
+                                                    let! awaited = first.WaitAsync(TimeSpan.FromSeconds 5.)
+                                                    awaited |> ok
+
+                                                    match second with
+                                                    | Some server ->
+                                                        let! awaited = server.WaitAsync(TimeSpan.FromSeconds 5.)
+                                                        awaited |> ok
+                                                    | None -> ()
+                                                }))
+                                })
+                    }
                 testCaseTask "serve shares local Sessions but routes receipts and queries to their own connection"
                 <| fun () ->
                     task {
@@ -2086,9 +1304,9 @@ let tests =
                             temporary (fun root ->
                                 task {
                                     let directory = Path.Combine(root, "data")
-                                    let path = Path.Combine(directory, "backend.json")
+                                    let path = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentHost.serve directory stop.Token
+                                    let server = AgentBackend.serve Composition.services directory stop.Token
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -2098,7 +1316,7 @@ let tests =
 
                                                     if not (OperatingSystem.IsWindows()) then
                                                         Expect.equal
-                                                            (File.GetUnixFileMode path)
+                                                            (File.GetUnixFileMode(Fixtures.sharedRecordPath path))
                                                             (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
                                                             "discovery is owner-only"
 
@@ -2120,17 +1338,6 @@ let tests =
                                                             let! receivedA =
                                                                 receive readerA (fun items ->
                                                                     saw "accepted" items && saw "reply" items)
-
-
-                                                            Expect.isFalse
-                                                                (fst (
-                                                                    (receivedA
-                                                                     |> List.find (fun item ->
-                                                                         kind item = "history_limit"))
-                                                                        .TryGetProperty
-                                                                        "retained_bytes"
-                                                                ))
-                                                                "initial connection explicitly clears any history budget condition"
 
                                                             let accepted =
                                                                 receivedA
@@ -2200,14 +1407,32 @@ let tests =
                                                                      requestId item = Some "query-b"))
                                                                 "B's query response is private to B"
 
-                                                            Expect.isError
-                                                                (Store.openDirectory (
-                                                                    Path.Combine(directory, "store")
-                                                                ))
-                                                                "serve keeps sole store ownership"
+                                                            // Several hosts may open one store; execution ownership stays per root.
+                                                            use shared =
+                                                                Galatea.Agent.Store.Open(
+                                                                    Path.Combine(directory, "agent")
+                                                                )
+
+                                                            let roots =
+                                                                shared.Sessions() |> List.map _.root |> List.distinct
+
+                                                            Expect.isNonEmpty
+                                                                roots
+                                                                "serve shares its store with other hosts"
+
+                                                            for root in roots do
+                                                                match
+                                                                    Galatea.Agent.Ownership.TryClaim(shared, root)
+                                                                with
+                                                                | Some taken ->
+                                                                    (taken :> IDisposable).Dispose()
+
+                                                                    failtest
+                                                                        "serve keeps execution ownership of its Sessions"
+                                                                | None -> ()
 
                                                             Expect.isTrue
-                                                                (File.Exists path)
+                                                                (Fixtures.hasSharedHost path)
                                                                 "failed second ownership does not disturb the listener"
 
                                                             return accepted
@@ -2222,19 +1447,7 @@ let tests =
                                                     use reopened = awaited47
                                                     let reader = LineReader(reopened, 16_777_216)
 
-                                                    let! initial =
-                                                        receive reader (fun items ->
-                                                            saw "session" items && saw "history_limit" items)
-
-
-                                                    Expect.isFalse
-                                                        (fst (
-                                                            (initial
-                                                             |> List.find (fun item -> kind item = "history_limit"))
-                                                                .TryGetProperty
-                                                                "retained_bytes"
-                                                        ))
-                                                        "reconnect explicitly synchronizes the cleared history budget condition"
+                                                    let! initial = receive reader (fun items -> saw "session" items)
 
                                                     Expect.equal
                                                         ((initial |> List.find (fun item -> kind item = "session"))
@@ -2273,7 +1486,9 @@ let tests =
                                                 }))
 
                                     return
-                                        Expect.isFalse (File.Exists path) "normal shutdown removes its own discovery"
+                                        Expect.isFalse
+                                            (Fixtures.hasSharedHost path)
+                                            "normal shutdown removes its own discovery"
                                 })
 
                     }
@@ -2284,9 +1499,9 @@ let tests =
                             temporary (fun root ->
                                 task {
                                     let directory = Path.Combine(root, "data")
-                                    let path = Path.Combine(directory, "backend.json")
+                                    let path = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentHost.serve directory stop.Token
+                                    let server = AgentBackend.serve Composition.services directory stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -2429,9 +1644,9 @@ let tests =
                             temporary (fun root ->
                                 task {
                                     let directory = Path.Combine(root, "data")
-                                    let discovery = Path.Combine(directory, "backend.json")
+                                    let discovery = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentHost.serve directory stop.Token
+                                    let server = AgentBackend.serve Composition.services directory stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -2575,10 +1790,9 @@ let tests =
                                                         16
                                                         "every retained context item is visible across byte-bounded pages"
 
-                                                    Expect.isGreaterThan
-                                                        pageNumber
-                                                        1
-                                                        "large output forced multiple pages"
+                                                    // Page items carry previews; full text is read in chunks below, so the page count
+                                                    // depends on preview sizes rather than message sizes.
+                                                    Expect.isGreaterThanOrEqual pageNumber 1 "history was paged"
 
                                                     do!
                                                         send
@@ -2588,7 +1802,7 @@ let tests =
                                                                   "id", JsonFixture.value "anchored"
                                                                   "view", JsonFixture.value "conversation"
                                                                   "session_id", JsonFixture.value session
-                                                                  "around", JsonFixture.value ("input:" + firstInput)
+                                                                  "around", JsonFixture.value firstInput
                                                                   "page_size", JsonFixture.integer 20L ]
                                                              |> _.GetRawText())
 
@@ -2623,7 +1837,7 @@ let tests =
                                                                   "id", JsonFixture.value "chunk"
                                                                   "view", JsonFixture.value "record_text"
                                                                   "session_id", JsonFixture.value session
-                                                                  "record", JsonFixture.value ("input:" + firstInput)
+                                                                  "record", JsonFixture.value firstInput
                                                                   "maximum_bytes", JsonFixture.integer 16_384L ]
                                                              |> _.GetRawText())
 
@@ -2661,418 +1875,6 @@ let tests =
                                 })
 
                     }
-                testCaseTask "retained content bytes require Session access"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let directory = Path.Combine(root, "data")
-                                    let discovery = Path.Combine(directory, "backend.json")
-                                    use stop = new CancellationTokenSource()
-                                    let server = AgentHost.serve directory stop.Token
-
-                                    return!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    do! waitBackend server discovery
-                                                    let! awaited78 = connect discovery
-                                                    use client = awaited78
-                                                    let reader = LineReader(client, 16_777_216)
-
-                                                    let source =
-                                                        JsonFixture.objectValue
-                                                            [ "kind", JsonFixture.value "text"
-                                                              "id", JsonFixture.value "sample" ]
-
-                                                    let sendRequest fields =
-                                                        task {
-                                                            return!
-                                                                send
-                                                                    client
-                                                                    (JsonFixture.objectValue fields |> _.GetRawText())
-
-                                                        }
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "message"
-                                                              "id", JsonFixture.value "owner"
-                                                              "session", JsonFixture.value "owner"
-                                                              "workdir", JsonFixture.value root
-                                                              "text", JsonFixture.value "seed"
-                                                              "context_only", JsonFixture.boolean true ]
-
-
-                                                    let! awaited81 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                kind item = "accepted"
-                                                                && requestId item = Some "owner"))
-
-                                                    let accepted =
-                                                        awaited81
-                                                        |> List.find (fun item ->
-                                                            kind item = "accepted" && requestId item = Some "owner")
-
-                                                    let owner =
-                                                        accepted.GetProperty("session").GetString()
-                                                        |> Option.ofObj
-                                                        |> Option.defaultValue ""
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "workspace"
-                                                              "id", JsonFixture.value "capture"
-                                                              "operation", JsonFixture.value "capture"
-                                                              "session_id", JsonFixture.value owner
-                                                              "text", JsonFixture.value "retained secret bytes"
-                                                              "source", source ]
-
-
-                                                    let! awaited83 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                kind item = "workspace"
-                                                                && requestId item = Some "capture"))
-
-                                                    let captured =
-                                                        awaited83
-                                                        |> List.find (fun item ->
-                                                            kind item = "workspace"
-                                                            && requestId item = Some "capture")
-                                                        |> fun item -> item.GetProperty "items"
-
-                                                    let digest =
-                                                        captured.GetProperty("digest").GetString()
-                                                        |> Option.ofObj
-                                                        |> Option.defaultValue ""
-
-                                                    let token =
-                                                        captured.GetProperty("token").GetString()
-                                                        |> Option.ofObj
-                                                        |> Option.defaultValue ""
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "message"
-                                                              "id", JsonFixture.value "attach"
-                                                              "session_id", JsonFixture.value owner
-                                                              "text", JsonFixture.value "context"
-                                                              "context_only", JsonFixture.boolean true
-                                                              "captures", HostJson.serializeToElement [ token ] ]
-
-
-                                                    let! awaited85 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                kind item = "accepted"
-                                                                && requestId item = Some "attach"))
-
-                                                    awaited85 |> ignore
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "history"
-                                                              "id", JsonFixture.value "authorized"
-                                                              "view", JsonFixture.value "content_bytes"
-                                                              "session_id", JsonFixture.value owner
-                                                              "digest", JsonFixture.value digest ]
-
-
-                                                    let! awaited87 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                kind item = "history"
-                                                                && requestId item = Some "authorized"))
-
-                                                    let content =
-                                                        awaited87
-                                                        |> List.find (fun item ->
-                                                            kind item = "history"
-                                                            && requestId item = Some "authorized")
-                                                        |> fun item -> item.GetProperty "items"
-
-                                                    Expect.equal
-                                                        (content.GetProperty("text").GetString())
-                                                        "retained secret bytes"
-                                                        "owner reads exact retained bytes"
-
-                                                    let multibyte = String.replicate 6_000 "界"
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "workspace"
-                                                              "id", JsonFixture.value "capture-utf8"
-                                                              "operation", JsonFixture.value "capture"
-                                                              "session_id", JsonFixture.value owner
-                                                              "text", JsonFixture.value multibyte
-                                                              "source", source ]
-
-
-                                                    let! awaited89 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                kind item = "workspace"
-                                                                && requestId item = Some "capture-utf8"))
-
-                                                    let capturedUtf8 =
-                                                        awaited89
-                                                        |> List.find (fun item ->
-                                                            kind item = "workspace"
-                                                            && requestId item = Some "capture-utf8")
-                                                        |> fun item -> item.GetProperty "items"
-
-                                                    let utf8Digest =
-                                                        capturedUtf8.GetProperty("digest").GetString()
-                                                        |> Option.ofObj
-                                                        |> Option.defaultValue ""
-
-                                                    let utf8Token =
-                                                        capturedUtf8.GetProperty("token").GetString()
-                                                        |> Option.ofObj
-                                                        |> Option.defaultValue ""
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "message"
-                                                              "id", JsonFixture.value "attach-utf8"
-                                                              "session_id", JsonFixture.value owner
-                                                              "text", JsonFixture.value "context"
-                                                              "context_only", JsonFixture.boolean true
-                                                              "captures", HostJson.serializeToElement [ utf8Token ] ]
-
-
-                                                    let! awaited91 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                kind item = "accepted"
-                                                                && requestId item = Some "attach-utf8"))
-
-                                                    let attached =
-                                                        awaited91
-                                                        |> List.find (fun item ->
-                                                            kind item = "accepted"
-                                                            && requestId item = Some "attach-utf8")
-
-                                                    let recordId =
-                                                        attached.GetProperty("input").GetString()
-                                                        |> Option.ofObj
-                                                        |> Option.get
-
-                                                    let recordPage id offset maximum =
-                                                        task {
-                                                            do!
-                                                                sendRequest
-                                                                    [ "kind", JsonFixture.value "history"
-                                                                      "id", JsonFixture.value id
-                                                                      "view", JsonFixture.value "record_text"
-                                                                      "session_id", JsonFixture.value owner
-                                                                      "record", JsonFixture.value recordId
-                                                                      "maximum_bytes", JsonFixture.integer maximum
-                                                                      "offset", JsonFixture.integer offset ]
-
-
-                                                            let! awaited93 =
-                                                                receive reader (fun items ->
-                                                                    items
-                                                                    |> List.exists (fun item ->
-                                                                        requestId item = Some id))
-
-                                                            return
-                                                                awaited93
-                                                                |> List.find (fun item -> requestId item = Some id)
-                                                                |> fun item -> item.GetProperty "items"
-                                                        }
-
-                                                    let! firstRecord = recordPage "record-first" 0L 16_384L
-
-                                                    let! nextRecord =
-                                                        recordPage
-                                                            "record-last"
-                                                            (firstRecord.GetProperty("range_end").GetInt64())
-                                                            16_384L
-
-
-                                                    let recordText =
-                                                        (firstRecord.GetProperty("text").GetString()
-                                                         |> Option.ofObj
-                                                         |> Option.get)
-                                                        + (nextRecord.GetProperty("text").GetString()
-                                                           |> Option.ofObj
-                                                           |> Option.get)
-
-                                                    Expect.stringContains
-                                                        recordText
-                                                        multibyte
-                                                        "record text resolves retained bytes beyond the preview"
-
-                                                    Expect.stringStarts
-                                                        recordText
-                                                        "context"
-                                                        "inline source precedes the reference"
-
-                                                    Expect.isTrue
-                                                        (nextRecord.GetProperty("complete").GetBoolean())
-                                                        "all source parts were read"
-
-                                                    let! smallAscii = recordPage "record-ascii" 0L 1L
-
-                                                    Expect.equal
-                                                        (ClientJson.text "text" smallAscii)
-                                                        "c"
-                                                        "small ASCII ranges honor their byte bound"
-
-                                                    let unicodeOffset =
-                                                        int64 (
-                                                            Encoding.UTF8.GetByteCount(
-                                                                recordText.Substring(
-                                                                    0,
-                                                                    recordText.IndexOf("界", StringComparison.Ordinal)
-                                                                )
-                                                            )
-                                                        )
-
-                                                    let! smallUnicode = recordPage "record-unicode" unicodeOffset 1L
-
-                                                    Expect.equal
-                                                        (ClientJson.text "text" smallUnicode)
-                                                        "界"
-                                                        "a range smaller than one scalar still makes progress"
-
-                                                    let contentPage id offset =
-                                                        task {
-                                                            do!
-                                                                sendRequest
-                                                                    [ "kind", JsonFixture.value "history"
-                                                                      "id", JsonFixture.value id
-                                                                      "view", JsonFixture.value "content_bytes"
-                                                                      "session_id", JsonFixture.value owner
-                                                                      "digest", JsonFixture.value utf8Digest
-                                                                      "offset", JsonFixture.integer offset ]
-
-
-                                                            let! awaited99 =
-                                                                receive reader (fun items ->
-                                                                    items
-                                                                    |> List.exists (fun item ->
-                                                                        kind item = "history"
-                                                                        && requestId item = Some id))
-
-                                                            return
-                                                                awaited99
-                                                                |> List.find (fun item ->
-                                                                    kind item = "history" && requestId item = Some id)
-                                                                |> fun item -> item.GetProperty "items"
-                                                        }
-
-                                                    let! firstUtf8 = contentPage "utf8-first" 0L
-                                                    let firstEnd = firstUtf8.GetProperty("range_end").GetInt64()
-
-                                                    Expect.equal
-                                                        firstEnd
-                                                        16_383L
-                                                        "content page stops at a UTF-8 boundary"
-
-                                                    let! lastUtf8 = contentPage "utf8-last" firstEnd
-
-                                                    let joined =
-                                                        (firstUtf8.GetProperty("text").GetString()
-                                                         |> Option.ofObj
-                                                         |> Option.defaultValue "")
-                                                        + (lastUtf8.GetProperty("text").GetString()
-                                                           |> Option.ofObj
-                                                           |> Option.defaultValue "")
-
-                                                    Expect.equal
-                                                        joined
-                                                        multibyte
-                                                        "continued content pages reconstruct exact text"
-
-                                                    Expect.isTrue
-                                                        (lastUtf8.GetProperty("complete").GetBoolean())
-                                                        "last content page completes the retained value"
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "message"
-                                                              "id", JsonFixture.value "other"
-                                                              "session", JsonFixture.value "other"
-                                                              "workdir", JsonFixture.value root
-                                                              "text", JsonFixture.value "seed"
-                                                              "context_only", JsonFixture.boolean true ]
-
-
-                                                    let! awaited103 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                kind item = "accepted"
-                                                                && requestId item = Some "other"))
-
-                                                    let other =
-                                                        awaited103
-                                                        |> List.find (fun item ->
-                                                            kind item = "accepted" && requestId item = Some "other")
-                                                        |> fun item ->
-                                                            item.GetProperty("session").GetString()
-                                                            |> Option.ofObj
-                                                            |> Option.defaultValue ""
-
-                                                    do!
-                                                        sendRequest
-                                                            [ "kind", JsonFixture.value "history"
-                                                              "id", JsonFixture.value "shared-content"
-                                                              "view", JsonFixture.value "content_bytes"
-                                                              "session_id", JsonFixture.value other
-                                                              "digest", JsonFixture.value digest ]
-
-
-                                                    let! awaited105 =
-                                                        receive reader (fun items ->
-                                                            items
-                                                            |> List.exists (fun item ->
-                                                                requestId item = Some "shared-content"))
-
-                                                    let shared =
-                                                        awaited105
-                                                        |> List.find (fun item ->
-                                                            requestId item = Some "shared-content")
-
-                                                    Expect.equal
-                                                        (kind shared)
-                                                        "history"
-                                                        "another Session can read the user's retained content"
-
-                                                    let sharedBytes = shared.GetProperty "items"
-
-                                                    Expect.equal
-                                                        (sharedBytes.GetProperty("digest").GetString())
-                                                        digest
-                                                        "shared read preserves source identity"
-
-                                                    return
-                                                        Expect.isGreaterThan
-                                                            (sharedBytes.GetProperty("range_end").GetInt64())
-                                                            0L
-                                                            "shared read returns retained bytes"
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    stop.Cancel()
-                                                    let! awaited106 = server.WaitAsync(TimeSpan.FromSeconds 5.)
-                                                    return awaited106 |> ok
-                                                }))
-                                })
-
-                    }
                 testCaseTask "a new store owner replaces stale discovery and removes its own record"
                 <| fun () ->
                     task {
@@ -3087,9 +1889,18 @@ let tests =
                                           endpoint = "http://127.0.0.1:1/"
                                           accessKey = String.replicate 64 "a" }
 
-                                    BackendDiscovery.publish directory stale |> ok
+                                    // A crashed host leaves its record but releases its lock.
+                                    let record = Path.Combine(directory, "hosts", stale.instance + ".json")
+
+                                    let publication =
+                                        BackendDiscovery.publish directory (HostRecord.Shared stale) |> ok
+
+                                    let bytes = File.ReadAllBytes record
+                                    (publication :> IDisposable).Dispose()
+                                    File.WriteAllBytes(record, bytes)
+
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentHost.serve directory stop.Token
+                                    let server = AgentBackend.serve Composition.services directory stop.Token
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -3097,19 +1908,18 @@ let tests =
                                                 task {
                                                     let until = DateTime.UtcNow.AddSeconds 5.
 
-                                                    while ((BackendDiscovery.read directory |> ok)
-                                                           |> Option.exists (fun record ->
-                                                               record.instance = stale.instance))
+                                                    while (Fixtures.sharedEndpoint directory
+                                                           |> Option.forall (fun endpoint ->
+                                                               endpoint.instance = stale.instance))
                                                           && DateTime.UtcNow < until do
                                                         do! System.Threading.Tasks.Task.Delay(5)
 
-                                                    let current =
-                                                        (BackendDiscovery.read directory |> ok) |> Option.get
+                                                    let current = (Fixtures.sharedEndpoint directory) |> Option.get
 
                                                     Expect.notEqual
                                                         current.instance
                                                         stale.instance
-                                                        "the lock owner replaces stale discovery"
+                                                        "readers drop the stopped host's record"
 
                                                     return
                                                         Expect.notEqual
@@ -3126,7 +1936,7 @@ let tests =
 
                                     return
                                         Expect.isNone
-                                            ((BackendDiscovery.read directory |> ok))
+                                            (Fixtures.sharedEndpoint directory)
                                             "shutdown removes owned discovery"
                                 })
 

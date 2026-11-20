@@ -50,7 +50,7 @@ module ClientBottomPane =
 
     let supporting columns (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
-        let editor = ClientComposer.editor state
+        let editor = ClientState.composerEditor state
         let origin = ClientNavigation.origin state
         let region = origin.region
         let dismissesView = state.panel.IsSome
@@ -101,7 +101,7 @@ module ClientBottomPane =
             { text = singleLine problemText
               action = Some FooterAction.Details }
         | _ when
-            ClientComposer.focused state
+            ClientState.composerFocused state
             && state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
             ->
             if ClientState.hasPendingCapture state.selected state then
@@ -134,7 +134,7 @@ module ClientBottomPane =
                   Some "Space pause"
                   hint KeyActionId.PanelDismiss "Chat" ]
         | None, _, _ when region <> FocusRegion.Composer -> fit defaultAction [ hint KeyActionId.PanelDismiss "Back" ]
-        | None, _, _ when not (ClientComposer.focused state) ->
+        | None, _, _ when not (ClientState.composerFocused state) ->
             let label =
                 match origin.composerControl with
                 | Some ComposerControl.References -> "References"
@@ -150,21 +150,21 @@ module ClientBottomPane =
         | None, _, _ when conversation.shellMode ->
             fit
                 defaultAction
-                [ if ClientComposer.executionActive state then
+                [ if ClientState.executionActive state then
                       hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Interrupt shell")
                   elif editor.Length > 0 then
                       hint KeyActionId.ComposerSend "Run"
-                  if not (ClientComposer.executionActive state) then
+                  if not (ClientState.executionActive state) then
                       hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Message") ]
         | None, _, _ ->
             fit
                 defaultAction
-                [ if ClientComposer.executionActive state then
+                [ if ClientState.executionActive state then
                       hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Interrupt")
                   if hasDraft then
                       hint
                           KeyActionId.ComposerSend
-                          (if ClientComposer.executionActive state then
+                          (if ClientState.executionActive state then
                                if columns < 60 then
                                    "Send later"
                                else
@@ -174,7 +174,7 @@ module ClientBottomPane =
                   else
                       Some "/ commands"
 
-                      if not (ClientComposer.executionActive state) then
+                      if not (ClientState.executionActive state) then
                           if ClientState.canBrowseInput 1 state then
                               Some "↑ History"
 
@@ -236,7 +236,7 @@ module ClientBottomPane =
                     let spans =
                         ClientChrome.horizonSpans palette columns pulseFrame (not mainActivityVisible) snapshot
 
-                    Ui.spans Clip [ spans ] |> Ui.key "composer.horizon" |> Ui.fixedHeight 1
+                    Ui.spans Clip [ spans ] |> Ui.key "composer:horizon" |> Ui.fixedHeight 1
 
                 if palette.Surface = Color.Default then
                     let rule () =
@@ -349,7 +349,7 @@ module ClientBottomPane =
                               "Local only"
 
                       let messageLabel =
-                          if compactShell || ClientComposer.executionActive snapshot then
+                          if compactShell || ClientState.executionActive snapshot then
                               "Message"
                           else
                               "Message"
@@ -363,8 +363,7 @@ module ClientBottomPane =
 
                       Ui.horizontal
                           [ Ui.text (
-                                ClientChrome.abbreviateWithSymbols
-                                    false
+                                ClientChrome.abbreviate
                                     shellContextWidth
                                     ((if compactShell then "Shell " else "Shell · local · ")
                                      + safe conversation.workdir)

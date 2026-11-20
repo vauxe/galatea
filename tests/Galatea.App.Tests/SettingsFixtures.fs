@@ -47,3 +47,11 @@ let snapshot (overrides: JsonElement) =
 let json (overrides: string) =
     use document = JsonDocument.Parse overrides
     HostJson.serialize (snapshot document.RootElement)
+
+/// Applies one decoded settings request the way the backend routes it.
+let handle directory effective request =
+    match request with
+    | SettingsRequest.Get workdir -> ClientSettings.get directory effective workdir
+    | SettingsRequest.SetDefaults(expectedVersion, edits) ->
+        ClientSettings.setDefaults directory effective expectedVersion edits
+    | SettingsRequest.Capabilities _ -> Error "Capabilities use the catalog handler."

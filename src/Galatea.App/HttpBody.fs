@@ -58,9 +58,17 @@ module HttpBody =
 
     // Incremental SSE parsing is necessary because a valid stream may remain open after one event. `onData` returns
     // false once the caller has its terminal protocol message; the response stream is then disposed immediately.
-    let readSse (maxBytes: int) (content: HttpContent) (onData: string -> bool) (ct: CancellationToken) : Task<unit> =
+    // `maxEventChars` bounds one pending line plus its event's data; `maxBytes` bounds the whole stream.
+    let readSseEvents
+        (maxEventChars: int)
+        (maxBytes: int)
+        (content: HttpContent)
+        (onData: string -> bool)
+        (ct: CancellationToken)
+        : Task<unit> =
         task {
             validateLimit maxBytes
+            validateLimit maxEventChars
             checkDeclaredLength maxBytes content
             use! stream = content.ReadAsStreamAsync ct
             let decoder = utf8.GetDecoder()
@@ -123,7 +131,17 @@ module HttpBody =
                         finishLine ()
                         afterCr <- true
                     | '\n' -> finishLine ()
-                    | _ -> line.Append c |> ignore
+                    | _ ->
+                        if line.Length + data.Length >= maxEventChars then
+                            raise (
+                                InvalidDataException(
+                                    sprintf
+                                        "HTTP stream event exceeds the configured limit of %d characters"
+                                        maxEventChars
+                                )
+                            )
+
+                        line.Append c |> ignore
 
             let decodeChunk count flush =
                 try
@@ -147,3 +165,6 @@ module HttpBody =
                     total <- total + count
                     decodeChunk count false
         }
+
+    let readSse (maxBytes: int) (content: HttpContent) (onData: string -> bool) (ct: CancellationToken) : Task<unit> =
+        readSseEvents maxBytes maxBytes content onData ct

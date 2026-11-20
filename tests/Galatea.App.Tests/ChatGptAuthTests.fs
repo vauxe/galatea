@@ -9,7 +9,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open Galatea.Core
 open ChatGptOAuth
 
 let private registration (expires: DateTimeOffset) : Registration =
@@ -103,27 +102,6 @@ let private unitTests =
                         (AuthCommands.run "status" (Some "relative-auth.json"))
                         (Error "Authentication file must be absolute.")
                         "a relative registration path cannot start authentication"
-                testCase "missing subscription registration is a provider setup refusal"
-                <| fun () ->
-                    let path =
-                        Path.Combine(Path.GetTempPath(), "galatea-missing-registration-" + Guid.NewGuid().ToString("N"))
-
-                    let config =
-                        Config.parse (
-                            $"""{{"model":{{"kind":"openai-chatgpt","model":"m","auth_file":{JsonSerializer.Serialize path}}}}}"""
-                        )
-                        |> Fixtures.ok
-
-                    use scope = new ProviderFactory.Scope((fun _ -> None), 0)
-                    let prepared = scope.Family Fixtures.limits (fun _ -> Error "No media") config.model
-
-                    match prepared with
-                    | Error detail ->
-                        Expect.stringContains
-                            detail
-                            "ChatGPT registration is unavailable"
-                            "login instructions survive refusal"
-                    | Ok _ -> failtest "Missing registration cannot construct a provider family."
                 testCase "dynamic registration uses fresh PKCE, consent scopes and the issued callback client"
                 <| fun () ->
                     let first = attempt "http://127.0.0.1:1455/auth/callback" None
@@ -310,7 +288,7 @@ let private unitTests =
                                     Expect.equal count 1 "one rotating exchange"
 
                                     Expect.equal
-                                        authorization.headers
+                                        authorization
                                         [ "Authorization", "Bearer replacement" ]
                                         "replacement shared without private headers"
 
@@ -342,7 +320,7 @@ let private unitTests =
                                             (fun _ _ _ ->
                                                 Task.FromResult(
                                                     ChatGptAuth.Rejected
-                                                        { ProviderError.create ProviderErrorKind.Authentication with
+                                                        { ProviderFault.create ProviderFaultKind.Authentication with
                                                             code = Some "invalid_grant" }
                                                 ))
                                             path
@@ -375,7 +353,7 @@ let private unitTests =
                                             (fun _ _ _ ->
                                                 Task.FromResult(
                                                     ChatGptAuth.Rejected(
-                                                        ProviderError.create ProviderErrorKind.Unavailable
+                                                        ProviderFault.create ProviderFaultKind.Unavailable
                                                     )
                                                 ))
                                             path
@@ -388,7 +366,7 @@ let private unitTests =
                                     with ProviderErrors.Failure(error, execution, _) ->
                                         Expect.equal
                                             error.kind
-                                            ProviderErrorKind.Unavailable
+                                            ProviderFaultKind.Unavailable
                                             "temporary errors do not become authentication failures"
 
                                         Expect.equal
@@ -448,6 +426,62 @@ let private unitTests =
                                             "credentials preserved for recovery"
                                 })
 
+                    }
+                testCaseTask "refresh that fails before sending clears the marker and permits a retry"
+                <| fun () ->
+                    task {
+                        do!
+                            withFileAsync (fun path ->
+                                task {
+                                    let saved = registration (DateTimeOffset.UtcNow.AddMinutes -1.)
+                                    ChatGptCredentials.write path saved
+                                    let mutable count = 0
+
+                                    let source =
+                                        ChatGptAuth.createSourceWith
+                                            (fun _ _ _ ->
+                                                count <- count + 1
+
+                                                Task.FromResult(
+                                                    ChatGptAuth.NotSent(
+                                                        ProviderErrors.notStarted (
+                                                            Net.Http.HttpRequestException "name resolution failed"
+                                                        )
+                                                    )
+                                                ))
+                                            path
+                                        |> Option.get
+
+                                    for _ in 1..2 do
+                                        try
+                                            let! awaited = source.authorize CancellationToken.None |> run
+                                            awaited |> ignore
+                                            failtest "Expected refresh transport failure"
+                                        with ProviderErrors.Failure(error, execution, _) ->
+                                            Expect.equal error.kind ProviderFaultKind.Transport "transport failure"
+
+                                            Expect.equal
+                                                execution
+                                                ExecutionEvidence.NotStarted
+                                                "inference not submitted"
+
+                                        Expect.isFalse (File.Exists(path + ".refreshing")) "no uncertain grant"
+
+                                    Expect.equal count 2 "the unsent grant can be retried"
+
+                                    return
+                                        Expect.equal (ChatGptCredentials.read path) (Some saved) "credentials retained"
+                                })
+                    }
+                testCaseTask "a token grant cancelled before sending reports that it was not sent"
+                <| fun () ->
+                    task {
+                        use cancelled = new CancellationTokenSource()
+                        cancelled.Cancel()
+
+                        match! grant [ "grant_type", "refresh_token"; "refresh_token", "secret" ] cancelled.Token with
+                        | NotSent(ProviderErrors.Failure(_, ExecutionEvidence.NotStarted, _)) -> ()
+                        | other -> failtestf "Expected an unsent grant, got %A" other
                     }
                 testCaseTask "running source cannot silently adopt a different account"
                 <| fun () ->

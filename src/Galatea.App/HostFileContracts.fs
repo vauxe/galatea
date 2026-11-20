@@ -5,94 +5,26 @@ open System.Globalization
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open Galatea.Core
 
-[<RequireQualifiedAccess>]
-type HostFileLimit =
-    | PathBytes
-    | OpenBytes
-    | SearchEntries
-    | SearchBytes
-    | SearchHits
-    | SearchPageSize
-    | PreviewBytes
-
-[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
-type HostFileLimitsError =
-    | Invalid of HostFileLimit
-
-    member this.Message =
-        match this with
-        | HostFileLimitsError.Invalid limit ->
-            let name =
-                match limit with
-                | HostFileLimit.PathBytes -> "PathBytes"
-                | HostFileLimit.OpenBytes -> "OpenBytes"
-                | HostFileLimit.SearchEntries -> "SearchEntries"
-                | HostFileLimit.SearchBytes -> "SearchBytes"
-                | HostFileLimit.SearchHits -> "SearchHits"
-                | HostFileLimit.SearchPageSize -> "SearchPageSize"
-                | HostFileLimit.PreviewBytes -> "PreviewBytes"
-
-            sprintf "The local file limit %s is invalid." name
-
+/// Bounds for host file reads and searches.
 type HostFileLimits =
-    private
-        { maximumPathUtf8BytesValue: int64
-          maximumOpenBytesValue: int
-          maximumSearchEntriesValue: int
-          maximumSearchUtf8BytesValue: int64
-          maximumSearchHitsValue: int
-          maximumSearchPageSizeValue: int
-          maximumPreviewUtf8BytesValue: int64 }
+    { maximumPathUtf8Bytes: int64
+      maximumOpenBytes: int
+      maximumSearchEntries: int
+      maximumSearchUtf8Bytes: int64
+      maximumSearchHits: int
+      maximumSearchPageSize: int
+      maximumPreviewUtf8Bytes: int64 }
 
 module HostFileLimits =
-
-    let tryCreate
-        maximumPathUtf8Bytes
-        maximumOpenBytes
-        maximumSearchEntries
-        maximumSearchUtf8Bytes
-        maximumSearchHits
-        maximumSearchPageSize
-        maximumPreviewUtf8Bytes
-        =
-        if maximumPathUtf8Bytes < 1L then
-            Error(HostFileLimitsError.Invalid HostFileLimit.PathBytes)
-        elif maximumOpenBytes < 1L || maximumOpenBytes > int64 Array.MaxLength then
-            Error(HostFileLimitsError.Invalid HostFileLimit.OpenBytes)
-        elif maximumSearchEntries < 1 then
-            Error(HostFileLimitsError.Invalid HostFileLimit.SearchEntries)
-        elif maximumSearchUtf8Bytes < 1L then
-            Error(HostFileLimitsError.Invalid HostFileLimit.SearchBytes)
-        elif maximumSearchHits < 1 then
-            Error(HostFileLimitsError.Invalid HostFileLimit.SearchHits)
-        elif maximumSearchPageSize < 1 || maximumSearchPageSize > maximumSearchHits then
-            Error(HostFileLimitsError.Invalid HostFileLimit.SearchPageSize)
-        elif maximumPreviewUtf8Bytes < 1L then
-            Error(HostFileLimitsError.Invalid HostFileLimit.PreviewBytes)
-        else
-            Ok
-                { maximumPathUtf8BytesValue = maximumPathUtf8Bytes
-                  maximumOpenBytesValue = int maximumOpenBytes
-                  maximumSearchEntriesValue = maximumSearchEntries
-                  maximumSearchUtf8BytesValue = maximumSearchUtf8Bytes
-                  maximumSearchHitsValue = maximumSearchHits
-                  maximumSearchPageSizeValue = maximumSearchPageSize
-                  maximumPreviewUtf8BytesValue = maximumPreviewUtf8Bytes }
-
-    let maximumPathUtf8Bytes limits = limits.maximumPathUtf8BytesValue
-    let maximumOpenBytes limits = limits.maximumOpenBytesValue
-    let maximumSearchEntries limits = limits.maximumSearchEntriesValue
-    let maximumSearchUtf8Bytes limits = limits.maximumSearchUtf8BytesValue
-    let maximumSearchHits limits = limits.maximumSearchHitsValue
-    let maximumSearchPageSize limits = limits.maximumSearchPageSizeValue
-    let maximumPreviewUtf8Bytes limits = limits.maximumPreviewUtf8BytesValue
-
     let defaults =
-        tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L
-        |> Result.mapError _.Message
-        |> Result.defaultWith invalidOp
+        { maximumPathUtf8Bytes = 4096L
+          maximumOpenBytes = 262_144
+          maximumSearchEntries = 10_000
+          maximumSearchUtf8Bytes = 16_777_216L
+          maximumSearchHits = 2048
+          maximumSearchPageSize = 128
+          maximumPreviewUtf8Bytes = 512L }
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type HostFileAuthorityFailure =
@@ -117,12 +49,9 @@ module HostFileAuthority =
         if String.IsNullOrWhiteSpace value then
             None
         else
-            try
-                Some(Path.TrimEndingDirectorySeparator(Path.GetFullPath value))
-            with
-            | :? ArgumentException
-            | :? NotSupportedException
-            | :? PathTooLongException -> None
+            HostFilePath.fullPath value
+            |> Result.toOption
+            |> Option.map Path.TrimEndingDirectorySeparator
 
     let private isLink (path: string) =
         try
@@ -155,6 +84,26 @@ module HostFileAuthority =
 
     let root authority = authority.rootValue
     let excluded authority = authority.excludedValues
+
+
+[<RequireQualifiedAccess>]
+type internal WorkspaceAccess =
+    | Root of HostFileAuthority
+    | WorkingDirectory
+
+type internal HostFileAccess =
+    { workspace: WorkspaceAccess
+      excluded: string list
+      notes: HostFileAuthority }
+
+module internal HostFileAccess =
+    /// The configured root, or the working directory without one.
+    let authorityFor (access: HostFileAccess) workingDirectory =
+        match access.workspace with
+        | WorkspaceAccess.Root root -> Ok root
+        | WorkspaceAccess.WorkingDirectory ->
+            HostFileAuthority.tryCreate workingDirectory access.excluded
+            |> Result.mapError _.Message
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type HostFileFailure =
@@ -279,3 +228,47 @@ module HostFileSearchPage =
     let skippedLinks value = value.skippedLinksValue
     let skippedBinary value = value.skippedBinaryValue
     let skippedOversized value = value.skippedOversizedValue
+
+/// Locates a requested path inside a file authority.
+module internal HostFileLocation =
+    let error path reason = Error { path = path; reason = reason }
+
+    let normalized baseDirectory requested =
+        if
+            String.IsNullOrWhiteSpace requested
+            || int64 (Utf8.byteCount requested) > HostFileLimits.defaults.maximumPathUtf8Bytes
+        then
+            None
+        else
+            HostFilePath.fullPathFrom baseDirectory requested |> Result.toOption
+
+    let excluded authority path =
+        authority
+        |> HostFileAuthority.excluded
+        |> List.exists (fun root -> HostFilePath.within root path)
+
+    /// Lexical authority checks. A caller that opens the result by name must also refuse links;
+    /// a descriptor-bound open refuses them itself.
+    let locate authority workingDirectory requested =
+        let root = HostFileAuthority.root authority
+
+        match normalized root workingDirectory with
+        | None -> error None HostFileFailure.InvalidPath
+        | Some working when not (HostFilePath.within root working) ->
+            error (Some working) HostFileFailure.OutsideAuthority
+        | Some working when excluded authority working -> error (Some working) HostFileFailure.Excluded
+        | Some working when not (Directory.Exists working) -> error (Some working) HostFileFailure.Missing
+        | Some working ->
+            match normalized working requested with
+            | None -> error None HostFileFailure.InvalidPath
+            | Some path when not (HostFilePath.within root path) -> error (Some path) HostFileFailure.OutsideAuthority
+            | Some path when excluded authority path -> error (Some path) HostFileFailure.Excluded
+            | Some path -> Ok(working, path)
+
+    let resolve authority workingDirectory requested =
+        match locate authority workingDirectory requested with
+        | Error failure -> Error failure
+        | Ok(working, _) when HostFileAuthority.containsLink working ->
+            error (Some working) HostFileFailure.LinkNotAllowed
+        | Ok(_, path) when HostFileAuthority.containsLink path -> error (Some path) HostFileFailure.LinkNotAllowed
+        | Ok(_, path) -> Ok path

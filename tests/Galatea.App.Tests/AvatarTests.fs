@@ -251,7 +251,7 @@ let private withClientTerminalFull kitty sixel cellPixels attach preferences ena
                         else
                             None
 
-                    ClientPreferences.save
+                    ClientPresentationFixture.writePreferences
                         path
                         { preferences with
                             avatar = resolvedAvatar }
@@ -1770,10 +1770,13 @@ let tests =
                                         { ClientPreferences.defaults with
                                             avatar = Some options }
 
-                                    ClientPreferences.save path initial |> Result.defaultWith failtest
+                                    ClientPresentationFixture.writePreferences path initial
+                                    |> Result.defaultWith failtest
+
                                     let loaded = ClientPreferences.load path |> Result.defaultWith failtest
 
-                                    ClientPreferences.save path loaded |> Result.defaultWith failtest
+                                    ClientPresentationFixture.writePreferences path loaded
+                                    |> Result.defaultWith failtest
 
                                     return
                                         Expect.equal

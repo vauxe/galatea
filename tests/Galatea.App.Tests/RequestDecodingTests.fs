@@ -44,7 +44,8 @@ let private binding model effort workdir tools : Request =
             { model = model
               reasoning_effort = effort
               workdir = workdir
-              tools = tools }
+              tools = tools
+              permission_mode = None }
         )
     )
 
@@ -69,9 +70,7 @@ let private history view : Request =
 let private slice: HistoryRange = { offset = 4L; maximumBytes = 128 }
 
 let private requests: (string * Request) list =
-    [ "diagnostics", Request.Diagnostics("d", "s", None)
-      "diagnostics with call", Request.Diagnostics("d", "s", Some "call")
-      "answer", Request.Answer("a", "s", "q", "yes")
+    [ "answer", Request.Answer("a", "s", "q", "yes")
       "quit", Request.QuitAgent "q"
       "rename",
       Request.Rename(
@@ -86,7 +85,7 @@ let private requests: (string * Request) list =
           { session_id = Some "x"
             query = Some "q"
             directory = Some directory
-            state = Some SessionRunState.Paused
+            state = Some SessionRunState.Waiting
             include_ended = true
             attention_only = true
             cursor = Some "c"
@@ -100,12 +99,9 @@ let private requests: (string * Request) list =
           { value with
               context_only = true
               capture = Some context })
-      "control pause", Request.Control("c", ControlRequest.Pause "s")
-      "control resume", Request.Control("c", ControlRequest.Resume "s")
       "control cancel", Request.Control("c", ControlRequest.Cancel "s")
       "control close", Request.Control("c", ControlRequest.Close "s")
       "control compact", Request.Control("c", ControlRequest.Compact "s")
-      "control withdraw", Request.Control("c", ControlRequest.WithdrawInput("s", "i"))
       "control rewind", Request.Control("c", ControlRequest.Rewind("s", "i"))
       "control fork", Request.Control("c", ControlRequest.Fork("s", "sel", Some "i"))
       "control fork bare", Request.Control("c", ControlRequest.Fork("s", "sel", None))
@@ -113,21 +109,14 @@ let private requests: (string * Request) list =
       "control bind unchanged", binding None None None None
       "control bind clear", binding None (Some None) None None
       "control bind set", binding (Some "m") (Some(Some "low")) (Some directory) (Some [ "a"; "b" ])
-      "control goal set",
+      "control bind permission mode",
       Request.Control(
           "c",
-          ControlRequest.Goal
-              { session = "s"
-                expected_revision = 3L
-                definition = Some { objective = "ship" } }
-      )
-      "control goal clear",
-      Request.Control(
-          "c",
-          ControlRequest.Goal
-              { session = "s"
-                expected_revision = 0L
-                definition = None }
+          ControlRequest.Bind(
+              "s",
+              { BindingRequest.empty with
+                  permission_mode = Some SessionPermissionMode.AcceptEdits }
+          )
       )
       "history draft", history (HistoryReadView.InputDraft(RecordId.create "input"))
       "history bytes", history (HistoryReadView.ContentBytes("digest", slice))
@@ -230,7 +219,7 @@ let tests =
               refuses
                   (Some "c")
                   "$.objective is not a known field"
-                  """{"kind":"control","id":"c","control":"pause","session":"s","objective":"x"}"""
+                  """{"kind":"control","id":"c","control":"cancel","session":"s","objective":"x"}"""
 
               refuses
                   (Some "w")
@@ -264,11 +253,6 @@ let tests =
                   (Some "m")
                   "$.workdir cannot be null"
                   """{"kind":"message","id":"m","session":"main","text":"x","workdir":null}"""
-
-              refuses
-                  (Some "d")
-                  "$.call_id cannot be null"
-                  """{"kind":"diagnostics","id":"d","session_id":"s","call_id":null}"""
 
               refuses
                   (Some "w")
@@ -324,7 +308,7 @@ let tests =
 
               refuses
                   (Some "x")
-                  "$.kind must be one of: diagnostics, answer, quit_agent, message, sessions, control, workspace, settings, history, rename"
+                  "$.kind must be one of: answer, quit_agent, message, sessions, control, workspace, settings, history, rename"
                   """{"kind":"nope","id":"x"}"""
 
               refuses
@@ -353,11 +337,6 @@ let tests =
                   """{"kind":"message","id":"m","session":"main","text":"x","capture":{}}"""
 
               refuses
-                  (Some "c")
-                  "$.expected_revision must be a nonnegative integer."
-                  """{"kind":"control","id":"c","control":"goal","session":"s","expected_revision":-1,"clear":true}"""
-
-              refuses
                   (Some "h")
                   "$.page_size is outside its supported range."
                   """{"kind":"history","id":"h","view":"conversation","session_id":"s","page_size":33}"""
@@ -374,6 +353,7 @@ let tests =
                   (Error
                       { id = None
                         session = None
+                        code = ProblemCode.InvalidRequest
                         text = "Input line exceeds its byte limit." })
                   "oversized line"
 

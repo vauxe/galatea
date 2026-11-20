@@ -64,5 +64,5 @@ module AgentDirectory =
     let initialize path =
         // Missing configuration for an existing store is an error, not permission
         // to replace its provider or authority settings with defaults.
-        if not (File.Exists(Path.Combine(path, "store", "agent.sqlite"))) then
+        if not (File.Exists(Path.Combine(path, "agent", "agent.sqlite"))) then
             installDefaults path

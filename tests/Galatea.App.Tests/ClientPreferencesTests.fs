@@ -43,14 +43,15 @@ let tests =
               Expect.isFalse
                   (ClientKeys.actions |> List.collect _.keys |> List.exists isFunctionKey)
                   "no binding uses F1 through F12"
-          testCase "save and load round-trip avatar preferences and ignore legacy display flags"
+          testCase "load ignores legacy display flags"
           <| fun () ->
               temporary (fun root ->
                   let path = Path.Combine(root, "preferences.json")
 
-                  ClientPreferences.save path ClientPreferences.defaults |> ok
-                  let loaded = ClientPreferences.load path |> ok
-                  Expect.equal loaded ClientPreferences.defaults "round trip defaults"
+                  Expect.equal
+                      (ClientPreferences.load path |> ok)
+                      ClientPreferences.defaults
+                      "a missing file uses defaults"
 
                   File.WriteAllText(path, """{"appearance":"dark","color_enabled":false,"simple_symbols":true}""")
 
@@ -61,7 +62,7 @@ let tests =
                       ClientPreferences.defaults
                       "legacy appearance, color_enabled, and simple_symbols are ignored cleanly"
 
-                  let p = TerminalTheme.createForPreferences migrated TrueColor None
+                  let p = TerminalTheme.createForBackground None
 
                   Expect.equal
                       p.Accent
@@ -89,8 +90,7 @@ let tests =
                       | Ok _ -> failtestf "Removed preference %s was accepted." removed)
           testCase "unknown terminal background uses ANSI 16 semantic colors on the default canvas"
           <| fun () ->
-              let palette =
-                  TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+              let palette = TerminalTheme.createForBackground None
 
               Expect.equal palette.Accent (Indexed 6uy) "accent uses terminal cyan"
               Expect.equal palette.SecondaryAccent (Indexed 5uy) "secondary accent uses terminal magenta"
@@ -126,12 +126,11 @@ let tests =
                       "unknown background keeps canvas, primary text, and surfaces on native terminal defaults"
 
               for depth in [ TrueColor; Palette256; Palette16 ] do
-                  let selected =
-                      TerminalTheme.createForPreferences ClientPreferences.defaults depth None
+                  let selected = TerminalTheme.createForBackground None
 
                   Expect.equal selected palette (sprintf "semantic colors survive %A output" depth)
 
-              let theme = TerminalTheme.theme false palette
+              let theme = TerminalTheme.theme palette
               Expect.equal theme.Selected.Foreground (Indexed 6uy) "selection uses accent foreground on native canvas"
               Expect.equal theme.Selected.Background Default "selection keeps native terminal background"
 
@@ -149,8 +148,7 @@ let tests =
                     "nord-dark", (46uy, 52uy, 64uy)
                     "light", (248uy, 249uy, 250uy) ] do
                   for depth in [ TrueColor; Palette256; Palette16 ] do
-                      let palette =
-                          TerminalTheme.createForPreferences ClientPreferences.defaults depth (Some bg)
+                      let palette = TerminalTheme.createForBackground (Some bg)
 
                       Expect.equal
                           palette.Background
@@ -180,7 +178,7 @@ let tests =
                           palette.Foreground
                           (sprintf "%s at %A distinguishes muted from primary text" label depth)
           testCase "clipboard refuses bytes that native text tools cannot preserve"
-          <| fun () -> Expect.isError (ClientPreferences.copyText "part\000part") "NUL copy is explicit failure"
+          <| fun () -> Expect.isError (ClientClipboard.copyText "part\000part") "NUL copy is explicit failure"
           // PATH and display variables also affect other tests that launch child processes.
           testSequenced
           <| (testCase "clipboard launcher may leave output pipes with its background owner"
@@ -207,7 +205,7 @@ let tests =
                               Environment.SetEnvironmentVariable("DISPLAY", null)
                               Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", null)
                               Environment.SetEnvironmentVariable("WSL_INTEROP", null)
-                              ClientPreferences.copyText "**中文 🧪**" |> ok
+                              ClientClipboard.copyText "**中文 🧪**" |> ok
 
                               Expect.equal
                                   (File.ReadAllText(helper + ".text"))
@@ -217,7 +215,7 @@ let tests =
                               File.WriteAllText(helper, "#!/bin/sh\ncat > /dev/null\nexit 7\n")
 
                               Expect.isError
-                                  (ClientPreferences.copyText "rejected")
+                                  (ClientClipboard.copyText "rejected")
                                   "nonzero launcher exit stays a failure"
                           finally
                               Environment.SetEnvironmentVariable("PATH", priorPath)
@@ -262,7 +260,7 @@ let tests =
                               Environment.SetEnvironmentVariable("WSL_INTEROP", "test-only")
 
                               let text = "复制行 🧪\r\n第二行\n"
-                              ClientPreferences.copyText text |> ok
+                              ClientClipboard.copyText text |> ok
 
                               Expect.equal
                                   (File.ReadAllText(helper + ".text"))
@@ -284,7 +282,7 @@ let tests =
 
                               File.WriteAllText(helper, "#!/bin/sh\ncat > /dev/null\nexit 7\n")
 
-                              match ClientPreferences.copyText "rejected" with
+                              match ClientClipboard.copyText "rejected" with
                               | Error message ->
                                   Expect.stringContains message "exited with code 7" "helper failure is visible"
                               | Ok _ -> failtest "a failed Windows clipboard helper cannot report success"

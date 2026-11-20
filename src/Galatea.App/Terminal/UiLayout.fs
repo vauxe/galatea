@@ -967,19 +967,13 @@ module internal UiDraw =
 
     let private borderGlyphs = "╭", "╮", "╰", "╯", "─", "│"
 
-    let private ellipsize (line: Span list) width simpleSymbols =
+    let private ellipsize (line: Span list) width =
         if UiLayout.lineWidth line <= width then
             line
         else
             let mutable used = 0
 
-            let marker =
-                if simpleSymbols then
-                    String.replicate (max 0 (min 3 width)) "."
-                elif width > 0 then
-                    "…"
-                else
-                    ""
+            let marker = if width > 0 then "…" else ""
 
             let limit = max 0 (width - TextWidth.measure marker)
 
@@ -1044,7 +1038,7 @@ module internal UiDraw =
             let rows =
                 match mode with
                 | Wrap -> lines |> List.collect (fun line -> UiLayout.wrapLine line painter.Width)
-                | Ellipsis -> lines |> List.map (fun line -> ellipsize line painter.Width theme.SimpleSymbols)
+                | Ellipsis -> lines |> List.map (fun line -> ellipsize line painter.Width)
                 | Clip -> lines
 
             rows
@@ -1066,11 +1060,7 @@ module internal UiDraw =
                 | _ -> spec.Style
                 |> resolve inherited
 
-            let topLeft, topRight, bottomLeft, bottomRight, horizontal, vertical =
-                if theme.SimpleSymbols then
-                    "+", "+", "+", "+", "-", "|"
-                else
-                    borderGlyphs
+            let topLeft, topRight, bottomLeft, bottomRight, horizontal, vertical = borderGlyphs
 
             let width, height = painter.Width, painter.Height
 
@@ -1089,7 +1079,6 @@ module internal UiDraw =
                             [ { Text = " " + spec.Title + " "
                                 Style = style } ]
                             (width - 4)
-                            theme.SimpleSymbols
 
                     let mutable x = 2
 
@@ -1181,14 +1170,9 @@ module internal UiDraw =
                     let showActiveBeam = isFocused || spec.ActiveWhenUnfocused
 
                     let marker =
-                        if not selected then
-                            "  "
-                        elif showActiveBeam then
-                            (if theme.SimpleSymbols then "> " else "▍ ")
-                        elif theme.SimpleSymbols then
-                            "* "
-                        else
-                            "• "
+                        if not selected then "  "
+                        elif showActiveBeam then "▍ "
+                        else "• "
 
                     let itemText = spec.Items[index]
 

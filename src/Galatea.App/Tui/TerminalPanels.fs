@@ -1,11 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
-open System.IO
-open System.Text
-open System.Text.Json
-open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
 
@@ -89,7 +84,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | PanelState.Rewind _ -> RewindPanel.view frame
         | PanelState.Close -> ClosePanel.view frame
         | PanelState.Call -> CallPanel.view frame
-        | PanelState.Goal -> GoalPanel.view frame
         | PanelState.Budget -> BudgetPanel.view frame
         | PanelState.Tools -> ToolsPanel.view frame
 
@@ -101,8 +95,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 | PanelKind.Model
                 | PanelKind.Setup
                 | PanelKind.Tools
-                | PanelKind.Goal
-                | PanelKind.Budget -> [| PanelKind.Status; PanelKind.Settings; PanelKind.Tools; PanelKind.Goal |]
+                | PanelKind.Budget -> [| PanelKind.Status; PanelKind.Settings; PanelKind.Tools; PanelKind.Budget |]
                 | PanelKind.Files
                 | PanelKind.Changes -> [| PanelKind.Files; PanelKind.Changes |]
                 | _ -> [||]
@@ -112,7 +105,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     match panel.name with
                     | PanelKind.Model
                     | PanelKind.Setup -> PanelKind.Settings
-                    | PanelKind.Budget -> PanelKind.Goal
                     | other -> other
 
                 let idx = Array.tryFindIndex ((=) currentTab) deck |> Option.defaultValue 0

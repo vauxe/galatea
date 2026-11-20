@@ -67,7 +67,7 @@ let private inspect columns lines initial verify =
                 { target = "main"
                   current = (fun () -> state)
                   dispatch = dispatch
-                  palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                  palette = (fun () -> TerminalTheme.createForBackground None)
                   reconnect = ignore
                   openLink = ignore
                   revealResult = ignore }
@@ -169,6 +169,7 @@ let tests =
                                 Notification.Problem
                                     { id = Some id
                                       session = Some "session"
+                                      code = ProblemCode.Refused
                                       text = "Rejected by fixture" }
                             ))
                             retried

@@ -14,6 +14,7 @@ module internal OwnedProcess =
     let private argument = "--owned-process"
     let private options = PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
     let private timeout = TimeSpan.FromSeconds 5.0
+    let private exitTimeout = ResourceCleanup.processTimeout
 
     let private observe (work: Task) =
         work.ContinueWith((fun (finished: Task) -> finished.Exception |> ignore), TaskContinuationOptions.OnlyOnFaulted)
@@ -24,7 +25,7 @@ module internal OwnedProcess =
             let elapsed = Stopwatch.StartNew()
             let mutable finished = false
 
-            while not finished && elapsed.Elapsed < TimeSpan.FromSeconds 4.0 do
+            while not finished && elapsed.Elapsed < ResourceCleanup.descendantTimeout do
                 LinuxChildProcesses.signalAll 9
 
                 finished <-
@@ -212,7 +213,7 @@ module internal OwnedProcess =
 
                         let detail = Array.zeroCreate<byte> size
                         do! control.ReadExactlyAsync(detail.AsMemory())
-                        do! child.WaitForExitAsync().WaitAsync(timeout)
+                        do! child.WaitForExitAsync().WaitAsync(exitTimeout)
                         let status = BinaryPrimitives.ReadInt32LittleEndian(reply.AsSpan(0, 4))
 
                         if status <> 0 || expectedExit |> Option.exists ((<>) child.ExitCode) then
@@ -234,7 +235,7 @@ module internal OwnedProcess =
                             child.Kill()
 
                         try
-                            do! child.WaitForExitAsync().WaitAsync(timeout)
+                            do! child.WaitForExitAsync().WaitAsync(exitTimeout)
                         with cleanup ->
                             raise (AggregateException("Process owner failed and did not exit.", [| failure; cleanup |]))
 
@@ -259,7 +260,7 @@ module internal OwnedProcess =
                 (stop ()
 
                  try
-                     completion.WaitAsync(timeout).GetAwaiter().GetResult() |> ignore
+                     completion.WaitAsync(exitTimeout).GetAwaiter().GetResult() |> ignore
                  finally
                      control.Dispose()
 

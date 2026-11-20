@@ -19,7 +19,11 @@ let private focus region (state: ClientSnapshot) =
             { state.interaction with
                 terminal =
                     { state.interaction.terminal with
-                        FocusedKey = region
+                        FocusedKey =
+                            if region = FocusRegion.Composer.key then
+                                ComposerControl.Editor.key
+                            else
+                                region
                         FocusedRegion = region } } }
 
 let private footer columns state =
@@ -67,7 +71,7 @@ let tests =
                                 { baseState.interaction with
                                     terminal =
                                         { baseState.interaction.terminal with
-                                            FocusedKey = "composer.references"
+                                            FocusedKey = "composer:references"
                                             FocusedRegion = "composer" } } }
 
                     Expect.equal
@@ -112,7 +116,7 @@ let tests =
                     let shown = footer 40 state
                     Expect.equal shown.action (Some FooterAction.Reconnect) "recovery stays actionable"
                     Expect.stringContains shown.text "Draft kept locally" "offline is distinct from admission"
-                    Expect.equal (ClientComposer.editor state).Text "中文 draft" "presentation is read-only"
+                    Expect.equal (ClientState.composerEditor state).Text "中文 draft" "presentation is read-only"
 
                     let focused =
                         { state with

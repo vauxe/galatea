@@ -34,7 +34,7 @@ module internal ToolsPanel =
         match snapshot with
         | Some s ->
             let rawTools = String.concat ", " s.binding.tools
-            let editable = s.state <> SessionRunState.Ended
+            let editable = s.state <> SessionRunState.Closed
 
             rows.Add(renderSectionHeader frame "Session Tools")
 
@@ -112,7 +112,7 @@ module internal ToolsPanel =
                 rows.Add(mutedNote frame "No capabilities match this search.")
             elif not entries.IsEmpty then
                 let canToggle =
-                    snapshot |> Option.exists (fun s -> s.state <> SessionRunState.Ended)
+                    snapshot |> Option.exists (fun s -> s.state <> SessionRunState.Closed)
 
                 let label (entry: CapabilityEntry) =
                     let selected =
@@ -217,7 +217,7 @@ module internal ToolsPanel =
         rows.Add(
             renderMenuHint
                 frame
-                (if snapshot |> Option.exists (fun s -> s.state <> SessionRunState.Ended) then
+                (if snapshot |> Option.exists (fun s -> s.state <> SessionRunState.Closed) then
                      "↑↓ row · Enter toggle/save · ←→ switch tab · Esc back"
                  else
                      "↑↓ row · ←→ switch tab · Esc back")

@@ -11,14 +11,6 @@ open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
 
-let private goal =
-    { revision = 7L
-      state = GoalRunState.Waiting
-      objective = "Ship the report"
-
-      reason = "Waiting for approval"
-      evidence = [ RecordId.create "report-record" ] }
-
 let private session id parent =
     { session = id
       selector = id
@@ -26,12 +18,12 @@ let private session id parent =
       preview = ""
       parent = parent
       state = SessionRunState.Idle
-      goal = Some goal
       binding =
         { model = "fixture"
           reasoning_effort = None
           workdir = "/report"
-          tools = [ "file.read" ] }
+          tools = [ "file.read" ]
+          permission_mode = SessionPermissionMode.Default }
       question = None
       budget_owner = "root"
       budget_limit = Some 1000L
@@ -44,6 +36,7 @@ let private session id parent =
       tokens_charged = 600L
       blocked_calls = []
       running_calls = 0
+      owner_host = None
       context =
         { estimated_tokens = Some 123L
           window_tokens = 4096L } }
@@ -108,7 +101,7 @@ let private inspectSized columns lines state verify =
                 { target = "draft"
                   current = (fun () -> current)
                   dispatch = act
-                  palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                  palette = (fun () -> TerminalTheme.createForBackground None)
                   reconnect = ignore
                   openLink = ignore
                   revealResult = ignore }
@@ -168,116 +161,7 @@ let tests =
         "client control panels"
         [ testList
               "unit"
-              [ testCase "a stopped Session keeps Resume available"
-                <| fun _ ->
-                    let state = initial PanelKind.Status
-
-                    let stopped =
-                        { state.sessions["root"] with
-                            state = SessionRunState.Stopped
-                            goal = None }
-
-                    let state =
-                        { state with
-                            sessions = state.sessions.Add("root", stopped) }
-
-                    Expect.isNone
-                        (CommandAvailability.reason state (ClientAction.ResumeAgent))
-                        "stopping differs from idle"
-
-                testCase "waiting goal is presented as Session attention"
-                <| fun _ ->
-                    let state = initial PanelKind.Sessions
-
-                    let entry =
-                        HostJson.serializeToElement
-                            {| session = "root"
-                               parent = ""
-                               selector = "root"
-                               title = "Report"
-                               preview = ""
-                               state = "idle"
-                               priority = 2
-                               last_activity = 1
-                               binding = {| workdir = "/report" |} |}
-
-                    let row =
-                        SessionListPresentation.rows state [ QueryResponseFixtures.entry entry ] Set.empty
-                        |> List.head
-
-                    Expect.stringContains row.label "Goal waiting" "recorded waiting state outranks idle"
-
-                testCaseTask "Goal shows recorded definition and preserves a prefilled edit"
-                <| fun () ->
-                    task {
-                        do!
-                            inspect (initial PanelKind.Goal) (fun presentation token act _ _ ->
-                                task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "Ship the report"
-                                            do! shown presentation token "Observations"
-                                            do! shown presentation token "Waiting for approval"
-                                            do! shown presentation token "Open evidence"
-                                            act ClientAction.BeginGoalEdit
-                                            return! shown presentation token "Objective"
-                                        }
-                                })
-
-                    }
-
-                testCase "Goal apply submits the complete definition and reviews a changed revision"
-                <| fun _ ->
-                    let editing, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Act ClientAction.BeginGoalEdit)
-                            (initial PanelKind.Goal)
-
-                    Expect.equal
-                        (ClientState.panelEditor PanelField.GoalObjective "" editing).Text
-                        goal.objective
-                        "the edit begins with the current objective"
-
-                    let changedGoal =
-                        { goal with
-                            revision = 8L
-                            objective = "Updated elsewhere" }
-
-                    let selected = editing.sessions["root"]
-
-                    let changed =
-                        { editing with
-                            sessions =
-                                editing.sessions.Add(
-                                    "root",
-                                    { selected with
-                                        goal = Some changedGoal }
-                                ) }
-
-                    let review, held =
-                        (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ApplyGoalEdit) changed
-
-                    Expect.isEmpty held "first apply after a live revision change only requests review"
-                    Expect.isTrue ((ClientState.panelState review).goalEdit.NeedsReview(Some 8L)) "review is explicit"
-
-                    let reviewed, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ReviewGoalEdit) review
-
-                    let _, effects =
-                        (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ApplyGoalEdit) reviewed
-
-                    let payload =
-                        effects
-                        |> List.choose (function
-                            | ClientEffect.Send(ControlRequest(_, body)) -> Some body
-                            | _ -> None)
-                        |> List.exactlyOne
-
-                    Expect.equal (ClientJson.text "objective" payload) goal.objective "draft objective survives review"
-
-                    Expect.isFalse (fst (payload.TryGetProperty "deadline")) "no Goal deadline"
-
-                testCaseTask "child Budget names the shared owner and has no child mutation"
+              [ testCaseTask "child Budget names the shared owner and has no child mutation"
                 <| fun () ->
                     task {
                         let state = initial PanelKind.Budget
@@ -796,57 +680,6 @@ let tests =
 
                     }
 
-                testCaseTask "Archived Session panels show unavailable details and request exact metadata"
-                <| fun () ->
-                    task {
-                        for panelName, unavailableText, falseClaim in
-                            [ PanelKind.Status, "Session details are unavailable", "Local conversation draft"
-                              PanelKind.Goal, "Goal information is unavailable", "No goal is recorded"
-                              PanelKind.Budget, "Budget information is unavailable", "local draft"
-                              PanelKind.Tools, "Session tool binding is unavailable", "Local conversation draft" ] do
-                            let archived =
-                                { initial panelName with
-                                    sessions = Map.empty }
-
-                            do!
-                                inspect archived (fun presentation token _ _ snapshot ->
-                                    task {
-                                        return!
-                                            task {
-                                                do! shown presentation token unavailableText
-                                                do! absent presentation token falseClaim
-                                                do! shown presentation token "Refresh Session details"
-
-                                                do!
-                                                    click
-                                                        presentation
-                                                        token
-                                                        (panelName.key + ":button:Refresh Session details")
-
-
-                                                let! requested =
-                                                    Galatea.TestSupport.TestWait.Until(
-                                                        (fun () ->
-                                                            let _, effects = snapshot ()
-
-                                                            effects
-                                                            |> List.exists (function
-                                                                | ClientEffect.Send(Request.Sessions(_, body)) ->
-                                                                    body.session_id = Some "root"
-                                                                | _ -> false)),
-                                                        TimeSpan.FromSeconds 2.
-                                                    )
-
-
-                                                return
-                                                    Expect.isTrue
-                                                        requested
-                                                        (panelName.key + " refreshes exact archived metadata")
-                                            }
-                                    })
-
-                    }
-
                 testCaseTask "Notice offers return to the retained newer editor after restore"
                 <| fun () ->
                     task {
@@ -934,7 +767,7 @@ let tests =
                                    selector = "root"
                                    title = "Report"
                                    preview = ""
-                                   state = "ended"
+                                   state = "closed"
                                    priority = 0
                                    activity = "Needs resolution: check"
                                    last_activity = 1
@@ -1015,9 +848,7 @@ let tests =
 
                                             replace
                                                 { state with
-                                                    calls =
-                                                        Map.ofList
-                                                            [ "approval-call", call (CallRunState.Other "completed") ] }
+                                                    calls = Map.ofList [ "approval-call", call CallRunState.Settled ] }
 
                                             return! absent presentation token "Mark failed"
                                         }

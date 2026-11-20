@@ -15,7 +15,6 @@ type PanelKind =
     | Search
     | Status
     | Question
-    | Goal
     | Budget
     | Tools
     | Call
@@ -41,7 +40,6 @@ type PanelKind =
         | PanelKind.Search -> "search"
         | PanelKind.Status -> "status"
         | PanelKind.Question -> "question"
-        | PanelKind.Goal -> "goal"
         | PanelKind.Budget -> "budget"
         | PanelKind.Tools -> "tools"
         | PanelKind.Call -> "call"
@@ -173,7 +171,6 @@ type PanelField =
     | Session of SettingField
     | Model
     | ReasoningEffort
-    | GoalObjective
     | CapabilityQuery
     | SessionTitle
     | TokenBudget
@@ -218,7 +215,6 @@ type ReaderSlot =
     | Reference
     | Source
     | Call
-    | Goal
 
     member this.key =
         match this with
@@ -231,7 +227,6 @@ type ReaderSlot =
         | ReaderSlot.Reference -> "reference"
         | ReaderSlot.Source -> "source"
         | ReaderSlot.Call -> "call"
-        | ReaderSlot.Goal -> "goal"
 
 [<RequireQualifiedAccess>]
 type ReaderKey =
@@ -279,7 +274,7 @@ type AvatarControl =
 
     member this.key =
         match this with
-        | AvatarControl.Stage -> "avatar-stage"
+        | AvatarControl.Stage -> "avatar:stage"
 
 [<RequireQualifiedAccess>]
 type ComposerControl =
@@ -288,20 +283,20 @@ type ComposerControl =
     | Sharing
     | MessageMode
 
+    /// Control keys are `<region>:<control>`, so the editor key differs from its region key.
     member this.key =
         match this with
-        | ComposerControl.Editor -> "composer"
-        | ComposerControl.References -> "composer.references"
-        | ComposerControl.Sharing -> "composer.sharing"
-        | ComposerControl.MessageMode -> "composer.message-mode"
+        | ComposerControl.Editor -> "composer:editor"
+        | ComposerControl.References -> "composer:references"
+        | ComposerControl.Sharing -> "composer:sharing"
+        | ComposerControl.MessageMode -> "composer:message-mode"
 
-    static member tryOfKey =
-        function
-        | "composer" -> Some ComposerControl.Editor
-        | "composer.references" -> Some ComposerControl.References
-        | "composer.sharing" -> Some ComposerControl.Sharing
-        | "composer.message-mode" -> Some ComposerControl.MessageMode
-        | _ -> None
+    static member tryOfKey key =
+        [ ComposerControl.Editor
+          ComposerControl.References
+          ComposerControl.Sharing
+          ComposerControl.MessageMode ]
+        |> List.tryFind (fun control -> control.key = key)
 
 [<RequireQualifiedAccess>]
 type OmniControl =
@@ -312,8 +307,8 @@ type OmniControl =
     member this.key =
         match this with
         | OmniControl.Editor -> "omni:editor"
-        | OmniControl.Preview -> "omni.preview"
-        | OmniControl.Card -> "omni-palette"
+        | OmniControl.Preview -> "omni:preview"
+        | OmniControl.Card -> "omni:card"
 
 [<RequireQualifiedAccess>]
 type PanelControlKey =

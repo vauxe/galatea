@@ -2,7 +2,6 @@ namespace Galatea.App
 
 open System
 open System.IO
-open Galatea.Core
 open SkiaSharp
 
 type internal PreparedImage =
@@ -181,3 +180,10 @@ module internal ImagePreparation =
                   height = output.Height })
 
     let prepare detail bytes = tryPrepare detail bytes |> decoded
+
+    /// High-detail preparation for callers outside the Runtime boundary, or the reason the bytes are unusable.
+    let tryPrepareHigh bytes =
+        tryPrepare ImageDetail.High bytes
+        |> Result.mapError (function
+            | DecodeFailure.Invalid reason
+            | DecodeFailure.TooLarge reason -> reason)

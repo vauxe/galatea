@@ -1,12 +1,11 @@
 <Solution>
   <Folder Name="/src/">
-    <Project Path="src/Galatea.Runtime/Galatea.Runtime.fsproj" />
+    <Project Path="src/Galatea.Agent/Galatea.Agent.fsproj" />
     <Project Path="src/Galatea.App/Galatea.App.fsproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/Galatea.Agent.Tests/Galatea.Agent.Tests.fsproj" />
     <Project Path="tests/Galatea.Build.Tests/Galatea.Build.Tests.fsproj" />
-    <Project Path="tests/Galatea.Core.Tests/Galatea.Core.Tests.fsproj" />
-    <Project Path="tests/Galatea.Runtime.Tests/Galatea.Runtime.Tests.fsproj" />
     <Project Path="tests/Galatea.App.Tests/Galatea.App.Tests.fsproj" />
     <Project Path="tests/Galatea.Terminal.Tests/Galatea.Terminal.Tests.fsproj" />
   </Folder>

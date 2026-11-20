@@ -12,7 +12,6 @@ type ChoreographyState =
     | Tool
     | Streaming
     | Question
-    | Failed
 
     member this.name =
         match this with
@@ -21,10 +20,9 @@ type ChoreographyState =
         | Tool -> "Tool"
         | Streaming -> "Streaming"
         | Question -> "Question"
-        | Failed -> "Failed"
 
 /// Pure-CPU deterministic VFD Braille oscilloscope and formant waveform generator.
-/// Expresses the six choreography states without GPU assets or unmanaged resources.
+/// Expresses the five choreography states without GPU assets or unmanaged resources.
 module OscilloscopeView =
     let choreographyWithStreaming (assistantStreamingOpt: bool option) (snapshot: ClientSnapshot) =
         let conversation = ClientState.conversation snapshot
@@ -37,9 +35,6 @@ module OscilloscopeView =
                 |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Streaming))
 
         let hasQuestion = sessionOpt |> Option.bind _.question |> Option.isSome
-
-        let hasFailure =
-            sessionOpt |> Option.exists (fun s -> s.state = SessionRunState.Failed)
 
         let hasRunningTool =
             conversation.shellRunning.IsSome
@@ -56,13 +51,9 @@ module OscilloscopeView =
 
         let isWorking =
             sessionOpt
-            |> Option.exists (fun s ->
-                s.state = SessionRunState.Working
-                || s.state = SessionRunState.Running
-                || s.running_calls > 0)
+            |> Option.exists (fun s -> s.state = SessionRunState.Running || s.running_calls > 0)
 
-        if hasFailure then ChoreographyState.Failed
-        elif hasQuestion then ChoreographyState.Question
+        if hasQuestion then ChoreographyState.Question
         elif assistantStreaming then ChoreographyState.Streaming
         elif hasRunningTool then ChoreographyState.Tool
         elif isWorking then ChoreographyState.Thinking
@@ -113,10 +104,6 @@ module OscilloscopeView =
             env
             * (0.52 * Math.Sin(tau * 1.0 * u + phase * 0.5)
                + 0.34 * Math.Sin(tau * 1.5 * u - phase * 0.5))
-        | ChoreographyState.Failed ->
-            let decay = Math.Exp(-2.4 * u)
-            let saw = 2.0 * ((u * 5.0 + phase / tau) - Math.Floor(0.5 + u * 5.0 + phase / tau))
-            Math.Clamp(decay * saw * 0.92, -0.92, 0.92)
 
     let private sampleWave (state: ChoreographyState) (pulseFrame: int) (u: float) =
         let phase = float pulseFrame * 0.42
@@ -130,10 +117,9 @@ module OscilloscopeView =
         | _ -> sampleCarrier state phase u
 
     /// Render a multi-row VFD waveform block as styled spans per row.
-    /// Degrades to stepped ASCII bars when `simpleSymbols = true`.
+    /// Degrades to stepped ASCII bars when `= true`.
     let renderRows
         (palette: TerminalPalette)
-        (simpleSymbols: bool)
         (state: ChoreographyState)
         (pulseFrame: int)
         (columns: int)
@@ -144,141 +130,101 @@ module OscilloscopeView =
 
         let primaryColor =
             match state with
-            | ChoreographyState.Failed -> palette.Error
             | ChoreographyState.Question -> palette.SecondaryAccent
             | _ -> palette.Accent
 
         let secondaryColor =
             match state with
-            | ChoreographyState.Failed -> palette.Attention
             | ChoreographyState.Streaming
             | ChoreographyState.Tool -> palette.SecondaryAccent
             | _ -> palette.Muted
 
-        if simpleSymbols then
-            let mid = height / 2
-            let grid = Array.init height (fun _ -> Array.create width ' ')
+        let subW = width * 2
+        let subH = height * 4
+        let carrierMasks = Array2D.zeroCreate<int> height width
+        let axisMasks = Array2D.zeroCreate<int> height width
+        let centerSubY = subH / 2
+        let mutable prevSubY = -1
 
-            for x = 0 to width - 1 do
-                grid[mid][x] <- '-'
-                let u = if width <= 1 then 0.5 else float x / float (width - 1)
-                let yNorm = sampleWave state pulseFrame u
+        for sx = 0 to subW - 1 do
+            let cx = sx / 2
+            let dx = sx &&& 1
 
-                let row =
-                    Math.Clamp(int (Math.Round((0.5 - yNorm * 0.45) * float (height - 1))), 0, height - 1)
+            if sx % 4 = 0 then
+                let ay = centerSubY / 4
+                let ady = centerSubY &&& 3
+                axisMasks[ay, cx] <- axisMasks[ay, cx] ||| brailleBit dx ady
 
-                grid[row][x] <-
-                    if row = mid then '='
-                    elif row < mid then '^'
-                    else 'v'
+            let u = if subW <= 1 then 0.5 else float sx / float (subW - 1)
+            let yNorm = sampleWave state pulseFrame u
 
-            grid
-            |> Array.mapi (fun r line ->
-                let s = String(line)
+            let sy =
+                Math.Clamp(int (Math.Round((0.5 - yNorm * 0.44) * float (subH - 1))), 0, subH - 1)
 
-                let color = if r = mid then secondaryColor else primaryColor
+            let yLo, yHi =
+                if prevSubY < 0 then
+                    sy, sy
+                else
+                    min prevSubY sy, max prevSubY sy
 
-                [ Ui.span s (TerminalTheme.foreground color) ])
-        else
-            let subW = width * 2
-            let subH = height * 4
-            let carrierMasks = Array2D.zeroCreate<int> height width
-            let axisMasks = Array2D.zeroCreate<int> height width
-            let centerSubY = subH / 2
-            let mutable prevSubY = -1
+            for plotY = yLo to yHi do
+                let cy = plotY / 4
+                let dy = plotY &&& 3
+                carrierMasks[cy, cx] <- carrierMasks[cy, cx] ||| brailleBit dx dy
 
-            for sx = 0 to subW - 1 do
-                let cx = sx / 2
-                let dx = sx &&& 1
+            prevSubY <- sy
 
-                if sx % 4 = 0 then
-                    let ay = centerSubY / 4
-                    let ady = centerSubY &&& 3
-                    axisMasks[ay, cx] <- axisMasks[ay, cx] ||| brailleBit dx ady
+        Array.init height (fun r ->
+            let spans = ResizeArray<Color * StringBuilder>()
 
-                let u = if subW <= 1 then 0.5 else float sx / float (subW - 1)
-                let yNorm = sampleWave state pulseFrame u
+            let append color (ch: char) =
+                if spans.Count > 0 && fst spans[spans.Count - 1] = color then
+                    (snd spans[spans.Count - 1]).Append(ch) |> ignore
+                else
+                    let sb = StringBuilder()
+                    sb.Append(ch) |> ignore
+                    spans.Add(color, sb)
 
-                let sy =
-                    Math.Clamp(int (Math.Round((0.5 - yNorm * 0.44) * float (subH - 1))), 0, subH - 1)
+            for c = 0 to width - 1 do
+                let cMask = carrierMasks[r, c]
+                let aMask = axisMasks[r, c]
 
-                let yLo, yHi =
-                    if prevSubY < 0 then
-                        sy, sy
-                    else
-                        min prevSubY sy, max prevSubY sy
+                if cMask <> 0 then
+                    let combined = cMask ||| aMask
 
-                for plotY = yLo to yHi do
-                    let cy = plotY / 4
-                    let dy = plotY &&& 3
-                    carrierMasks[cy, cx] <- carrierMasks[cy, cx] ||| brailleBit dx dy
+                    let cellColor =
+                        if
+                            (state = ChoreographyState.Streaming || state = ChoreographyState.Tool)
+                            && (c + abs pulseFrame) % 9 = 0
+                        then
+                            secondaryColor
+                        else
+                            primaryColor
 
-                prevSubY <- sy
+                    append cellColor (char (0x2800 + combined))
+                elif aMask <> 0 then
+                    append palette.Hairline (char (0x2800 + aMask))
+                else
+                    append palette.Muted ' '
 
-            Array.init height (fun r ->
-                let spans = ResizeArray<Color * StringBuilder>()
-
-                let append color (ch: char) =
-                    if spans.Count > 0 && fst spans[spans.Count - 1] = color then
-                        (snd spans[spans.Count - 1]).Append(ch) |> ignore
-                    else
-                        let sb = StringBuilder()
-                        sb.Append(ch) |> ignore
-                        spans.Add(color, sb)
-
-                for c = 0 to width - 1 do
-                    let cMask = carrierMasks[r, c]
-                    let aMask = axisMasks[r, c]
-
-                    if cMask <> 0 then
-                        let combined = cMask ||| aMask
-
-                        let cellColor =
-                            if
-                                (state = ChoreographyState.Streaming || state = ChoreographyState.Tool)
-                                && (c + abs pulseFrame) % 9 = 0
-                            then
-                                secondaryColor
-                            else
-                                primaryColor
-
-                        append cellColor (char (0x2800 + combined))
-                    elif aMask <> 0 then
-                        append palette.Hairline (char (0x2800 + aMask))
-                    else
-                        append palette.Muted ' '
-
-                spans
-                |> Seq.map (fun (color, sb) -> Ui.span (sb.ToString()) (TerminalTheme.foreground color))
-                |> Seq.toList)
+            spans
+            |> Seq.map (fun (color, sb) -> Ui.span (sb.ToString()) (TerminalTheme.foreground color))
+            |> Seq.toList)
 
     /// Compact 8-cell inline formant strip for headers and spine tips when no GPU stage is active.
-    let compactStrip (simpleSymbols: bool) (state: ChoreographyState) (pulseFrame: int) =
+    let compactStrip (state: ChoreographyState) (pulseFrame: int) =
         let width = 8
 
-        if simpleSymbols then
-            let chars =
-                Array.init width (fun i ->
-                    let u = float i / float (width - 1)
-                    let v = abs (sampleWave state pulseFrame u)
+        let bars = [| '⡀'; '⡄'; '⡆'; '⡇'; '⣇'; '⣧'; '⣷'; '⣿' |]
 
-                    if v >= 0.65 then '#'
-                    elif v >= 0.35 then '='
-                    elif v >= 0.15 then ':'
-                    else '.')
+        let chars =
+            Array.init width (fun i ->
+                let u = float i / float (width - 1)
+                let v = Math.Clamp(abs (sampleWave state pulseFrame u), 0.0, 1.0)
 
-            String(chars)
-        else
-            let bars = [| '⡀'; '⡄'; '⡆'; '⡇'; '⣇'; '⣧'; '⣷'; '⣿' |]
+                let idx =
+                    Math.Clamp(int (Math.Round(v * float (bars.Length - 1))), 0, bars.Length - 1)
 
-            let chars =
-                Array.init width (fun i ->
-                    let u = float i / float (width - 1)
-                    let v = Math.Clamp(abs (sampleWave state pulseFrame u), 0.0, 1.0)
+                bars[idx])
 
-                    let idx =
-                        Math.Clamp(int (Math.Round(v * float (bars.Length - 1))), 0, bars.Length - 1)
-
-                    bars[idx])
-
-            String(chars)
+        String(chars)

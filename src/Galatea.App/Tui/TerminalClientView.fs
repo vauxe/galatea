@@ -70,7 +70,6 @@ module internal TerminalClientView =
         (palette: TerminalPalette)
         (snapshot: ClientSnapshot)
         (conversation: Conversation)
-        (activeGoal: GoalSnapshot option)
         (childSessions: SessionSnapshot list)
         (selectedChoice: CommandSuggestion option)
         (previewWidth: int)
@@ -97,7 +96,7 @@ module internal TerminalClientView =
             | _ -> None
 
         let trimLine (value: string) =
-            ClientChrome.abbreviateWithSymbols false (max 8 previewWidth) (safe value)
+            ClientChrome.abbreviate (max 8 previewWidth) (safe value)
 
         let wrapLine color (value: string) =
             let maxCols = max 8 previewWidth
@@ -122,7 +121,7 @@ module internal TerminalClientView =
                             if TextWidth.measure word <= maxCols then
                                 word
                             else
-                                ClientChrome.abbreviateWithSymbols false maxCols word
+                                ClientChrome.abbreviate maxCols word
 
                 if current <> "" then
                     linesAcc.Add(current, color)
@@ -140,7 +139,7 @@ module internal TerminalClientView =
             let kvPreview (k: string) (v: string) =
                 let w = max 14 (previewWidth - 1)
                 let maxV = max 6 (w - TextWidth.measure k - 3)
-                let clippedV = ClientChrome.abbreviateWithSymbols false maxV (safe v)
+                let clippedV = ClientChrome.abbreviate maxV (safe v)
                 let gap = max 2 (w - TextWidth.measure k - TextWidth.measure clippedV)
                 k + String.replicate gap " " + clippedV
 
@@ -163,16 +162,13 @@ module internal TerminalClientView =
                 elif choice.name.StartsWith("Model: ", StringComparison.Ordinal) then
                     [ kvPreview "Current" modelLabel, palette.Accent
                       kvPreview "Effort" effortLabel, palette.Muted ]
-                elif choice.name = "Goal" || choice.name = "Stop work" then
-                    [ "Status · Config · Tools · Goal", palette.Muted
-                      match activeGoal with
-                      | Some goal -> kvPreview "Goal" (goal.state.key + " · " + goal.objective), palette.Accent
-                      | None -> kvPreview "Goal" "none", palette.Muted ]
+                elif choice.name = "Stop work" then
+                    [ "Status · Config · Tools · Budget", palette.Muted ]
                 elif choice.name = "Workspace" then
                     [ "Files · Changes", palette.Muted
                       kvPreview "Workdir" conversation.workdir, palette.Foreground ]
                 elif choice.name = "Status" then
-                    [ "Status · Config · Tools · Goal", palette.Muted
+                    [ "Status · Config · Tools · Budget", palette.Muted
                       kvPreview "Session" sessionName, palette.Accent
                       match contextSummary with
                       | Some ctx -> kvPreview "Context" ctx, palette.Muted
@@ -201,13 +197,11 @@ module internal TerminalClientView =
         (palette: TerminalPalette)
         (act: ClientAction -> unit)
         (effectiveWorkRows: int)
-        (activeGoal: GoalSnapshot option)
         (references: CapturedContent list)
         (parentSessionId: string option)
         (childSessions: SessionSnapshot list)
         (rackWidth: int)
         =
-        let innerW = max 8 (rackWidth - 2)
         let items = ResizeArray<Element>()
 
         let sectionTitle label action =
@@ -220,22 +214,6 @@ module internal TerminalClientView =
             |> Ui.fixedHeight 1
             |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> action ()))
 
-        match activeGoal with
-        | Some goal ->
-            items.Add(sectionTitle ("Goal · " + goal.state.key) (fun () -> act (ClientAction.OpenPanel PanelKind.Goal)))
-
-            items.Add(
-                Ui.spans
-                    Ellipsis
-                    [ [ Ui.span
-                            ("  "
-                             + ClientChrome.abbreviateWithSymbols false (max 6 (innerW - 2)) (safe goal.objective))
-                            (TerminalTheme.foreground palette.Foreground) ] ]
-                |> Ui.fixedHeight 1
-            )
-
-            items.Add(Ui.empty |> Ui.fixedHeight 1)
-        | None -> ()
 
         if not references.IsEmpty then
             items.Add(
@@ -284,10 +262,8 @@ module internal TerminalClientView =
 
                 let stateColor =
                     match child.state with
-                    | SessionRunState.Running
-                    | SessionRunState.Runnable -> palette.Accent
-                    | SessionRunState.Waiting
-                    | SessionRunState.Blocked -> palette.Attention
+                    | SessionRunState.Running -> palette.Accent
+                    | SessionRunState.Waiting -> palette.Attention
                     | _ -> palette.Muted
 
                 let title = safe (SessionDisplay.snapshot child)
@@ -322,8 +298,7 @@ module internal TerminalClientView =
               for index = 0 to min 3 (childSessions.Length - 1) do
                   let child = childSessions[index]
 
-                  let title =
-                      ClientChrome.abbreviateWithSymbols false 16 (safe (SessionDisplay.snapshot child))
+                  let title = ClientChrome.abbreviate 16 (safe (SessionDisplay.snapshot child))
 
                   yield Ui.span (sprintf "%s (%s)  " title child.state.key) (TerminalTheme.foreground palette.Muted) ]
 
@@ -336,7 +311,7 @@ module internal TerminalClientView =
     /// A prepared frame keeps its snapshot while input callbacks read the current run.
     type PreparedFrame(host: ClientRun, snapshot: ClientSnapshot) =
         let conversation = ClientState.conversation snapshot
-        let editor = ClientComposer.editor snapshot
+        let editor = ClientState.composerEditor snapshot
         let framePulse = host.PulseTick
 
         let fullColumns, fullLines =
@@ -351,14 +326,12 @@ module internal TerminalClientView =
             | AvatarLayout.TopCameo stageRows when fullLines > stageRows -> fullColumns, max 1 (fullLines - stageRows)
             | _ -> fullColumns, fullLines
 
-        let editorKey = ClientComposer.key snapshot
+        let editorKey = ClientState.composerKey snapshot
         let setEditor = host.SetEditor editorKey
 
         let readerKey = ReaderKey.Conversation snapshot.selected
 
-        let reader =
-            snapshot.interaction.readers.TryFind readerKey
-            |> Option.defaultWith (fun () -> TranscriptState())
+        let reader = snapshot.interaction.reader readerKey
 
         let setReader = host.SetReader readerKey
 
@@ -389,12 +362,12 @@ module internal TerminalClientView =
         let spineTip =
             match ClientChrome.activity snapshot with
             | Some(_, desc) when reader.Follow ->
-                let glyph = ClientChrome.pulseGlyph false framePulse
+                let glyph = ClientChrome.pulseGlyph framePulse
 
                 let waveTail =
                     if host.Avatar.IsNone && columns >= 64 then
                         [ Ui.span
-                              ("  " + OscilloscopeView.compactStrip false choreo framePulse)
+                              ("  " + OscilloscopeView.compactStrip choreo framePulse)
                               (TerminalTheme.foreground host.Palette.Accent
                                |> Style.withAttributes TextAttributes.Dim) ]
                     else
@@ -486,7 +459,7 @@ module internal TerminalClientView =
                         "Retry admission · "
                         + safe (
                             if message.text.Length > 60 then
-                                ClientChrome.abbreviateWithSymbols false 60 message.text
+                                ClientChrome.abbreviate 60 message.text
                             else
                                 message.text
                         ),
@@ -710,11 +683,11 @@ module internal TerminalClientView =
 
         let slashCompletionFor (state: ClientSnapshot) =
             let conv = ClientState.conversation state
-            let ed = ClientComposer.editor state
+            let ed = ClientState.composerEditor state
 
             if
                 conv.shellMode
-                || ClientComposer.omniPaletteVisible state
+                || ClientState.omniPaletteVisible state
                 || not (ed.Text.StartsWith("/", StringComparison.Ordinal))
                 || state.interaction.slashDismissed = Some ed.Text
                 || (state.panel |> Option.exists (fun p -> p.name = PanelKind.Reference))
@@ -967,19 +940,19 @@ module internal TerminalClientView =
                   OnChange = setEditor
                   Prompt =
                     if conversation.shellMode then "┃! "
-                    elif ClientComposer.executionActive snapshot then "┃· "
+                    elif ClientState.executionActive snapshot then "┃· "
                     else "┃ "
                   PromptStyle =
                     TerminalTheme.foreground (
                         if conversation.shellMode then
                             host.Palette.Attention
-                        elif ClientComposer.focused snapshot then
+                        elif ClientState.composerFocused snapshot then
                             host.Palette.Accent
                         else
                             host.Palette.Foreground
                     )
                     |> Style.withAttributes (
-                        if ClientComposer.focused snapshot then
+                        if ClientState.composerFocused snapshot then
                             TextAttributes.Bold
                         else
                             TextAttributes.None
@@ -1004,7 +977,7 @@ module internal TerminalClientView =
                 { editor = TextEditor()
                   completion = CommandCompletion() }
 
-        let omniActive = ClientComposer.omniPaletteVisible snapshot
+        let omniActive = ClientState.omniPaletteVisible snapshot
 
         let frameOmniCompletion =
             snapshot.interaction.omniPalette
@@ -1075,11 +1048,8 @@ module internal TerminalClientView =
                     unread = snapshot.interaction.unreadConversations.Contains snapshot.selected
                 )
 
-        let activeGoal = ClientState.selectedSession snapshot |> Option.bind _.goal
-
         let hasRackSignals =
-            activeGoal.IsSome
-            || not conversation.references.IsEmpty
+            not conversation.references.IsEmpty
             || not childSessions.IsEmpty
             || parentSessionId.IsSome
 
@@ -1106,7 +1076,6 @@ module internal TerminalClientView =
                             host.Palette
                             host.Act
                             effectiveWorkRows
-                            activeGoal
                             conversation.references
                             parentSessionId
                             childSessions
@@ -1340,7 +1309,7 @@ module internal TerminalClientView =
                                 else
                                     max 8 painter.Width
 
-                            let nameText = ClientChrome.abbreviateWithSymbols false nameBudget fullTitle
+                            let nameText = ClientChrome.abbreviate nameBudget fullTitle
 
                             let nameStyle =
                                 if not selected && choice.disabledReason.IsSome then
@@ -1386,15 +1355,13 @@ module internal TerminalClientView =
                             let leftText = marker + safe choice.name
 
                             if description = "" || painter.Width < TextWidth.measure leftText + 12 then
-                                let lineText =
-                                    ClientChrome.abbreviateWithSymbols false (max 8 painter.Width) leftText
+                                let lineText = ClientChrome.abbreviate (max 8 painter.Width) leftText
 
                                 painter.Write(0, y, lineText, style) |> ignore
                             else
                                 let descBudget = max 8 (painter.Width - TextWidth.measure leftText - 3)
 
-                                let rightText =
-                                    ClientChrome.abbreviateWithSymbols false descBudget (safe description)
+                                let rightText = ClientChrome.abbreviate descBudget (safe description)
 
                                 let gap =
                                     max 2 (painter.Width - TextWidth.measure leftText - TextWidth.measure rightText)
@@ -1503,7 +1470,6 @@ module internal TerminalClientView =
                             host.Palette
                             snapshot
                             conversation
-                            activeGoal
                             childSessions
                             activeCompletion.Selected
                             rightWidth
@@ -1555,10 +1521,7 @@ module internal TerminalClientView =
                 let hintText, hintColor =
                     match activeCompletion.Selected with
                     | Some({ disabledReason = Some reason } as choice) ->
-                        ClientChrome.abbreviateWithSymbols
-                            false
-                            (max 12 innerWidth)
-                            (safe (choice.name + " — Unavailable: " + reason)),
+                        ClientChrome.abbreviate (max 12 innerWidth) (safe (choice.name + " — Unavailable: " + reason)),
                         host.Palette.Attention
                     | _ -> "Enter run · Esc close", host.Palette.Muted
 
@@ -1759,7 +1722,7 @@ module internal TerminalClientView =
                 TerminalKeys.configureNavigation bindings
 
                 bindAction bindings KeyActionId.OmniPalette (fun () ->
-                    if ClientComposer.omniPaletteVisible host.State then
+                    if ClientState.omniPaletteVisible host.State then
                         host.Act ClientAction.CloseOmniPalette
                     else
                         host.Act ClientAction.OpenOmniPalette)

@@ -38,7 +38,6 @@ module internal TerminalClientRuntime =
         (
             device: ITerminalDevice,
             copyText: string -> Result<unit, string>,
-            writePreferences: ClientPreferences -> Result<unit, string>,
             preferencesPath: string option,
             workdir: string,
             selector: string,
@@ -113,8 +112,7 @@ module internal TerminalClientRuntime =
         let mutable publishAvatar: unit -> unit = ignore
         let mutable app: UiApp option = None
 
-        let mutable palette =
-            TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+        let mutable palette = TerminalTheme.createForBackground None
 
         let pulseWake = new SemaphoreSlim(0, 1)
         let mutable pulseTick = 0
@@ -142,19 +140,12 @@ module internal TerminalClientRuntime =
             restoreFocus { key = None; region = name }
 
         let apply event =
-            let before = state
             let struct (columns, lines) = device.Size
-            let next, effects = ClientTransition.update columns lines event before
+            let next, effects = ClientTransition.update columns lines event state
             state <- next
-
-            if before.interaction.preferences <> state.interaction.preferences then
-                app |> Option.iter _.RefreshTheme()
-
             effects
 
-        let editorFor key =
-            state.interaction.editors.TryFind key
-            |> Option.defaultWith (fun () -> TextEditor())
+        let editorFor key = state.interaction.editor key
 
         let setEditor key value =
             act (ClientAction.SetEditor(key, value))
@@ -174,9 +165,7 @@ module internal TerminalClientRuntime =
             else
                 false
 
-        let readerFor target =
-            state.interaction.readers.TryFind target
-            |> Option.defaultWith (fun () -> TranscriptState())
+        let readerFor target = state.interaction.reader target
 
         let setReader target value =
             act (ClientAction.SetReader(target, value))
@@ -226,12 +215,10 @@ module internal TerminalClientRuntime =
         let mutable avatar: AvatarView option = None
         let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
         let mutable failure: exn option = None
-        let mutable clipboardBusy = false
-        let mutable savingPreferences = false
-        let mutable waitingPreferences: (string * ClientPreferences) option = None
 
         let copyWithConfirmation selection text =
-            if clipboardBusy || stopped then
+            // The committed snapshot owns single-flight clipboard admission.
+            if state.interaction.clipboardPending.IsSome || stopped then
                 act (
                     ClientAction.ValidationFailed(
                         ClientOperation.Copy,
@@ -239,7 +226,6 @@ module internal TerminalClientRuntime =
                     )
                 )
             else
-                clipboardBusy <- true
                 copySequence <- copySequence + 1L
                 let id = string<int64> copySequence
                 let owner = state.selected
@@ -254,35 +240,7 @@ module internal TerminalClientRuntime =
                             with failure ->
                                 Error failure.Message)
 
-                    do!
-                        enqueue cancellation (fun () ->
-                            clipboardBusy <- false
-                            post (ClientEvent.ClipboardFinished(id, owner, result)))
-                }
-                |> ignore
-
-        let rec savePreferences operation value =
-            if savingPreferences then
-                waitingPreferences <- Some(operation, value)
-            elif not stopped then
-                savingPreferences <- true
-
-                task {
-                    let! result =
-                        Task.Run(fun () ->
-                            try
-                                writePreferences value
-                            // boundary: Background preferences writer converts unexpected I/O exceptions into PreferencesSaved Error.
-                            with failure ->
-                                Error failure.Message)
-
-                    do!
-                        enqueue cancellation (fun () ->
-                            savingPreferences <- false
-                            post (ClientEvent.PreferencesSaved(operation, result))
-                            let waiting = waitingPreferences
-                            waitingPreferences <- None
-                            waiting |> Option.iter (fun (id, next) -> savePreferences id next))
+                    do! enqueue cancellation (fun () -> post (ClientEvent.ClipboardFinished(id, owner, result)))
                 }
                 |> ignore
 
@@ -488,10 +446,10 @@ module internal TerminalClientRuntime =
                             Notification.Problem
                                 { id = Some(Request.id request)
                                   session = None
+                                  code = ProblemCode.Unavailable
                                   text = "Client send queue is full or closed; request was not sent." }
                         )
                     )
-            | ClientEffect.SavePreferences(operation, value) -> savePreferences operation value
             | ClientEffect.Copy text -> copy text
             | ClientEffect.CopySelection(key, snapshot) ->
                 copyWithConfirmation (Some(key, snapshot)) snapshot.SelectedText
@@ -565,8 +523,8 @@ module internal TerminalClientRuntime =
                     value.StageMode = Galatea.Avatar.AvatarStageMode.Full
                     && value.FullComposerOpen
                     && state.panel.IsNone
-                    && not (ClientComposer.omniPaletteVisible state)
-                    && (ClientComposer.editor state).Length = 0
+                    && not (ClientState.omniPaletteVisible state)
+                    && (ClientState.composerEditor state).Length = 0
                     && (ClientState.conversation state).references.IsEmpty
                     && not (ClientState.conversation state).shellMode
                     ->
@@ -579,13 +537,13 @@ module internal TerminalClientRuntime =
 
                 match event, avatar with
                 | ClientEvent.Act(ClientAction.SubmitComposer | ClientAction.SubmitDraft _), Some value when
-                    (ClientComposer.editor state).Length = 0
+                    (ClientState.composerEditor state).Length = 0
                     ->
                     value.CloseFullComposer()
                 | _, Some value when
                     value.StageMode = Galatea.Avatar.AvatarStageMode.Full
                     && not value.FullComposerOpen
-                    && (ClientComposer.editor state).Length > 0
+                    && (ClientState.composerEditor state).Length > 0
                     ->
                     value.OpenFullComposer()
                 | _ -> ()
@@ -600,15 +558,9 @@ module internal TerminalClientRuntime =
                 let layout = ClientComposer.layout columns lines state
                 let conversationRows = TerminalLayout.minimumConversationRows lines layout
                 let conv = ClientState.conversation state
-                let editor = ClientComposer.editor state
+                let editor = ClientState.composerEditor state
 
-                if
-                    value.StageMode = Galatea.Avatar.AvatarStageMode.Full
-                    && editor.Length > 0
-                    && not value.FullComposerOpen
-                then
-                    value.OpenFullComposer()
-
+                // Layout only reads stage state; event handling opens the full composer for a draft.
                 let fullDialogOpen =
                     value.FullComposerOpen
                     || editor.Length > 0
@@ -622,7 +574,7 @@ module internal TerminalClientRuntime =
                     lines
                     conversationRows
                     true
-                    (ClientComposer.omniPaletteVisible state)
+                    (ClientState.omniPaletteVisible state)
                     (state.panel |> Option.map _.name)
                     fullDialogOpen
             | _ -> AvatarLayout.Hidden
@@ -649,14 +601,19 @@ module internal TerminalClientRuntime =
 
             sender <- Some(createSender connection)
 
-            match preferencesPath with
-            | Some path -> act (ClientAction.LoadPreferences(ClientPreferences.load path))
-            | None -> ()
 
-
+        /// `tui.json` is read once at startup; it supplies only avatar options.
         member _.CreateAvatar(createAvatar) =
+            let options =
+                match preferencesPath |> Option.map ClientPreferences.load with
+                | Some(Ok preferences) -> preferences.avatar
+                | Some(Error problem) ->
+                    act (ClientAction.Notice("Interface preferences were not loaded: " + problem))
+                    None
+                | None -> None
+
             let created =
-                state.interaction.preferences.avatar
+                options
                 |> Option.bind (fun options ->
                     try
                         Some(createAvatar options invalidate)
@@ -789,9 +746,9 @@ module internal TerminalClientRuntime =
                     themeFor =
                         (fun capabilities ->
                             avatar |> Option.iter (fun value -> value.ConfigureTerminal capabilities)
-                            palette <- TerminalTheme.createForCapabilities state.interaction.preferences capabilities
+                            palette <- TerminalTheme.createForCapabilities capabilities
 
-                            TerminalTheme.theme false palette),
+                            TerminalTheme.theme palette),
                     frameInterval =
                         (match avatar with
                          | Some value when value.Options.OutputFps = 0. -> TimeSpan.Zero
@@ -801,7 +758,7 @@ module internal TerminalClientRuntime =
                     // Frame preparation and input resolve focus and scroll positions.
                     // These owner-loop messages use the same pure transition without
                     // requesting another frame during preparation.
-                    onInteractionChange = (fun value -> apply (ClientEvent.ViewChanged value) |> ignore)
+                    onInteractionChange = (fun value -> state <- ClientTransition.commitTerminal value state)
                 )
 
             ui.AfterUpdate <-
@@ -838,7 +795,7 @@ module internal TerminalClientRuntime =
                     preparedReaders <- Map.empty
 
                     if not (obj.ReferenceEquals(state.interaction.readers, prepared.interaction.readers)) then
-                        apply (ClientEvent.ReadersPrepared prepared.interaction.readers) |> ignore
+                        state <- ClientTransition.commitReaders prepared.interaction.readers state
 
             ui
 
@@ -901,7 +858,6 @@ module internal TerminalClientRuntime =
                     failure <- Some error
 
                 stopped <- true
-                waitingPreferences <- None
                 sender |> Option.iter _.Close()
 
                 lifetime.Cancel()

@@ -75,6 +75,7 @@ module internal BackendFixture =
                                     |> Result.mapError (fun text ->
                                         { id = None
                                           session = None
+                                          code = ProblemCode.Refused
                                           text = text })
                                     |> Result.bind (Protocol.decode ClientLimits.maxObjectUtf8Bytes)
 
@@ -97,13 +98,12 @@ module internal BackendFixture =
 
     let run directory input output cancellation =
         task {
-            let! result = AgentHost.withTransport directory (fun _ -> stdio input output cancellation) cancellation
+            let! result =
+                AgentBackend.withTransport
+                    Composition.services
+                    directory
+                    (fun _ -> stdio input output cancellation)
+                    cancellation
 
-            return
-                result
-                |> Result.bind (fun started ->
-                    if started then
-                        Ok()
-                    else
-                        Error "Another backend owns this store.")
+            return result |> Result.map ignore
         }

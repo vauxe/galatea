@@ -324,7 +324,7 @@ Switching Sessions updates the indicator without changing backend work.
 
 ## Ownership and frame flow
 
-`Avatar` is a module group inside `Galatea.App`; it has no Runtime dependency.
+`Avatar` is a module group inside `Galatea.App`; it has no agent core dependency.
 `Tui.AvatarView` adapts client state to scene inputs and owns a dedicated renderer process.
 The existing terminal host owns input, focus, layout, and ANSI output.
 The renderer process loads assets and owns all native GPU resources.
@@ -395,7 +395,7 @@ An independent child pipe reader remains active during native initialization, re
 Loss of the client connection terminates the child without waiting for GPU cleanup.
 Other hosts rely on this pipe-loss behavior instead of signaling a potentially reused process identifier.
 These deadlines bound managed waiting, not operating system I/O or recovery from a system-wide driver failure.
-The [process boundary](sandbox.md#avatar-renderer) defines the helper's authority.
+The [process boundary](execution.md#avatar-renderer) defines the helper's authority.
 
 After building the native renderer and Debug App, Linux contributors can check GPU destruction and native thread exit:
 
@@ -533,7 +533,7 @@ dotnet fsi tests/Avatar/check-stability.fsx
 ```
 
 For ownership or shutdown changes, also run the [renderer lifetime check](#renderer-lifecycle).
-[Implementation status](status.md#terminal-rendering-and-performance) records platform qualification and remaining limits.
+[Implementation status](status.md#terminal-rendering-and-avatar) records platform qualification and remaining limits.
 
 ## Diagnostic captures
 

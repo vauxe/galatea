@@ -197,7 +197,7 @@ let tests =
                                         presentation.Push "!printf hello"
                                         do! waitFor presentation "Enter Run" cancellation.Token
 
-                                        do! presentation.TabToMetric("composer.sharing", cancellation.Token)
+                                        do! presentation.TabToMetric("composer:sharing", cancellation.Token)
 
                                         do! waitFor presentation "Enter Keep local" cancellation.Token
 
@@ -209,7 +209,7 @@ let tests =
 
                                         do! waitFor presentation "Enter Share with agent" cancellation.Token
 
-                                        do! presentation.TabToMetric("composer", cancellation.Token)
+                                        do! presentation.TabToMetric("composer:editor", cancellation.Token)
 
                                         Expect.equal
                                             presentation.FocusedEditor
@@ -267,7 +267,7 @@ let tests =
                                                 presentation
                                                 "one text row and visible cursor"
                                                 (fun () ->
-                                                    presentation.Bounds "composer"
+                                                    presentation.Bounds "composer:editor"
                                                     |> Option.exists (fun bounds -> bounds.Height = 1)
                                                     && presentation.TerminalCursor.IsSome)
                                                 cancellation.Token
@@ -279,7 +279,7 @@ let tests =
                                                 presentation
                                                 "wrapped insertion point"
                                                 (fun () ->
-                                                    presentation.Bounds "composer"
+                                                    presentation.Bounds "composer:editor"
                                                     |> Option.exists (fun bounds -> bounds.Height = 2))
                                                 cancellation.Token
 
@@ -334,7 +334,7 @@ let tests =
                                                     presentation
                                                     "composer and context remain visible"
                                                     (fun () ->
-                                                        presentation.Bounds "composer"
+                                                        presentation.Bounds "composer:editor"
                                                         |> Option.exists (fun bounds ->
                                                             bounds.Height >= 1 && bounds.Bottom <= rows)
                                                         && presentation.Bounds "footer.supporting"
@@ -394,10 +394,12 @@ let tests =
                                                     let lines = presentation.Screen.TrimEnd('\n').Split('\n')
 
                                                     let horizonY =
-                                                        presentation.Bounds "composer.horizon" |> Option.map _.Y
+                                                        presentation.Bounds "composer:horizon" |> Option.map _.Y
 
                                                     let ribbonY = presentation.Bounds "header.ribbon" |> Option.map _.Y
-                                                    let composerY = presentation.Bounds "composer" |> Option.map _.Y
+
+                                                    let composerY =
+                                                        presentation.Bounds "composer:editor" |> Option.map _.Y
 
                                                     lines.Length = rows
                                                     && (lines |> Array.forall (fun line -> line.Length = columns))
@@ -410,7 +412,7 @@ let tests =
                                                             && y + 1 < rows
                                                             && lines[y].StartsWith("┃ ")
                                                             && (rows < 12
-                                                                || presentation.Bounds "composer.horizon"
+                                                                || presentation.Bounds "composer:horizon"
                                                                    |> Option.exists (fun h -> h.Y = y - 1))
                                                             && (rows < 12
                                                                 || lines[y + 1] = String.replicate columns "─"
@@ -449,7 +451,7 @@ let tests =
                                     task {
                                         presentation.Push("\u001b")
                                         do! waitAbsent presentation "Enter run" cancellation.Token
-                                        do! presentation.TabToMetric("composer", cancellation.Token)
+                                        do! presentation.TabToMetric("composer:editor", cancellation.Token)
 
                                         return!
                                             waitUntil
@@ -527,14 +529,15 @@ let tests =
                                                     && lines[0].Length = columns
                                                     && if columns >= 108 then
                                                            presentation.ScreenContains "│ ◇ Files · "
-                                                           && (presentation.Bounds "composer" |> Option.isSome)
+                                                           && (presentation.Bounds "composer:editor" |> Option.isSome)
                                                        else
                                                            match presentation.Bounds "inspector.sheet" with
                                                            | Some sheet ->
                                                                sheet.Width = columns
                                                                && sheet.Y = 1
                                                                && sheet.Height = rows - 1
-                                                               && (presentation.Bounds "composer" |> Option.isNone)
+                                                               && (presentation.Bounds "composer:editor"
+                                                                   |> Option.isNone)
                                                            | None -> false)
                                                 cancellation.Token
 
@@ -719,7 +722,7 @@ let tests =
                                     "outside click leaves the reader visible"
 
                                 do! waitAbsent presentation "Enter run" cancellation.Token
-                                do! presentation.TabToMetric("composer", cancellation.Token)
+                                do! presentation.TabToMetric("composer:editor", cancellation.Token)
 
                                 do!
                                     waitUntil
@@ -803,7 +806,7 @@ let tests =
                                     (presentation.ScreenContains "draft survives")
                                     "explicit capture keeps draft text"
 
-                                do! presentation.TabToMetric("composer", cancellation.Token)
+                                do! presentation.TabToMetric("composer:editor", cancellation.Token)
                                 presentation.Push "\u001b[H"
                                 presentation.Push "\u001b[Z"
 
@@ -813,7 +816,7 @@ let tests =
                                         "reference button owns focus"
                                         (fun () ->
                                             presentation.FocusedNode
-                                            |> Option.exists (fun node -> node.MetricName = "composer.references"))
+                                            |> Option.exists (fun node -> node.MetricName = "composer:references"))
                                         cancellation.Token
 
                                 presentation.Push "\r"
@@ -828,7 +831,7 @@ let tests =
                                 do! waitAbsent presentation "LayoutMarker" cancellation.Token
                                 presentation.Push("\u001b")
                                 do! waitAbsent presentation "retained reference(s)" cancellation.Token
-                                do! presentation.TabToMetric("composer", cancellation.Token)
+                                do! presentation.TabToMetric("composer:editor", cancellation.Token)
                                 presentation.Push "\u001b[H"
 
                                 do!

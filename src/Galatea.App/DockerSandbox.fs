@@ -8,7 +8,6 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 open Galatea.Json
 
 type DockerSandboxConfig =
@@ -60,25 +59,6 @@ module DockerSandbox =
 
     [<Literal>]
     let private maximumOutputCharacters = 1024 * 1024
-
-    let private pathComparison =
-        if OperatingSystem.IsWindows() then
-            StringComparison.OrdinalIgnoreCase
-        else
-            StringComparison.Ordinal
-
-    let private samePath left right =
-        String.Equals(left, right, pathComparison)
-
-    let private within parent candidate =
-        samePath parent candidate
-        || candidate.StartsWith(
-            (if Path.EndsInDirectorySeparator parent then
-                 parent
-             else
-                 parent + Path.DirectorySeparatorChar.ToString()),
-            pathComparison
-        )
 
     let private normalizedDirectory (path: string) =
         let rec direct (path: string) =
@@ -290,17 +270,11 @@ module DockerSandbox =
     let activateWith runner agentDirectory (config: DockerSandboxConfig) =
         let wslDistribution = currentWslDistribution ()
 
-        let cli =
-            try
-                Some(Path.GetFullPath config.cli)
-            with
-            | :? ArgumentException
-            | :? NotSupportedException
-            | :? PathTooLongException -> None
+        let cli = HostFilePath.fullPath config.cli |> Result.toOption
 
         match cli, normalizedDirectory agentDirectory, normalizedDirectory config.workspace with
         | Some cli, Some agent, Some workspace when File.Exists cli ->
-            if within workspace agent || within agent workspace then
+            if HostFilePath.within workspace agent || HostFilePath.within agent workspace then
                 Error DockerSandboxFailure.AgentDirectoryOverlap
             else
                 run runner cli "sbx version" [ "version" ]
@@ -312,7 +286,8 @@ module DockerSandbox =
                         | [] -> Error DockerSandboxFailure.MissingBinding
                         | [ _, "shell", status, mounted ] when
                             not (String.IsNullOrWhiteSpace status)
-                            && (mountedDirectory wslDistribution mounted |> Option.exists (samePath workspace))
+                            && (mountedDirectory wslDistribution mounted
+                                |> Option.exists (HostFilePath.samePath workspace))
                             ->
                             run runner cli "sbx policy ls --json" [ "policy"; "ls"; config.name; "--json" ]
                             |> Result.bind (jsonDigest "sbx policy ls --json")

@@ -45,7 +45,7 @@ let tests =
 
                     use attachment =
                         JsonDocument.Parse(
-                            """{"kind":"image","media_type":"image/png","byte_length":42,"digest":"sha256:abc"}"""
+                            """{"kind":"media","media_type":"image/png","byte_length":42,"digest":"sha256:abc"}"""
                         )
 
                     let value =
@@ -205,7 +205,7 @@ let tests =
                         item "observation:2" ItemKind.Observation 3L ItemState.Failed "latest failure"
 
                     let diagnostic =
-                        item "diagnostic:1" (ItemKind.Other "diagnostic") 2L ItemState.Failed "worker exited"
+                        item "diagnostic:1" ItemKind.Notice 2L ItemState.Failed "worker exited"
 
                     let previous =
                         item "observation:1" ItemKind.Observation 1L ItemState.Returned "earlier result"

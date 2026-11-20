@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System.Text.Json
-open Galatea.Core
 
 /// Image capability resolution from the bundled OpenAI model catalog and provider kind.
 module internal ModelCapabilities =

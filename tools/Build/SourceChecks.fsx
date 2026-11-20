@@ -144,13 +144,15 @@ let hasColocatedBoundary (lines: string array) (clauseRange: range) =
         || scan (seq { startIndex + 1 .. endIndex }))
 
 let layerRules =
-    [ true, "src/Galatea.Runtime/Core/", [ "Runtime"; "Json"; "Protocol"; "Terminal"; "Avatar"; "Tui"; "App" ]
-      false, "src/Galatea.Runtime/StrictJson.fs", [ "Core"; "Runtime"; "Protocol"; "Terminal"; "Avatar"; "Tui"; "App" ]
-      true, "src/Galatea.Runtime/", [ "Protocol"; "Terminal"; "Avatar"; "Tui"; "App" ]
+    [ true, "src/Galatea.Agent/", [ "Core"; "Runtime"; "Json"; "Protocol"; "Terminal"; "Avatar"; "Tui"; "App" ]
       true, "src/Galatea.App/Protocol/", [ "Core"; "Runtime"; "Terminal"; "Avatar"; "Tui" ]
       true, "src/Galatea.App/Terminal/", [ "Core"; "Runtime"; "Protocol"; "Avatar"; "Tui" ]
       true, "src/Galatea.App/Avatar/", [ "Core"; "Runtime"; "Protocol"; "Tui" ]
-      true, "src/Galatea.App/Tui/", [ "Runtime" ] ]
+      true, "src/Galatea.App/Tui/", [ "Runtime" ]
+      true, "src/Galatea.App/Tools/", [ "Core"; "Runtime"; "Json"; "Protocol"; "Avatar"; "Tui" ]
+      false, "src/Galatea.App/Providers/LegacyAuth.fs", [ "Runtime"; "Terminal"; "Avatar"; "Tui" ]
+      true, "src/Galatea.App/Providers/", [ "Core"; "Runtime"; "Terminal"; "Avatar"; "Tui" ]
+      true, "src/Galatea.App/Backend/", [ "Core"; "Runtime"; "Terminal"; "Avatar"; "Tui" ] ]
     |> List.map (fun (isPrefix, path, layers) -> isPrefix, path, Set.ofList layers)
 
 let forbiddenLayers (relative: string) =

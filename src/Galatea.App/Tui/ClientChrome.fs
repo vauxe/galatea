@@ -42,15 +42,12 @@ module ClientChrome =
         |> Array.rev
         |> String.concat ""
 
-    let abbreviateWithSymbols simple columns text =
-        let marker = if simple then "..." else "…"
+    let abbreviate columns text =
+        let marker = "…"
 
         if TextWidth.measure text <= columns then text
         elif columns <= marker.Length then prefix columns marker
         else prefix (columns - marker.Length) text + marker
-
-    let abbreviate columns text =
-        abbreviateWithSymbols false columns text
 
     let private shortId (state: ClientSnapshot) (id: string) =
         let candidates = state.sessions |> Map.toList |> List.map fst
@@ -67,7 +64,6 @@ module ClientChrome =
         id.Substring(0, length)
 
     let identity columns (state: ClientSnapshot) =
-        let abbreviate = abbreviateWithSymbols false
         let conversation = ClientState.conversation state
 
         match conversation.session with
@@ -256,6 +252,9 @@ module ClientChrome =
           match activity state with
           | Some(_, description) -> stale + "Activity: " + description
           | None -> ()
+          match selected state |> Option.bind _.owner_host with
+          | Some holder -> $"Owner: host %s{holder} runs this Session; it is read-only here."
+          | None -> ()
           "Known Sessions needing attention: " + string<int> state.attention.Count
           "Attention counts reflect received Session snapshots."
           ""
@@ -307,31 +306,16 @@ module ClientChrome =
                  |> Option.defaultValue "No configured limit")
 
               "Root and children share this budget; token charges are not a monetary bill."
-              ""
-              "Goal"
 
-              match session.goal with
-              | Some goal ->
-                  "State: "
-                  + singleLine goal.state.key
-                  + " (revision "
-                  + string<int64> goal.revision
-                  + ")"
-
-                  "Objective: " + goal.objective
-                  "Reason: " + (if goal.reason = "" then "Not supplied" else goal.reason)
-
-
-              | None -> "No goal"
 
               ""
-              "Goal and access"
+              "Calls and access"
               "Running Calls: " + string<int> session.running_calls
               "Blocked Calls: " + values session.blocked_calls
               "Selected tools: " + values session.binding.tools
               "Selected tools do not establish which declarations a model request received."
           | None when conversation.session.IsSome ->
-              "Model, context, budget, goal and access: unavailable until Session details load."
+              "Model, context, budget, and access: unavailable until Session details load."
           | None ->
               "Candidate model: "
               + (conversation.model
@@ -351,7 +335,7 @@ module ClientChrome =
         |> String.concat "\n"
 
     /// Keep the last path component recognizable without claiming the shortened value is exact.
-    let directory simple columns (path: string) =
+    let directory columns (path: string) =
         let path = singleLine path
 
         let home =
@@ -375,7 +359,7 @@ module ClientChrome =
             let trimmed = path.TrimEnd('/', '\\')
             let index = trimmed.LastIndexOfAny [| '/'; '\\' |]
             let basename = if index < 0 then trimmed else trimmed.Substring(index + 1)
-            let marker = if simple then ".../" else "…/"
+            let marker = "…/"
 
             if TextWidth.measure (marker + basename) <= columns then
                 marker + basename
@@ -405,12 +389,8 @@ module ClientChrome =
         else
             sprintf "%.1fM" (Math.Round(float n / 100_000.0) / 10.0)
 
-    let pulseGlyph simple (pulseFrame: int) =
-        let frames =
-            if simple then
-                [| "-"; "\\"; "|"; "/" |]
-            else
-                [| "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" |]
+    let pulseGlyph (pulseFrame: int) =
+        let frames = [| "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" |]
 
         let index = ((pulseFrame % frames.Length) + frames.Length) % frames.Length
         frames[index]
@@ -432,13 +412,12 @@ module ClientChrome =
             state.sessions
             |> Map.toList
             |> List.map snd
-            |> List.filter (fun s -> s.parent = Some currentId && s.state <> SessionRunState.Ended)
+            |> List.filter (fun s -> s.parent = Some currentId && s.state <> SessionRunState.Closed)
             |> List.sortBy (fun s -> s.selector, s.session)
         | None -> []
 
     let topRibbonSpans (palette: TerminalPalette) columns (state: ClientSnapshot) =
         let columns = max 1 columns
-        let abbreviate = abbreviateWithSymbols false
         let sep = " · "
         let arrow = " › "
         let conversation = ClientState.conversation state
@@ -471,30 +450,13 @@ module ClientChrome =
                 Some(StatusRole.Attention, if columns < 40 then "Offline" else "Disconnected")
             else
                 match session with
-                | Some value when value.state = SessionRunState.Failed -> Some(StatusRole.Error, "Failed")
-                | Some value when value.state = SessionRunState.Paused -> Some(StatusRole.Attention, "Paused")
-                | Some value when value.state = SessionRunState.Stopped -> Some(StatusRole.Attention, "Stopped")
-                | Some value when value.state = SessionRunState.Blocked || not value.blocked_calls.IsEmpty ->
-                    Some(StatusRole.Attention, "Blocked")
-                | Some value when value.state = SessionRunState.Ended -> Some(StatusRole.Secondary, "Ended")
+                | Some value when value.state = SessionRunState.Waiting || not value.blocked_calls.IsEmpty ->
+                    Some(StatusRole.Attention, "Waiting for you")
+                | Some value when value.state = SessionRunState.Closed -> Some(StatusRole.Secondary, "Closed")
+                | Some value when value.owner_host.IsSome ->
+                    Some(StatusRole.Secondary, if columns < 60 then "Read-only" else "Runs in another host")
                 | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
                 | _ -> None
-
-        let goalBadge =
-            session
-            |> Option.bind _.goal
-            |> Option.map (fun goal ->
-                let role =
-                    match goal.state with
-                    | GoalRunState.Active
-                    | GoalRunState.Verifying -> StatusRole.Accent
-                    | GoalRunState.Waiting -> StatusRole.Attention
-                    | GoalRunState.Failed -> StatusRole.Error
-                    | GoalRunState.Completed
-                    | GoalRunState.Cancelled
-                    | GoalRunState.Other _ -> StatusRole.Secondary
-
-                role, "◎ " + abbreviate (max 10 (min 36 (columns / 3))) (singleLine goal.objective))
 
         let childrenBadge =
             if childCount > 0 then
@@ -513,7 +475,7 @@ module ClientChrome =
             |> Option.map (fun branch -> "⌥ " + abbreviate (min 18 (max 6 (contentColumns / 6))) (singleLine branch))
 
         let dirLimit = min 24 (max 8 (contentColumns / 5))
-        let dirText = directory false dirLimit conversation.workdir
+        let dirText = directory dirLimit conversation.workdir
 
         let hostText =
             state.host
@@ -547,9 +509,6 @@ module ClientChrome =
               | Some badge -> yield badge
               | None -> ()
               match historyBadge with
-              | Some badge -> yield badge
-              | None -> ()
-              match goalBadge with
               | Some badge -> yield badge
               | None -> ()
               match childrenBadge with
@@ -674,7 +633,7 @@ module ClientChrome =
                 | Some value -> Some value.binding.model
                 | None when conversation.session.IsNone -> conversation.model
                 | None -> None
-                |> Option.map (singleLine >> abbreviateWithSymbols false maxModelWidth)
+                |> Option.map (singleLine >> abbreviate maxModelWidth)
             else
                 None
 
@@ -684,9 +643,19 @@ module ClientChrome =
                 | Some value -> value.binding.reasoning_effort
                 | None when conversation.session.IsNone -> conversation.effort
                 | None -> None
-                |> Option.map (fun r -> "effort " + singleLine r |> abbreviateWithSymbols false 16)
+                |> Option.map (fun r -> "effort " + singleLine r |> abbreviate 16)
             else
                 None
+
+        // The default mode needs no label; other modes stay visible because they change what runs without asking.
+        let modeText =
+            match session |> Option.map _.binding.permission_mode with
+            | Some SessionPermissionMode.AcceptEdits -> Some "accept edits"
+            | Some SessionPermissionMode.Plan -> Some "plan mode"
+            | Some SessionPermissionMode.Auto -> Some "auto mode"
+            | Some SessionPermissionMode.Bypass -> Some "bypass permissions"
+            | Some SessionPermissionMode.Default
+            | None -> None
 
         let metricRole = if ratioOpt.IsSome then gaugeRole else StatusRole.Secondary
 
@@ -711,26 +680,37 @@ module ClientChrome =
 
         let modelPart = modelText |> Option.map (fun value -> StatusRole.Accent, value)
         let effortPart = effortText |> Option.map (fun value -> StatusRole.Secondary, value)
+
+        let modePart =
+            modeText
+            |> Option.map (fun value ->
+                (if value = "bypass permissions" then
+                     StatusRole.Attention
+                 else
+                     StatusRole.Accent),
+                value)
+
         let pctPart = pctText |> Option.map (fun value -> metricRole, value)
         let tokPart = tokText |> Option.map (fun value -> metricRole, value)
 
         let suffixSegments, suffixWidth =
-            let full, fullW = buildSuffix [ modelPart; effortPart; pctPart; tokPart ]
+            let full, fullW = buildSuffix [ modePart; modelPart; effortPart; pctPart; tokPart ]
 
             if fullW <= columns - 4 then
                 full, fullW
             else
-                let withoutEffort, withoutEffortW = buildSuffix [ modelPart; pctPart; tokPart ]
+                let withoutEffort, withoutEffortW =
+                    buildSuffix [ modePart; modelPart; pctPart; tokPart ]
 
                 if withoutEffortW <= columns - 4 then
                     withoutEffort, withoutEffortW
                 else
-                    let mid, midW = buildSuffix [ pctPart; tokPart ]
+                    let mid, midW = buildSuffix [ modePart; pctPart; tokPart ]
 
                     if midW <= columns - 4 then
                         mid, midW
                     else
-                        buildSuffix [ pctPart ]
+                        buildSuffix [ modePart; pctPart ]
 
         let liveActivity =
             if conversation.shellRunning.IsSome then
@@ -741,13 +721,13 @@ module ClientChrome =
         let prefixSpans, prefixWidth =
             match liveActivity with
             | Some desc when showActivity && state.connected && columns - suffixWidth >= 12 ->
-                let glyph = pulseGlyph false pulseFrame
+                let glyph = pulseGlyph pulseFrame
                 let maxDesc = min 24 (columns - suffixWidth - 8)
 
                 if maxDesc >= 4 then
                     let prefixPad = if columns >= 12 then " " else ""
 
-                    let label = prefixPad + glyph + " " + abbreviateWithSymbols false maxDesc desc + " "
+                    let label = prefixPad + glyph + " " + abbreviate maxDesc desc + " "
 
                     [ Ui.span label (TerminalTheme.foreground palette.Accent) ], TextWidth.measure label
                 else
@@ -766,29 +746,12 @@ module ClientChrome =
                 | Some r ->
                     let filled = max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
                     let fillChar = "▰"
-                    let thresholdChar = "╫"
 
-                    let thresholdIndex =
-                        if trackWidth >= 8 then
-                            Some(Math.Clamp(int (Math.Round(0.75 * float trackWidth)) - 1, 0, trackWidth - 1))
-                        else
-                            None
-
-                    let thresholdColor =
+                    // The window is the input budget before automatic compaction, so a full track means compaction.
+                    let fillColor =
                         if r >= 0.95 then palette.Error
                         elif r >= 0.85 then palette.Attention
-                        elif r >= 0.70 then palette.SecondaryAccent
-                        else palette.Muted
-
-                    let fillColor idx =
-                        if r >= 0.95 then
-                            palette.Error
-                        elif r >= 0.85 then
-                            palette.Attention
-                        elif thresholdIndex |> Option.exists (fun t -> idx >= t) then
-                            palette.SecondaryAccent
-                        else
-                            palette.Accent
+                        else palette.Accent
 
                     let acc = ResizeArray<Color * StringBuilder>()
 
@@ -799,10 +762,8 @@ module ClientChrome =
                             acc.Add(color, StringBuilder(glyph))
 
                     for idx = 0 to trackWidth - 1 do
-                        if thresholdIndex = Some idx then
-                            appendCell thresholdColor thresholdChar
-                        elif idx < filled then
-                            appendCell (fillColor idx) fillChar
+                        if idx < filled then
+                            appendCell fillColor fillChar
                         else
                             appendCell palette.Hairline emptyChar
 

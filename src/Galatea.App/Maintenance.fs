@@ -2,8 +2,6 @@ namespace Galatea.App
 
 open System
 open System.IO
-open Galatea.Core
-open Galatea.Runtime
 open Galatea.App.ResultWorkflow
 
 module internal Maintenance =
@@ -18,33 +16,18 @@ module internal Maintenance =
         | :? ArgumentException as failure -> Error failure.Message
         | :? NotSupportedException as failure -> Error failure.Message
 
+    let private storeDirectory directory = Path.Combine(directory, "agent")
+
+    /// Copies the store; workspaces, configuration, credentials, processes, and remote state are not part of a backup.
     let backup directory destination =
-        guardIO (fun () ->
-            result {
-                do!
-                    check
-                        (File.Exists(Path.Combine(directory, "store", "agent.sqlite")))
-                        "There is no store to back up."
-
-                let! config = Config.load directory
-                use! store = Store.openDirectory (Path.Combine(directory, "store"))
-
-                let notes =
-                    config.notesRoot |> Option.defaultValue (Path.Combine(directory, "notes"))
-
-                return! Backup.create store notes (Path.GetFullPath destination)
-            })
+        guardIO (fun () -> Galatea.Agent.Backup.create (storeDirectory directory) (Path.GetFullPath destination))
 
     let restore directory source =
         guardIO (fun () ->
             result {
-                let limits =
-                    { maxParts = 32
-                      maxInlineUtf8Bytes = 65_536L
-                      maxReferencedBytes = 64L * 1024L * 1024L
-                      maxPreviewUtf8Bytes = 4096L }
+                let source = Path.GetFullPath source
+                do! Galatea.Agent.Backup.restore source (storeDirectory directory)
 
-                do! Backup.restore limits (Path.GetFullPath source) directory
                 // A restore is an explicit new installation. Use the credential-free
                 // profile until the operator configures providers and integrations.
                 AgentDirectory.installDefaults directory

@@ -42,6 +42,7 @@ type private Backend(?readinessProblem: string) =
 
     let mutable initialized = false
     let mutable redirected = 0
+    let mutable publication: Publication option = None
 
     let discovery =
         use reservation = new TcpListener(IPAddress.Loopback, 0)
@@ -105,6 +106,7 @@ type private Backend(?readinessProblem: string) =
                                 Notification.Problem
                                     { id = Some id
                                       session = None
+                                      code = ProblemCode.Refused
                                       text = detail }
                             | None -> queryReply "sessions" id
 
@@ -120,7 +122,11 @@ type private Backend(?readinessProblem: string) =
     do
         listener.Prefixes.Add discovery.endpoint
         listener.Start()
-        BackendDiscovery.publish directory discovery |> Result.defaultWith failtest
+
+        publication <-
+            BackendDiscovery.publish directory (HostRecord.Shared discovery)
+            |> Result.defaultWith failtest
+            |> Some
 
     let accepting =
         task {
@@ -137,10 +143,11 @@ type private Backend(?readinessProblem: string) =
     member _.EventsOpened = events.Task.IsCompleted
 
     member _.RemoveDiscovery() =
-        BackendDiscovery.remove directory discovery.instance
+        publication |> Option.iter (fun record -> (record :> IDisposable).Dispose())
+        publication <- None
 
     member _.Connect cancellation =
-        HttpClientConnection.Attach(directory, cancellation)
+        HttpClientConnection.Attach(directory, None, cancellation)
 
     member _.NextRequest cancellation =
         requests.Reader.ReadAsync(cancellation).AsTask()
@@ -165,7 +172,7 @@ type private Backend(?readinessProblem: string) =
                 task {
                     listener.Close()
                     do! accepting |> waitUnit
-                    BackendDiscovery.remove directory discovery.instance
+                    publication |> Option.iter (fun record -> (record :> IDisposable).Dispose())
                     return Directory.Delete(directory, true)
                 }
                 :> Task
@@ -193,7 +200,7 @@ let tests =
                   let directory =
                       Path.Combine(Path.GetTempPath(), "galatea-absent-" + Guid.NewGuid().ToString("N"))
 
-                  let! outcome = HttpClientConnection.Attach(directory, CancellationToken.None) |> wait
+                  let! outcome = HttpClientConnection.Attach(directory, None, CancellationToken.None) |> wait
 
                   match outcome with
                   | Error detail -> Expect.stringContains detail "No shared host was found" "actionable refusal"

@@ -63,7 +63,7 @@ let private handle root effective (request: JsonElement) =
         JsonFixture.withRequestHead "settings" [] request
         |> SettingsRequest.decode
         |> Result.bind (fun request ->
-            ClientSettings.handle root effective request
+            SettingsFixtures.handle root effective request
             |> Result.map HostJson.serializeToElement)
     with failure ->
         Error failure.Message
@@ -203,7 +203,7 @@ let private integrationTests =
                   let effective = Config.load root |> ok
 
                   let read () =
-                      ClientSettings.handle root effective (SettingsRequest.Get None) |> ok
+                      SettingsFixtures.handle root effective (SettingsRequest.Get None) |> ok
 
                   let first = read ()
 
@@ -212,7 +212,7 @@ let private integrationTests =
                       |> refresh first
                       |> edit SettingField.Model "my-edit" first.version
 
-                  ClientSettings.handle
+                  SettingsFixtures.handle
                       root
                       effective
                       (SettingsRequest.SetDefaults(first.version, [ SettingEdit.Model(Some "other-client") ]))
@@ -225,7 +225,7 @@ let private integrationTests =
                   let _, stale = sent effects
 
                   Expect.isError
-                      (ClientSettings.handle root effective stale)
+                      (SettingsFixtures.handle root effective stale)
                       "the backend rejects the original version"
 
                   Expect.equal (Config.load root |> ok).model.model "other-client" "refresh cannot hide a conflict"
@@ -240,7 +240,7 @@ let private integrationTests =
 
                   let _, effects = act ClientAction.ApplyDefaults reviewed
                   let _, reviewedRequest = sent effects
-                  ClientSettings.handle root effective reviewedRequest |> ok |> ignore
+                  SettingsFixtures.handle root effective reviewedRequest |> ok |> ignore
                   Expect.equal (Config.load root |> ok).model.model "my-edit" "explicit review permits replacement")
           testCase "repeated save clicks produce one write and retain its successful receipt"
           <| fun () ->
@@ -253,7 +253,7 @@ let private integrationTests =
                   let effective = Config.load root |> ok
 
                   let backend request =
-                      ClientSettings.handle root effective request |> ok
+                      SettingsFixtures.handle root effective request |> ok
 
                   let snapshot = backend (SettingsRequest.Get None)
 
@@ -298,7 +298,7 @@ let private integrationTests =
                       let effective = Config.load root |> ok
 
                       let backend request =
-                          ClientSettings.handle root effective request |> ok
+                          SettingsFixtures.handle root effective request |> ok
 
                       let snapshot = backend (SettingsRequest.Get None)
 
@@ -335,6 +335,7 @@ let private integrationTests =
                                   Notification.Problem
                                       { id = Some readId
                                         session = None
+                                        code = ProblemCode.Refused
                                         text = "Configuration read failed." }
                               ))
                               confirmed
@@ -596,6 +597,7 @@ let private unitTests =
                           Notification.Problem
                               { id = Some id
                                 session = None
+                                code = ProblemCode.Refused
                                 text = "Configuration changed." }
                       ))
                       pending
@@ -690,6 +692,7 @@ let private unitTests =
                               Notification.Problem
                                   { id = Some id
                                     session = None
+                                    code = ProblemCode.Refused
                                     text = "read failed" }
 
                       let received =
@@ -1066,6 +1069,7 @@ let private unitTests =
                                   Notification.Problem
                                       { id = Some id
                                         session = None
+                                        code = ProblemCode.Refused
                                         text = "save failed" }
                               ))
                               attempted
@@ -1359,6 +1363,7 @@ let private unitTests =
                                           Notification.Problem
                                               { id = Some readId
                                                 session = None
+                                                code = ProblemCode.Refused
                                                 text = "Read failed." }
                                       ))
                                       state
@@ -1420,6 +1425,7 @@ let private unitTests =
                           Notification.Problem
                               { id = Some readId
                                 session = None
+                                code = ProblemCode.Refused
                                 text = "Read failed." }
                       ))
                       refreshing
@@ -1456,6 +1462,7 @@ let private unitTests =
                           Notification.Problem
                               { id = Some saveId
                                 session = None
+                                code = ProblemCode.Refused
                                 text = "Configuration changed." }
                       ))
                       saving

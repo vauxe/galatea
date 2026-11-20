@@ -1,0 +1,179 @@
+namespace Galatea.Agent
+
+open System
+open System.IO
+
+/// Pure decisions of the Session loop. The host performs the effects they describe.
+module Loop =
+    let compactionInstructions =
+        "Summarize the conversation so far for your own continuation: the user's requests, decisions, current state of the work, files involved, and next steps. Keep exact identifiers and short code where they matter."
+
+    let textOf parts =
+        parts
+        |> List.choose (function
+            | Part.Text text -> Some text
+            | _ -> None)
+        |> String.concat ""
+
+    /// A step is needed when the path ends with input or a tool result the model has not seen.
+    let needsStep (path: Message list) =
+        match path |> List.tryLast |> Option.map _.body with
+        | Some(MessageBody.Input _)
+        | Some(MessageBody.Result _) -> true
+        | Some(MessageBody.Assistant _)
+        | Some(MessageBody.Summary _)
+        | Some(MessageBody.Notice _)
+        | None -> false
+
+    let budgetSpent (session: Session) =
+        session.budget
+        |> Option.exists (fun budget -> Usage.spent session.spent >= budget)
+
+    /// Input after the last assistant turn: the request a compaction must keep verbatim.
+    let trailingInputs (path: Message list) =
+        path
+        |> List.rev
+        |> List.takeWhile (fun message ->
+            match message.body with
+            | MessageBody.Input _ -> true
+            | _ -> false)
+        |> List.rev
+
+    /// The user's latest requests, oldest first, for the `Auto` classifier.
+    let userRequests count (path: Message list) =
+        path
+        |> List.choose (fun message ->
+            match message.body with
+            | MessageBody.Input(Source.User, parts) -> Some(textOf parts)
+            | _ -> None)
+        |> List.rev
+        |> List.truncate count
+        |> List.rev
+
+    /// The delay before retrying a failed request, or None when it must not be retried.
+    /// Only rate limits and outages that did not start generation are retried.
+    let retryWait (error: ProviderError) (delay: TimeSpan) =
+        match error.kind with
+        | ProviderErrorKind.RateLimit
+        | ProviderErrorKind.Unavailable when not error.started ->
+            match error.retryAfter with
+            | Some after when after > delay -> Some(min after (TimeSpan.FromSeconds 60.))
+            | _ -> Some delay
+        | _ -> None
+
+    /// A classifier verdict as a permission decision. A block or a failure opens a prompt.
+    let classified (verdict: Result<Verdict * Usage, string>) =
+        match verdict with
+        | Ok(Verdict.Allow, usage) -> Decision.Allow, Some usage
+        | Ok(Verdict.Block _, usage) -> Decision.Ask, Some usage
+        | Error _ -> Decision.Ask, None
+
+    let describeOutcome (task: TaskRecord) outcome =
+        let (TaskId id) = task.id
+        let header = Part.Text $"Task %s{id} (%s{task.name}) finished."
+
+        match outcome with
+        | Outcome.Returned parts -> header :: parts
+        | Outcome.Failed text -> [ header; Part.Text("Failed: " + text) ]
+        | Outcome.Denied text -> [ header; Part.Text("Denied: " + text) ]
+        | Outcome.Cancelled -> [ header; Part.Text "Cancelled before it started." ]
+        | Outcome.Unknown text -> [ header; Part.Text("Result unknown: " + text) ]
+
+    /// A finished child Session's answer, from the last message of its path.
+    let childOutcome (last: MessageBody option) =
+        match last with
+        | Some(MessageBody.Assistant turn) -> Outcome.Returned [ Part.Text(textOf turn.parts) ]
+        | Some(MessageBody.Notice text) -> Outcome.Failed text
+        | _ -> Outcome.Failed "The child agent stopped without an answer."
+
+    /// The question and optional choices of an `ask_user` call, within the bounds clients can display.
+    let askUser (arguments: string) =
+        try
+            use document = System.Text.Json.JsonDocument.Parse arguments
+            let root = document.RootElement
+
+            let text name =
+                match root.TryGetProperty(name: string) with
+                | true, value when value.ValueKind = System.Text.Json.JsonValueKind.String -> value.GetString()
+                | _ -> null
+
+            let options =
+                match root.TryGetProperty "options" with
+                | true, value when value.ValueKind = System.Text.Json.JsonValueKind.Array ->
+                    value.EnumerateArray()
+                    |> Seq.choose (fun item ->
+                        if item.ValueKind = System.Text.Json.JsonValueKind.String then
+                            item.GetString()
+                            |> Option.ofObj
+                            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                        else
+                            None)
+                    |> Seq.distinct
+                    |> List.ofSeq
+                | _ -> []
+
+            // Bounds keep every question within what clients display: at most 4 UTF-8 bytes per character.
+            match text "question" |> Option.ofObj with
+            | Some question when String.IsNullOrWhiteSpace question -> Error "ask_user needs a nonempty 'question'."
+            | Some question when question.Length > 8_000 -> Error "ask_user questions are limited to 8,000 characters."
+            | Some _ when options.Length > 6 -> Error "ask_user offers at most 6 options."
+            | Some _ when options |> List.exists (fun option -> option.Length > 60) ->
+                Error "ask_user options are limited to 60 characters each."
+            | Some question -> Ok(question, options)
+            | None -> Error "ask_user needs a nonempty 'question'."
+        with :? System.Text.Json.JsonException ->
+            Error "ask_user arguments must be a JSON object."
+
+    /// Text parts longer than the inline limit become saved files with a preview.
+    /// Returns the replacement outcome and the files to write, relative to the Session directory.
+    let saveLarge inlineChars (TaskId id) outcome =
+        match outcome with
+        | Outcome.Returned parts ->
+            let folded =
+                parts
+                |> List.mapi (fun index part ->
+                    match part with
+                    | Part.Text text when text.Length > inlineChars ->
+                        let relative = Path.Combine("results", $"%s{id}-%d{index}.txt")
+                        Part.Saved(FileRef relative, text.Substring(0, min 2_000 text.Length)), Some(relative, text)
+                    | other -> other, None)
+
+            Outcome.Returned(List.map fst folded), List.choose snd folded
+        | other -> other, []
+
+    /// Tools offered to a Session: selected adapters and built-ins, without `agent` at the depth limit.
+    let offered maxDepth depth (builtins: ToolSpec list) (adapters: ToolSpec list) (settings: Settings) =
+        adapters @ builtins
+        |> List.filter (fun spec -> settings.tools.Contains spec.name)
+        |> List.filter (fun spec -> spec.name <> "agent" || depth < maxDepth)
+
+    /// The display state of a Session: closed, waiting while a permission prompt is open,
+    /// running while its loop or any task is active, otherwise idle.
+    let sessionState (session: Session) (tasks: TaskRecord list) stepping =
+        let waiting =
+            tasks
+            |> List.filter (fun task -> task.state = TaskState.Waiting)
+            |> List.map _.id
+
+        let active =
+            tasks
+            |> List.exists (fun task -> task.state = TaskState.Running || task.state = TaskState.Pending)
+
+        if session.closed then
+            SessionState.Closed
+        elif not waiting.IsEmpty then
+            SessionState.WaitingForUser waiting
+        elif active || stepping then
+            SessionState.Running
+        else
+            SessionState.Idle
+
+    /// Unfinished tasks keep a Session busy.
+    let unfinished (tasks: TaskRecord list) =
+        tasks
+        |> List.exists (fun task ->
+            match task.state with
+            | TaskState.Done _ -> false
+            | TaskState.Pending
+            | TaskState.Waiting
+            | TaskState.Running -> true)

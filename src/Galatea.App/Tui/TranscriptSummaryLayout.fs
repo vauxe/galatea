@@ -62,8 +62,8 @@ module internal TranscriptSummaryLayout =
     let private specWidth specs =
         specs |> List.sumBy (fun spec -> TextWidth.measure spec.text)
 
-    let private omission simpleSymbols =
-        let marker = if simpleSymbols then "..." else "…"
+    let private omission =
+        let marker = "…"
 
         [ for character in marker do
               yield
@@ -81,10 +81,10 @@ module internal TranscriptSummaryLayout =
 
         take width [] specs
 
-    let private clipSpecs simpleSymbols width keepEnd specs =
+    let private clipSpecs width keepEnd specs =
         let width = max 0 width
         let fullWidth = specWidth specs
-        let omission = omission simpleSymbols
+        let omission = omission
         let omissionWidth = specWidth omission
 
         if width = 0 then
@@ -92,10 +92,7 @@ module internal TranscriptSummaryLayout =
         elif fullWidth <= width then
             specs
         elif width <= omissionWidth then
-            if simpleSymbols then
-                omission |> List.take width
-            else
-                omission
+            omission
         else
             let retained =
                 (if keepEnd then List.rev specs else specs)
@@ -113,35 +110,25 @@ module internal TranscriptSummaryLayout =
 
             if keepEnd then omission @ retained else retained @ omission
 
-    let private separatorSpecs simpleSymbols (next: SummaryPart) =
+    let private separatorSpecs (next: SummaryPart) =
         let start = next.start - summarySeparator.Length
 
-        if simpleSymbols then
-            [ { text = ";"
-                copyText = ";"
-                sourceStart = start + 1
-                sourceEnd = start + 2 }
-              { text = " "
-                copyText = " "
-                sourceStart = start + 2
-                sourceEnd = start + 3 } ]
-        else
-            [ { text = " "
-                copyText = " "
-                sourceStart = start
-                sourceEnd = start + 1 }
-              { text = "·"
-                copyText = "·"
-                sourceStart = start + 1
-                sourceEnd = start + 2 }
-              { text = " "
-                copyText = " "
-                sourceStart = start + 2
-                sourceEnd = start + 3 } ]
+        [ { text = " "
+            copyText = " "
+            sourceStart = start
+            sourceEnd = start + 1 }
+          { text = "·"
+            copyText = "·"
+            sourceStart = start + 1
+            sourceEnd = start + 2 }
+          { text = " "
+            copyText = " "
+            sourceStart = start + 2
+            sourceEnd = start + 3 } ]
 
-    let private tabularGap simpleSymbols (next: SummaryPart) totalSpaces =
+    let private tabularGap (next: SummaryPart) totalSpaces =
         let start = next.start - summarySeparator.Length
-        let sepCopy = if simpleSymbols then "; " else summarySeparator
+        let sepCopy = summarySeparator
         let spaces = max 1 totalSpaces
 
         [ yield
@@ -156,26 +143,21 @@ module internal TranscriptSummaryLayout =
                     sourceStart = -1
                     sourceEnd = -1 } ]
 
-    let private joinParts simpleSymbols (rendered: (SummaryPart * SummarySpec list) list) =
+    let private joinParts (rendered: (SummaryPart * SummarySpec list) list) =
         let nonempty = rendered |> List.filter (fun (_, specs) -> not specs.IsEmpty)
 
         nonempty
-        |> List.mapi (fun index (part, specs) ->
-            if index = 0 then
-                specs
-            else
-                separatorSpecs simpleSymbols part @ specs)
+        |> List.mapi (fun index (part, specs) -> if index = 0 then specs else separatorSpecs part @ specs)
         |> List.concat
 
-    let private widthWithMarker marker simpleSymbols rendered =
-        TextWidth.measure marker + specWidth (joinParts simpleSymbols rendered)
+    let private widthWithMarker marker rendered =
+        TextWidth.measure marker + specWidth (joinParts rendered)
 
     let private find role parts =
         parts |> List.tryFind (fun part -> part.role = role)
 
-    let private fitTool simpleSymbols width marker parts =
-        let separatorWidth =
-            TextWidth.measure (if simpleSymbols then "; " else summarySeparator)
+    let private fitTool width marker parts =
+        let separatorWidth = TextWidth.measure summarySeparator
 
         let status = find StatusPart parts
         let action = find ActionPart parts
@@ -185,19 +167,18 @@ module internal TranscriptSummaryLayout =
 
         let fittedStatus =
             status
-            |> Option.map (fun part ->
-                part, clipSpecs simpleSymbols (width - TextWidth.measure marker) false (elements part))
+            |> Option.map (fun part -> part, clipSpecs (width - TextWidth.measure marker) false (elements part))
 
         let actionBudget =
             width
-            - widthWithMarker marker simpleSymbols (Option.toList fittedStatus)
+            - widthWithMarker marker (Option.toList fittedStatus)
             - (if status.IsSome && action.IsSome then separatorWidth else 0)
 
         let fixedParts =
             [ yield! fittedStatus |> Option.toList
               yield!
                   action
-                  |> Option.map (fun part -> part, clipSpecs simpleSymbols actionBudget false (elements part))
+                  |> Option.map (fun part -> part, clipSpecs actionBudget false (elements part))
                   |> Option.toList ]
             |> List.filter (fun (_, specs) -> not specs.IsEmpty)
 
@@ -208,21 +189,12 @@ module internal TranscriptSummaryLayout =
                 content.Length
 
         let available =
-            max
-                0
-                (width
-                 - widthWithMarker marker simpleSymbols fixedParts
-                 - contentSeparators * separatorWidth)
+            max 0 (width - widthWithMarker marker fixedParts - contentSeparators * separatorWidth)
 
         let fittedContent =
             match content with
             | [ part ] ->
-                [ part,
-                  clipSpecs
-                      simpleSymbols
-                      available
-                      (part.text.Contains('/') || part.text.Contains('\\'))
-                      (elements part) ]
+                [ part, clipSpecs available (part.text.Contains('/') || part.text.Contains('\\')) (elements part) ]
             | [ subject; outcome ] ->
                 let subjectWidth = TextWidth.measure subject.text
                 let outcomeWidth = TextWidth.measure outcome.text
@@ -231,12 +203,8 @@ module internal TranscriptSummaryLayout =
                 let firstWidth = min subjectWidth (available - secondWidth)
 
                 [ subject,
-                  clipSpecs
-                      simpleSymbols
-                      firstWidth
-                      (subject.text.Contains('/') || subject.text.Contains('\\'))
-                      (elements subject)
-                  outcome, clipSpecs simpleSymbols secondWidth false (elements outcome) ]
+                  clipSpecs firstWidth (subject.text.Contains('/') || subject.text.Contains('\\')) (elements subject)
+                  outcome, clipSpecs secondWidth false (elements outcome) ]
             | _ -> []
 
         let rendered =
@@ -247,8 +215,7 @@ module internal TranscriptSummaryLayout =
             if rendered.IsEmpty then
                 parts
                 |> List.tryHead
-                |> Option.map (fun part ->
-                    [ part, clipSpecs simpleSymbols (width - TextWidth.measure marker) false (elements part) ])
+                |> Option.map (fun part -> [ part, clipSpecs (width - TextWidth.measure marker) false (elements part) ])
                 |> Option.defaultValue []
             else
                 rendered
@@ -274,7 +241,6 @@ module internal TranscriptSummaryLayout =
                                 subjectSpecs
                             else
                                 clipSpecs
-                                    simpleSymbols
                                     maxSubjectWidth
                                     (subjectPart.text.Contains('/') || subjectPart.text.Contains('\\'))
                                     (elements subjectPart)
@@ -284,9 +250,9 @@ module internal TranscriptSummaryLayout =
 
                         Some(
                             actionSpecs
-                            @ tabularGap simpleSymbols subjectPart gap1
+                            @ tabularGap subjectPart gap1
                             @ fittedSubject
-                            @ tabularGap simpleSymbols outcomePart gap2
+                            @ tabularGap outcomePart gap2
                             @ outcomeSpecs
                         )
                     else
@@ -300,7 +266,7 @@ module internal TranscriptSummaryLayout =
                         let gap = avail - actionWidth - secondWidth
 
                         if gap >= 2 then
-                            Some(actionSpecs @ tabularGap simpleSymbols secondPart gap @ secondSpecs)
+                            Some(actionSpecs @ tabularGap secondPart gap @ secondSpecs)
                         else
                             None
                     | SubjectPart ->
@@ -309,7 +275,7 @@ module internal TranscriptSummaryLayout =
                         if subjectStartCol + secondWidth <= avail then
                             Some(
                                 actionSpecs
-                                @ tabularGap simpleSymbols secondPart (subjectStartCol - actionWidth)
+                                @ tabularGap secondPart (subjectStartCol - actionWidth)
                                 @ secondSpecs
                             )
                         else
@@ -320,17 +286,17 @@ module internal TranscriptSummaryLayout =
                 None
 
         tabularSpecs
-        |> Option.defaultWith (fun () -> joinParts simpleSymbols rendered)
-        |> clipSpecs simpleSymbols avail false
+        |> Option.defaultWith (fun () -> joinParts rendered)
+        |> clipSpecs avail false
 
-    let summaryGlyphs simpleSymbols width marker (entry: TranscriptEntry) =
+    let summaryGlyphs width marker (entry: TranscriptEntry) =
         let parts, _ = model entry
 
         let specs =
             if parts |> List.exists (fun part -> part.role = ActionPart) then
-                fitTool simpleSymbols width marker parts
+                fitTool width marker parts
             else
-                parts |> List.map (fun part -> part, elements part) |> joinParts simpleSymbols
+                parts |> List.map (fun part -> part, elements part) |> joinParts
 
         specs
         |> List.map (fun spec ->

@@ -70,20 +70,27 @@ type HttpClientConnection
             | error -> finishEvents (Some error)
         }
 
+    /// Like a standalone request, a host response has no deadline beyond the caller's cancellation.
+    /// A correlated problem answers the request whatever its HTTP status.
     static member private Post(client: HttpClient, request, encoded: string, cancellation: CancellationToken) =
         task {
-            use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
-            timeout.CancelAfter(TimeSpan.FromSeconds 10.)
-
             use body = new StringContent(encoded, UTF8Encoding(false), "application/json")
 
             use message = new HttpRequestMessage(HttpMethod.Post, "request", Content = body)
-            use! response = client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
-            response.EnsureSuccessStatusCode() |> ignore
-            let! text = HttpBody.readUtf8 maximumBytes response.Content timeout.Token
+            use! response = client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellation)
+            let! text = HttpBody.readUtf8 maximumBytes response.Content cancellation
 
             match ClientProtocol.decode maximumBytes text with
             | Ok notification when Response.matches request notification -> return notification
+            | _ when not response.IsSuccessStatusCode ->
+                return
+                    raise (
+                        HttpRequestException(
+                            $"Backend answered HTTP %d{int response.StatusCode}.",
+                            null,
+                            Nullable response.StatusCode
+                        )
+                    )
             | Ok _ -> return raise (InvalidDataException "Backend response does not match the request.")
             | Error detail -> return raise (InvalidDataException detail)
         }
@@ -110,6 +117,7 @@ type HttpClientConnection
                         Error
                             { id = Some(Request.id request)
                               session = None
+                              code = ProblemCode.TooLarge
                               text = "Request exceeds its byte limit." }
                 else
                     use stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, token)
@@ -205,26 +213,38 @@ type HttpClientConnection
                 return raise error
         }
 
-    static member Attach(directory: string, cancellation: CancellationToken) =
+    /// Attaches to a shared host of `directory`: the one whose instance starts with `instance`, or the only one.
+    static member Attach(directory: string, instance: string option, cancellation: CancellationToken) =
         task {
             use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
             timeout.CancelAfter(TimeSpan.FromSeconds 15.)
 
-            match BackendDiscovery.read directory with
+            match BackendDiscovery.list directory |> Result.map (BackendDiscovery.select instance) with
             | Error detail -> return Error detail
-            | Ok None ->
+            | Ok(Error None) ->
+                return
+                    Error(
+                        match instance with
+                        | Some wanted -> sprintf "No shared host %s is running for %s." wanted directory
+                        | None ->
+                            sprintf
+                                "No shared host was found for %s. Start galatea serve, then use galatea open with the same user and GALATEA_HOME."
+                                directory
+                    )
+            | Ok(Error(Some hosts)) ->
                 return
                     Error(
                         sprintf
-                            "No shared host was found for %s. Start galatea serve, then use galatea open with the same user and GALATEA_HOME."
+                            "Several shared hosts are running for %s. Choose one with galatea open <instance>:\n%s"
                             directory
+                            hosts
                     )
-            | Ok(Some endpoint) ->
+            | Ok(Ok endpoint) ->
                 try
                     return!
                         HttpClientConnection.Open(
                             endpoint,
-                            (fun token -> HttpClientConnection.Attach(directory, token)),
+                            (fun token -> HttpClientConnection.Attach(directory, Some endpoint.instance, token)),
                             timeout.Token
                         )
                 with

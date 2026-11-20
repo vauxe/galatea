@@ -166,7 +166,7 @@ let private withConversationActions width height entries visible withButton onLi
     task {
         return!
             withConversationActionsWithPalette
-                (TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                (TerminalTheme.createForBackground None)
                 width
                 height
                 entries
@@ -210,8 +210,7 @@ let tests =
               [ testCaseTask "host review frames update without suggesting execution or requiring color"
                 <| fun () ->
                     task {
-                        let palette =
-                            TerminalTheme.createForPreferences ClientPreferences.defaults Palette16 None
+                        let palette = TerminalTheme.createForBackground None
 
                         let summary: Galatea.Protocol.ToolSummary =
                             { action = "Run on host"
@@ -790,11 +789,7 @@ let tests =
                 testCaseTask "known input surface and emphasis colors follow conversation roles"
                 <| fun () ->
                     task {
-                        let palette =
-                            TerminalTheme.createForPreferences
-                                ClientPreferences.defaults
-                                TrueColor
-                                (Some(18uy, 20uy, 26uy))
+                        let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
                         let rgb color =
                             match color with
@@ -914,8 +909,7 @@ let tests =
                 testCaseTask "unknown terminal background keeps semantic foregrounds native canvas and source copy"
                 <| fun () ->
                     task {
-                        let palette =
-                            TerminalTheme.createForPreferences ClientPreferences.defaults Palette16 None
+                        let palette = TerminalTheme.createForBackground None
 
                         let user = entry "user" UserMessage "" "Request" true
                         let reason = entry "reason" Reasoning "Thinking" "check" true

@@ -61,24 +61,25 @@
           "SQLitePCLRaw.core": "3.0.5"
         }
       },
+      "galatea.agent": {
+        "type": "Project",
+        "dependencies": {
+          "FSharp.SystemTextJson": "[1.4.36, )",
+          "Microsoft.Data.Sqlite": "[10.0.14, )",
+          "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
+        }
+      },
       "galatea.app": {
         "type": "Project",
         "dependencies": {
-          "Galatea.Runtime": "[1.0.0, )",
+          "FSharp.SystemTextJson": "[1.4.36, )",
+          "Galatea.Agent": "[1.0.0, )",
           "Markdig": "[1.5.0, )",
           "SkiaSharp": "[3.119.4, )",
           "SkiaSharp.NativeAssets.Linux.NoDependencies": "[3.119.4, )",
           "StbImageSharp": "[2.30.16, )",
           "Wcwidth": "[4.0.1, )",
           "YamlDotNet": "[18.1.0, )"
-        }
-      },
-      "galatea.runtime": {
-        "type": "Project",
-        "dependencies": {
-          "FSharp.SystemTextJson": "[1.4.36, )",
-          "Microsoft.Data.Sqlite": "[10.0.14, )",
-          "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
         }
       },
       "FSharp.Core": {

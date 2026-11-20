@@ -579,12 +579,12 @@ let tests =
                                                   preview = ""
                                                   parent = None
                                                   state = SessionRunState.Idle
-                                                  goal = None
                                                   binding =
                                                     { model = "echo"
                                                       reasoning_effort = None
                                                       workdir = Path.GetTempPath()
-                                                      tools = [] }
+                                                      tools = []
+                                                      permission_mode = SessionPermissionMode.Default }
                                                   question = None
                                                   budget_owner = "session-id"
                                                   budget_limit = None
@@ -597,6 +597,7 @@ let tests =
                                                   tokens_charged = 0L
                                                   blocked_calls = []
                                                   running_calls = 0
+                                                  owner_host = None
                                                   context =
                                                     { estimated_tokens = None
                                                       window_tokens = 10000L } }
@@ -714,7 +715,7 @@ let tests =
                                                     Notification.Session
                                                         { session with
                                                             revision = 2L
-                                                            state = SessionRunState.Stopped }
+                                                            state = SessionRunState.Idle }
                                                 )
 
 
@@ -899,11 +900,15 @@ let tests =
                                                 )
 
 
-                                            do! presentation.TabToMetric("composer.references", cancellation.Token)
+                                            do! presentation.TabToMetric("composer:references", cancellation.Token)
 
                                             presentation.Push "\u001b"
 
-                                            do! presentation.WaitForFocusedMetric("composer", cancellation.Token)
+                                            do!
+                                                presentation.WaitForFocusedMetric(
+                                                    "composer:editor",
+                                                    cancellation.Token
+                                                )
 
 
                                             return
@@ -1182,7 +1187,7 @@ let tests =
                             Directory.CreateDirectory prefDir |> ignore
                             let prefPath = Path.Combine(prefDir, "tui.json")
 
-                            match ClientPreferences.save prefPath ClientPreferences.defaults with
+                            match ClientPresentationFixture.writePreferences prefPath ClientPreferences.defaults with
                             | Ok() -> ()
                             | Error err -> failtestf "Failed to write auto preferences: %s" err
 
@@ -1213,7 +1218,7 @@ let tests =
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
                                 do! presentation.WaitFor("echo", cancellation.Token)
                                 let! ribbonBounds = presentation.WaitForBounds("header.ribbon", cancellation.Token)
-                                let! horizonBounds = presentation.WaitForBounds("composer.horizon", cancellation.Token)
+                                let! horizonBounds = presentation.WaitForBounds("composer:horizon", cancellation.Token)
                                 let initialRows = presentation.Screen.Split('\n')
                                 let ribbonY = ribbonBounds.Y
                                 let horizonY = horizonBounds.Y
@@ -1257,7 +1262,7 @@ let tests =
                                 let inputY = initialRows |> Array.findIndex (fun row -> row.StartsWith("┃ "))
 
                                 Expect.isTrue
-                                    (presentation.Bounds "composer.horizon"
+                                    (presentation.Bounds "composer:horizon"
                                      |> Option.exists (fun b -> b.Y = inputY - 1))
                                     "known terminal background keeps composer horizon above input"
 
@@ -1561,7 +1566,7 @@ let tests =
                                 do! presentation.TabToRegion("conversation", cancellation.Token)
                                 do! presentation.TabToRegion("composer", cancellation.Token)
                                 presentation.Push("\u001b[F\u001b[D")
-                                do! waitName "composer"
+                                do! waitName "composer:editor"
                                 presentation.Push("X")
                                 do! presentation.WaitFor("drafXt", cancellation.Token)
                                 presentation.Push("\u001b[H")
@@ -1594,7 +1599,7 @@ let tests =
 
                                 do! waitName "sessions:button:State: all"
                                 presentation.Push("\r")
-                                do! waitName "sessions:button:State: blocked"
+                                do! waitName "sessions:button:State: waiting"
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
 
@@ -1661,7 +1666,7 @@ let tests =
                                     (presentation.ScreenContains "/sessions to resume")
                                     "the action picker replaces the old history hint"
 
-                                let! horizonBounds = presentation.WaitForBounds("composer.horizon", cancellation.Token)
+                                let! horizonBounds = presentation.WaitForBounds("composer:horizon", cancellation.Token)
                                 let initialRows = presentation.Screen.Split('\n')
 
                                 Expect.isFalse
@@ -1718,7 +1723,7 @@ let tests =
                                             && fullWidthComposer
                                             && (presentation.Bounds "footer.supporting"
                                                 |> Option.exists (fun bounds -> bounds.Y = height - 2))
-                                            && (presentation.Bounds "composer.horizon"
+                                            && (presentation.Bounds "composer:horizon"
                                                 |> Option.exists (fun bounds ->
                                                     rows[bounds.Y].Contains("echo", StringComparison.Ordinal)))
                                             && (presentation.Bounds "footer.padding"
@@ -1787,7 +1792,7 @@ let tests =
                                                 "footer describes the current action")
 
                                         Expect.stringContains
-                                            rows[(presentation.Bounds "composer.horizon" |> Option.get).Y]
+                                            rows[(presentation.Bounds "composer:horizon" |> Option.get).Y]
                                             "echo"
                                             "horizon retains the configured model"
 
@@ -1827,7 +1832,7 @@ let tests =
                                 let narrowRibbon = narrowRows[(presentation.Bounds "header.ribbon" |> Option.get).Y]
 
                                 let narrowHorizon =
-                                    narrowRows[(presentation.Bounds "composer.horizon" |> Option.get).Y]
+                                    narrowRows[(presentation.Bounds "composer:horizon" |> Option.get).Y]
 
                                 Expect.isFalse (narrowRibbon.Contains "Idle") "narrow ribbon stays quiet"
                                 Expect.isFalse (narrowHorizon.Contains "Idle") "narrow idle horizon stays quiet"
@@ -2002,7 +2007,7 @@ let tests =
                                 Expect.equal composerY frameBeforeMenu "omni-palette retains the landing layout"
 
                                 Expect.isSome
-                                    (presentation.Bounds "omni-palette")
+                                    (presentation.Bounds "omni:card")
                                     "omni-palette exposes bounded overlay metrics"
 
                                 click sessionsX (sessionsY + 1)
@@ -2353,12 +2358,12 @@ let tests =
                                       preview = ""
                                       parent = None
                                       state = SessionRunState.Idle
-                                      goal = None
                                       binding =
                                         { model = "echo"
                                           reasoning_effort = None
                                           workdir = Path.GetTempPath()
-                                          tools = [] }
+                                          tools = []
+                                          permission_mode = SessionPermissionMode.Default }
                                       question = None
                                       budget_owner = "session-id"
                                       budget_limit = None
@@ -2371,6 +2376,7 @@ let tests =
                                       tokens_charged = 0L
                                       blocked_calls = []
                                       running_calls = 0
+                                      owner_host = None
                                       context =
                                         { estimated_tokens = None
                                           window_tokens = 10000L } }
@@ -2412,7 +2418,7 @@ let tests =
                                     "top ribbon keeps the Session directory"
 
                                 let acceptedHorizon =
-                                    acceptedRows[(presentation.Bounds "composer.horizon" |> Option.get).Y]
+                                    acceptedRows[(presentation.Bounds "composer:horizon" |> Option.get).Y]
 
                                 Expect.stringContains acceptedHorizon "echo" "horizon keeps the configured model"
 
@@ -3218,12 +3224,12 @@ let tests =
                                       preview = ""
                                       parent = None
                                       state = SessionRunState.Idle
-                                      goal = None
                                       binding =
                                         { model = "review-model"
                                           reasoning_effort = None
                                           workdir = directory
-                                          tools = [] }
+                                          tools = []
+                                          permission_mode = SessionPermissionMode.Default }
                                       question = None
                                       budget_owner = "session-id"
                                       budget_limit = None
@@ -3236,6 +3242,7 @@ let tests =
                                       tokens_charged = 0L
                                       blocked_calls = []
                                       running_calls = 0
+                                      owner_host = None
                                       context =
                                         { estimated_tokens = None
                                           window_tokens = 10000L } }

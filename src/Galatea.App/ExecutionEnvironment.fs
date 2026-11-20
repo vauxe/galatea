@@ -38,17 +38,13 @@ module ExecutionEnvironment =
 
     let workingDirectory directory requested =
         // Resolve arguments without inspecting the host filesystem. Paths belong to the selected execution environment.
-        try
-            let requested = Option.defaultValue "." requested
+        let requested = Option.defaultValue "." requested
 
-            if String.IsNullOrWhiteSpace requested || requested.Contains '\000' then
-                Error "Invalid command working directory."
-            else
-                Ok(Path.GetFullPath(requested, directory))
-        with
-        | :? ArgumentException
-        | :? NotSupportedException
-        | :? PathTooLongException -> Error "Invalid command working directory."
+        if String.IsNullOrWhiteSpace requested || requested.Contains '\000' then
+            Error "Invalid command working directory."
+        else
+            HostFilePath.fullPathFrom directory requested
+            |> Result.mapError (fun _ -> "Invalid command working directory.")
 
     let internal plan workingDirectory command environment =
         match environment with

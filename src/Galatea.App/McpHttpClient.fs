@@ -9,7 +9,6 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Core
 
 module internal McpHttpClient =
 

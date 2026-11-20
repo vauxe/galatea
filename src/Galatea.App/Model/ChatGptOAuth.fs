@@ -5,7 +5,6 @@ open System.Collections.Generic
 open System.Net.Http
 open System.Security.Cryptography
 open System.Text.Json
-open Galatea.Core
 open Galatea.Json
 
 /// SIWC wire contracts. Tokens are opaque except for the verified OIDC identity.
@@ -19,7 +18,7 @@ module internal ChatGptOAuth =
     let limit = 1024 * 1024
 
     let fail message =
-        raise (ProviderErrors.local ProviderErrorKind.Authentication message)
+        raise (ProviderErrors.local ProviderFaultKind.Authentication message)
 
     let ensure condition message =
         if not condition then
@@ -297,30 +296,67 @@ module internal ChatGptOAuth =
 
     type GrantResult =
         | Granted of JsonElement
-        | Rejected of ProviderError
+        | Rejected of ProviderFault
+        /// The request failed before its form body was sent, so the server cannot have consumed the grant.
+        | NotSent of exn
+
+    /// Records whether serialization of the request body began. Until then, no credential in the body was sent.
+    type private SendTrackingContent(pairs: (string * string) list) =
+        inherit FormUrlEncodedContent(pairs |> List.map (fun (k, v) -> KeyValuePair(k, v)))
+        member val Started = false with get, set
+
+        override this.SerializeToStreamAsync(stream, context) =
+            this.Started <- true
+            base.SerializeToStreamAsync(stream, context)
+
+        override this.SerializeToStreamAsync(stream, context, cancellation) =
+            this.Started <- true
+            base.SerializeToStreamAsync(stream, context, cancellation)
+
+        override this.SerializeToStream(stream, context, cancellation) =
+            this.Started <- true
+            base.SerializeToStream(stream, context, cancellation)
 
     let grant pairs cancellation =
         task {
+            let content = new SendTrackingContent(pairs)
+
             use request =
-                new HttpRequestMessage(HttpMethod.Post, issuer + "/api/accounts/oauth/token", Content = form pairs)
+                new HttpRequestMessage(HttpMethod.Post, issuer + "/api/accounts/oauth/token", Content = content)
 
-            use! response = ProviderHttp.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
-            let! body = HttpBody.readUtf8 limit response.Content cancellation
+            let! sent =
+                task {
+                    try
+                        let! response =
+                            ProviderHttp.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
-            if response.IsSuccessStatusCode then
-                return Granted(objectOf body)
-            else
-                // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
-                let code =
-                    (try
-                        optional "error" (objectOf body)
-                     with
-                     | ProviderJson.InvalidJson _
-                     | ProviderErrors.Failure _ -> None)
-                    |> Option.filter (fun c ->
-                        c.Length <= 80
-                        && Seq.forall (fun ch -> Char.IsAsciiLetterOrDigit ch || ch = '_') c)
-                    |> Option.defaultValue "unknown_error"
+                        return Ok response
+                    with
+                    | :? HttpRequestException
+                    | :? OperationCanceledException as failure when not content.Started ->
+                        return Error(ProviderErrors.notStarted failure)
+                }
 
-                return Rejected(ProviderErrors.oauthError response code)
+            match sent with
+            | Error failure -> return NotSent failure
+            | Ok response ->
+                use response = response
+                let! body = HttpBody.readUtf8 limit response.Content cancellation
+
+                if response.IsSuccessStatusCode then
+                    return Granted(objectOf body)
+                else
+                    // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
+                    let code =
+                        (try
+                            optional "error" (objectOf body)
+                         with
+                         | ProviderJson.InvalidJson _
+                         | ProviderErrors.Failure _ -> None)
+                        |> Option.filter (fun c ->
+                            c.Length <= 80
+                            && Seq.forall (fun ch -> Char.IsAsciiLetterOrDigit ch || ch = '_') c)
+                        |> Option.defaultValue "unknown_error"
+
+                    return Rejected(ProviderErrors.oauthError response code)
         }

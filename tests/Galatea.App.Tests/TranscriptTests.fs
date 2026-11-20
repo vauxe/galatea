@@ -462,7 +462,7 @@ let tests =
                     Expect.equal view.SelectedText text "file text is not parsed as Markdown"
                     view <- view.Layout(60, 12)
                     Expect.equal view.SelectedText text "source selection survives resizing"
-                testCase "simple symbols relayout decoration without changing source selection"
+                testCase "relayout changes decoration without changing source selection"
                 <| fun _ ->
                     let item =
                         { entry
@@ -480,31 +480,16 @@ let tests =
                         original.BeginSelection(position "tool" 0).ExtendSelection(position "tool" item.text.Length)
                         |> fun view -> view.SetCursor cursor
 
-                    let simple = selected.SetSimpleSymbols(true).Layout(24, 8)
-                    Expect.stringStarts original.Rows[0].text "╶─ ▾ " "Unicode mode uses its inset disclosure marker"
+                    Expect.stringStarts original.Rows[0].text "╶─ ▾ " "the header uses its inset disclosure marker"
 
-                    Expect.stringStarts
-                        simple.Rows[0].text
-                        "-- [-] "
-                        "simple mode uses its wider inset disclosure marker"
+                    let narrow = selected.Layout(10, 8)
 
                     Expect.equal
-                        simple.SelectedText
+                        narrow.SelectedText
                         selected.SelectedText
-                        "mode change preserves the rendered selection's copy text"
+                        "relayout preserves the selection's copy text"
 
-                    Expect.equal simple.Cursor (Some cursor) "mode change keeps the source cursor"
-
-                    Expect.isTrue
-                        (simple.Rows |> Array.exists (fun row -> row.text.Contains '|'))
-                        "table decoration uses an ASCII separator"
-
-                    Expect.isFalse
-                        (simple.Rows |> Array.exists (fun row -> row.text.Contains '│'))
-                        "simple mode has no box-drawing separator"
-
-                    let narrow = simple.Layout(10, 8)
-                    Expect.isTrue (narrow.Rows[0].text.Contains "...") "small headers reserve room for ASCII omission"
+                    Expect.equal narrow.Cursor (Some cursor) "relayout keeps the source cursor"
 
                     Expect.isTrue
                         (narrow.Rows[0].cells |> List.sumBy _.width <= 10)
@@ -513,13 +498,13 @@ let tests =
                     let tight = narrow.Layout(8, 8)
                     Expect.isTrue (tight.Rows[0].DisplayWidth <= 8) "the inset header remains bounded at eight columns"
 
-                    let restored = tight.SetSimpleSymbols(false).Layout(24, 8)
-                    Expect.stringStarts restored.Rows[0].text "╶─ ▾ " "Unicode mode can be restored"
+                    let restored = tight.Layout(24, 8)
+                    Expect.stringStarts restored.Rows[0].text "╶─ ▾ " "the wide header is restored"
 
                     Expect.equal
                         restored.SelectedText
                         selected.SelectedText
-                        "selection also survives restoring the mode"
+                        "selection also survives restoring the width"
                 testCase "code copy reads only the block under the source cursor"
                 <| fun _ ->
                     let source = "before\n```fsharp\nlet x = 1\r\nlet y = 2\n```\nafter"
@@ -567,7 +552,10 @@ let tests =
 
                     for value in states do
                         let policy =
-                            TranscriptPresentation.statePolicy (Galatea.Protocol.ItemState.ofKey value)
+                            TranscriptPresentation.statePolicy (
+                                (Galatea.Protocol.WireCases.tryFind<Galatea.Protocol.ItemState> value
+                                 |> Option.get)
+                            )
 
                         Expect.equal policy.badge (Some value) (value + " stays visible")
                         Expect.isTrue policy.needsAttention (value + " needs attention")
@@ -583,11 +571,6 @@ let tests =
                         "open · outcome unclear · indeterminate"
                         "indeterminate state is shown beside tool detail"
 
-                    let unfamiliar =
-                        TranscriptPresentation.statePolicy (Galatea.Protocol.ItemState.Other "future-state")
-
-                    Expect.equal unfamiliar.badge (Some "future-state") "unrecognized states stay visible"
-                    Expect.isTrue unfamiliar.needsAttention "unrecognized states need attention"
                 testCase "local delivery labels do not duplicate their status"
                 <| fun _ ->
                     Expect.equal
@@ -748,13 +731,16 @@ let tests =
                                 TranscriptPresentation.toolSummary
                                     "open"
                                     (hostSummary "Read" (Some path) (problem |> Option.orElse result))
-                                    (Galatea.Protocol.ItemState.ofKey toolState)
+                                    ((Galatea.Protocol.WireCases.tryFind<Galatea.Protocol.ItemState> toolState
+                                      |> Option.get))
 
                             let item =
                                 { entry "tool" "raw retained response with source anchors" with
                                     kind = Tool
                                     summary = label
-                                    state = Galatea.Protocol.ItemState.ofKey toolState
+                                    state =
+                                        (Galatea.Protocol.WireCases.tryFind<Galatea.Protocol.ItemState> toolState
+                                         |> Option.get)
                                     expanded = false }
 
                             let view = state width 1 [ item ]
@@ -1073,7 +1059,7 @@ let tests =
                         (ordinary.Rows |> Array.map _.text)
                         [| "alpha"; "beta" |]
                         "generic messages keep their spacing"
-                testCase "simple symbols and very narrow widths preserve role source"
+                testCase "very narrow widths preserve role source"
                 <| fun _ ->
                     let answer =
                         { entry "answer" "abcdef" with
@@ -1083,16 +1069,6 @@ let tests =
                         { entry "tool" "abcdef" with
                             kind = Tool
                             summary = { parts = [ ActionPart, "Run" ] } }
-
-                    let simple = (state 40 8 [ tool; answer ]).SetSimpleSymbols(true).Layout(40, 8)
-
-                    Expect.equal
-                        simple.Rows[0].text
-                        "-- [-] Run"
-                        "simple symbols retain the tool spine inset and disclosure"
-
-                    Expect.equal simple.Rows[1].text "  | abcdef" "simple symbols retain the tool branch"
-                    Expect.equal simple.Rows[3].text "  abcdef" "simple symbols retain the assistant inset"
 
                     for width in [ 2; 3; 5 ] do
                         for item in [ tool; answer ] do
@@ -1559,7 +1535,7 @@ let tests =
                     Expect.equal copied.SelectedText "body" "quote rail stays out of copied source"
                 testCase "joined glyph slices preserve nonzero leaf offsets"
                 <| fun _ ->
-                    let glyph text start : TranscriptGlyph =
+                    let glyph text start : TranscriptCell =
                         { text = text
                           copyText = text
                           width = 1
@@ -1872,12 +1848,6 @@ let tests =
                         Expect.equal (rolling.HitDisclosure(2, 0)) None "header spine inset is not disclosure"
                         Expect.equal (rolling.HitDisclosure(3, 0)) (Some "detail") "rolling output can expand"
                         Expect.equal (rolling.HitDisclosure(5, 0)) None "summary starts after the disclosure"
-
-                        let simple = rolling.SetSimpleSymbols(true).Layout(80, 25)
-                        Expect.equal simple.Rows[0].text ("-- [+] " + label) "simple disclosure keeps its inset"
-                        Expect.equal (simple.HitDisclosure(2, 0)) None "simple inset is not disclosure"
-                        Expect.equal (simple.HitDisclosure(6, 0)) (Some "detail") "full simple marker is clickable"
-                        Expect.equal (simple.HitDisclosure(7, 0)) None "simple summary is not disclosure"
 
                         let folded =
                             state
