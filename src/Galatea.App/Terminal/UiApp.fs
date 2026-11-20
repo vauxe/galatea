@@ -38,6 +38,9 @@ type TerminalCapabilities =
         /// DECRQM setting for color palette update notifications (mode 2031).
         ColorUpdateMode: int option
         SynchronizedOutput: bool
+        KittyGraphics: bool
+        Sixel: bool
+        CellPixels: (int * int) option
         Name: string
         Output: OutputOptions
     }
@@ -48,10 +51,16 @@ type TerminalCapabilities =
           KeyboardFlags = None
           ColorUpdateMode = None
           SynchronizedOutput = false
+          KittyGraphics = false
+          Sixel = false
+          CellPixels = None
           Name = ""
           Output = OutputOptions.Conservative }
 
 module TerminalCapabilities =
+    let private isMultiplexed (value: string -> string) (term: string) =
+        value "TMUX" <> "" || term.StartsWith("screen", StringComparison.Ordinal)
+
     /// Output features from the environment and the terminal's answers.
     let output (environment: string -> string option) (synchronized: bool) (name: string) =
         let value name =
@@ -60,9 +69,7 @@ module TerminalCapabilities =
         let program = value "TERM_PROGRAM"
         let term = value "TERM"
         let colorTerm = value "COLORTERM"
-
-        let multiplexed =
-            value "TMUX" <> "" || term.StartsWith("screen", StringComparison.Ordinal)
+        let multiplexed = isMultiplexed value term
 
         let modern =
             [ "ghostty"; "kitty"; "WezTerm"; "iTerm.app"; "vscode" ]
@@ -84,6 +91,45 @@ module TerminalCapabilities =
           SynchronizedOutput = synchronized
           Hyperlinks = term <> "linux" && term <> "dumb" && program <> "Apple_Terminal"
           StyledUnderlines = modern && not multiplexed }
+
+    let withGraphics (environment: string -> string option) (capabilities: TerminalCapabilities) =
+        let value name =
+            environment name |> Option.defaultValue ""
+
+        let program = value "TERM_PROGRAM"
+        let term = value "TERM"
+
+        if isMultiplexed value term then
+            { capabilities with
+                KittyGraphics = false
+                Sixel = false }
+        else
+            let inWsl = value "WSL_DISTRO_NAME" <> "" || value "WSL_INTEROP" <> ""
+            let conPty = OperatingSystem.IsWindows() || inWsl
+
+            let kitty =
+                capabilities.KittyGraphics
+                || value "KITTY_WINDOW_ID" <> ""
+                || term.Equals("xterm-kitty", StringComparison.OrdinalIgnoreCase)
+                || term.Equals("xterm-ghostty", StringComparison.OrdinalIgnoreCase)
+                || (not conPty
+                    && ([ "kitty"; "ghostty"; "WezTerm" ]
+                        |> List.exists (fun known -> program.Equals(known, StringComparison.OrdinalIgnoreCase))
+                        || [ "kitty"; "ghostty"; "WezTerm" ]
+                           |> List.exists (fun known ->
+                               capabilities.Name.Contains(known, StringComparison.OrdinalIgnoreCase))))
+
+            let sixel =
+                capabilities.Sixel
+                || value "WT_SESSION" <> ""
+                || [ "WezTerm"; "mintty"; "foot" ]
+                   |> List.exists (fun known -> program.Equals(known, StringComparison.OrdinalIgnoreCase))
+                || [ "foot"; "WezTerm"; "mintty" ]
+                   |> List.exists (fun known -> capabilities.Name.Contains(known, StringComparison.OrdinalIgnoreCase))
+
+            { capabilities with
+                KittyGraphics = kitty
+                Sixel = sixel }
 
 type private PresentedLayout =
     { Root: Arranged
@@ -224,6 +270,7 @@ type UiApp
 
     let mutable targets: FocusTarget list = []
     let mutable queryColors = false
+    let mutable queryCellPixels = false
     let mutable enableColorUpdates = false
     let mutable pointerCapture: PointerCapture option = None
     let mutable lastPress = struct (0L, -1, -1, 0)
@@ -274,7 +321,7 @@ type UiApp
         + (ownedModes
            |> List.map (fun mode -> sprintf "\u001b[?%d$p" mode)
            |> String.concat "")
-        + "\u001b[>0q\u001b[c"
+        + "\u001b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\u001b\\\u001b[16t\u001b[>0q\u001b[c"
 
     let colorQueries = "\u001b]11;?\u001b\\\u001b]10;?\u001b\\"
 
@@ -1155,6 +1202,13 @@ type UiApp
 
     let applyReply (current: TerminalCapabilities) reply =
         match reply with
+        | DeviceAttributes parameters ->
+            let parts = parameters.Split(';')
+
+            if parts.Length > 1 && Array.contains "4" parts[1..] then
+                { current with Sixel = true }
+            else
+                current
         | ColorReport(-2, r, g, b) ->
             { current with
                 Background = Some(r, g, b) }
@@ -1171,6 +1225,10 @@ type UiApp
             { current with
                 SynchronizedOutput = setting = 1 || setting = 2 }
         | TerminalName name -> { current with Name = name }
+        | CellPixelSize(width, height) ->
+            { current with
+                CellPixels = Some(width, height) }
+        | KittyGraphicsSupported -> { current with KittyGraphics = true }
         | _ -> current
 
     let dispatch (event: InputEvent) =
@@ -1209,6 +1267,22 @@ type UiApp
                 if setting = 2 && not managesColorUpdates then
                     managesColorUpdates <- true
                     enableColorUpdates <- true
+            | Reply((CellPixelSize _ | DeviceAttributes _ | TerminalName _ | KittyGraphicsSupported) as reply) ->
+                match capabilities with
+                | Some current ->
+                    let raw = applyReply current reply
+
+                    let updated =
+                        TerminalCapabilities.withGraphics
+                            environment
+                            { raw with
+                                Output = TerminalCapabilities.output environment raw.SynchronizedOutput raw.Name }
+
+                    if updated <> current then
+                        capabilities <- Some updated
+                        theme <- themeFor updated
+                        presentation.Reset()
+                | None -> ()
             | Reply((ColorReport(-1, _, _, _) | ColorReport(-2, _, _, _)) as reply) ->
                 match capabilities with
                 | Some current ->
@@ -1394,6 +1468,7 @@ type UiApp
                 let mutable startAttempted = false
                 managesColorUpdates <- false
                 queryColors <- false
+                queryCellPixels <- false
                 enableColorUpdates <- false
                 use writer = new TerminalWriter(device.Write)
                 let write text = writer.WriteAsync(text, stop.Token)
@@ -1489,7 +1564,9 @@ type UiApp
                                         try
                                             for event in events do
                                                 match event with
-                                                | Reply(DeviceAttributes _) -> sawDeviceAttributes <- true
+                                                | Reply(DeviceAttributes _ as reply) ->
+                                                    sawDeviceAttributes <- true
+                                                    found <- applyReply found reply
                                                 | Reply(ModeReport(mode, setting) as reply) ->
                                                     if List.contains mode ownedModes then
                                                         originalModes <- originalModes.Add(mode, setting)
@@ -1533,7 +1610,9 @@ type UiApp
                         let output =
                             TerminalCapabilities.output environment found.SynchronizedOutput found.Name
 
-                        capabilities <- Some { found with Output = output }
+                        capabilities <-
+                            Some(TerminalCapabilities.withGraphics environment { found with Output = output })
+
                         theme <- themeFor capabilities.Value
 
                         let current = capabilities.Value
@@ -1616,6 +1695,10 @@ type UiApp
 
                             if signals &&& UiSignal.Resize <> UiSignal.None then
                                 presentation.Reset()
+
+                                if capabilities |> Option.exists _.CellPixels.IsSome then
+                                    queryCellPixels <- true
+
                                 dirty <- true
                                 afterUpdate ()
 
@@ -1626,12 +1709,14 @@ type UiApp
 
                             let elapsed = Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds
 
-                            if presentation.IsIdle && (queryColors || enableColorUpdates) then
+                            if presentation.IsIdle && (queryColors || queryCellPixels || enableColorUpdates) then
                                 let control =
                                     (if enableColorUpdates then "\u001b[?2031h" else "")
                                     + (if queryColors then colorQueries else "")
+                                    + (if queryCellPixels then "\u001b[16t" else "")
 
                                 queryColors <- false
+                                queryCellPixels <- false
                                 enableColorUpdates <- false
                                 presentation.SubmitControl(writer, control, stop.Token, outputReady)
 

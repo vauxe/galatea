@@ -47,6 +47,10 @@ type TerminalReply =
     | ColorSchemeChanged of preference: int
     /// XTVERSION: the terminal's name and version.
     | TerminalName of string
+    /// XTWINOPS 16t: logical pixel width and height of one character cell.
+    | CellPixelSize of width: int * height: int
+    /// Kitty graphics query (`a=q,i=31`) acknowledged by the terminal.
+    | KittyGraphicsSupported
 
 type InputEvent =
     | KeyInput of KeyPress
@@ -271,6 +275,11 @@ type InputDecoder() =
         | '\000', "", 'I' when parameters = "" -> Some(FocusChange true)
         | '\000', "", 'O' when parameters = "" -> Some(FocusChange false)
         | '\000', "", 'Z' -> Some(key Key.Tab Modifiers.Shift)
+        | '\000', "", 't' ->
+            match numbers () with
+            | [| Some 6; Some height; Some width |] when width >= 1 && width <= 128 && height >= 1 && height <= 255 ->
+                Some(Reply(CellPixelSize(width, height)))
+            | _ -> None
         | '\000', "", 'u' ->
             // Enhanced keyboard: code[:shifted[:base]];modifiers[:event][;text]
             let fields = parameters.Split(';')
@@ -469,6 +478,9 @@ type InputDecoder() =
                                 | None -> ()
 
                                 index <- index + 3
+                        | '_' when index + 2 >= pending.Count && not final ->
+                            // Wait briefly to distinguish Alt+_ from a Kitty graphics APC (\x1b_G...\x1b\\).
+                            incomplete <- true
                         | ']'
                         | 'P' as introducer ->
                             // OSC ends with BEL or ST; DCS ends with ST.
@@ -500,6 +512,31 @@ type InputDecoder() =
                                     osc body |> Option.iter emit
                                 elif body.StartsWith(">|", StringComparison.Ordinal) then
                                     emit (Reply(TerminalName(body.Substring 2)))
+                        | '_' when index + 2 < pending.Count && pending[index + 2] = byte 'G' ->
+                            // Kitty graphics APC (\x1b_G...\x1b\\) ends with ST.
+                            let mutable j = index + 3
+                            let mutable ending = -1
+
+                            while ending < 0 && j < pending.Count do
+                                if pending[j] = 0x1buy && j + 1 < pending.Count && pending[j + 1] = byte '\\' then
+                                    ending <- j
+                                else
+                                    j <- j + 1
+
+                            if ending < 0 then
+                                if final || pending.Count - index > 8192 then
+                                    index <- pending.Count
+                                else
+                                    incomplete <- true
+                            else
+                                let body = decodeText pending (index + 2) (ending - index - 2)
+                                index <- ending + 2
+
+                                if
+                                    body.StartsWith("Gi=31;", StringComparison.Ordinal)
+                                    && body.EndsWith(";OK", StringComparison.Ordinal)
+                                then
+                                    emit (Reply KittyGraphicsSupported)
                         | _ ->
                             // Escape followed by a key is Alt with that key.
                             let next = pending[index + 1]
@@ -572,9 +609,11 @@ type InputDecoder() =
     /// Whether undecoded input is waiting, such as a lone Escape.
     member _.HasPending = pending.Count > 0 && not pasting
 
-    /// Only a lone Escape is resolved by a short quiet period. Other partial
-    /// sequences and UTF-8 characters wait for the rest of their bytes.
-    member _.HasLoneEscape = pending.Count = 1 && pending[0] = 0x1buy && not pasting
+    /// Ambiguous short escape prefixes (`ESC` or `ESC _`) resolve after a brief quiet period.
+    member _.HasLoneEscape =
+        not pasting
+        && ((pending.Count = 1 && pending[0] = 0x1buy)
+            || (pending.Count = 2 && pending[0] = 0x1buy && pending[1] = byte '_'))
 
     /// Resolve waiting input after a quiet period: a lone Escape is the Escape key.
     member _.Flush() =

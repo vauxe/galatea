@@ -40,6 +40,22 @@ type PreparedGlyph private (text: string, width: int) =
 
         PreparedGlyph(TextWidth.display text start length, width)
 
+[<RequireQualifiedAccess; Struct>]
+type GraphicsFormat =
+    | KittyPng
+    | SixelDcs
+
+/// Optional pixel graphics placement anchored to an unclipped cell rectangle.
+[<Struct>]
+type GraphicsPlacement =
+    { Id: int
+      Format: GraphicsFormat
+      Column: int
+      Row: int
+      Columns: int
+      Rows: int
+      Payload: string }
+
 /// A grid of cells for one frame, indexed by column and row from the top left.
 /// Writes outside the grid are ignored. A wide character is never split: a
 /// write that would leave half of one replaces the remaining half with a space.
@@ -49,50 +65,63 @@ type CellBuffer(width: int, height: int) =
             invalidArg "width" "Buffer dimensions cannot be negative."
 
     let cells = Array.create (width * height) Cell.blank
+    let mutable graphics: GraphicsPlacement voption = ValueNone
 
     let index x y = y * width + x
 
-    let inside x y =
-        x >= 0 && y >= 0 && x < width && y < height
-
     /// Replace the other half of any wide character overlapping (x, y).
-    let release x y =
-        let current = cells[index x y]
+    let releaseAt idx x =
+        let current = cells[idx]
 
         if current.Width = 0 && x > 0 then
-            cells[index (x - 1) y] <- Cell.space cells[index (x - 1) y].Style
+            cells[idx - 1] <- Cell.space cells[idx - 1].Style
         elif current.Width = 2 && x + 1 < width then
-            cells[index (x + 1) y] <- Cell.space current.Style
+            cells[idx + 1] <- Cell.space current.Style
 
     let place x y (cell: Cell) =
-        if inside x y then
-            release x y
+        if uint x < uint width && uint y < uint height then
+            let idx = y * width + x
+            let current = cells[idx]
+
+            if current.Width <> 1 then
+                releaseAt idx x
 
             if cell.Width = 2 then
                 if x + 1 < width then
-                    release (x + 1) y
-                    cells[index x y] <- cell
+                    let nextIdx = idx + 1
 
-                    cells[index (x + 1) y] <-
+                    if cells[nextIdx].Width <> 1 then
+                        releaseAt nextIdx (x + 1)
+
+                    cells[idx] <- cell
+
+                    cells[nextIdx] <-
                         { Text = ""
                           Width = 0
                           Style = cell.Style }
                 else
-                    cells[index x y] <- Cell.space cell.Style
+                    cells[idx] <- Cell.space cell.Style
             else
-                cells[index x y] <- cell
+                cells[idx] <- cell
 
     member _.Width = width
     member _.Height = height
+    member internal _.RawCells = cells
+
+    member _.Graphics
+        with get () = graphics
+        and set value = graphics <- value
 
     member _.Item
         with get (x, y) =
-            if inside x y then
-                cells[index x y]
+            if uint x < uint width && uint y < uint height then
+                cells[y * width + x]
             else
                 raise (ArgumentOutOfRangeException(nameof x, $"Cell (%d{x}, %d{y}) is outside %d{width}x%d{height}."))
 
-    member _.Clear() = Array.Fill(cells, Cell.blank)
+    member _.Clear() =
+        Array.Fill(cells, Cell.blank)
+        graphics <- ValueNone
 
     /// Place a validated glyph without repeating Unicode segmentation.
     member _.WriteGlyph(x, y, glyph: PreparedGlyph, style: Style) =
@@ -108,13 +137,33 @@ type CellBuffer(width: int, height: int) =
 
     /// Fill a rectangle with spaces in `style`, typically to paint a surface.
     member _.Fill(x, y, columns, rows, style: Style) =
-        for row = max 0 y to min height (y + rows) - 1 do
-            for column = max 0 x to min width (x + columns) - 1 do
-                place column row (Cell.space style)
+        let x0 = max 0 x
+        let x1 = min width (x + columns) - 1
+        let y0 = max 0 y
+        let y1 = min height (y + rows) - 1
+
+        if x0 <= x1 && y0 <= y1 then
+            let spaceCell = Cell.space style
+
+            for row = y0 to y1 do
+                let rowBase = row * width
+                let leftIdx = rowBase + x0
+
+                if cells[leftIdx].Width = 0 && x0 > 0 then
+                    cells[leftIdx - 1] <- Cell.space cells[leftIdx - 1].Style
+
+                let rightIdx = rowBase + x1
+
+                if cells[rightIdx].Width = 2 && x1 + 1 < width then
+                    cells[rightIdx + 1] <- Cell.space cells[rightIdx].Style
+
+                Array.Fill(cells, spaceCell, leftIdx, x1 - x0 + 1)
 
     /// Dim all buffer cells toward `tint` when true-color backgrounds exist, or
     /// mark palette/default cells with `TextAttributes.Dim` for backdrop scrims.
+    /// Modal scrims also clear hardware graphics overlays so floating menus stay unobstructed.
     member _.Dim(tint: Color, amount: float) =
+        graphics <- ValueNone
         let factor = max 0. (min 1. amount)
 
         let dimRgb color =

@@ -248,6 +248,33 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
             elif x < visible.Right && x + glyph.Width > visible.X then
                 buffer.Fill(max x visible.X, y, min (x + glyph.Width) visible.Right - max x visible.X, 1, style)
 
+    /// Attach a pixel graphics placement when the target cell rectangle is completely unclipped.
+    member _.PlaceGraphics
+        (id: int, column: int, row: int, columns: int, rows: int, payload: string, ?format: GraphicsFormat)
+        =
+        let target =
+            { X = bounds.X + column
+              Y = bounds.Y + row
+              Width = columns
+              Height = rows }
+
+        if
+            columns > 0
+            && rows > 0
+            && id > 0
+            && not (String.IsNullOrEmpty payload)
+            && target.Intersect visible = target
+        then
+            buffer.Graphics <-
+                ValueSome
+                    { Id = id
+                      Format = defaultArg format GraphicsFormat.KittyPng
+                      Column = target.X
+                      Row = target.Y
+                      Columns = columns
+                      Rows = rows
+                      Payload = payload }
+
     /// A painter for a region inside this one, in this painter's coordinates.
     member _.Region(column: int, row: int, columns: int, rows: int) =
         Painter(

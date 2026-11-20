@@ -157,21 +157,47 @@ let tests =
                 <| fun () ->
                     Expect.equal
                         (decode
-                            "\u001b]11;rgb:1e1e/2525/2e2e\u001b\\\u001b]10;rgb:ff/ee/dd\u0007\u001b[?1u\u001b[?2026;2$y\u001b[?62;22c\u001bP>|Ghostty 1.2\u001b\\\u001b[I\u001b[O")
+                            "\u001b]11;rgb:1e1e/2525/2e2e\u001b\\\u001b]10;rgb:ff/ee/dd\u0007\u001b[?1u\u001b[?2026;2$y\u001b_Gi=31;OK\u001b\\\u001b_Gi=42;OK\u001b\\\u001b[6;20;10t\u001b[?62;4;22c\u001bP>|Ghostty 1.2\u001b\\\u001b[I\u001b[O")
                         [ Reply(ColorReport(-2, 30uy, 37uy, 46uy))
                           Reply(ColorReport(-1, 255uy, 238uy, 221uy))
                           Reply(KeyboardFlags 1)
                           Reply(ModeReport(2026, 2))
-                          Reply(DeviceAttributes "62;22")
+                          Reply KittyGraphicsSupported
+                          Reply(CellPixelSize(10, 20))
+                          Reply(DeviceAttributes "62;4;22")
                           Reply(TerminalName "Ghostty 1.2")
                           FocusChange true
                           FocusChange false ]
-                        "replies"
+                        "replies swallow non-probe Kitty APC acks without leaking text"
+
+                    Expect.equal
+                        (decode "\u001b[6;0;10t\u001b[6;999;10t")
+                        []
+                        "out-of-range cell pixel reports are ignored"
 
                     Expect.equal
                         (decode "\u001b[?997;1nA\u001b[?997;2n")
                         [ Reply(ColorSchemeChanged 1); TextInput "A"; Reply(ColorSchemeChanged 2) ]
                         "color scheme reports are replies, while adjacent text stays text"
+
+                    Expect.equal
+                        (decode "\u001b_x")
+                        [ KeyInput(KeyPress.Of(Key.Character "_", Modifiers.Alt)); TextInput "x" ]
+                        "legacy Alt+_ followed by text decodes immediately without stalling on APC ST"
+
+                    let loneAltUnderscore = InputDecoder()
+
+                    Expect.equal
+                        (loneAltUnderscore.Feed(ReadOnlySpan(Text.Encoding.UTF8.GetBytes "\u001b_")))
+                        []
+                        "waits briefly for G"
+
+                    Expect.isTrue loneAltUnderscore.HasLoneEscape "marks ESC _ for 30ms quiet-period flush"
+
+                    Expect.equal
+                        (loneAltUnderscore.Flush())
+                        [ KeyInput(KeyPress.Of(Key.Character "_", Modifiers.Alt)) ]
+                        "lone ESC _ flushes cleanly to Alt+_"
 
                 testCase "every event decodes the same when input arrives one byte at a time"
                 <| fun () ->

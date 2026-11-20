@@ -16,7 +16,10 @@ type TestTerminalDevice
         ?synchronized: bool,
         ?colorUpdates: bool,
         ?colorUpdateSetting: int,
-        ?modeReports: bool
+        ?modeReports: bool,
+        ?sixel: bool,
+        ?kitty: bool,
+        ?cellPixels: int * int
     ) =
     let screen = VirtualTerminal(width, height)
     let gate = obj ()
@@ -70,7 +73,15 @@ type TestTerminalDevice
 
                     let setting = if screen.ModeEnabled mode then 1 else 2
                     Some(sprintf "\u001b[?%d;%d$y" mode setting)
-                | "device attributes" -> Some "\u001b[?62;22c"
+                | "kitty graphics" when defaultArg kitty false -> Some "\u001b_Gi=31;OK\u001b\\"
+                | "cell pixel size" -> cellPixels |> Option.map (fun (cw, ch) -> sprintf "\u001b[6;%d;%dt" ch cw)
+                | "device attributes" ->
+                    Some(
+                        if defaultArg sixel false then
+                            "\u001b[?62;4;22c"
+                        else
+                            "\u001b[?62;22c"
+                    )
                 | _ -> None
 
             answer

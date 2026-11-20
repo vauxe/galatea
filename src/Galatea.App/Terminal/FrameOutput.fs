@@ -123,6 +123,23 @@ module ColorPalette =
 
 /// Writes frames as terminal output, sending only the cells that changed.
 module FrameOutput =
+    let private sharedBuilder =
+        new Threading.ThreadLocal<StringBuilder>(fun () -> StringBuilder(4096))
+
+    let private acquireBuilder () =
+        let existing = sharedBuilder.Value
+        existing.Clear() |> ignore
+        existing
+
+    let private finishBuilder (builder: StringBuilder) =
+        let result = builder.ToString()
+
+        if builder.Capacity > 1048576 then
+            builder.Clear() |> ignore
+            builder.Capacity <- 65536
+
+        result
+
     let private escape = "\u001b"
 
     // Color channels and common cursor coordinates recur in every frame.
@@ -152,21 +169,38 @@ module FrameOutput =
         | Palette16, Indexed index when index < 16uy -> color
         | Palette16, Indexed index -> Indexed(ColorPalette.to16 (ColorPalette.rgbOfIndex index))
 
-    let private appendColor (builder: StringBuilder) ground color =
+    let private appendColor (builder: StringBuilder) (sep: bool) ground color =
         match color with
-        | Default -> ()
+        | Default -> false
         | Indexed index when index < 8uy && ground <> 58 ->
-            builder.Append(';').Append(invariant ((if ground = 38 then 30 else 40) + int index))
+            if sep then
+                builder.Append(';') |> ignore
+
+            builder.Append(invariant ((if ground = 38 then 30 else 40) + int index))
             |> ignore
+
+            true
         | Indexed index when index < 16uy && ground <> 58 ->
-            builder.Append(';').Append(invariant ((if ground = 38 then 90 else 100) + int index - 8))
+            if sep then
+                builder.Append(';') |> ignore
+
+            builder.Append(invariant ((if ground = 38 then 90 else 100) + int index - 8))
             |> ignore
+
+            true
         | Indexed index ->
-            builder.Append(';').Append(invariant ground).Append(";5;").Append(invariant (int index))
+            if sep then
+                builder.Append(';') |> ignore
+
+            builder.Append(invariant ground).Append(";5;").Append(invariant (int index))
             |> ignore
+
+            true
         | Rgb(r, g, b) ->
+            if sep then
+                builder.Append(';') |> ignore
+
             builder
-                .Append(';')
                 .Append(invariant ground)
                 .Append(";2;")
                 .Append(invariant (int r))
@@ -175,6 +209,8 @@ module FrameOutput =
                 .Append(';')
                 .Append(invariant (int b))
             |> ignore
+
+            true
 
     /// A complete SGR sequence: reset, then every attribute of the style.
     let private appendStyle options (builder: StringBuilder) (style: Style) =
@@ -202,11 +238,15 @@ module FrameOutput =
         if has TextAttributes.Strikethrough then
             builder.Append(";9") |> ignore
 
-        appendColor builder 38 (reduce options.ColorDepth style.Foreground)
-        appendColor builder 48 (reduce options.ColorDepth style.Background)
+        appendColor builder true 38 (reduce options.ColorDepth style.Foreground)
+        |> ignore
+
+        appendColor builder true 48 (reduce options.ColorDepth style.Background)
+        |> ignore
 
         if options.StyledUnderlines && has TextAttributes.Underline then
-            appendColor builder 58 (reduce options.ColorDepth style.UnderlineColor)
+            appendColor builder true 58 (reduce options.ColorDepth style.UnderlineColor)
+            |> ignore
 
         builder.Append('m') |> ignore
 
@@ -225,22 +265,25 @@ module FrameOutput =
 
             if foregroundChanged || backgroundChanged then
                 builder.Append(escape).Append('[') |> ignore
-                let start = builder.Length
-
-                let append ground color =
-                    if color = Default then
-                        builder.Append(';').Append(if ground = 38 then "39" else "49") |> ignore
-                    else
-                        appendColor builder ground color
+                let mutable hasParam = false
 
                 if foregroundChanged then
-                    append 38 foreground
+                    if foreground = Default then
+                        builder.Append("39") |> ignore
+                        hasParam <- true
+                    else
+                        hasParam <- appendColor builder false 38 foreground
 
                 if backgroundChanged then
-                    append 48 background
+                    if background = Default then
+                        if hasParam then
+                            builder.Append(';') |> ignore
 
-                // appendColor prefixes parameters with a separator; no reset is needed.
-                builder.Remove(start, 1).Append('m') |> ignore
+                        builder.Append("49") |> ignore
+                    else
+                        appendColor builder hasParam 48 background |> ignore
+
+                builder.Append('m') |> ignore
         else
             appendStyle options builder next
 
@@ -266,10 +309,20 @@ module FrameOutput =
         && text[0] >= '\u0300'
         && StringInfo.GetNextTextElementLength(previous + text, 0) > previous.Length
 
+    let inline private coveredBy (placement: GraphicsPlacement voption) x y =
+        match placement with
+        | ValueSome g -> x >= g.Column && x < g.Column + g.Columns && y >= g.Row && y < g.Row + g.Rows
+        | ValueNone -> false
+
     /// Output that turns the screen showing `previous` into `next`. Without a
     /// previous frame of the same size, the whole screen is cleared and drawn.
     /// Returns an empty string when nothing visible changed.
-    let render (options: OutputOptions) (previous: Frame voption) (next: Frame) =
+    let internal renderFrom
+        (options: OutputOptions)
+        (previous: Frame voption)
+        (staleGraphics: GraphicsPlacement voption)
+        (next: Frame)
+        =
         let cells = next.Cells
         let width, height = cells.Width, cells.Height
 
@@ -278,90 +331,241 @@ module FrameOutput =
             | ValueSome frame when frame.Cells.Width = width && frame.Cells.Height = height -> ValueSome frame
             | _ -> ValueNone
 
-        let changed x y =
+        let previousCursor =
             match before with
-            | ValueNone -> true
-            // A wide character's right half follows from the character itself.
-            | ValueSome frame -> cells[x, y] <> frame.Cells[x, y]
+            | ValueSome frame -> frame.Cursor
+            | ValueNone -> ValueNone
 
-        let body = StringBuilder()
+        let previousGraphics =
+            match previous with
+            | ValueSome frame -> frame.Cells.Graphics
+            | ValueNone -> staleGraphics
+
+        let activeGraphics = cells.Graphics
+        let hasActiveGfx = activeGraphics.IsSome
+        let hasPrevGfx = previousGraphics.IsSome
+        let rawNext = cells.RawCells
+
+        let rawPrev =
+            match before with
+            | ValueSome frame -> frame.Cells.RawCells
+            | ValueNone -> Array.empty
+
+        let hasBefore = before.IsSome
+        let output = acquireBuilder ()
+        let mutable hasBody = false
+        let mutable syncOpen = false
+
+        let startBody () =
+            if not hasBody then
+                hasBody <- true
+
+                if options.SynchronizedOutput then
+                    output.Append(escape).Append("[?2026h") |> ignore
+                    syncOpen <- true
+
+                output.Append(escape).Append("[?25l") |> ignore
+
         let mutable column, row = -1, -1
         let mutable style = Style.Default
         let mutable styled = false
         let mutable link = ""
         let mutable printed = ""
 
-        if before.IsNone then
-            body.Append(escape).Append("[0m").Append(escape).Append("[2J") |> ignore
+        if not hasBefore then
+            startBody ()
+            output.Append(escape).Append("[0m").Append(escape).Append("[2J") |> ignore
 
         for y = 0 to height - 1 do
+            let rowBase = y * width
+
             for x = 0 to width - 1 do
-                let cell = cells[x, y]
+                let idx = rowBase + x
+                let cell = rawNext[idx]
 
-                // After a full clear, default blank cells are already drawn.
-                if cell.Width > 0 && changed x y && (before.IsSome || cell <> Cell.blank) then
-                    // A cursor move ends the previous cluster, so adjacent cells stay separate.
-                    if column <> x || row <> y || joins printed cell.Text then
-                        appendMove body x y
+                if cell.Width > 0 then
+                    let occludedByGraphics =
+                        hasActiveGfx
+                        && coveredBy activeGraphics x y
+                        && (cell.Width = 1 || coveredBy activeGraphics (x + 1) y)
 
-                    let target =
-                        if options.Hyperlinks && safeLink cell.Style.Link then
-                            cell.Style.Link
-                        else
-                            ""
+                    if not occludedByGraphics then
+                        let isChanged =
+                            if not hasBefore then
+                                cell <> Cell.blank
+                            else
+                                cell <> rawPrev[idx]
+                                || (hasPrevGfx
+                                    && (coveredBy previousGraphics x y
+                                        || (cell.Width = 2 && coveredBy previousGraphics (x + 1) y)))
 
-                    let visible = { cell.Style with Link = "" }
+                        if isChanged then
+                            startBody ()
 
-                    if not styled || visible <> style then
-                        if styled then
-                            appendStyleChange options body style visible
-                        else
-                            appendStyle options body visible
+                            // A cursor move ends the previous cluster, so adjacent cells stay separate.
+                            if column <> x || row <> y || joins printed cell.Text then
+                                appendMove output x y
 
-                        style <- visible
-                        styled <- true
+                            let target =
+                                if options.Hyperlinks && safeLink cell.Style.Link then
+                                    cell.Style.Link
+                                else
+                                    ""
 
-                    if target <> link then
-                        appendLink body target
-                        link <- target
+                            let visible =
+                                if String.IsNullOrEmpty cell.Style.Link then
+                                    cell.Style
+                                else
+                                    { cell.Style with Link = "" }
 
-                    body.Append(cell.Text) |> ignore
-                    printed <- cell.Text
-                    // After the last column the terminal defers wrapping, and no cell
-                    // matches that column, so the next cell always moves explicitly.
-                    column <- x + cell.Width
-                    row <- y
+                            if not styled || visible <> style then
+                                if styled then
+                                    appendStyleChange options output style visible
+                                else
+                                    appendStyle options output visible
 
-        let previousCursor =
-            match before with
-            | ValueSome frame -> frame.Cursor
-            | ValueNone -> ValueNone
+                                style <- visible
+                                styled <- true
 
-        if body.Length = 0 && before.IsSome && previousCursor = next.Cursor then
-            ""
-        else
-            let output = StringBuilder()
+                            if target <> link then
+                                appendLink output target
+                                link <- target
 
-            if options.SynchronizedOutput then
-                output.Append(escape).Append("[?2026h") |> ignore
+                            output.Append(cell.Text) |> ignore
+                            printed <- cell.Text
+                            // After the last column the terminal defers wrapping, and no cell
+                            // matches that column, so the next cell always moves explicitly.
+                            column <- x + cell.Width
+                            row <- y
 
-            if body.Length > 0 then
-                output.Append(escape).Append("[?25l").Append(body) |> ignore
+        let graphicsNeedsUpdate =
+            if hasBefore then
+                previousGraphics <> activeGraphics
+            else
+                previousGraphics.IsSome || activeGraphics.IsSome
 
+        if graphicsNeedsUpdate then
+            let deleteKitty (old: GraphicsPlacement) =
+                if old.Format = GraphicsFormat.KittyPng then
+                    startBody ()
+
+                    if link <> "" then
+                        appendLink output ""
+                        link <- ""
+
+                    output
+                        .Append(escape)
+                        .Append("_Ga=d,d=i,i=")
+                        .Append(invariant old.Id)
+                        .Append(",q=2")
+                        .Append(escape)
+                        .Append('\\')
+                    |> ignore
+
+            // Large Sixel/Kitty streams are emitted outside DEC mode 2026 so terminal
+            // synchronized-update buffers never overflow or time out mid-sequence.
+            let placeGraphics (next: GraphicsPlacement) =
                 if link <> "" then
                     appendLink output ""
+                    link <- ""
 
                 if styled && style <> Style.Default then
                     output.Append(escape).Append("[0m") |> ignore
+                    style <- Style.Default
+                    styled <- false
+
+                if syncOpen then
+                    output.Append(escape).Append("[?2026l") |> ignore
+                    syncOpen <- false
+                elif not hasBody then
+                    hasBody <- true
+                    output.Append(escape).Append("[?25l") |> ignore
+
+                match next.Format with
+                | GraphicsFormat.KittyPng ->
+                    appendMove output next.Column next.Row
+                    let payload = next.Payload
+                    let mutable offset = 0
+
+                    while offset < payload.Length do
+                        let chunkLen = min 2048 (payload.Length - offset)
+                        let more = if offset + chunkLen < payload.Length then 1 else 0
+
+                        if offset = 0 then
+                            output
+                                .Append(escape)
+                                .Append("_Ga=T,f=100,i=")
+                                .Append(invariant next.Id)
+                                .Append(",p=1,c=")
+                                .Append(invariant next.Columns)
+                                .Append(",r=")
+                                .Append(invariant next.Rows)
+                                .Append(",C=1,q=2,m=")
+                                .Append(invariant more)
+                                .Append(';')
+                            |> ignore
+                        else
+                            output.Append(escape).Append("_Gq=2,m=").Append(invariant more).Append(';')
+                            |> ignore
+
+                        output.Append(payload, offset, chunkLen).Append(escape).Append('\\') |> ignore
+                        offset <- offset + chunkLen
+                | GraphicsFormat.SixelDcs ->
+                    let touchesBottom = next.Row + next.Rows >= height
+
+                    if touchesBottom then
+                        output.Append(escape).Append("[?8452h") |> ignore
+
+                    appendMove output next.Column next.Row
+                    output.Append(next.Payload) |> ignore
+
+                    if touchesBottom then
+                        output.Append(escape).Append("[?8452l") |> ignore
+
+            match previousGraphics, activeGraphics with
+            | ValueSome old, ValueNone -> deleteKitty old
+            | ValueSome old, ValueSome next when hasBefore && old = next -> ()
+            | prevOpt, ValueSome next ->
+                match prevOpt with
+                | ValueSome old when next.Format <> GraphicsFormat.KittyPng || old.Id <> next.Id -> deleteKitty old
+                | _ -> ()
+
+                placeGraphics next
+            | ValueNone, ValueNone -> ()
+
+        if not hasBody && hasBefore && previousCursor = next.Cursor then
+            ""
+        elif not hasBody then
+            if options.SynchronizedOutput then
+                output.Append(escape).Append("[?2026h") |> ignore
 
             match next.Cursor with
             | ValueSome(struct (x, y)) ->
                 appendMove output (max 0 (min (width - 1) x)) (max 0 (min (height - 1) y))
                 output.Append(escape).Append("[?25h") |> ignore
-            | ValueNone when body.Length = 0 -> output.Append(escape).Append("[?25l") |> ignore
-            | ValueNone -> ()
+            | ValueNone -> output.Append(escape).Append("[?25l") |> ignore
 
             if options.SynchronizedOutput then
                 output.Append(escape).Append("[?2026l") |> ignore
 
-            output.ToString()
+            finishBuilder output
+        else
+            if link <> "" then
+                appendLink output ""
+
+            if styled && style <> Style.Default then
+                output.Append(escape).Append("[0m") |> ignore
+
+            match next.Cursor with
+            | ValueSome(struct (x, y)) ->
+                appendMove output (max 0 (min (width - 1) x)) (max 0 (min (height - 1) y))
+                output.Append(escape).Append("[?25h") |> ignore
+            | ValueNone -> ()
+
+            if syncOpen then
+                output.Append(escape).Append("[?2026l") |> ignore
+
+            finishBuilder output
+
+    let render (options: OutputOptions) (previous: Frame voption) (next: Frame) =
+        renderFrom options previous ValueNone next

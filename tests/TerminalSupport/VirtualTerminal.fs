@@ -353,6 +353,7 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
 
             keyboardFlags.Push(parseInt (parameters.Split(';')[0]) 0)
         | '>', "", 'q' -> queries.Add "XTVERSION"
+        | '\000', "", 't' when parameters = "16" -> queries.Add "cell pixel size"
         | '\000', "", 'c'
         | '>', "", 'c' -> queries.Add "device attributes"
         | '\000', "", 'H'
@@ -486,6 +487,14 @@ type VirtualTerminal(initialWidth: int, initialHeight: int) =
                         else
                             if introducer = ']' then
                                 osc (text.Substring(i + 2, ending - i - 2))
+                            elif introducer = '_' then
+                                let apc = text.Substring(i + 2, ending - i - 2)
+
+                                if
+                                    apc.StartsWith("Gi=31,", StringComparison.Ordinal)
+                                    && apc.Contains("a=q", StringComparison.Ordinal)
+                                then
+                                    queries.Add "kitty graphics"
 
                             i <- ending + length
                     | '7' ->

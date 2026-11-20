@@ -1,6 +1,7 @@
 namespace Galatea.Terminal
 
 open System
+open System.Buffers
 open System.IO
 open System.Runtime.InteropServices
 open System.Text
@@ -184,39 +185,46 @@ type UnixTerminalDevice() =
             if writer < 0 then
                 invalidOp "Terminal output is not started."
 
-            let bytes = Encoding.UTF8.GetBytes text
-            let pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-            let descriptors = [| PollDescriptor(Descriptor = writer, Events = 4s) |]
-            let mutable offset = 0
+            if text.Length > 0 then
+                let maxBytes = Encoding.UTF8.GetMaxByteCount text.Length
+                let rented = ArrayPool<byte>.Shared.Rent maxBytes
 
-            try
-                while offset < bytes.Length do
-                    cancellation.ThrowIfCancellationRequested()
+                try
+                    let byteLen = Encoding.UTF8.GetBytes(text.AsSpan(), rented.AsSpan())
+                    let pinned = GCHandle.Alloc(rented, GCHandleType.Pinned)
+                    let descriptors = [| PollDescriptor(Descriptor = writer, Events = 4s) |]
+                    let mutable offset = 0
 
-                    let written =
-                        Libc.write (
-                            writer,
-                            pinned.AddrOfPinnedObject() + nativeint offset,
-                            unativeint (bytes.Length - offset)
-                        )
+                    try
+                        while offset < byteLen do
+                            cancellation.ThrowIfCancellationRequested()
 
-                    if written > 0n then
-                        offset <- offset + int written
-                    else
-                        let error = Marshal.GetLastPInvokeError()
+                            let written =
+                                Libc.write (
+                                    writer,
+                                    pinned.AddrOfPinnedObject() + nativeint offset,
+                                    unativeint (min 32768 (byteLen - offset))
+                                )
 
-                        if written < 0n && error = 4 then
-                            ()
-                        elif written < 0n && (error = 11 || error = 35) then
-                            descriptors[0].Returned <- 0s
-                            let ready = Libc.poll (descriptors, 1un, 25)
+                            if written > 0n then
+                                offset <- offset + int written
+                            else
+                                let error = Marshal.GetLastPInvokeError()
 
-                            if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
-                                raise (IOException "Cannot wait for terminal output.")
-                        else
-                            raise (IOException $"Cannot write to the terminal (errno %d{error}).")
-            finally
-                pinned.Free()
+                                if written < 0n && error = 4 then
+                                    ()
+                                elif written < 0n && (error = 11 || error = 35) then
+                                    descriptors[0].Returned <- 0s
+                                    let ready = Libc.poll (descriptors, 1un, 25)
+
+                                    if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
+                                        raise (IOException "Cannot wait for terminal output.")
+                                else
+                                    raise (IOException $"Cannot write to the terminal (errno %d{error}).")
+                    finally
+                        pinned.Free()
+                finally
+                    ArrayPool<byte>.Shared.Return rented
 
         [<CLIEvent>]
         member _.Resized = resized.Publish
@@ -356,53 +364,60 @@ type WindowsTerminalDevice() =
             )
 
         member _.Write(text: string, cancellation) =
-            use thread = Kernel32.OpenThread(1u, false, Kernel32.GetCurrentThreadId())
+            if text.Length > 0 then
+                use thread = Kernel32.OpenThread(1u, false, Kernel32.GetCurrentThreadId())
 
-            if thread.IsInvalid then
-                raise (IOException "Cannot open the terminal writer thread.")
-            // Retry cancellation across the gap between checking the token and
-            // entering WriteFile. Stop callbacks before this thread can write again.
-            use timer =
-                new Timer(
-                    (fun _ -> Kernel32.CancelSynchronousIo thread |> ignore),
-                    null,
-                    Timeout.Infinite,
-                    Timeout.Infinite
-                )
+                if thread.IsInvalid then
+                    raise (IOException "Cannot open the terminal writer thread.")
+                // Retry cancellation across the gap between checking the token and
+                // entering WriteFile. Stop callbacks before this thread can write again.
+                use timer =
+                    new Timer(
+                        (fun _ -> Kernel32.CancelSynchronousIo thread |> ignore),
+                        null,
+                        Timeout.Infinite,
+                        Timeout.Infinite
+                    )
 
-            let registration = cancellation.Register(fun () -> timer.Change(0, 10) |> ignore)
-            let bytes = Encoding.UTF8.GetBytes text
-            let pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned)
-            let mutable offset = 0
+                let maxBytes = Encoding.UTF8.GetMaxByteCount text.Length
+                let rented = ArrayPool<byte>.Shared.Rent(max 1 maxBytes)
 
-            try
-                while offset < bytes.Length do
-                    cancellation.ThrowIfCancellationRequested()
-                    let mutable written = 0u
+                try
+                    let byteLen = Encoding.UTF8.GetBytes(text.AsSpan(), rented.AsSpan())
+                    let pinned = GCHandle.Alloc(rented, GCHandleType.Pinned)
+                    let registration = cancellation.Register(fun () -> timer.Change(0, 10) |> ignore)
+                    let mutable offset = 0
 
-                    if
-                        not (
-                            Kernel32.WriteFile(
-                                output,
-                                pinned.AddrOfPinnedObject() + nativeint offset,
-                                uint32 (bytes.Length - offset),
-                                &written,
-                                0n
-                            )
-                        )
-                    then
-                        let error = Marshal.GetLastPInvokeError()
-                        cancellation.ThrowIfCancellationRequested()
-                        raise (IOException $"Cannot write to the Windows console (error %d{error}).")
+                    try
+                        while offset < byteLen do
+                            cancellation.ThrowIfCancellationRequested()
+                            let mutable written = 0u
 
-                    if written = 0u then
-                        raise (IOException "Windows console output made no progress.")
+                            if
+                                not (
+                                    Kernel32.WriteFile(
+                                        output,
+                                        pinned.AddrOfPinnedObject() + nativeint offset,
+                                        uint32 (min 16384 (byteLen - offset)),
+                                        &written,
+                                        0n
+                                    )
+                                )
+                            then
+                                let error = Marshal.GetLastPInvokeError()
+                                cancellation.ThrowIfCancellationRequested()
+                                raise (IOException $"Cannot write to the Windows console (error %d{error}).")
 
-                    offset <- offset + int written
-            finally
-                registration.Dispose()
-                timer.DisposeAsync().AsTask().GetAwaiter().GetResult()
-                pinned.Free()
+                            if written = 0u then
+                                raise (IOException "Windows console output made no progress.")
+
+                            offset <- offset + int written
+                    finally
+                        registration.Dispose()
+                        timer.DisposeAsync().AsTask().GetAwaiter().GetResult()
+                        pinned.Free()
+                finally
+                    ArrayPool<byte>.Shared.Return rented
 
         [<CLIEvent>]
         member _.Resized = resized.Publish

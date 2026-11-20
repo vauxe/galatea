@@ -66,12 +66,13 @@ type internal TerminalPresentation<'Layout>() =
     member _.Prepare(options, frame, layout, startedAt) =
         requireIdle ()
 
-        let baseline =
+        let baseline, staleGraphics =
             match displayed with
-            | Some(version, frame, _) when version = generation -> ValueSome frame
-            | _ -> ValueNone
+            | Some(version, oldFrame, _) when version = generation -> ValueSome oldFrame, ValueNone
+            | Some(_, oldFrame, _) -> ValueNone, oldFrame.Cells.Graphics
+            | None -> ValueNone, ValueNone
 
-        let text = FrameOutput.render options baseline frame
+        let text = FrameOutput.renderFrom options baseline staleGraphics frame
 
         { Frame = frame
           Layout = layout

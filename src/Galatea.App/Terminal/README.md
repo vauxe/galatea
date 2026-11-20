@@ -10,11 +10,11 @@ They use no Runtime types and define no client-protocol or conversation policy.
 | files | responsibility |
 |---|---|
 | [TextWidth.fs](TextWidth.fs) | Split text into grapheme clusters and measure their terminal columns. |
-| [Style.fs](Style.fs), [CellBuffer.fs](CellBuffer.fs) | Represent styles (including `TextAttributes.Dim`) and hyperlinks, store styled cells, apply backdrop scrim dimming via `CellBuffer.Dim`, and clip drawing without splitting wide characters. |
-| [FrameOutput.fs](FrameOutput.fs) | Compare frames and emit changed cells, colors, and cursor position. |
-| [Keys.fs](Keys.fs), [InputDecoder.fs](InputDecoder.fs) | Represent input events and decode fragmented keys, paste, pointer input, and terminal replies. |
+| [Style.fs](Style.fs), [CellBuffer.fs](CellBuffer.fs) | Represent styles (including `TextAttributes.Dim`) and hyperlinks, store styled cells and optional Kitty or Sixel `GraphicsPlacement` metadata, apply backdrop scrim dimming via `CellBuffer.Dim`, and clip drawing without splitting wide characters. |
+| [FrameOutput.fs](FrameOutput.fs) | Compare frames and emit changed cells, colors, Kitty APC or Sixel DCS graphics placements and cleanup, and cursor position. |
+| [Keys.fs](Keys.fs), [InputDecoder.fs](InputDecoder.fs) | Represent input events and decode fragmented keys, paste, pointer input, and terminal replies (including Kitty `a=q` graphics acknowledgments, DA1 Sixel attributes, and `CSI 16 t` cell pixel dimensions) while swallowing non-probe APC/PM strings. |
 | [TextEditor.fs](TextEditor.fs) | Edit immutable text with selection and undo. Move and delete at grapheme boundaries. |
-| [UiElement.fs](UiElement.fs), [UiLayout.fs](UiLayout.fs) | Describe, arrange, and draw controls, scrolling regions, `Ui.scrimModal` overlays, and focus targets. |
+| [UiElement.fs](UiElement.fs), [UiLayout.fs](UiLayout.fs) | Describe, arrange, and draw controls, scrolling regions, `Painter.PlaceGraphics`, `Ui.scrimModal` overlays, and focus targets. |
 | [UiMailbox.fs](UiMailbox.fs), [TerminalPresentation.fs](TerminalPresentation.fs), [TerminalWriter.fs](TerminalWriter.fs) | Bound admission, pair writes with displayed layouts, and serialize cancellable output. |
 | [UiApp.fs](UiApp.fs) | Dispatch events, prepare and render invalidated frames, query capabilities, and restore terminal modes. |
 | [TerminalDevice.fs](TerminalDevice.fs) | Provide Unix terminal and Windows console input and output devices. |
