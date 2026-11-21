@@ -89,11 +89,13 @@ type CallRecord =
       arguments_complete: bool
       subject: string option }
 
-/// A finished tool call. `text` is a bounded preview; returned parts follow the message part rules.
+/// A finished tool call. `text` is cut at the record text limit when `complete` is false; returned parts follow the
+/// message part rules.
 type OutcomeRecord =
     { kind: OutcomeKind
       text: string
-      parts: HistoryPart list }
+      parts: HistoryPart list
+      complete: bool }
 
 /// One stored message. Members that do not apply to its `kind` are absent. Text members are cut at the record
 /// text limit when `complete` is false; `record_text` reads the full text by the message ID.

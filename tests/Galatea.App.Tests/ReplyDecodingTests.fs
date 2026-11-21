@@ -307,7 +307,7 @@ let tests =
               let both =
                   mutate (Notification.Message(HistoryResponseFixtures.started "s" "m3" None 1L "c" "t")) (fun root ->
                       (child root "message")["outcome"] <-
-                          JsonNode.Parse """{"kind":"returned","text":"","parts":[]}""")
+                          JsonNode.Parse """{"kind":"returned","text":"","parts":[],"complete":true}""")
 
               Expect.isError (decode both) "a result is finished or started, not both"
 

@@ -22,9 +22,10 @@ On connection the host sends `host` metadata, then a `session` snapshot for ever
 Snapshot notifications and Session queries share one validation. Snapshots are applied in arrival order.
 
 Every stored message arrives as a `message` notification and every task change as a `task` notification, so a connected client holds the conversation as it grows.
-Messages are immutable and identified by ID; a message's `sequence` orders it in the store.
+Messages are identified by ID and change only when queued input joins the path, which resends it with its `parent`.
+The path is the walk through `parent` links from its newest message; `sequence` orders arrival, not the path, because queued input keeps its arrival sequence.
 A snapshot's `head` names the newest message on the active path. When the head is a message the client has not read, the client reads history after the newest message it holds, paging until it reaches the head; this repairs a reconnect or a missed notification.
-When the head moves back to a message the client holds, the path was rewound: the client reloads the conversation, keeps local drafts, and drops provisional output.
+When the head moves back to a message the client holds that a held message follows, the path was rewound: the client reloads the conversation, keeps local drafts, and drops provisional output. A branch that a rewind abandoned while the client was away leaves the path once the newer branch is read.
 
 Live notifications go to every connected client; receipts and query results go only to the requester.
 A `delta` is provisional text of the model step that follows message `after`; the stored assistant message replaces it without duplication, and deltas can be lost on disconnection.
@@ -150,7 +151,7 @@ List replies reject duplicate Session IDs and parent cycles before updating clie
 | `source` | Who produced input: `user`, `agent:<session>`, `task:<task>`, or `harness:<name>`. |
 | `parts`, `part_count` | Text, saved-output references, and media, up to 32 parts. |
 | `reasoning`, `tool_calls`, `model` | An assistant turn's visible reasoning, its tool calls (`id`, `name`, `arguments`, and the `subject` its tool names), and its model. |
-| `call_id`, `outcome`, `task` | A result's call, and either its finished outcome (`kind`: `returned`, `failed`, `denied`, `cancelled`, or `unknown`; `text`; `parts`) or the task it started. |
+| `call_id`, `outcome`, `task` | A result's call, and either its finished outcome (`kind`: `returned`, `failed`, `denied`, `cancelled`, or `unknown`; `text`; `parts`; `complete`, false when `text` was cut) or the task it started. |
 | `text` | A summary's or notice's text. |
 | `complete` | False when a text member was cut at the record limit; `record_text` reads the full text. |
 

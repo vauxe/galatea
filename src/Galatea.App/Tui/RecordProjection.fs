@@ -187,7 +187,7 @@ module RecordProjection =
                             approval = Some awaitingUser }
                 else
                     None
-            availability = availability entry.call.arguments_complete }
+            availability = availability (entry.call.arguments_complete && (outcome |> Option.forall _.complete)) }
 
     /// Every display item of a conversation, oldest first. `chain` is the active path followed by queued input.
     let items (chain: MessageSnapshot list) (tasks: TaskSnapshot list) =

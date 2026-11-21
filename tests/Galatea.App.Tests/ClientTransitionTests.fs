@@ -97,6 +97,27 @@ let tests =
                     let at head =
                         ClientEvent.Received(Notification.Session { session with head = Some head })
 
+                    // Inputs on one path: each follows the one before it.
+                    let historyPage id (_: int64) (_: string option) (positions: int64 list) state =
+                        let messages =
+                            positions
+                            |> List.mapi (fun index position ->
+                                HistoryResponseFixtures.user
+                                    "s"
+                                    (string position)
+                                    (if index = 0 then
+                                         None
+                                     else
+                                         Some(string positions[index - 1]))
+                                    position
+                                    ("message " + string position))
+
+                        step
+                            (ClientEvent.Received(
+                                Notification.History(id, HistoryResponseFixtures.page messages [] None)
+                            ))
+                            state
+
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
                         |> withEditor (EditorKey.Message "main") (TextEditor("unsent draft"))
@@ -325,6 +346,145 @@ let tests =
                     Expect.isNone quoted.panel "a marker inside code is ordinary text"
                     let shell = initial |> step (ClientAction.InsertComposerText "!")
                     Expect.isTrue (ClientState.conversation shell).shellMode "shell prefix changes the input mode"
+
+                testCase "queued input joins the path after the turn it followed and is not a rewind"
+                <| fun () ->
+                    let receive notification state =
+                        ClientTransition.update 100 30 (ClientEvent.Received notification) state |> fst
+
+                    let message record state =
+                        receive (Notification.Message record) state
+
+                    let at head state =
+                        receive (Notification.Session { session with head = Some head }) state
+
+                    // M arrives while the step runs (sequence 2), then joins the path after the result (sequence 4).
+                    let queued =
+                        { HistoryResponseFixtures.user "s" "m" None 2L "while working" with
+                            queued = true }
+
+                    let state =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> at "u"
+                        |> message (HistoryResponseFixtures.user "s" "u" None 1L "start")
+                        |> message queued
+                        |> message (
+                            HistoryResponseFixtures.assistant
+                                "s"
+                                "a"
+                                (Some "u")
+                                3L
+                                ""
+                                [ HistoryResponseFixtures.call "c" "run" "{}" ]
+                        )
+                        |> message (
+                            HistoryResponseFixtures.finished
+                                "s"
+                                "r"
+                                (Some "a")
+                                4L
+                                "c"
+                                (HistoryResponseFixtures.outcome OutcomeKind.Returned "ok")
+                        )
+                        |> at "r"
+                        |> message
+                            { queued with
+                                queued = false
+                                parent = Some "r" }
+                        |> at "m"
+
+                    Expect.equal
+                        (state.records["s"] |> SessionRecords.chain |> List.map _.id)
+                        [ "u"; "a"; "r"; "m" ]
+                        "the path follows parents, not arrival sequences"
+
+                    Expect.isFalse
+                        (ClientState.headRewound { session with head = Some "m" } state)
+                        "attaching queued input is not a rewind"
+
+                    Expect.isTrue
+                        (state.conversations["main"].items.ContainsKey "input:m")
+                        "the conversation keeps its rows"
+
+                    Expect.isTrue
+                        (ClientState.headRewound { session with head = Some "u" } state)
+                        "a head that a held message follows is a rewind"
+
+                testCase "an abandoned branch read after reconnecting leaves the path and its rows disappear"
+                <| fun () ->
+                    let receive notification state =
+                        ClientTransition.update 100 30 (ClientEvent.Received notification) state |> fst
+
+                    let message record state =
+                        receive (Notification.Message record) state
+
+                    let state =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> receive (Notification.Session { session with head = Some "x" })
+                        |> message (HistoryResponseFixtures.user "s" "x" None 1L "kept")
+                        |> message (HistoryResponseFixtures.user "s" "y" (Some "x") 2L "abandoned")
+                        // Another window rewound to x and continued with n while this one was away.
+                        |> message (HistoryResponseFixtures.user "s" "n" (Some "x") 3L "newer")
+
+                    Expect.equal
+                        (state.records["s"] |> SessionRecords.chain |> List.map _.id)
+                        [ "x"; "n" ]
+                        "the newest branch is the path"
+
+                    Expect.isFalse (state.conversations["main"].items.ContainsKey "input:y") "the abandoned row is gone"
+                    Expect.isTrue (state.conversations["main"].items.ContainsKey "input:n") "the newer row is shown"
+
+                testCase "cut tool output is partial and history restores the Calls of its tasks"
+                <| fun () ->
+                    let cut =
+                        { HistoryResponseFixtures.outcome OutcomeKind.Returned "first 4 KiB" with
+                            complete = false }
+
+                    let assistant =
+                        HistoryResponseFixtures.assistant
+                            "s"
+                            "a"
+                            None
+                            1L
+                            ""
+                            [ HistoryResponseFixtures.call "c1" "run" "{}"
+                              HistoryResponseFixtures.call "c2" "run" "{}" ]
+
+                    let items =
+                        RecordProjection.items
+                            [ assistant; HistoryResponseFixtures.finished "s" "r" (Some "a") 2L "c1" cut ]
+                            []
+
+                    Expect.equal
+                        (items |> List.find (fun item -> item.id = "call:a/c1") |> _.availability)
+                        ContentAvailability.Chunked
+                        "a cut result is not exact"
+
+                    let initial, effects =
+                        ClientTransition.update
+                            100
+                            30
+                            (ClientEvent.Received(Notification.Session { session with head = Some "a" }))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    let id, _ = historyRequest effects
+
+                    let waiting =
+                        HistoryResponseFixtures.task "s" "t2" "c2" "run" TaskRunState.Waiting None
+
+                    let loaded, _ =
+                        ClientTransition.update
+                            100
+                            30
+                            (ClientEvent.Received(
+                                Notification.History(id, HistoryResponseFixtures.page [ assistant ] [ waiting ] None)
+                            ))
+                            initial
+
+                    Expect.equal
+                        (loaded.calls.TryFind "a/c2" |> Option.map _.state)
+                        (Some CallRunState.Blocked)
+                        "a task waiting for approval restores its Call from history"
 
                 testCase "leaving a shared host with running work asks whether to keep or stop it"
                 <| fun () ->

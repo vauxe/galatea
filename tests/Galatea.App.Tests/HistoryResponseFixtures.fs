@@ -63,7 +63,10 @@ let assistant session id (after: string option) sequence text (calls: CallRecord
     |> withText text
 
 let outcome kind text : OutcomeRecord =
-    { kind = kind; text = text; parts = [] }
+    { kind = kind
+      text = text
+      parts = []
+      complete = true }
 
 let finished session id parent sequence callId (result: OutcomeRecord) =
     { message session id parent sequence MessageKind.Result with

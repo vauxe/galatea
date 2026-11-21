@@ -188,15 +188,15 @@ module internal ClientState =
             state.records.TryFind snapshot.session
             |> Option.forall (fun records -> not (records.messages.ContainsKey head)))
 
-    /// Whether the head moved back to a message this client holds, abandoning newer messages: a rewind.
+    /// Whether the head moved back to a message this client holds, abandoning the messages that followed it: a
+    /// rewind. A head that a held message follows is behind the path; sequences cannot tell, because queued input
+    /// joins the path with its earlier arrival sequence.
     let headRewound (snapshot: SessionSnapshot) (state: ClientSnapshot) =
         match snapshot.head, state.records.TryFind snapshot.session with
         | Some head, Some records ->
-            match records.messages.TryFind head with
-            | Some current ->
-                records.messages
-                |> Map.exists (fun _ message -> not message.queued && message.sequence > current.sequence)
-            | None -> false
+            records.messages.ContainsKey head
+            && records.messages
+               |> Map.exists (fun _ message -> not message.queued && message.parent = Some head)
         | None, Some records -> records.messages |> Map.exists (fun _ message -> not message.queued)
         | _ -> false
 
@@ -874,13 +874,14 @@ module internal LeaveChoices =
     let keep = "Keep running in background"
     let stop = "Stop work and leave"
 
-    /// Sessions of an attached shared host whose work is running.
+    /// Sessions whose work runs in the attached shared host, including work other windows started there. Sessions
+    /// another host runs are not this host's to stop.
     let running (state: ClientSnapshot) =
         match state.host |> Option.map _.mode with
         | Some HostMode.Shared ->
             state.sessions
             |> Map.toList
             |> List.map snd
-            |> List.filter (fun session -> session.state = SessionRunState.Running)
+            |> List.filter (fun session -> session.state = SessionRunState.Running && session.owner_host.IsNone)
             |> List.sortBy _.session
         | _ -> []

@@ -1,7 +1,6 @@
 namespace Galatea.Tui
 
 open System.Text.Json.Serialization
-open Galatea.App.ResultWorkflow
 open Galatea.Protocol
 
 // Display values the client derives from stored messages and tasks. None of them travels on the protocol.
@@ -158,31 +157,13 @@ type CallTargetView =
         | _ -> false
 
 
-/// Review status belongs to the command; it does not describe process completion.
+/// A call's permission status; it does not describe process completion. Derived calls wait for the user.
 type ApprovalSnapshot =
     { reviewer: string
       status: string
       rationale: string }
 
-module ApprovalSnapshot =
-    let reviewerKeys = [ "model"; "user" ]
-
-    let statusKeys =
-        [ "reviewing"; "awaiting_user"; "approved"; "denied"; "failed"; "cancelled" ]
-
-    let validate (path: string) (approval: ApprovalSnapshot) =
-        let at = ReplyChecks.at path
-
-        result {
-            do! check (List.contains approval.reviewer reviewerKeys) (at "reviewer" + " is not a known reviewer.")
-
-            do! check (List.contains approval.status statusKeys) (at "status" + " is not a known review status.")
-
-            return approval
-        }
-
-
-/// The facts a client needs about a retained item. The host writes only the members that apply to it.
+/// The facts a client needs about a displayed item.
 type ItemMetadata =
     { starts_turn: bool option
       included_inputs: string list option

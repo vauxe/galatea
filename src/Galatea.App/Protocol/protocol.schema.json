@@ -1191,12 +1191,16 @@
               "items": {
                 "$ref": "#/properties/parts/items"
               }
+            },
+            "complete": {
+              "type": "boolean"
             }
           },
           "required": [
             "kind",
             "text",
-            "parts"
+            "parts",
+            "complete"
           ]
         },
         "task": {
@@ -1316,12 +1320,16 @@
                   "preview"
                 ]
               }
+            },
+            "complete": {
+              "type": "boolean"
             }
           },
           "required": [
             "kind",
             "text",
-            "parts"
+            "parts",
+            "complete"
           ]
         },
         "output": {
@@ -1474,12 +1482,16 @@
               "preview"
             ]
           }
+        },
+        "complete": {
+          "type": "boolean"
         }
       },
       "required": [
         "kind",
         "text",
-        "parts"
+        "parts",
+        "complete"
       ],
       "additionalProperties": false
     },
@@ -1722,12 +1734,16 @@
                     "items": {
                       "$ref": "#/properties/messages/items/properties/parts/items"
                     }
+                  },
+                  "complete": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
                   "kind",
                   "text",
-                  "parts"
+                  "parts",
+                  "complete"
                 ]
               },
               "task": {
@@ -1812,12 +1828,16 @@
                   },
                   "parts": {
                     "$ref": "#/properties/messages/items/properties/outcome/properties/parts"
+                  },
+                  "complete": {
+                    "type": "boolean"
                   }
                 },
                 "required": [
                   "kind",
                   "text",
-                  "parts"
+                  "parts",
+                  "complete"
                 ]
               },
               "output": {

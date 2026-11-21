@@ -76,6 +76,14 @@ module internal Supervisor =
         | :? IOException
         | :? UnauthorizedAccessException -> None
 
+    /// Whether another process holds the supervisor lock, so a background host is starting or running.
+    let private startingElsewhere directory =
+        match BackendDiscovery.claimSupervisor directory with
+        | Ok claim ->
+            claim.Dispose()
+            false
+        | Error _ -> true
+
     /// The running shared host's endpoint, starting the background host when none runs.
     let ensure directory (cancellation: CancellationToken) =
         task {
@@ -93,20 +101,16 @@ module internal Supervisor =
                     match sharedHost directory with
                     | Error detail -> outcome <- Some(Error detail)
                     | Ok(Some endpoint) -> outcome <- Some(Ok endpoint)
-                    | Ok None when child.HasExited ->
-                        // Another launch can win the supervisor lock; its record appears shortly.
-                        do! Task.Delay(200, cancellation)
-
-                        match sharedHost directory with
-                        | Ok(Some endpoint) -> outcome <- Some(Ok endpoint)
-                        | _ ->
-                            let detail =
-                                logTail directory
-                                |> Option.defaultValue $"it exited with code %d{child.ExitCode}"
-
-                            outcome <- Some(Error("The background host did not start: " + detail))
                     | Ok None when DateTimeOffset.UtcNow > deadline ->
                         outcome <- Some(Error "The background host did not start within 60 seconds.")
+                    | Ok None when child.HasExited && not (startingElsewhere directory) ->
+                        let detail =
+                            logTail directory
+                            |> Option.defaultValue $"it exited with code %d{child.ExitCode}"
+
+                        outcome <- Some(Error("The background host did not start: " + detail))
+                    // A child that lost the supervisor lock to a concurrent launch exits; the winner publishes its
+                    // record once it listens, after loading configuration and starting its tools.
                     | Ok None -> do! Task.Delay(100, cancellation)
 
                 return outcome.Value

@@ -215,9 +215,12 @@ module internal BackendProjection =
             | Outcome.Cancelled -> OutcomeKind.Cancelled, []
             | Outcome.Unknown _ -> OutcomeKind.Unknown, []
 
+        let text, cut = capped partTextBytes (outcomeText outcome)
+
         { kind = kind
-          text = fst (capped partTextBytes (outcomeText outcome))
-          parts = parts |> List.truncate maximumParts |> List.map (historyPart files) }
+          text = text
+          parts = parts |> List.truncate maximumParts |> List.map (historyPart files)
+          complete = not cut && parts.Length <= maximumParts }
 
     let private sourceText =
         function

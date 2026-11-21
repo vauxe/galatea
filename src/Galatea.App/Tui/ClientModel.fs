@@ -192,21 +192,103 @@ module SessionRecords =
                 (records.messages, messages)
                 ||> List.fold (fun known message -> known.Add(message.id, message)) }
 
+    /// A task's states only advance; a history page read before a live update cannot move it back.
+    let private progress =
+        function
+        | TaskRunState.Pending -> 0
+        | TaskRunState.Waiting -> 1
+        | TaskRunState.Running -> 2
+        | TaskRunState.Done -> 3
+
     let addTasks (tasks: TaskSnapshot list) (records: SessionRecords) =
         { records with
             tasks =
                 (records.tasks, tasks)
-                ||> List.fold (fun known task -> known.Add(task.id, task)) }
+                ||> List.fold (fun known task ->
+                    match known.TryFind task.id with
+                    | Some current when progress current.state > progress task.state -> known
+                    | _ -> known.Add(task.id, task)) }
 
-    /// The conversation in display order: attached messages by sequence, then queued input.
+    let private attached (records: SessionRecords) =
+        records.messages |> Map.filter (fun _ message -> not message.queued)
+
+    /// The active path the records hold: the walk through parents from the newest message no other attached
+    /// message follows. Store sequences give arrival order, not path order: queued input keeps its arrival
+    /// sequence when it joins the path after later messages.
+    let path (records: SessionRecords) =
+        let attached = attached records
+
+        let parents =
+            attached
+            |> Map.toSeq
+            |> Seq.choose (fun (_, message) -> message.parent)
+            |> Set.ofSeq
+
+        let rec walk (current: MessageSnapshot) seen acc =
+            let acc = current :: acc
+
+            match current.parent |> Option.bind attached.TryFind with
+            | Some parent when not (Set.contains parent.id seen) -> walk parent (Set.add parent.id seen) acc
+            | _ -> acc
+
+        attached
+        |> Map.toList
+        |> List.map snd
+        |> List.filter (fun message -> not (parents.Contains message.id))
+        |> List.sortBy _.sequence
+        |> List.tryLast
+        |> Option.map (fun tip -> walk tip (Set.singleton tip.id) [])
+        |> Option.defaultValue []
+
+    /// Attached messages that branch off the path, such as messages a rewind abandoned. A message whose ancestors
+    /// leave the records without reaching the path is an unread gap, not a branch.
+    let abandoned (records: SessionRecords) =
+        let attached = attached records
+        let onPath = path records |> List.map _.id |> Set.ofList
+
+        let rec branches (message: MessageSnapshot) seen =
+            match message.parent with
+            | Some parent when onPath.Contains parent -> true
+            | Some parent when not (Set.contains parent seen) ->
+                match attached.TryFind parent with
+                | Some next -> branches next (Set.add parent seen)
+                | None -> false
+            | _ -> false
+
+        attached
+        |> Map.toList
+        |> List.filter (fun (id, message) -> not (onPath.Contains id) && branches message (Set.singleton id))
+        |> List.map fst
+        |> Set.ofList
+
+    /// The conversation in display order: the path, with messages whose ancestry is not read yet placed by
+    /// arrival, then queued input by arrival. Abandoned branches are left out.
     let chain (records: SessionRecords) =
-        let attached, queued =
+        let path = path records
+        let onPath = path |> List.map _.id |> Set.ofList
+        let gone = abandoned records
+
+        let detached =
+            attached records
+            |> Map.toList
+            |> List.map snd
+            |> List.filter (fun message -> not (onPath.Contains message.id) && not (gone.Contains message.id))
+            |> List.sortBy _.sequence
+
+        let rec merge (path: MessageSnapshot list) (detached: MessageSnapshot list) acc =
+            match path, detached with
+            | next :: _, earlier :: others when earlier.sequence < next.sequence -> merge path others (earlier :: acc)
+            | next :: rest, _ -> merge rest detached (next :: acc)
+            | [], remaining -> List.rev acc @ remaining
+
+        let queued =
             records.messages
             |> Map.toList
             |> List.map snd
-            |> List.partition (fun message -> not message.queued)
+            |> List.filter _.queued
+            |> List.sortBy _.sequence
 
-        (attached |> List.sortBy _.sequence) @ (queued |> List.sortBy _.sequence)
+        merge path detached [] @ queued
 
     let items (records: SessionRecords) =
         RecordProjection.items (chain records) (records.tasks |> Map.toList |> List.map snd)

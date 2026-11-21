@@ -1432,6 +1432,35 @@ let tests =
                                             command data root [ "stop" ] |> fun work -> work.Wait()
                                 }
                     }
+                testCaseTask "concurrent launches share one background host"
+                <| fun () ->
+                    task {
+                        return!
+                            withDirectory
+                            <| fun root ->
+                                task {
+                                    let data = Path.Combine(root, "data")
+
+                                    try
+                                        let! results =
+                                            System.Threading.Tasks.Task.WhenAll(
+                                                [| command data root [ "list" ]; command data root [ "list" ] |]
+                                            )
+
+                                        for code, _, errors in results do
+                                            Expect.equal code 0 ("both launches attach: " + errors)
+
+                                        Expect.equal
+                                            (match BackendDiscovery.list data with
+                                             | Ok hosts -> hosts.Length
+                                             | Error _ -> -1)
+                                            1
+                                            "one host serves the application directory"
+                                    finally
+                                        if Fixtures.hasSharedHost data then
+                                            command data root [ "stop" ] |> fun work -> work.Wait()
+                                }
+                    }
                 testCaseTask "stop refuses an absent host"
                 <| fun () ->
                     task {

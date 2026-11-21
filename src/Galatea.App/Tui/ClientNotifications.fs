@@ -750,6 +750,34 @@ module internal ClientNotifications =
                 state.records
                 |> Map.change session (fun current -> Some(update (defaultArg current SessionRecords.empty))) }
 
+    /// Removes the rows of messages that left the path, such as a branch a rewind abandoned while this client
+    /// was away. A row belongs to the message its record names; a call key names its assistant message.
+    let private hideAbandoned session (state: ClientSnapshot) =
+        match state.records.TryFind session with
+        | None -> state
+        | Some records ->
+            let gone = SessionRecords.abandoned records
+
+            if gone.IsEmpty then
+                state
+            else
+                let owner (item: ClientItem) =
+                    item.record |> Option.map (fun record -> record.value.Split('/', 2)[0])
+
+                let ids =
+                    state.conversations.TryFind(keyFor session state)
+                    |> Option.map (fun view ->
+                        view.items
+                        |> Map.filter (fun _ item -> owner item |> Option.exists gone.Contains)
+                        |> Map.keys
+                        |> Set.ofSeq)
+                    |> Option.defaultValue Set.empty
+
+                if ids.IsEmpty then
+                    state
+                else
+                    change (keyFor session state) (ConversationItems.remove ids) state
+
     /// Merges display items into a conversation. Existing rows keep their place and longer retained text.
     let private mergeEntries target (entries: HistoryItem list) (state: ClientSnapshot) =
         let entries = entries |> List.map ofHistoryItem
@@ -787,6 +815,7 @@ module internal ClientNotifications =
 
                     if unchanged then current else add target entry current)
                 state
+            |> hideAbandoned session
         | None -> state
 
     let private receivedHistory id (reply: HistoryReply) (state: ClientSnapshot) =
@@ -891,7 +920,24 @@ module internal ClientNotifications =
                                     includedInputs = Set.union view.includedInputs included })
                             next
 
-                    let next = mergeEntries pending.target data.entries next
+                    let next =
+                        mergeEntries pending.target data.entries next
+                        |> fun merged ->
+                            match session with
+                            | Some session -> hideAbandoned session merged
+                            | None -> merged
+
+                    // Tasks read with history restore their Calls, such as one waiting for approval after attaching.
+                    let next =
+                        match session |> Option.bind next.records.TryFind with
+                        | Some known ->
+                            let chain = SessionRecords.chain known
+
+                            records.tasks
+                            |> List.fold
+                                (fun current task -> applyCall (RecordProjection.call chain task) current |> fst)
+                                next
+                        | None -> next
 
                     let freshCursor = data.cursor
                     let catchingUp = query.after.IsSome
