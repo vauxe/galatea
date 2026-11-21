@@ -2,14 +2,13 @@ namespace Galatea.Protocol
 
 open System
 open System.IO
-open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Tasks
-open Galatea.Json
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 /// The host and its clients must run the same protocol version.
 module WireProtocol =
@@ -424,62 +423,7 @@ module Protocol =
 /// Oversized lines drain by default so the next read starts at a frame boundary.
 /// With drainOversizedLine=false, the caller must stop reading after overflow.
 type LineReader(stream: Stream, maximumBytes: int, ?drainOversizedLine: bool) =
-    let buffer = Array.zeroCreate<byte> 4096
-    let mutable offset = 0
-    let mutable available = 0
-    let utf8 = UTF8Encoding(false, true)
-    let drainOversizedLine = defaultArg drainOversizedLine true
+    let reader =
+        Galatea.App.Common.BoundedLineReader(stream, maximumBytes, ?drainOversizedLine = drainOversizedLine)
 
-    do
-        if maximumBytes < 1 then
-            invalidArg "maximumBytes" "Expected a positive line limit."
-
-    member _.Read(cancellation: CancellationToken) =
-        task {
-            use line = new MemoryStream()
-            let mutable finished = false
-            let mutable eof = false
-            let mutable overflow = false
-
-            while not finished do
-                if offset = available then
-                    let! count = stream.ReadAsync(buffer.AsMemory(), cancellation)
-                    offset <- 0
-                    available <- count
-
-                    if count = 0 then
-                        eof <- true
-                        finished <- true
-
-                if not finished then
-                    let value = buffer[offset]
-                    offset <- offset + 1
-
-                    if value = 10uy then
-                        finished <- true
-                    elif line.Length < int64 maximumBytes then
-                        line.WriteByte value
-                    else
-                        overflow <- true
-
-                        if not drainOversizedLine then
-                            finished <- true
-
-            if eof && line.Length = 0L && not overflow then
-                return None
-            elif overflow then
-                return Some(Error "Input line exceeds its byte limit.")
-            else
-                try
-                    let decoded = utf8.GetString(line.ToArray())
-
-                    let text =
-                        if not eof && decoded.EndsWith('\r') then
-                            decoded[.. decoded.Length - 2]
-                        else
-                            decoded
-
-                    return Some(Ok text)
-                with :? DecoderFallbackException ->
-                    return Some(Error "Input line is not valid UTF-8.")
-        }
+    member _.Read(cancellation: CancellationToken) = reader.Read cancellation

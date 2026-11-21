@@ -12,8 +12,8 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
-open Galatea.App
 open Galatea.Terminal
+open Galatea.App.Common
 
 type internal IWorkerRenderer =
     inherit IDisposable

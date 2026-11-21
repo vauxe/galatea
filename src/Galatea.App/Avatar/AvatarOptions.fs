@@ -4,7 +4,7 @@ open System
 open System.IO
 open System.Text.Json
 open System.Text.Json.Serialization
-open Galatea.Json
+open Galatea.App.Common
 
 [<RequireQualifiedAccess>]
 type AvatarGraphics =
@@ -47,7 +47,7 @@ type AvatarDto =
       output_fps: float option }
 
 module AvatarOptions =
-    open Galatea.App.ResultWorkflow
+    open ResultWorkflow
 
     let private jsonOptions =
         let value = JsonSerializerOptions()

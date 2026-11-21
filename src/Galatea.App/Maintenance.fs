@@ -2,7 +2,8 @@ namespace Galatea.App
 
 open System
 open System.IO
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common
+open ResultWorkflow
 
 module internal Maintenance =
 

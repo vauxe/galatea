@@ -3,10 +3,9 @@ namespace Galatea.App.Providers
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
-open Galatea.App
-open Galatea.App.ProviderJson
-open Galatea.App.Providers.JsonWrite
-open Galatea.App.ResultWorkflow
+open ProviderJson
+open JsonWrite
+open Galatea.App.Common.ResultWorkflow
 
 /// OpenAI-compatible Chat Completions and DeepSeek Chat requests and streams.
 /// Native data (DeepSeek only): the plaintext `reasoning_content`, replayed on its assistant message.

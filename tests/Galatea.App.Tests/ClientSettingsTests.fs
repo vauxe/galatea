@@ -8,6 +8,7 @@ open Expecto
 open Galatea.App
 open Galatea.Protocol
 open Galatea.Tui
+open Galatea.App.Transport
 
 let private ok =
     function
@@ -192,6 +193,35 @@ let private integrationTests =
                       "credential source saved"
 
                   Expect.isTrue (updated.GetProperty("restart_required").GetBoolean()) "restart required")
+          testCase "settings edits preserve all provider kinds across the host and wire boundary"
+          <| fun () ->
+              temporary (fun root ->
+                  let path = Path.Combine(root, "config.json")
+
+                  for key, kind, keyEnvironment in
+                      [ "stub", Galatea.App.Providers.ProviderKind.Stub, None
+                        "openai-responses", Galatea.App.Providers.ProviderKind.Responses, Some "TEST_API_KEY"
+                        "openai-chat", Galatea.App.Providers.ProviderKind.Chat, Some "TEST_API_KEY"
+                        "anthropic", Galatea.App.Providers.ProviderKind.Anthropic, Some "TEST_API_KEY"
+                        "openai-chatgpt", Galatea.App.Providers.ProviderKind.ChatGpt, None
+                        "deepseek-chat", Galatea.App.Providers.ProviderKind.DeepSeekChat, Some "TEST_API_KEY"
+                        "deepseek-responses", Galatea.App.Providers.ProviderKind.DeepSeekResponses, Some "TEST_API_KEY" ] do
+                      File.WriteAllText(path, """{"model":{"kind":"stub"}}""")
+                      let effective = Config.load root |> ok
+                      let shown = handle root effective (request """{"operation":"get"}""") |> ok
+
+                      let edit =
+                          JsonSerializer.Serialize
+                              {| operation = "set_defaults"
+                                 expected_version = shown.GetProperty("version").GetString()
+                                 values =
+                                  {| kind = key
+                                     model = "chosen-model"
+                                     key_env = keyEnvironment |} |}
+
+                      let updated = handle root effective (request edit) |> ok
+                      Expect.equal ((Config.load root |> ok).model.kind) kind ("stored provider for " + key)
+                      Expect.equal (updated.GetProperty("saved").GetProperty("kind").GetString()) key "wire key")
           testCase "refreshing configuration cannot authorize stale client edits"
           <| fun () ->
               temporary (fun root ->

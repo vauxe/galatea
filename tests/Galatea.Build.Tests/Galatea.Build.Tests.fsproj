@@ -8,11 +8,15 @@
     <Compile Include="../GitFixture.fs" Link="GitFixture.fs" />
     <Compile Include="AvatarGlyphsTests.fs" />
     <Compile Include="TestInfrastructureTests.fs" />
+    <Compile Include="../../tools/Build/SourceChecks.fs" Link="SourceChecks.fs" />
     <Compile Include="SourceConventionTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Expecto" />
+    <Reference Include="FSharp.Compiler.Service">
+      <HintPath>$(MSBuildToolsPath)/FSharp/FSharp.Compiler.Service.dll</HintPath>
+    </Reference>
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../tools/Build/Build.fsproj" />

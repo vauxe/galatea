@@ -3,7 +3,7 @@ namespace Galatea.Protocol
 open System
 open System.Text
 open System.Text.Json
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common.ResultWorkflow
 
 /// Validated retained-text response. Request ownership remains a client concern.
 type RecordTextSlice =

@@ -4,10 +4,9 @@ open System
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
-open Galatea.App
-open Galatea.App.ProviderJson
-open Galatea.App.Providers.JsonWrite
-open Galatea.App.ResultWorkflow
+open ProviderJson
+open JsonWrite
+open Galatea.App.Common.ResultWorkflow
 
 /// Anthropic Messages requests and streams.
 /// Native data: the turn's accepted content blocks in order, including signed `thinking` and `redacted_thinking`.

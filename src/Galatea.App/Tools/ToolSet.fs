@@ -4,16 +4,16 @@ open System
 open System.IO
 open System.Threading
 open System.Threading.Tasks
-open Galatea.App
 open Galatea.Agent
+open Galatea.App.Common
 
 /// Explicit inputs for the host's tool adapters.
 type ToolSetOptions =
     {
         /// `None` omits the `shell` tool.
         shell: ShellBackend option
-        /// Whether the model accepts images; `read` refuses image files otherwise.
-        imageInput: bool
+        /// The `read` adapter with the host's image support.
+        fileRead: ToolAdapter
         mcp: McpMountOptions list
         /// Directories whose subdirectories hold `SKILL.md` files.
         skillDirectories: string list
@@ -100,7 +100,7 @@ module ToolSet =
                 | Error reason -> return Error reason
                 | Ok(mounts, mcpNotices) ->
                     let tools =
-                        [ FileTools.read options.imageInput; FileTools.edit; FileTools.write ]
+                        [ options.fileRead; FileTools.edit; FileTools.write ]
                         @ shell
                         @ Option.toList skill
                         @ (mounts |> List.collect _.tools)

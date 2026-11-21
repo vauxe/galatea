@@ -6,8 +6,7 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
-open Galatea.App
-open Galatea.Json
+open Galatea.App.Common
 
 /// JSON builders whose arrays hold non-null nodes.
 module internal JsonWrite =

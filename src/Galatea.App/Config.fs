@@ -3,7 +3,9 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text
-open Galatea.Json
+open Galatea.App.Common
+open Galatea.App.Providers
+open Galatea.App.Tools
 
 /// Permission mode and rules for the agent core. Only user and host configuration supply them.
 type PermissionPolicy =

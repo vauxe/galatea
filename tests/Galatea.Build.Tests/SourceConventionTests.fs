@@ -3,6 +3,7 @@ module Galatea.Build.SourceConventionTests
 open System
 open System.IO
 open Expecto
+open Galatea.Build.SourceChecks
 
 let private repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
@@ -13,6 +14,41 @@ let private sources () =
     |> Seq.filter (fun path ->
         let relative = Path.GetRelativePath(repo, path).Replace('\\', '/')
         not (relative.Contains "/obj/" || relative.Contains "/bin/"))
+
+let private appFixture layer = $"src/Galatea.App/{layer}/Fixture.fs"
+
+let private checkFixture path ownNamespace body =
+    checkSource path $"module Galatea.{ownNamespace}.Fixture\n{body}"
+
+let private expectForbidden path ownNamespace namespaceName body =
+    let result = checkFixture path ownNamespace body
+
+    Expect.equal
+        result.Failures
+        [| $"{path}:2: forbidden cross-layer reference to {namespaceName}." |]
+        "report the forbidden namespace once at its source line"
+
+let private layerDependencies =
+    [ "src/Galatea.Agent/Fixture.fs", "Agent", []
+      appFixture "Common", "App.Common", []
+      appFixture "Media", "App.Media", [ "App.Common" ]
+      appFixture "Protocol", "Protocol", [ "App.Common" ]
+      appFixture "Terminal", "Terminal", [ "App.Common" ]
+      appFixture "Avatar", "Avatar", [ "App.Common"; "Terminal" ]
+      appFixture "Tui/Panels", "Tui", [ "App.Common"; "Protocol"; "Terminal"; "Avatar" ]
+      appFixture "Providers", "App.Providers", [ "App.Common"; "App.Media"; "Agent" ]
+      appFixture "Tools", "App.Tools", [ "App.Common"; "Agent" ]
+      appFixture "Transport", "App.Transport", [ "App.Common"; "Protocol" ]
+      appFixture "Backend",
+      "App.Backend",
+      [ "App"
+        "App.Common"
+        "App.Media"
+        "App.Providers"
+        "App.Tools"
+        "App.Transport"
+        "Agent"
+        "Protocol" ] ]
 
 let tests =
     testList
@@ -36,4 +72,144 @@ let tests =
                   |> Seq.map (fun path -> Path.GetRelativePath(repo, path).Replace('\\', '/'))
                   |> List.ofSeq
 
-              Expect.isEmpty offenders "Use a StorePath constant, which nameof ties to the stored record member." ]
+              Expect.isEmpty offenders "Use a StorePath constant, which nameof ties to the stored record member."
+          testCase "each layer can open only its permitted namespaces"
+          <| fun _ ->
+              let namespaces = "App" :: (layerDependencies |> List.map (fun (_, name, _) -> name))
+
+              let body =
+                  namespaces
+                  |> List.map (fun name -> "open Galatea." + name)
+                  |> String.concat "\n"
+
+              for path, ownNamespace, allowed in layerDependencies do
+                  let expected =
+                      namespaces
+                      |> List.indexed
+                      |> List.choose (fun (index, name) ->
+                          if name = ownNamespace || List.contains name allowed then
+                              None
+                          else
+                              let forbidden =
+                                  if ownNamespace = "Agent" && name.StartsWith("App.", StringComparison.Ordinal) then
+                                      "App"
+                                  else
+                                      name
+
+                              Some $"{path}:{index + 2}: forbidden cross-layer reference to Galatea.{forbidden}.")
+                      |> List.toArray
+
+                  Expect.equal
+                      (checkFixture path ownNamespace body).Failures
+                      expected
+                      $"namespace dependencies for {path}"
+          testCase "declared namespaces must match their directory exactly"
+          <| fun _ ->
+              let path = appFixture "Tools"
+
+              for wrong in [ "Galatea.App.Providers"; "Galatea.App"; "Galatea.App.Tools.Extra"; "global" ] do
+                  let source =
+                      $"namespace Galatea.App.Tools\n\nnamespace {wrong}\ntype Example = Example of int"
+
+                  Expect.equal
+                      (checkSource path source).Failures
+                      [| $"{path}:3: declared namespace {wrong} must match Galatea.App.Tools." |]
+                      "report a mismatched declaration at its source line"
+          testCase "top-level modules must be named under their directory namespace"
+          <| fun _ ->
+              let path = appFixture "Tools"
+              let result = checkSource path "module Galatea.App.Toolshed.Helper\nlet value = 1"
+
+              Expect.equal
+                  result.Failures
+                  [| $"{path}:1: declared module Galatea.App.Toolshed.Helper must be under Galatea.App.Tools." |]
+                  "a similar prefix in the wrong segment is forbidden"
+
+              Expect.equal
+                  (checkSource path "let value = 1").Failures
+                  [| $"{path}:1: anonymous module must declare a namespace or module under Galatea.App.Tools." |]
+                  "flag implicit file modules"
+          testCase "matching declarations and App entry files pass"
+          <| fun _ ->
+              let path = appFixture "Tools"
+
+              for source in
+                  [ "namespace Galatea.App.Tools\nmodule Helper =\n    let value = 1"
+                    "module Galatea.App.Tools.Helper\nlet value = 1" ] do
+                  Expect.isEmpty (checkSource path source).Failures "either declaration fits the directory"
+
+              Expect.isEmpty
+                  (checkSource "src/Galatea.App/Program.fs" "module Galatea.App.Program\nlet value = 1").Failures
+                  "entry files are outside the layer directory rules"
+          testCase "App sublayers cannot open or qualify access to the App root"
+          <| fun _ ->
+              expectForbidden (appFixture "Tui") "Tui" "Galatea.App" "open Galatea.App"
+
+              expectForbidden (appFixture "Tools") "App.Tools" "Galatea.App" "let load = Galatea.App.Config.load"
+
+              expectForbidden
+                  (appFixture "Transport")
+                  "App.Transport"
+                  "Galatea.App"
+                  "let main = global.Galatea.App.Program.main"
+
+              expectForbidden (appFixture "Tui") "Tui" "Galatea.App" "open Galatea.App.Toolshed"
+          testCase "allowed App sublayer references and Backend root access pass"
+          <| fun _ ->
+              let common =
+                  "open Galatea.App.Common\nlet read = Galatea.App.Common.BoundedIO.readFile"
+
+              let backend = "open Galatea.App\nlet load = Galatea.App.Config.load"
+
+              Expect.isEmpty (checkFixture (appFixture "Tools") "App.Tools" common).Failures "Tools can use Common"
+
+              Expect.isEmpty
+                  (checkFixture (appFixture "Backend") "App.Backend" backend).Failures
+                  "Backend can use the App root"
+          testCase "Tui cannot use Agent through a qualified type or value"
+          <| fun _ ->
+              let path = appFixture "Tui"
+              expectForbidden path "Tui" "Galatea.Agent" "type Session = Galatea.Agent.Session"
+              expectForbidden path "Tui" "Galatea.Agent" "let value = global.Galatea.Agent.Context.value"
+          testCase "client and provider layers cannot use the Tools namespace"
+          <| fun _ ->
+              expectForbidden (appFixture "Tui") "Tui" "Galatea.App.Tools" "open Galatea.App.Tools.FileTools"
+
+              expectForbidden
+                  (appFixture "Providers")
+                  "App.Providers"
+                  "Galatea.App.Tools"
+                  "let value = Galatea.App.Tools.ToolSet.read<int>.Value"
+          testCase "Tools cannot alias a module in the Providers namespace"
+          <| fun _ ->
+              expectForbidden
+                  (appFixture "Tools")
+                  "App.Tools"
+                  "Galatea.App.Providers"
+                  "module Provider = Galatea.App.Providers.ProviderAdapters"
+          testCase "Providers and Tools cannot depend on client layers"
+          <| fun _ ->
+              expectForbidden
+                  (appFixture "Providers")
+                  "App.Providers"
+                  "Galatea.Protocol"
+                  "type ProviderKind = Galatea.Protocol.ProviderKind"
+
+              expectForbidden
+                  (appFixture "Tools")
+                  "App.Tools"
+                  "Galatea.Terminal"
+                  "let start = Galatea.Terminal.CommandProcess.Start"
+
+              expectForbidden
+                  (appFixture "Tools")
+                  "App.Tools"
+                  "Galatea.Protocol"
+                  "let lines = Galatea.Protocol.LineReader(stream, maximumBytes)"
+          testCase "namespace segments must match at the start of the reference"
+          <| fun _ ->
+              let body =
+                  "open Galatea.Agents\nlet value = Other.Galatea.Agent.value\nlet memberPath = (value).Galatea.App.Tools"
+
+              let result = checkFixture (appFixture "Tui") "Tui" body
+              Expect.isEmpty result.Failures "similar names and member paths do not name forbidden namespaces" ]

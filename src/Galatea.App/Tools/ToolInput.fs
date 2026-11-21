@@ -3,8 +3,7 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text.Json
-open Galatea.App
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common.ResultWorkflow
 open Galatea.Agent
 
 /// Strict decoding of tool arguments: one JSON object with known, unique members. All functions are pure.

@@ -6,6 +6,8 @@ open System.IO
 open System.Threading.Tasks
 open Expecto
 open Galatea.App.Fixtures
+open Galatea.App.Common
+open Galatea.App.Tools
 
 let private fixture test =
     task {

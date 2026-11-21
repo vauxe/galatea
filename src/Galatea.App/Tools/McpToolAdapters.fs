@@ -6,8 +6,8 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.App
 open Galatea.Agent
+open Galatea.App.Common
 
 /// Tools discovered on configured MCP servers, named `mcp__<server>__<tool>`.
 module McpToolAdapters =

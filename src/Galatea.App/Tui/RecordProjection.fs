@@ -20,7 +20,7 @@ module RecordProjection =
     let callKey (assistant: string) (callId: string) = assistant + "/" + callId
 
     let private cap (maximum: int64) (text: string) =
-        Galatea.App.UnicodeText.prefixUtf8Bytes maximum text
+        Galatea.App.Common.UnicodeText.prefixUtf8Bytes maximum text
 
     let textOf (parts: HistoryPart list) =
         parts

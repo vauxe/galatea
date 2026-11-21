@@ -4,10 +4,9 @@ open System
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
-open Galatea.App
-open Galatea.App.ProviderJson
-open Galatea.App.Providers.JsonWrite
-open Galatea.App.ResultWorkflow
+open ProviderJson
+open JsonWrite
+open Galatea.App.Common.ResultWorkflow
 
 /// OpenAI Responses, ChatGPT plan, and DeepSeek Responses requests and streams.
 /// Native data: the turn's replayable output items in output order.

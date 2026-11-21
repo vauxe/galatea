@@ -8,6 +8,10 @@ open System.Threading.Tasks
 open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App
+open Galatea.App.Backend
+open Galatea.App.Common
+open Galatea.App.Providers
+open Galatea.App.Transport
 
 let private runClient directory selector connection finishInput cancellation =
     task {

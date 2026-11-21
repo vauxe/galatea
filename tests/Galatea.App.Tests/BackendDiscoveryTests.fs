@@ -7,6 +7,7 @@ open System.Security.Principal
 open System.Text
 open Expecto
 open Galatea.App.Fixtures
+open Galatea.App.Transport
 
 let private ok value = Result.defaultWith failtest value
 

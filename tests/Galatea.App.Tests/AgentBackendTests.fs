@@ -12,6 +12,8 @@ open Galatea.Protocol
 open Galatea.Tui
 open Galatea.Agent
 open Galatea.TestSupport
+open Galatea.App.Backend
+open Galatea.App.Transport
 
 let private within = TimeSpan.FromSeconds 10.
 

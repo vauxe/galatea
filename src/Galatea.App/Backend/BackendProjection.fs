@@ -1,10 +1,11 @@
-namespace Galatea.App
+namespace Galatea.App.Backend
 
 open System
 open System.Text
 open Galatea.Protocol
 open Galatea.Agent
-open ResultWorkflow
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 /// One Session as storage shows it to a client: the full active chain with sequences, its tasks, and positions.
 /// `historyPosition` is the latest sequence of any of its messages. `pathPosition` is the latest sequence that

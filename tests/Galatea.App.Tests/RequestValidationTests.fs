@@ -2,7 +2,7 @@ module Galatea.App.RequestValidationTests
 
 open System
 open Expecto
-open ResultWorkflow
+open Galatea.App.Common.ResultWorkflow
 
 let tests =
     testList

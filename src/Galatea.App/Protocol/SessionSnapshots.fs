@@ -5,7 +5,7 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.Json.Serialization
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common.ResultWorkflow
 
 [<RequireQualifiedAccess>]
 type HostMode =

@@ -1,7 +1,7 @@
 namespace Galatea.Protocol
 
 open System.Text.Json
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common.ResultWorkflow
 
 type CapabilityEntry =
     { id: string

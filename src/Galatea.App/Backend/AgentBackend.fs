@@ -1,4 +1,4 @@
-namespace Galatea.App
+namespace Galatea.App.Backend
 
 open System
 open System.IO
@@ -6,7 +6,10 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Protocol
 open Galatea.Agent
-open ResultWorkflow
+open Galatea.App
+open Galatea.App.Common
+open Galatea.App.Transport
+open Galatea.App.Common.ResultWorkflow
 
 /// Owns the core host for one transport and the backend's presentation state. The state is one immutable
 /// `Presentation` value in a single cell; every change is a pure transition applied under the publication

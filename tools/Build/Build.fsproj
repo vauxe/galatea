@@ -9,11 +9,11 @@
     <Compile Include="../../src/Galatea.App/Terminal/TextWidth.fs" Link="TextWidth.fs" />
     <Compile Include="AvatarGlyphs.fs" />
     <Compile Include="AvatarNative.fs" />
-    <Compile Include="../../src/Galatea.App/HelperProcess.fs" Link="HelperProcess.fs" />
-    <Compile Include="../../src/Galatea.App/LinuxChildProcesses.fs" Link="LinuxChildProcesses.fs" />
-    <Compile Include="../../src/Galatea.App/ResourceCleanup.fs" Link="ResourceCleanup.fs" />
-    <Compile Include="../../src/Galatea.App/OwnedProcess.fs" Link="OwnedProcess.fs" />
-    <Compile Include="../../src/Galatea.App/WindowsProcessJob.fs" Link="WindowsProcessJob.fs" />
+    <Compile Include="../../src/Galatea.App/Common/HelperProcess.fs" Link="HelperProcess.fs" />
+    <Compile Include="../../src/Galatea.App/Common/LinuxChildProcesses.fs" Link="LinuxChildProcesses.fs" />
+    <Compile Include="../../src/Galatea.App/Common/ResourceCleanup.fs" Link="ResourceCleanup.fs" />
+    <Compile Include="../../src/Galatea.App/Common/OwnedProcess.fs" Link="OwnedProcess.fs" />
+    <Compile Include="../../src/Galatea.App/Common/WindowsProcessJob.fs" Link="WindowsProcessJob.fs" />
     <Compile Include="TestProcess.fs" />
     <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />

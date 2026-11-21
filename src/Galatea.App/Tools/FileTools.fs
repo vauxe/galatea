@@ -4,9 +4,8 @@ open System
 open System.IO
 open System.Text
 open System.Threading.Tasks
-open Galatea.App
-open Galatea.App.ResultWorkflow
 open Galatea.Agent
+open Galatea.App.Common.ResultWorkflow
 
 /// What the first bytes of a file say about how to show it.
 [<RequireQualifiedAccess>]
@@ -44,8 +43,8 @@ module FileText =
     [<Literal>]
     let maximumLineCharacters = 2000
 
-    let classify (sample: byte array) =
-        match ContentMedia.detect sample None with
+    let classify (detectMedia: byte array -> string) (sample: byte array) =
+        match detectMedia sample with
         | media when media.StartsWith("image/", StringComparison.Ordinal) -> FileKind.Image media
         | _ when Array.contains 0uy sample -> FileKind.Binary
         | _ -> FileKind.Text
@@ -149,9 +148,6 @@ module FileText =
 module FileTools =
     let private inlineWait = TimeSpan.FromSeconds 30.
 
-    [<Literal>]
-    let private maximumImageBytes = 20 * 1024 * 1024
-
     let private outcome result =
         match result with
         | Ok parts -> Outcome.Returned parts
@@ -194,55 +190,21 @@ module FileTools =
                   limit = Option.defaultValue FileText.defaultLineLimit limit }
         }
 
-    let private imageExtension mediaType =
-        match mediaType with
-        | "image/jpeg" -> ".jpg"
-        | "image/gif" -> ".gif"
-        | "image/webp" -> ".webp"
-        | _ -> ".png"
-
-    let private describeImage path (image: PreparedImage) =
-        let size =
-            if image.width = image.sourceWidth && image.height = image.sourceHeight then
-                $"%d{image.width}x%d{image.height}"
-            else
-                $"%d{image.width}x%d{image.height}, resized from %d{image.sourceWidth}x%d{image.sourceHeight}"
-
-        $"Image %s{path} (%s{image.mediaType}, %s{size})."
-
-    let private readImage imageInput (context: ToolContext) (path: string) =
-        if not imageInput then
-            Error "The selected model does not accept images, so this image file cannot be read."
-        elif FileInfo(path).Length > int64 maximumImageBytes then
-            Error $"The image exceeds the %d{maximumImageBytes}-byte read limit."
-        else
-            File.ReadAllBytes path
-            |> ImagePreparation.tryPrepareHigh
-            |> Result.map (fun image ->
-                let name =
-                    (Path.GetFileNameWithoutExtension path
-                     |> Option.ofObj
-                     |> Option.defaultValue "image")
-                    + imageExtension image.mediaType
-
-                let saved = context.save name image.bytes
-                [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
-
     let private sample (path: string) =
         use stream = File.OpenRead path
         let buffer = Array.zeroCreate<byte> 8192
         let count = stream.ReadAtLeast(buffer.AsSpan(), buffer.Length, false)
         Array.truncate count buffer
 
-    let private runRead imageInput (context: ToolContext) arguments =
+    let private runRead detectMedia readImage (context: ToolContext) arguments =
         result {
             let! request = parseRead arguments
             let! path = ToolPaths.resolveReadable File.Exists (ToolPaths.scopeOf context) request.path
             do! check (not (Directory.Exists path)) $"%s{path} is a directory, not a file."
             do! check (File.Exists path) $"File not found: %s{path}"
 
-            match FileText.classify (sample path) with
-            | FileKind.Image _ -> return! readImage imageInput context path
+            match FileText.classify detectMedia (sample path) with
+            | FileKind.Image _ -> return! readImage context path
             | FileKind.Binary -> return! Error $"%s{path} is a binary file and cannot be shown as text."
             | FileKind.Text ->
                 let! shown =
@@ -253,7 +215,7 @@ module FileTools =
                 return [ Part.Text shown ]
         }
 
-    let read (imageInput: bool) : ToolAdapter =
+    let read detectMedia readImage : ToolAdapter =
         adapter
             "read"
             ("Read a file. `path` is absolute, relative to the working directory, or a Session file such as "
@@ -266,7 +228,7 @@ module FileTools =
                 parseRead arguments
                 |> Result.bind (fun request -> ToolPaths.resolveReadable File.Exists scope request.path)
                 |> Result.map Target.Path)
-            (runRead imageInput)
+            (runRead detectMedia readImage)
 
     // ---- edit ----
 

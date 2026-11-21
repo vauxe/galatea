@@ -2,7 +2,7 @@
 
 Terminal provides the terminal host and interface components for
 [Galatea.Tui](../Tui/README.md). It handles input, output, cell drawing,
-layout, focus, text editing, and local command processes. These modules are compiled inside App.
+layout, focus, text editing, and bounded output capture. These modules are compiled inside App.
 They use no agent core types and define no client-protocol or conversation policy.
 
 ## Source map
@@ -18,8 +18,6 @@ They use no agent core types and define no client-protocol or conversation polic
 | [UiMailbox.fs](UiMailbox.fs), [TerminalPresentation.fs](TerminalPresentation.fs), [TerminalWriter.fs](TerminalWriter.fs) | Bound admission, pair writes with displayed layouts, and serialize cancellable output. |
 | [UiApp.fs](UiApp.fs) | Dispatch events, prepare and render invalidated frames, query capabilities, and restore terminal modes. |
 | [TerminalDevice.fs](TerminalDevice.fs) | Provide Unix terminal and Windows console input and output devices. |
-| [CommandProcessContracts.fs](CommandProcessContracts.fs), [CommandProcess.fs](CommandProcess.fs) | Define owned noninteractive command I/O and select its platform implementation. |
-| [LinuxCommandProcess.fs](LinuxCommandProcess.fs), [WindowsCommandProcess.fs](WindowsCommandProcess.fs) | Start and stop commands with EOF input, separate output pipes, and no controlling terminal. |
 | [TerminalOutputCapture.fs](TerminalOutputCapture.fs) | Convert output into bounded readable text and report omitted or partial capture. |
 
 ```text
@@ -40,8 +38,10 @@ A lone Escape, `ESC [`, `ESC O`, and `ESC _` can also begin a sequence. After a 
 Start with `UiApp` for the event and frame lifecycle, or `TextEditor` for
 editing. The caller owns immutable editor and interaction snapshots. Frame
 preparation returns a replacement snapshot. Drawing reads that snapshot.
-`CommandProcess` and `TerminalOutputCapture` provide process primitives. Tui's
-`UserShell` owns their conversation presentation and sharing behavior.
+Tui's [UserShell](../Tui/UserShell.fs) launches local commands through the shared
+[CommandProcess](../Common/CommandProcess.fs) and presents their output with
+`TerminalOutputCapture`. Linux commands use the shared [process owner](../Common/OwnedProcess.fs)
+for command lifetime and descendant cleanup.
 
 The [client rendering contract](../Tui/README.md#rendering)
 describes terminal behavior and its use in the client. [Implementation
@@ -51,5 +51,3 @@ replay, event handling, and process capture.
 Shared virtual terminals and test devices live in [test support](../../../tests/TerminalSupport).
 [Galatea.App.fsproj](../Galatea.App.fsproj) lists compilation order and
 dependencies.
-
-Linux commands use App's shared [process owner](../OwnedProcess.fs) for command lifetime and descendant cleanup.

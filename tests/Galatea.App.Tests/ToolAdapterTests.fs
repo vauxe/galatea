@@ -11,7 +11,7 @@ open Expecto
 open FsCheck
 open FsCheck.FSharp
 open SkiaSharp
-open Galatea.App
+open Galatea.App.Backend
 open Galatea.App.Fixtures
 open Galatea.App.Tools
 open Galatea.Agent
@@ -95,12 +95,12 @@ let private readTests =
       <| fun h ->
           task {
               File.WriteAllText(Path.Combine(h.directory, "a.txt"), "one\ntwo\nthree\nfour\n")
-              let! all = run (FileTools.read true) h {| path = "a.txt" |}
+              let! all = run (Composition.readFile true) h {| path = "a.txt" |}
               Expect.equal (returnedText all) "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n" "all lines"
 
               let! window =
                   run
-                      (FileTools.read true)
+                      (Composition.readFile true)
                       h
                       {| path = "a.txt"
                          offset = 2
@@ -111,7 +111,7 @@ let private readTests =
                   "     2\ttwo\n     3\tthree\n(More lines follow. Continue with offset 4.)\n"
                   "a window names the next offset"
 
-              let! past = run (FileTools.read true) h {| path = "a.txt"; offset = 9 |}
+              let! past = run (Composition.readFile true) h {| path = "a.txt"; offset = 9 |}
               Expect.stringContains (failedText past) "past the end" "an offset past the end is refused"
           }
 
@@ -120,10 +120,10 @@ let private readTests =
           task {
               Directory.CreateDirectory(Path.Combine(h.sessionDirectory, "tasks")) |> ignore
               File.WriteAllText(Path.Combine(h.sessionDirectory, "tasks", "t1.out"), "task output\n")
-              let! outcome = run (FileTools.read true) h {| path = "tasks/t1.out" |}
+              let! outcome = run (Composition.readFile true) h {| path = "tasks/t1.out" |}
               Expect.equal (returnedText outcome) "     1\ttask output\n" "the task output file is read"
 
-              let! missing = run (FileTools.read true) h {| path = "tasks/none.out" |}
+              let! missing = run (Composition.readFile true) h {| path = "tasks/none.out" |}
 
               Expect.stringContains
                   (failedText missing)
@@ -135,7 +135,7 @@ let private readTests =
       <| fun h ->
           task {
               File.WriteAllBytes(Path.Combine(h.directory, "pixel.png"), png ())
-              let! outcome = run (FileTools.read true) h {| path = "pixel.png" |}
+              let! outcome = run (Composition.readFile true) h {| path = "pixel.png" |}
 
               match outcome with
               | Outcome.Returned [ Part.Text text; Part.Image(FileRef file, mediaType) ] ->
@@ -144,7 +144,7 @@ let private readTests =
                   Expect.isTrue (File.Exists(Path.Combine(h.sessionDirectory, file))) "the image is saved"
               | other -> failtestf "unexpected image outcome: %A" other
 
-              let! refused = run (FileTools.read false) h {| path = "pixel.png" |}
+              let! refused = run (Composition.readFile false) h {| path = "pixel.png" |}
               Expect.stringContains (failedText refused) "does not accept images" "text-only models refuse images"
           }
 
@@ -152,9 +152,9 @@ let private readTests =
       <| fun h ->
           task {
               File.WriteAllBytes(Path.Combine(h.directory, "blob.bin"), [| 1uy; 0uy; 2uy |])
-              let! directory = run (FileTools.read true) h {| path = "." |}
-              let! missing = run (FileTools.read true) h {| path = "none.txt" |}
-              let! binary = run (FileTools.read true) h {| path = "blob.bin" |}
+              let! directory = run (Composition.readFile true) h {| path = "." |}
+              let! missing = run (Composition.readFile true) h {| path = "none.txt" |}
+              let! binary = run (Composition.readFile true) h {| path = "blob.bin" |}
               Expect.stringContains (failedText directory) "directory" "directories are refused"
               Expect.stringContains (failedText missing) "not found" "missing files are refused"
               Expect.stringContains (failedText binary) "binary" "binary files are refused"
@@ -245,12 +245,12 @@ let private targetTests =
               File.WriteAllText(Path.Combine(h.sessionDirectory, "results", "r.txt"), "saved")
 
               Expect.equal
-                  ((FileTools.read true).target s (args {| path = "src/a.fs" |}))
+                  ((Composition.readFile true).target s (args {| path = "src/a.fs" |}))
                   (Ok(Target.Path(Path.Combine(h.directory, "src", "a.fs"))))
                   "relative reads resolve in the working directory"
 
               Expect.equal
-                  ((FileTools.read true).target s (args {| path = "results/r.txt" |}))
+                  ((Composition.readFile true).target s (args {| path = "results/r.txt" |}))
                   (Ok(Target.Path(Path.Combine(h.sessionDirectory, "results", "r.txt"))))
                   "Session files resolve in the Session directory"
 
@@ -275,7 +275,7 @@ let private targetTests =
                   "shell targets the command"
 
               Expect.isError
-                  ((FileTools.read true).target s """{"path":"a","extra":1}""")
+                  ((Composition.readFile true).target s """{"path":"a","extra":1}""")
                   "unknown arguments are refused"
 
               Expect.isError
@@ -421,7 +421,7 @@ let private mcpTests =
           task {
               let options =
                   { shell = None
-                    imageInput = true
+                    fileRead = Composition.readFile true
                     mcp = []
                     skillDirectories = [ Path.Combine(h.directory, "skills") ]
                     pluginsDirectory = Path.Combine(h.directory, "plugins")

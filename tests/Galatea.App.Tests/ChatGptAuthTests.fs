@@ -8,6 +8,8 @@ open System.Security.Cryptography
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.App.Common
+open Galatea.App.Providers
 open Expecto
 open ChatGptOAuth
 

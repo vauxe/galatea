@@ -3,7 +3,7 @@ namespace Galatea.Protocol
 open System
 open System.Text.Json
 open System.Text.Json.Serialization
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common.ResultWorkflow
 
 /// The kinds of stored messages, as the agent core records them.
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]

@@ -4,6 +4,8 @@ open System
 open System.IO
 open System.Text.Json
 open System.Threading
+open Galatea.App.Common
+open Galatea.App.Providers
 open ChatGptOAuth
 open ResultWorkflow
 

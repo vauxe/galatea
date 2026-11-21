@@ -4,8 +4,8 @@ open System
 open System.IO
 open System.Text
 open System.Threading
+open Galatea.App.Common
 open Expecto
-open Galatea.Terminal
 
 let private readAll (stream: Stream) (cancellation: CancellationToken) =
     task {

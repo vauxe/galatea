@@ -7,7 +7,7 @@ open System.IO.Pipes
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
-open Galatea.App
+open Galatea.App.Common
 open Microsoft.Win32.SafeHandles
 
 module private Unix =

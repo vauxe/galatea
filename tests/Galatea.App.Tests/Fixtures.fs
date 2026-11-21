@@ -8,6 +8,7 @@ open System.IO
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.App.Transport
 open Expecto
 
 let ok =

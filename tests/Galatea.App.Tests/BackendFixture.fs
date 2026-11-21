@@ -5,6 +5,8 @@ open System.IO
 open System.Threading
 open Galatea.Protocol
 open System.Text.Json
+open Galatea.App.Backend
+open Galatea.App.Transport
 
 [<AutoOpen>]
 module internal RequestFixtures =

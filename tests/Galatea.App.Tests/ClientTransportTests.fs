@@ -9,9 +9,11 @@ open System.Threading.Tasks
 open System.Threading.Channels
 open Expecto
 open Microsoft.FSharp.Reflection
-open Galatea.Json
+open Galatea.App.Common
 open Galatea.Protocol
 open Galatea.Tui
+open Galatea.App.Backend
+open Galatea.App.Transport
 
 let private ok =
     function
@@ -468,6 +470,32 @@ let tests =
                         | Error error -> Expect.equal error.id (Some "old") "rejection retains request identity"
                         | Ok _ -> failtest "Removed or malformed history request was accepted."
 
+                testCase "provider kinds round trip and share the protocol key set"
+                <| fun () ->
+                    let cases target =
+                        FSharpType.GetUnionCases target
+                        |> Array.map (fun case -> FSharpValue.MakeUnion(case, [||]) |> nonNull)
+
+                    let providerKeys =
+                        cases typeof<Galatea.App.Providers.ProviderKind>
+                        |> Array.map (fun value ->
+                            let kind = value :?> Galatea.App.Providers.ProviderKind
+
+                            Expect.equal
+                                (Galatea.App.Providers.ProviderKind.tryParse kind.key)
+                                (Ok kind)
+                                $"provider kind {kind.key} round trips"
+
+                            kind.key)
+                        |> Set.ofArray
+
+                    let protocolKeys =
+                        cases typeof<Galatea.Protocol.ProviderKind>
+                        |> Array.map (fun value -> (value :?> Galatea.Protocol.ProviderKind).key)
+                        |> Set.ofArray
+
+                    Expect.equal providerKeys protocolKeys "the provider and protocol unions expose the same keys"
+
                 testCase "provider kind failures agree across parser configuration editor and wire"
                 <| fun () ->
                     let draft: ConfigurationDraft =
@@ -477,7 +505,16 @@ let tests =
 
                     for value in [ "unknown"; "STUB" ] do
                         let error = "Unknown model dialect."
-                        Expect.equal (ProviderKind.tryParse value) (Error error) "parser returns a refusal"
+
+                        Expect.equal
+                            (Galatea.App.Providers.ProviderKind.tryParse value)
+                            (Error error)
+                            "provider parser returns a refusal"
+
+                        Expect.equal
+                            (Galatea.Protocol.ProviderKind.tryParse value)
+                            (Error error)
+                            "protocol parser returns a refusal"
 
                         Expect.equal
                             (Config.parse (JsonSerializer.Serialize {| model = {| kind = value |} |})

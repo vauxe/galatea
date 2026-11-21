@@ -2,6 +2,8 @@ module Galatea.App.ImagePreparationTests
 
 open System
 open System.IO
+open Galatea.App.Common
+open Galatea.App.Media
 open Expecto
 open SkiaSharp
 

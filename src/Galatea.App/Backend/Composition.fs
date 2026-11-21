@@ -1,9 +1,11 @@
-namespace Galatea.App
+namespace Galatea.App.Backend
 
 open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
+open Galatea.App
+open Galatea.App.Media
 open Galatea.App.Providers
 open Galatea.App.Tools
 
@@ -49,6 +51,46 @@ module internal Composition =
             |> Result.map ShellBackend.DockerSandbox
             |> Result.mapError _.Message
 
+    [<Literal>]
+    let private maximumImageBytes = 20 * 1024 * 1024
+
+    let private imageExtension mediaType =
+        match mediaType with
+        | "image/jpeg" -> ".jpg"
+        | "image/gif" -> ".gif"
+        | "image/webp" -> ".webp"
+        | _ -> ".png"
+
+    let private describeImage path (image: PreparedImage) =
+        let size =
+            if image.width = image.sourceWidth && image.height = image.sourceHeight then
+                $"%d{image.width}x%d{image.height}"
+            else
+                $"%d{image.width}x%d{image.height}, resized from %d{image.sourceWidth}x%d{image.sourceHeight}"
+
+        $"Image %s{path} (%s{image.mediaType}, %s{size})."
+
+    let private readImage imageInput (context: ToolContext) (path: string) =
+        if not imageInput then
+            Error "The selected model does not accept images, so this image file cannot be read."
+        elif FileInfo(path).Length > int64 maximumImageBytes then
+            Error $"The image exceeds the %d{maximumImageBytes}-byte read limit."
+        else
+            File.ReadAllBytes path
+            |> ImagePreparation.tryPrepareHigh
+            |> Result.map (fun image ->
+                let name =
+                    (Path.GetFileNameWithoutExtension path
+                     |> Option.ofObj
+                     |> Option.defaultValue "image")
+                    + imageExtension image.mediaType
+
+                let saved = context.save name image.bytes
+                [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
+
+    let readFile imageInput =
+        FileTools.read (fun bytes -> ContentMedia.detect bytes None) (readImage imageInput)
+
     let services: ServiceFactory =
         fun directory config cancellation ->
             task {
@@ -57,7 +99,7 @@ module internal Composition =
                 | Ok shell ->
                     let options =
                         { shell = Some shell
-                          imageInput = fst (ModelCapabilities.image config.model config.model.model)
+                          fileRead = readFile (fst (ModelCapabilities.image config.model config.model.model))
                           mcp = config.mcp
                           skillDirectories = [ Path.Combine(directory, "skills") ]
                           pluginsDirectory = Path.Combine(directory, "plugins")

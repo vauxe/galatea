@@ -2,7 +2,7 @@ module Galatea.App.AgentDirectoryTests
 
 open System.IO
 open Expecto
-open Galatea.App
+open Galatea.App.Common
 
 let private home = Path.Combine(Path.GetTempPath(), "galatea-directory-home")
 

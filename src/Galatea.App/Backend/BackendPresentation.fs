@@ -1,11 +1,12 @@
-namespace Galatea.App
+namespace Galatea.App.Backend
 
 open System
 open System.Security.Cryptography
 open System.Text
 open Galatea.Protocol
 open Galatea.Agent
-open ResultWorkflow
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 /// Live presentation state of one backend. The service keeps it in a single cell and replaces it with
 /// the results of the pure transitions below; durable facts stay in the store.

@@ -6,15 +6,28 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="StrictJson.fs" />
-    <Compile Include="Text.fs" />
-    <Compile Include="LinuxChildProcesses.fs" />
-    <Compile Include="HelperProcess.fs" />
-    <Compile Include="ResourceCleanup.fs" />
-    <Compile Include="OwnedProcess.fs" />
-    <Compile Include="WindowsProcessJob.fs" />
-    <Compile Include="ResultWorkflow.fs" />
-    <Compile Include="UnicodeText.fs" />
+    <Compile Include="Common/StrictJson.fs" />
+    <Compile Include="Common/Text.fs" />
+    <Compile Include="Common/LinuxChildProcesses.fs" />
+    <Compile Include="Common/HelperProcess.fs" />
+    <Compile Include="Common/ResourceCleanup.fs" />
+    <Compile Include="Common/OwnedProcess.fs" />
+    <Compile Include="Common/WindowsProcessJob.fs" />
+    <Compile Include="Common/ResultWorkflow.fs" />
+    <Compile Include="Common/UnicodeText.fs" />
+    <Compile Include="Common/BoundedIO.fs" />
+    <Compile Include="Common/CommandProcessContracts.fs" />
+    <Compile Include="Common/LinuxCommandProcess.fs" />
+    <Compile Include="Common/WindowsCommandProcess.fs" />
+    <Compile Include="Common/CommandProcess.fs" />
+    <Compile Include="Common/HostFilePath.fs" />
+    <Compile Include="Common/AgentDirectory.fs" />
+    <Compile Include="Common/HttpBody.fs" />
+
+    <Compile Include="Media/ContentMedia.fs" />
+    <Compile Include="Media/ImageColorProfile.fs" />
+    <Compile Include="Media/ImagePreparation.fs" />
+
     <Compile Include="Protocol/WireValue.fs" />
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
@@ -26,10 +39,7 @@
     <Compile Include="Protocol/CapabilityPage.fs" />
     <Compile Include="Protocol/Protocol.fs" />
     <Compile Include="Protocol/ClientProtocol.fs" />
-    <Compile Include="Terminal/CommandProcessContracts.fs" />
-    <Compile Include="Terminal/LinuxCommandProcess.fs" />
-    <Compile Include="Terminal/WindowsCommandProcess.fs" />
-    <Compile Include="Terminal/CommandProcess.fs" />
+
     <Compile Include="Terminal/TerminalOutputCapture.fs" />
     <Compile Include="Terminal/TextWidth.fs" />
     <Compile Include="Terminal/Style.fs" />
@@ -45,6 +55,7 @@
     <Compile Include="Terminal/UiMailbox.fs" />
     <Compile Include="Terminal/UiApp.fs" />
     <Compile Include="Terminal/TerminalDevice.fs" />
+
     <Compile Include="Avatar/NativeLibraries.fs" />
     <Compile Include="Avatar/GlyphAtlas.fs" />
     <Compile Include="Avatar/FontAtlas.fs" />
@@ -70,6 +81,7 @@
     <Compile Include="Avatar/AvatarOptions.fs" />
     <Compile Include="Avatar/WorkerProtocol.fs" />
     <Compile Include="Avatar/WorkerProcess.fs" />
+
     <Compile Include="Tui/UserShell.fs" />
     <Compile Include="Tui/TerminalInput.fs" />
     <Compile Include="Tui/ClientPreferences.fs" />
@@ -82,56 +94,55 @@
     <Compile Include="Tui/ElementExtensions.fs" />
     <Compile Include="Tui/TerminalLayout.fs" />
     <Compile Include="Tui/CommandCompletion.fs" />
-    <Compile Include="Tui/CodeHighlight.fs" />
-    <Compile Include="Tui/ConversationLinks.fs" />
-    <Compile Include="Tui/TranscriptTypes.fs" />
-    <Compile Include="Tui/TranscriptMarkdown.fs" />
-    <Compile Include="Tui/TranscriptSummaryLayout.fs" />
-    <Compile Include="Tui/TranscriptLayout.fs" />
-    <Compile Include="Tui/Transcript.fs" />
-    <Compile Include="Tui/ClientFeedback.fs" />
-    <Compile Include="BoundedIO.fs" />
-    <Compile Include="Tui/ClientGit.fs" />
-    <Compile Include="Tui/ClientModel.fs" />
-    <Compile Include="Tui/ClientEditors.fs" />
-    <Compile Include="Tui/ClientConversations.fs" />
-    <Compile Include="Tui/ClientShell.fs" />
-    <Compile Include="Tui/ClientRequests.fs" />
-    <Compile Include="Tui/ClientReads.fs" />
-    <Compile Include="Tui/ClientState.fs" />
-    <Compile Include="Tui/ClientDrafts.fs" />
-    <Compile Include="Tui/ClientNotifications.fs" />
-    <Compile Include="Tui/ClientActions.fs" />
-    <Compile Include="Tui/ClientNavigation.fs" />
-    <Compile Include="Tui/CommandAvailability.fs" />
-    <Compile Include="Tui/ClientComposer.fs" />
+    <Compile Include="Tui/Transcript/CodeHighlight.fs" />
+    <Compile Include="Tui/Transcript/ConversationLinks.fs" />
+    <Compile Include="Tui/Transcript/TranscriptTypes.fs" />
+    <Compile Include="Tui/Transcript/TranscriptMarkdown.fs" />
+    <Compile Include="Tui/Transcript/TranscriptSummaryLayout.fs" />
+    <Compile Include="Tui/Transcript/TranscriptLayout.fs" />
+    <Compile Include="Tui/Transcript/Transcript.fs" />
+    <Compile Include="Tui/State/ClientFeedback.fs" />
+    <Compile Include="Tui/State/ClientGit.fs" />
+    <Compile Include="Tui/State/ClientModel.fs" />
+    <Compile Include="Tui/State/ClientEditors.fs" />
+    <Compile Include="Tui/State/ClientConversations.fs" />
+    <Compile Include="Tui/State/ClientShell.fs" />
+    <Compile Include="Tui/State/ClientRequests.fs" />
+    <Compile Include="Tui/State/ClientReads.fs" />
+    <Compile Include="Tui/State/ClientState.fs" />
+    <Compile Include="Tui/State/ClientDrafts.fs" />
+    <Compile Include="Tui/State/ClientNotifications.fs" />
+    <Compile Include="Tui/State/ClientActions.fs" />
+    <Compile Include="Tui/State/ClientNavigation.fs" />
+    <Compile Include="Tui/State/CommandAvailability.fs" />
+    <Compile Include="Tui/State/ClientComposer.fs" />
     <Compile Include="Tui/OscilloscopeView.fs" />
     <Compile Include="Tui/ConversationView.fs" />
     <Compile Include="Tui/ClientEffects.fs" />
     <Compile Include="Tui/ClientChrome.fs" />
     <Compile Include="Tui/ClientBottomPane.fs" />
     <Compile Include="Tui/ToolPresentation.fs" />
-    <Compile Include="Tui/PanelContracts.fs" />
-    <Compile Include="Tui/PanelControls.fs" />
-    <Compile Include="Tui/ReferencePanel.fs" />
-    <Compile Include="Tui/QuestionPanel.fs" />
-    <Compile Include="Tui/ItemPanel.fs" />
-    <Compile Include="Tui/NoticePanel.fs" />
-    <Compile Include="Tui/StatusPanel.fs" />
-    <Compile Include="Tui/HelpPanel.fs" />
-    <Compile Include="Tui/RenamePanel.fs" />
-    <Compile Include="Tui/SessionsPanel.fs" />
-    <Compile Include="Tui/HistorySearchPanel.fs" />
-    <Compile Include="Tui/ModelPanel.fs" />
-    <Compile Include="Tui/SettingsPanel.fs" />
-    <Compile Include="Tui/SetupPanel.fs" />
-    <Compile Include="Tui/RewindPanel.fs" />
-    <Compile Include="Tui/ClosePanel.fs" />
-    <Compile Include="Tui/LeavePanel.fs" />
-    <Compile Include="Tui/CallPanel.fs" />
-    <Compile Include="Tui/BudgetPanel.fs" />
-    <Compile Include="Tui/ToolsPanel.fs" />
-    <Compile Include="Tui/TerminalPanels.fs" />
+    <Compile Include="Tui/Panels/PanelContracts.fs" />
+    <Compile Include="Tui/Panels/PanelControls.fs" />
+    <Compile Include="Tui/Panels/ReferencePanel.fs" />
+    <Compile Include="Tui/Panels/QuestionPanel.fs" />
+    <Compile Include="Tui/Panels/ItemPanel.fs" />
+    <Compile Include="Tui/Panels/NoticePanel.fs" />
+    <Compile Include="Tui/Panels/StatusPanel.fs" />
+    <Compile Include="Tui/Panels/HelpPanel.fs" />
+    <Compile Include="Tui/Panels/RenamePanel.fs" />
+    <Compile Include="Tui/Panels/SessionsPanel.fs" />
+    <Compile Include="Tui/Panels/HistorySearchPanel.fs" />
+    <Compile Include="Tui/Panels/ModelPanel.fs" />
+    <Compile Include="Tui/Panels/SettingsPanel.fs" />
+    <Compile Include="Tui/Panels/SetupPanel.fs" />
+    <Compile Include="Tui/Panels/RewindPanel.fs" />
+    <Compile Include="Tui/Panels/ClosePanel.fs" />
+    <Compile Include="Tui/Panels/LeavePanel.fs" />
+    <Compile Include="Tui/Panels/CallPanel.fs" />
+    <Compile Include="Tui/Panels/BudgetPanel.fs" />
+    <Compile Include="Tui/Panels/ToolsPanel.fs" />
+    <Compile Include="Tui/Panels/TerminalPanels.fs" />
     <Compile Include="Tui/ClientPresentation.fs" />
     <Compile Include="Tui/ClientTransition.fs" />
     <Compile Include="Tui/AvatarView.fs" />
@@ -139,66 +150,66 @@
     <Compile Include="Tui/TerminalClientRuntime.fs" />
     <Compile Include="Tui/TerminalClientView.fs" />
     <Compile Include="Tui/TerminalClient.fs" />
-    <Compile Include="HostFilePath.fs" />
-    <Compile Include="ContentMedia.fs" />
-    <Compile Include="ImageColorProfile.fs" />
-    <Compile Include="ImagePreparation.fs" />
-    <Compile Include="AgentDirectory.fs" />
-    <Compile Include="HttpBody.fs" />
-    <Compile Include="Model/ProviderTypes.fs" />
-    <Compile Include="Model/ModelCapabilities.fs" />
-    <Compile Include="Model/ProviderErrors.fs" />
-    <Compile Include="Model/ProviderHttp.fs" />
-    <Compile Include="Model/ChatGptOAuth.fs" />
-    <Compile Include="Model/ChatGptCredentials.fs" />
-    <Compile Include="Model/ChatGptAuth.fs" />
-    <Compile Include="Model/ChatGptLogin.fs" />
+
+    <Compile Include="Providers/ProviderTypes.fs" />
+    <Compile Include="Providers/ModelCapabilities.fs" />
+    <Compile Include="Providers/ProviderErrors.fs" />
+    <Compile Include="Providers/ProviderHttp.fs" />
+    <Compile Include="Providers/ChatGptOAuth.fs" />
+    <Compile Include="Providers/ChatGptCredentials.fs" />
+    <Compile Include="Providers/ChatGptAuth.fs" />
+    <Compile Include="Providers/ChatGptLogin.fs" />
     <Compile Include="Providers/ProviderWire.fs" />
     <Compile Include="Providers/ResponsesDialect.fs" />
     <Compile Include="Providers/MessagesDialect.fs" />
     <Compile Include="Providers/ChatDialect.fs" />
     <Compile Include="Providers/ProviderTransport.fs" />
     <Compile Include="Providers/ProviderAdapters.fs" />
-    <Compile Include="McpContracts.fs" />
-    <Compile Include="McpStdioTransport.fs" />
-    <Compile Include="McpJsonRpcClient.fs" />
-    <Compile Include="McpHandshake.fs" />
-    <Compile Include="McpHttpClient.fs" />
-    <Compile Include="McpDiscovery.fs" />
-    <Compile Include="DockerSandbox.fs" />
-    <Compile Include="ExecutionEnvironment.fs" />
-    <Compile Include="ShellProcess.fs" />
-    <Compile Include="Config.fs" />
-    <Compile Include="AgentPlugins.fs" />
-    <Compile Include="Skills.fs" />
+
+    <Compile Include="Tools/McpContracts.fs" />
+    <Compile Include="Tools/McpStdioTransport.fs" />
+    <Compile Include="Tools/McpJsonRpcClient.fs" />
+    <Compile Include="Tools/McpHandshake.fs" />
+    <Compile Include="Tools/McpHttpClient.fs" />
+    <Compile Include="Tools/McpDiscovery.fs" />
+    <Compile Include="Tools/DockerSandbox.fs" />
+    <Compile Include="Tools/ExecutionEnvironment.fs" />
+    <Compile Include="Tools/ShellProcess.fs" />
+    <Compile Include="Tools/AgentPlugins.fs" />
+    <Compile Include="Tools/Skills.fs" />
     <Compile Include="Tools/ToolInput.fs" />
     <Compile Include="Tools/FileTools.fs" />
     <Compile Include="Tools/ShellTool.fs" />
     <Compile Include="Tools/McpToolAdapters.fs" />
     <Compile Include="Tools/SkillTool.fs" />
     <Compile Include="Tools/ToolSet.fs" />
-    <Compile Include="BackendDiscovery.fs" />
-    <Compile Include="ClientTransport.fs" />
-    <Compile Include="InProcessTransport.fs" />
-    <Compile Include="HttpInput.fs" />
+
+    <Compile Include="Transport/BackendDiscovery.fs" />
+    <Compile Include="Transport/ClientTransport.fs" />
+    <Compile Include="Transport/InProcessTransport.fs" />
+    <Compile Include="Transport/HttpInput.fs" />
+    <Compile Include="Transport/HttpClientConnection.fs" />
+
+    <Compile Include="Config.fs" />
     <Compile Include="ClientSettings.fs" />
     <Compile Include="Maintenance.fs" />
-    <Compile Include="HttpClientConnection.fs" />
     <Compile Include="ScriptClient.fs" />
     <Compile Include="AuthCommands.fs" />
+
     <Compile Include="Backend/AgentInstructions.fs" />
     <Compile Include="Backend/BackendContent.fs" />
     <Compile Include="Backend/BackendProjection.fs" />
     <Compile Include="Backend/BackendPresentation.fs" />
     <Compile Include="Backend/Composition.fs" />
     <Compile Include="Backend/AgentBackend.fs" />
+
     <Compile Include="Supervisor.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="default-config.json" LogicalName="Galatea.default-config.json" />
-    <EmbeddedResource Include="Model/models.json" LogicalName="Galatea.models.json" />
+    <EmbeddedResource Include="Providers/models.json" LogicalName="Galatea.models.json" />
     <EmbeddedResource Include="Instructions.md" LogicalName="Galatea.instructions.md" />
   </ItemGroup>
 

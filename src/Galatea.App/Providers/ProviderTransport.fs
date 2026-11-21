@@ -12,7 +12,7 @@ open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
-open Galatea.App
+open Galatea.App.Common
 
 /// What the stream consumer wants after one event.
 [<RequireQualifiedAccess>]

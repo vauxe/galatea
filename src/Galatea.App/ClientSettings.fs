@@ -5,6 +5,8 @@ open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
+open Galatea.App.Common
+open Galatea.App.Providers
 open ResultWorkflow
 
 /// Reads and edits the persisted defaults. Session bindings remain controlled
@@ -28,8 +30,35 @@ module internal ClientSettings =
         with :? UriFormatException ->
             raw
 
+    let private toProtocolKind (kind: Galatea.App.Providers.ProviderKind) : Galatea.Protocol.ProviderKind =
+        match kind with
+        | Galatea.App.Providers.ProviderKind.Stub -> Galatea.Protocol.ProviderKind.Stub
+        | Galatea.App.Providers.ProviderKind.Responses -> Galatea.Protocol.ProviderKind.Responses
+        | Galatea.App.Providers.ProviderKind.Chat -> Galatea.Protocol.ProviderKind.Chat
+        | Galatea.App.Providers.ProviderKind.Anthropic -> Galatea.Protocol.ProviderKind.Anthropic
+        | Galatea.App.Providers.ProviderKind.ChatGpt -> Galatea.Protocol.ProviderKind.ChatGpt
+        | Galatea.App.Providers.ProviderKind.DeepSeekChat -> Galatea.Protocol.ProviderKind.DeepSeekChat
+        | Galatea.App.Providers.ProviderKind.DeepSeekResponses -> Galatea.Protocol.ProviderKind.DeepSeekResponses
+
+    let private fromProtocolKind (kind: Galatea.Protocol.ProviderKind) : Galatea.App.Providers.ProviderKind =
+        match kind with
+        | Galatea.Protocol.ProviderKind.Stub -> Galatea.App.Providers.ProviderKind.Stub
+        | Galatea.Protocol.ProviderKind.Responses -> Galatea.App.Providers.ProviderKind.Responses
+        | Galatea.Protocol.ProviderKind.Chat -> Galatea.App.Providers.ProviderKind.Chat
+        | Galatea.Protocol.ProviderKind.Anthropic -> Galatea.App.Providers.ProviderKind.Anthropic
+        | Galatea.Protocol.ProviderKind.ChatGpt -> Galatea.App.Providers.ProviderKind.ChatGpt
+        | Galatea.Protocol.ProviderKind.DeepSeekChat -> Galatea.App.Providers.ProviderKind.DeepSeekChat
+        | Galatea.Protocol.ProviderKind.DeepSeekResponses -> Galatea.App.Providers.ProviderKind.DeepSeekResponses
+
+    let private configurationField edit =
+        match edit with
+        | SettingEdit.Kind value ->
+            let key = value |> Option.map (fromProtocolKind >> _.key)
+            "kind", JsonSerializer.SerializeToNode key
+        | _ -> SettingEdit.field edit
+
     let private modelView (model: ProviderConfiguration) : ProviderSettings =
-        { kind = model.kind
+        { kind = toProtocolKind model.kind
           model = model.model
           base_url = safeUrl model.baseUrl
           key_env = model.keyEnvironment
@@ -162,7 +191,7 @@ module internal ClientSettings =
                 do! check (expectedVersion = previous) "Configuration changed; refresh settings before applying."
 
                 do! check (not changes.IsEmpty) "No settings were supplied."
-                let edits = changes |> List.map SettingEdit.field
+                let edits = changes |> List.map configurationField
 
                 do! check ((edits |> List.map fst |> Set.ofList).Count = edits.Length) "Duplicate settings edit."
 

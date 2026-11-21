@@ -6,6 +6,7 @@ open System.IO
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
+open Galatea.App.Transport
 
 /// The background host of an application data directory. An interactive launch starts it when no shared host is
 /// running; it outlives the terminal and exits after a period without clients or active Sessions.

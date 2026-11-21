@@ -2,8 +2,8 @@ namespace Galatea.Protocol
 
 open System.Text.Json
 open System.Text.Json.Nodes
-open Galatea.App.ResultWorkflow
-open Galatea.Json
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 /// Shapes of the host notifications. Field names are the JSON member names.
 /// A reply keeps its `items` as a `JsonElement`, because the reply decoders choose its shape by `view` or `operation`.

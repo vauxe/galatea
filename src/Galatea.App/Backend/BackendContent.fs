@@ -1,11 +1,13 @@
-namespace Galatea.App
+namespace Galatea.App.Backend
 
 open System
 open System.IO
 open System.Security.Cryptography
 open System.Text
 open Galatea.Agent
-open ResultWorkflow
+open Galatea.App.Common
+open Galatea.App.Media
+open Galatea.App.Common.ResultWorkflow
 
 /// Bytes a client selected or attached, before they belong to a Session.
 type internal SelectedContent =

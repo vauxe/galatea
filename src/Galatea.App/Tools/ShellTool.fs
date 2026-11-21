@@ -5,9 +5,9 @@ open System.IO
 open System.Text
 open System.Threading
 open System.Threading.Tasks
-open Galatea.App
-open Galatea.App.ResultWorkflow
 open Galatea.Agent
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 /// Where `shell` commands run. Permissions are decided by the core before a command starts.
 [<RequireQualifiedAccess>]
@@ -162,7 +162,7 @@ module ShellTool =
           conclusive = plan.terminationIsConclusive }
 
     let private windowsHost (directory: string) command =
-        let child = Galatea.Terminal.CommandProcess.Start(command, directory)
+        let child = CommandProcess.Start(command, directory)
 
         let completion =
             task {

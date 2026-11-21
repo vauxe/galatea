@@ -3,8 +3,8 @@ namespace Galatea.Protocol
 open System
 open System.Text.Json
 open System.Text.Json.Nodes
-open Galatea.Json
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 [<RequireQualifiedAccess>]
 type SettingsOperation =

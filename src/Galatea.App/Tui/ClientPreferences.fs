@@ -5,8 +5,8 @@ open System.IO
 open System.Text
 open System.Text.Json
 open Galatea.Avatar
-open Galatea.App.ResultWorkflow
-open Galatea.Json
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 type ClientPreferences = { avatar: AvatarOptions option }
 

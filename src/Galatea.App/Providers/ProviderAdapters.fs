@@ -6,7 +6,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
-open Galatea.App
 
 /// One request's stream decoder, by dialect.
 [<RequireQualifiedAccess>]

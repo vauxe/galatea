@@ -6,8 +6,8 @@ open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Expecto
-open Galatea.App
 open Galatea.App.Fixtures
+open Galatea.App.Tools
 
 let private withEnvironment action =
     withDirectorySync "galatea-docker-sandbox-test-" (fun root ->

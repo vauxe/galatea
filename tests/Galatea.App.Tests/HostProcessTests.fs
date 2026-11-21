@@ -13,6 +13,8 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
+open Galatea.App.Providers
+open Galatea.App.Transport
 open Expecto
 open Microsoft.Data.Sqlite
 

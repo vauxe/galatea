@@ -8,6 +8,7 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.App.Tools
 open Expecto
 
 let private reverseReplyCase status malformed toolFailed =

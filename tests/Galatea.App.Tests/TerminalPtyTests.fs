@@ -15,6 +15,7 @@ open Galatea.App
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Terminal
+open Galatea.App.Transport
 
 /// Reconstruct PTY output; raw ANSI diffs do not contain complete visible lines.
 type private PtyScreen() =

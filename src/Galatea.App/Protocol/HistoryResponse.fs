@@ -2,8 +2,7 @@ namespace Galatea.Protocol
 
 open System.Text.Json
 open System.Text.Json.Nodes
-open Galatea.App.ResultWorkflow
-open Galatea.Json
+open Galatea.App.Common.ResultWorkflow
 
 /// A page of the active conversation: its messages oldest first and the tasks they refer to. The page retains
 /// the storage position it was read at; the cursor continues toward older messages.

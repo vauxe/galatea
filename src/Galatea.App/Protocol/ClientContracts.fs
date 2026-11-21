@@ -4,8 +4,8 @@ open System
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
-open Galatea.Json
-open Galatea.App.ResultWorkflow
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 module internal JsonOut =
     let text (root: JsonObject) (name: string) (value: string) = root[name] <- JsonValue.Create value

@@ -113,7 +113,7 @@ let private requests: (string * Request) list =
           "s",
           SettingsRequest.SetDefaults(
               "version",
-              [ SettingEdit.Kind(Some ProviderKind.Responses)
+              [ SettingEdit.Kind(Some Galatea.Protocol.ProviderKind.Responses)
                 SettingEdit.Model None
                 SettingEdit.BaseUrl(Some "https://example.test")
                 SettingEdit.KeyEnvironment(Some "KEY")

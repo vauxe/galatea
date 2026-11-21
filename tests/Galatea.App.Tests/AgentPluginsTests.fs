@@ -2,8 +2,8 @@ module Galatea.App.AgentPluginsTests
 
 open System.IO
 open Expecto
-open Galatea.App
 open Galatea.App.Fixtures
+open Galatea.App.Tools
 
 let private pluginCase name action =
     testCase name (fun () -> withDirectorySync "galatea-plugin-test-" action)

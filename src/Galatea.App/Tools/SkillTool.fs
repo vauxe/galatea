@@ -3,8 +3,8 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text
-open Galatea.App
 open Galatea.Agent
+open Galatea.App.Common
 
 /// The `skill` tool lists installed Skills and loads one SKILL.md. Skill text cannot grant authority.
 module SkillTool =

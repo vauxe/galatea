@@ -12,6 +12,9 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
 open Galatea.Tui
+open Galatea.App.Backend
+open Galatea.App.Common
+open Galatea.App.Transport
 
 let private ok =
     function

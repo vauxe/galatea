@@ -9,6 +9,7 @@ open System.Threading
 open Expecto
 open Galatea.App.Fixtures
 open Galatea.Protocol
+open Galatea.App.Common
 
 let private writeProject workdir (text: string) =
     let directory = Path.Combine(workdir, ".galatea")

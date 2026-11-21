@@ -5,6 +5,7 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
+open Galatea.App.Transport
 
 let private wait (work: Task<'a>) =
     task { return! work.WaitAsync(TimeSpan.FromSeconds 5.) }

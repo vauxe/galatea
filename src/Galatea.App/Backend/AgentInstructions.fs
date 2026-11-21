@@ -1,9 +1,11 @@
-namespace Galatea.App
+namespace Galatea.App.Backend
 
 open System
 open System.IO
 open System.Text
 open Galatea.Agent
+open Galatea.App
+open Galatea.App.Common
 
 /// The instruction prefix of every model request: bundled operating instructions, the working directory,
 /// user instructions, and workspace instructions from the workspace root down to the working directory.

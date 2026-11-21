@@ -4,6 +4,8 @@ open System
 open System.IO
 open Expecto
 open Galatea.App.Fixtures
+open Galatea.App.Common
+open Galatea.App.Providers
 
 let private settings: Galatea.Agent.Settings =
     { model = "stub"

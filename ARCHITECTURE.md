@@ -127,12 +127,15 @@ App.Tui -> App.Avatar
 | source path | responsibility |
 |---|---|
 | `src/Galatea.Agent` | Core types, context and permission rules, store, ownership, recovery, backup, the Session loop, and the host |
-| `src/Galatea.App/Providers` | Model adapters for each provider dialect |
-| `src/Galatea.App/Tools` | File tools, shell, MCP tools, and Skills |
+| `src/Galatea.App/Common` | JSON, text, bounded I/O, local paths, application data directory, and owned subprocesses |
+| `src/Galatea.App/Media` | Image type detection, color profiles, and image preparation |
+| `src/Galatea.App/Providers` | Provider kinds, model adapters, capability catalog, and ChatGPT credentials |
+| `src/Galatea.App/Tools` | File tools, shell and Docker execution, MCP transports and discovery, Skills, and plugins |
+| `src/Galatea.App/Transport` | Host discovery, private loopback HTTP, and in-process client connections |
 | `src/Galatea.App/Backend` | Client protocol on the core host: projection, presentation, and composition |
-| `src/Galatea.App` | Configuration, credentials, processes, transports, discovery, and program entry |
+| `src/Galatea.App` | Configuration and settings, maintenance and authentication commands, script client, host supervision, and program entry |
 | `src/Galatea.App/Protocol` | Client wire types, codecs, and bounded framing |
-| `src/Galatea.App/Terminal` | Input, editing, layout, cell drawing, frame output, and local process primitives |
+| `src/Galatea.App/Terminal` | Input, editing, layout, cell drawing, frame output, and bounded output capture |
 | `src/Galatea.App/Tui` | Client state, conversation presentation, and interaction |
 | `src/Galatea.App/Avatar` | Optional character assets, animation, GPU rendering, and renderer process ownership |
 
