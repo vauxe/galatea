@@ -17,8 +17,7 @@ module internal ChatGptOAuth =
     let usageUrl = "https://chatgpt.com/settings/usage"
     let limit = 1024 * 1024
 
-    let fail message =
-        raise (ProviderErrors.local ProviderFaultKind.Authentication message)
+    let fail message = raise (ProviderErrors.local message)
 
     let ensure condition message =
         if not condition then
@@ -296,7 +295,7 @@ module internal ChatGptOAuth =
 
     type GrantResult =
         | Granted of JsonElement
-        | Rejected of ProviderFault
+        | Rejected of error: Galatea.Agent.ProviderError * code: string option
         /// The request failed before its form body was sent, so the server cannot have consumed the grant.
         | NotSent of exn
 

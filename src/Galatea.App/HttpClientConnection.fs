@@ -228,17 +228,11 @@ type HttpClientConnection
                         | Some wanted -> sprintf "No shared host %s is running for %s." wanted directory
                         | None ->
                             sprintf
-                                "No shared host was found for %s. Start galatea serve, then use galatea open with the same user and GALATEA_HOME."
+                                "No shared host was found for %s. Run galatea or galatea host with the same user and GALATEA_HOME."
                                 directory
                     )
             | Ok(Error(Some hosts)) ->
-                return
-                    Error(
-                        sprintf
-                            "Several shared hosts are running for %s. Choose one with galatea open <instance>:\n%s"
-                            directory
-                            hosts
-                    )
+                return Error(sprintf "Several shared hosts are running for %s:\n%s" directory hosts)
             | Ok(Ok endpoint) ->
                 try
                     return!
@@ -253,7 +247,7 @@ type HttpClientConnection
                         raise (
                             IOException(
                                 sprintf
-                                    "Cannot connect to the shared host for %s. Check that galatea serve is running with the same user and GALATEA_HOME. %s"
+                                    "Cannot connect to the shared host for %s. Check that it runs with the same user and GALATEA_HOME. %s"
                                     directory
                                     failure.Message,
                                 failure
@@ -264,7 +258,7 @@ type HttpClientConnection
                         raise (
                             TimeoutException(
                                 sprintf
-                                    "The shared host for %s did not respond within 15 seconds. Check its terminal and host.log before reconnecting with galatea open."
+                                    "The shared host for %s did not respond within 15 seconds. Check hosts/supervisor.log or the terminal running galatea host."
                                     directory
                             )
                         )

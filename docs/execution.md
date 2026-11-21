@@ -89,7 +89,7 @@ Owner loss or incomplete cleanup is reported as a failure even when the command 
 ## Local clients
 
 All local clients act for the same user, and the backend records their input with the `user` source.
-A standalone client calls the host directly. A shared host accepts attached clients over loopback HTTP with the per-instance access key from its private registry record.
+A headless script host calls its client directly. The background host accepts attached clients over loopback HTTP with the per-instance access key from its private registry record.
 Clients have bounded queues; a slow or disconnected client cannot block other clients or the work.
 
 The terminal client's `!` commands run locally under the user's account in the conversation directory, outside any Docker Sandbox, and the client owns their lifetime.

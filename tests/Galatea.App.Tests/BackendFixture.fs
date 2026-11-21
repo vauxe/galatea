@@ -18,11 +18,6 @@ module internal RequestFixtures =
             Some(id, ControlRequest.toJson id request |> JsonSerializer.SerializeToElement)
         | _ -> None
 
-    let (|WorkspaceRequest|_|) =
-        function
-        | Request.Workspace(id, _) as request -> Some(id, wireBody request)
-        | _ -> None
-
     let (|SettingsRequest|_|) =
         function
         | Request.Settings(id, _) as request -> Some(id, wireBody request)
@@ -44,6 +39,7 @@ module internal BackendFixture =
         { new ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Standalone
+            member _.Clients = 1
             member _.PublicationGate = gate
 
             member _.Publish notification =

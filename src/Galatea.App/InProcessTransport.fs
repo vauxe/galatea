@@ -121,6 +121,7 @@ module internal InProcessTransport =
         interface ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Standalone
+            member _.Clients = 1
             member _.PublicationGate = gate
             member _.Publish notification = publish notification
 

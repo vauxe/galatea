@@ -659,6 +659,17 @@ type Host(store: Store, config: HostConfig) =
         |> Option.map (fun current ->
             Loop.sessionState current (store.Tasks id) (lock gate (fun () -> state.stepping.Contains id)))
 
+    /// Whether a Session this host owns is running or waiting for the user. A supervisor stays alive while true.
+    member this.Busy() =
+        let roots = lock gate (fun () -> Set.ofSeq owned.Keys)
+
+        store.Sessions()
+        |> List.exists (fun session ->
+            roots.Contains session.root
+            && match this.State session.id with
+               | Some(SessionState.Running | SessionState.WaitingForUser _) -> true
+               | _ -> false)
+
     member this.CreateSession(settings: Settings, ?title: string, ?id: SessionId) =
         store.CreateSession(settings, None, title, now (), ?id = id)
         |> Result.bind (fun created -> this.Claim created.id |> Result.map (fun () -> created))

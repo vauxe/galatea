@@ -1218,9 +1218,13 @@ let private httpTests =
                       let! rejected =
                           refreshFailure config (fun _ _ _ ->
                               Task.FromResult(
-                                  ChatGptAuth.Rejected
-                                      { Galatea.App.ProviderFault.create Galatea.App.ProviderFaultKind.Authentication with
-                                          code = Some "invalid_grant" }
+                                  ChatGptAuth.Rejected(
+                                      { kind = ProviderErrorKind.Authentication
+                                        message = "refused"
+                                        started = false
+                                        retryAfter = None },
+                                      Some "invalid_grant"
+                                  )
                               ))
 
                       Expect.equal rejected.kind ProviderErrorKind.Authentication "revoked grant"

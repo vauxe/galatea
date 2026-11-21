@@ -13,20 +13,14 @@ module ClientComposer =
         && (state.interaction.readers.TryFind(ReaderKey.Conversation state.selected)
             |> Option.exists (fun reader -> not reader.Follow))
 
+    /// Paths found for the query the reference popup currently shows.
     let referenceCandidates (state: ClientSnapshot) =
-        state.panel
-        |> Option.filter (fun panel ->
-            panel.name = PanelKind.Reference
-            && panel.request.IsNone
-            && (panel.searchSource
-                |> Option.exists (fun (query, _) -> query = ClientState.panelText PanelField.ReferenceQuery "" state)))
-        |> Option.bind _.data
-        |> Option.bind ClientPanelData.workspace
-        |> Option.bind (function
-            | WorkspaceReply.Search page -> Some page.hits
-            | _ -> None)
-        |> Option.defaultValue []
-        |> List.distinctBy _.path
+        match state.panel |> Option.map _.state with
+        | Some(PanelState.Reference(Some search)) when
+            search.query = ClientState.panelText PanelField.ReferenceQuery "" state
+            ->
+            search.paths
+        | _ -> []
 
     let referenceSelected state =
         let candidates = referenceCandidates state
@@ -37,18 +31,14 @@ module ClientComposer =
                   slot = PanelListSlot.Completion }
 
         candidates
-        |> List.tryFind (fun item -> Some item.path = selected)
+        |> List.tryFind (fun path -> Some path = selected)
         |> Option.orElse (List.tryHead candidates)
 
     /// Resolve keyboard selection only within its originating page, then retain that page on the queued action.
     let acceptReference page state =
         if ClientPanels.isActive page state then
             referenceSelected state
-            |> Option.map (fun item ->
-                ClientAction.FromPage(
-                    page,
-                    [ ClientState.workspace (WorkspaceAction.CaptureFile(item.path, 0L, None, None)) state ]
-                ))
+            |> Option.map (fun path -> ClientAction.FromPage(page, [ ClientAction.CompleteReference path ]))
         else
             None
 
@@ -63,19 +53,10 @@ module ClientComposer =
             state.notice.IsSome
             || not state.connected
             || current.Length > 0
-            || not conversation.references.IsEmpty
             || state.panel.IsSome
             || ClientState.hasQuestions state
             || conversation.shellMode
             || ClientState.executionActive state
-            || ((current.Length > 0 || not conversation.references.IsEmpty)
-                && (CommandAvailability.messageReason state).IsSome)
+            || (current.Length > 0 && (CommandAvailability.messageReason state).IsSome)
 
-        TerminalLayout.calculate
-            columns
-            rows
-            draftRows
-            supporting
-            (not conversation.references.IsEmpty)
-            conversation.shellMode
-            (jumpVisible state)
+        TerminalLayout.calculate rows draftRows supporting conversation.shellMode (jumpVisible state)

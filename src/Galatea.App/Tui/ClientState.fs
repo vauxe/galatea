@@ -13,14 +13,6 @@ module internal ClientState =
     /// Accepted messages waiting for a model reply do not consume this capacity.
     let messageAdmissionLimit = 128
 
-    let hasPendingCapture target (state: ClientSnapshot) =
-        state.pending
-        |> Map.exists (fun _ pending ->
-            pending.target = target
-            && (match pending.context with
-                | RequestContext.Capture _ -> true
-                | _ -> false))
-
     let hasPendingMetadata target (state: ClientSnapshot) =
         state.pending
         |> Map.exists (fun _ pending ->
@@ -66,15 +58,12 @@ module internal ClientState =
         | ClientAction.RunShell _ -> Some ClientOperation.Shell
         | ClientAction.RefreshSelectedSessionMetadata -> Some ClientOperation.SessionMetadata
         | ClientAction.RefreshCapabilities _ -> Some(ClientOperation.Settings SettingsOperation.Capabilities)
-        | ClientAction.InspectReference _
-        | ClientAction.RemoveReference _ -> Some ClientOperation.References
+        | ClientAction.CompleteReference _ -> Some ClientOperation.References
         | ClientAction.RetryPending _ -> Some ClientOperation.Retry
         | ClientAction.RestoreRecovered _
         | ClientAction.ReturnNewerDraft _
         | ClientAction.CopyRecovered _ -> Some ClientOperation.Recovery
         | ClientAction.LoadContentPart _ -> Some ClientOperation.ContentBytes
-        | ClientAction.QueryWorkspace request ->
-            Some(ClientOperation.Workspace(WorkspaceAction.operation request.action))
         | ClientAction.QueryConfiguration -> Some ClientOperation.Configuration
         | ClientAction.ApplyDefaults -> Some(ClientOperation.Settings SettingsOperation.SetDefaults)
         | ClientAction.QuerySettings request -> Some(ClientOperation.Settings(SettingsRequest.operation request))
@@ -206,8 +195,6 @@ module internal ClientState =
         state.connected
         && view.session.IsSome
         && not view.shellMode
-        && view.references.IsEmpty
-        && not (hasPendingCapture state.selected state)
         && editor |> Option.forall (fun editor -> editor.Length = 0)
         && not (hasPendingCancel state.selected state)
         && selectedSession state
@@ -264,18 +251,6 @@ module internal ClientState =
 
     let private nonempty text =
         if String.IsNullOrEmpty text then None else Some text
-
-    let workspaceRequest action state : WorkspaceRequest =
-        let view = conversation state
-
-        { target =
-            match view.session with
-            | Some id -> WorkspaceTarget.Session id
-            | None -> WorkspaceTarget.Directory view.workdir
-          action = action }
-
-    let workspace action state =
-        ClientAction.QueryWorkspace(workspaceRequest action state)
 
     let historyRequest query state : HistoryRead =
         { session = (conversation state).session |> Option.defaultValue ""
@@ -337,9 +312,7 @@ module internal ClientState =
 
     let browserReply (pending: PendingRequest) id data before state =
         let accepted =
-            match pending.request with
-            | Request.Workspace(_, { action = WorkspaceAction.List _ }) -> ownsDirectory pending before
-            | _ -> pending.current && (ClientPanels.pending pending.target id before).IsSome
+            pending.current && (ClientPanels.pending pending.target id before).IsSome
 
         match pending.view with
         | Some view when accepted ->
@@ -354,21 +327,8 @@ module internal ClientState =
                 state
         | _ -> state
 
-    let requestContext request state =
+    let requestContext request (state: ClientSnapshot) =
         match request with
-        | Request.Workspace(_, { action = WorkspaceAction.CaptureText _ | WorkspaceAction.CaptureFile _ }) ->
-            state.interaction.referenceOrigin
-            |> Option.bind (fun (owner, start) ->
-                state.interaction.editors.TryFind((EditorKey.composer owner false))
-                |> Option.filter (fun editor -> owner = state.selected && start <= editor.Cursor)
-                |> Option.map (fun editor ->
-                    let mutable ending = editor.Cursor
-
-                    while ending < editor.Length && not (Char.IsWhiteSpace editor.Text[ending]) do
-                        ending <- ending + 1
-
-                    (EditorKey.composer owner false), editor.Version, start, ending - start))
-            |> RequestContext.Capture
         | Request.Settings(_, SettingsRequest.Get _) ->
             RequestContext.SettingsRead(state.panel |> Option.map _.name |> Option.defaultValue PanelKind.Settings)
         | _ -> RequestContext.Default
@@ -390,29 +350,10 @@ module internal ClientState =
             sendBackground target None RequestContext.SessionMetadata request next
 
     let sendRequest context request (state: ClientSnapshot) =
-        let activeReaderPage =
-            match request with
-            | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) when
-                state.panel |> Option.forall (fun panel -> panel.name <> PanelKind.Reference)
-                ->
-                let existingActive =
-                    state.panel
-                    |> Option.filter (fun panel -> panel.name = PanelKind.Reader && panel.owner = state.selected)
-                    |> Option.bind (fun panel -> state.activePanel |> Option.map (fun id -> id, panel))
-
-                let targetPageId =
-                    existingActive
-                    |> Option.map fst
-                    |> Option.defaultWith (fun () -> state.viewSequence + 1L)
-
-                Some(targetPageId, existingActive)
-            | _ -> None
-
         let view =
-            match request, context, activeReaderPage with
-            | Request.Settings(_, SettingsRequest.SetDefaults _), _, _
-            | _, RequestContext.Configuration, _ -> None
-            | _, _, Some(targetPageId, _) -> Some targetPageId
+            match request, context with
+            | Request.Settings(_, SettingsRequest.SetDefaults _), _
+            | _, RequestContext.Configuration -> None
             | _ -> state.activePanel
 
         let next, effects = sendAs state.selected view context request state
@@ -420,76 +361,10 @@ module internal ClientState =
         if effects.IsEmpty then
             next, effects
         else
-            let id = Request.id request
-
             let next =
-                match request, activeReaderPage with
-                | Request.Settings(_, SettingsRequest.SetDefaults _), _ ->
+                match request with
+                | Request.Settings(_, SettingsRequest.SetDefaults _) ->
                     ClientPanels.mapConfiguration (fun _ panel -> { panel with notice = None }) next
-                | Request.Workspace(_, ({ action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ } as payload)),
-                  Some(targetPageId, existingActive) ->
-                    let source =
-                        match payload.action with
-                        | WorkspaceAction.Preview _ -> ReaderSource.File
-                        | _ -> ReaderSource.Diff
-
-                    let path = WorkspaceAction.path payload.action
-
-                    let previousReader =
-                        existingActive
-                        |> Option.bind (snd >> _.reader)
-                        |> Option.orElseWith (fun () ->
-                            (panelState next).browserCache.browsers.TryFind PanelKind.Reader
-                            |> Option.bind _.reader)
-                        |> Option.orElseWith (fun () ->
-                            next.panels
-                            |> Map.values
-                            |> Seq.tryFind (fun panel -> panel.owner = next.selected && panel.name = PanelKind.Reader)
-                            |> Option.bind _.reader)
-
-                    let keptData =
-                        previousReader
-                        |> Option.filter (fun reader -> reader.source = source && reader.path = path)
-                        |> Option.bind _.data
-
-                    let readerState =
-                        PanelState.Reader
-                            { source = source
-                              path = path
-                              data = keptData }
-
-                    match existingActive with
-                    | Some _ ->
-                        ClientPanels.update
-                            targetPageId
-                            (fun panel ->
-                                { panel with
-                                    state = readerState
-                                    request = Some id
-                                    notice = None })
-                            next
-                    | None ->
-                        let readerPanel =
-                            { ClientPanel.create next.selected PanelKind.Reader None with
-                                viewIdentity = targetPageId
-                                saveOnClose = true
-                                state = readerState
-                                request = Some id }
-
-                        let model = panelState next
-
-                        { next with
-                            viewSequence = targetPageId
-                            activePanel = Some targetPageId
-                            panels = next.panels.Add(targetPageId, readerPanel)
-                            panelStates =
-                                next.panelStates.Add(
-                                    next.selected,
-                                    { model with
-                                        browserCache =
-                                            { model.browserCache with
-                                                browsers = model.browserCache.browsers.Remove PanelKind.Reader } }
-                                ) }
                 | _ -> next
 
             next, effects
@@ -737,7 +612,6 @@ module internal ClientState =
     let applyTransition event transition (state: ClientSnapshot) =
         let input =
             match event with
-            | ClientEvent.Received(Notification.Workspace(id, _))
             | ClientEvent.Received(Notification.Settings(id, _))
             | ClientEvent.Received(Notification.Accepted(id, _, _, _))
             | ClientEvent.Received(Notification.History(id, _))
@@ -795,26 +669,6 @@ module internal ClientState =
         { state with
             feedback = localFeedback action text state },
         []
-
-    let queryWorkspace request (state: ClientSnapshot) =
-        let operation = ClientOperation.Workspace(WorkspaceAction.operation request.action)
-
-        let validation =
-            match request.action with
-            | WorkspaceAction.CaptureText(_, source) -> CaptureSource.validate source
-            | _ -> Ok()
-
-        match validation with
-        | Error reason ->
-            applyAction (ClientAction.ValidationFailed(operation, reason)) (validationFailed operation (reason)) state
-        | Ok() ->
-            let id, next = requestId state
-            let request = Request.Workspace(id, request)
-            sendRequest (requestContext request next) request next
-
-    let sendWorkspace action state =
-        let request = workspaceRequest action state
-        applyAction (ClientAction.QueryWorkspace request) (queryWorkspace request) state
 
     let querySettings request (state: ClientSnapshot) =
         let id, next = requestId state
@@ -943,32 +797,43 @@ module internal ClientState =
         else
             result, effects
 
+    /// Local paths for the text typed after `@`; the runtime lists them and answers with `PathsFound`.
     let searchReferences target (state: ClientSnapshot) =
         if target <> state.selected then
             state, []
         else
-            let queryText =
-                if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
-                    panelText PanelField.ReferenceQuery "" state
-                else
-                    pageText PanelField.Path "." state
+            let queryText = panelText PanelField.ReferenceQuery "" state
+            state, [ ClientEffect.SearchPaths(target, (conversation state).workdir, queryText) ]
 
-            let directory =
-                state.panel
-                |> Option.map _.tree.root
-                |> Option.filter ((<>) "")
-                |> Option.defaultValue "."
+    /// Keeps found paths only while the reference popup still shows the query they answer.
+    let pathsFound target query paths (state: ClientSnapshot) =
+        match state.activePanel, state.panel with
+        | Some id, Some panel when
+            panel.name = PanelKind.Reference
+            && panel.owner = target
+            && panelText PanelField.ReferenceQuery "" state = query
+            ->
+            ClientPanels.update
+                id
+                (fun panel ->
+                    { panel with
+                        state = PanelState.Reference(Some { query = query; paths = paths }) })
+                state,
+            []
+        | _ -> state, []
 
-            let next =
-                match state.activePanel with
-                | Some id ->
-                    ClientPanels.update
-                        id
-                        (fun panel ->
-                            { panel with
-                                view =
-                                    PanelViewState.update (PanelAction.SetFileSearch(queryText, directory)) panel.view })
-                        state
-                | None -> state
+/// Leaving a background host while work runs offers to keep that work or stop it first.
+module internal LeaveChoices =
+    let keep = "Keep running in background"
+    let stop = "Stop work and leave"
 
-            sendWorkspace (WorkspaceAction.Search(directory, queryText, WorkspaceSearchMode.Paths, None, 50)) next
+    /// Sessions of an attached shared host whose work is running.
+    let running (state: ClientSnapshot) =
+        match state.host |> Option.map _.mode with
+        | Some HostMode.Shared ->
+            state.sessions
+            |> Map.toList
+            |> List.map snd
+            |> List.filter (fun session -> session.state = SessionRunState.Running)
+            |> List.sortBy _.session
+        | _ -> []

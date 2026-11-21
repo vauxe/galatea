@@ -13,7 +13,7 @@ open Galatea.App.ResultWorkflow
 
 /// The host and its clients must run the same protocol version.
 module WireProtocol =
-    let version = 7L
+    let version = 8L
 
 /// Where a message goes. A selector names a root Session; a new Session needs `workdir`
 /// and can choose its model. An existing Session is addressed by its ID alone.
@@ -27,7 +27,6 @@ type Message =
       target: MessageTarget
       text: string
       attachments: string list
-      captures: string list
       context_only: bool
       capture: ShellCapture option }
 
@@ -60,7 +59,6 @@ type Request =
     | Control of id: string * request: ControlRequest
     | ReadHistory of id: string * request: HistoryRead
     | Settings of id: string * request: SettingsRequest
-    | Workspace of id: string * request: WorkspaceRequest
     | QuitAgent of id: string
 
 module Request =
@@ -72,7 +70,6 @@ module Request =
         | Request.Rename(id, _)
         | Request.Control(id, _)
         | Request.ReadHistory(id, _)
-        | Request.Workspace(id, _)
         | Request.Settings(id, _)
         | Request.QuitAgent id -> id
 
@@ -83,7 +80,6 @@ module Request =
         | Request.Message _ -> "accepted"
         | Request.ReadHistory _ -> "history"
         | Request.Settings _ -> "settings"
-        | Request.Workspace _ -> "workspace"
         | Request.Sessions _ -> "sessions"
         | Request.Rename _ -> "renamed"
         | Request.QuitAgent _ -> "quitting"
@@ -125,7 +121,6 @@ type ProtocolProblem =
 [<RequireQualifiedAccess>]
 type Notification =
     | History of id: string * reply: HistoryReply
-    | Workspace of id: string * reply: WorkspaceReply
     | Settings of id: string * snapshot: SettingsSnapshot
     | Host of HostSnapshot
     | Accepted of id: string * session: string * input: string * sequence: int64
@@ -147,7 +142,6 @@ module Response =
         | Notification.History(id, _) -> Some(id, Some "history")
         | Notification.Accepted(id, _, _, _) -> Some(id, Some "accepted")
         | Notification.Settings(id, _) -> Some(id, Some "settings")
-        | Notification.Workspace(id, _) -> Some(id, Some "workspace")
         | Notification.Sessions(id, _) -> Some(id, Some "sessions")
         | Notification.Capabilities(id, _) -> Some(id, Some "settings")
         | Notification.Renamed(id, _) -> Some(id, Some "renamed")
@@ -167,10 +161,6 @@ module Response =
                     true
                 | Request.Settings _, _
                 | _, Notification.Settings _ -> false
-                | Request.Workspace(_, req), Notification.Workspace(_, reply) ->
-                    WorkspaceAction.operation req.action = WorkspaceReply.operation reply
-                | Request.Workspace _, _
-                | _, Notification.Workspace _ -> false
                 | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
                 | Request.ReadHistory _, _
                 | _, Notification.History _ -> false
@@ -207,7 +197,6 @@ module RequestWire =
           text: string
           workdir: string option
           attachments: string list option
-          captures: string list option
           model: string option
           reasoning_effort: string option
           context_only: bool option
@@ -294,7 +283,6 @@ module Protocol =
                       target = target
                       text = wire.text
                       attachments = defaultArg wire.attachments []
-                      captures = defaultArg wire.captures []
                       context_only = contextOnly
                       capture = wire.capture }
         }
@@ -310,9 +298,6 @@ module Protocol =
           "control",
           ControlRequest.decode
           >> Result.map (fun request -> Request.Control(id, request))
-          "workspace",
-          WorkspaceRequest.decode
-          >> Result.map (fun request -> Request.Workspace(id, request))
           "settings",
           SettingsRequest.decode
           >> Result.map (fun request -> Request.Settings(id, request))
@@ -414,11 +399,6 @@ module Protocol =
             text "turn" turn
             text "content_kind" (if reasoning then "reasoning" else "text")
             text "text" body
-        | Notification.Workspace(id, reply) ->
-            text "kind" "workspace"
-            text "id" id
-            text "operation" (WorkspaceOperation.name (WorkspaceReply.operation reply))
-            root["items"] <- WorkspaceReply.toJson reply
         | Notification.Settings(id, snapshot) ->
             text "kind" "settings"
             text "id" id

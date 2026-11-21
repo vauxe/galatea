@@ -9,7 +9,7 @@ type ConversationLink =
     | File of path: string * line: int
 
 module ConversationLinks =
-    /// File locations are sent to the authorized workspace reader, never executed locally.
+    /// Web addresses open in the browser; file locations are shown so the user can open or reference them.
     let parse (target: string) =
         if
             String.IsNullOrWhiteSpace target

@@ -18,11 +18,9 @@
     <Compile Include="HistoryResponseFixtures.fs" />
     <Compile Include="ClientPresentationFixture.fs" />
     <Compile Include="BackendFixture.fs" />
-    <Compile Include="WorkspaceResponseFixtures.fs" />
     <Compile Include="HostConfigurationTests.fs" />
     <Compile Include="AgentDirectoryTests.fs" />
     <Compile Include="ProjectConfigurationTests.fs" />
-    <Compile Include="HostFileTests.fs" />
     <Compile Include="ChatGptAuthTests.fs" />
     <Compile Include="ProviderAdapterTests.fs" />
     <Compile Include="ImagePreparationTests.fs" />
@@ -45,8 +43,6 @@
     <Compile Include="ClientAdmissionTests.fs" />
     <Compile Include="TuiTests.fs" />
     <Compile Include="HostProcessTests.fs" />
-    <Compile Include="ClientWorkspaceTests.fs" />
-    <Compile Include="ClientWorkspaceReadTests.fs" />
     <Compile Include="ClientSettingsTests.fs" />
     <Compile Include="ClientPreferencesTests.fs" />
     <Compile Include="TerminalInputTests.fs" />

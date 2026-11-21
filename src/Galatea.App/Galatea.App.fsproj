@@ -19,9 +19,6 @@
     <Compile Include="Protocol/ClientContracts.fs" />
     <Compile Include="Protocol/HistorySlices.fs" />
     <Compile Include="Protocol/SettingsContracts.fs" />
-    <Compile Include="Protocol/WorkspaceContracts.fs" />
-    <Compile Include="Protocol/WorkspaceText.fs" />
-    <Compile Include="Protocol/WorkspaceResponse.fs" />
     <Compile Include="Protocol/HistoryResponse.fs" />
     <Compile Include="Protocol/SessionSnapshots.fs" />
     <Compile Include="Protocol/CapabilityPage.fs" />
@@ -97,7 +94,6 @@
     <Compile Include="Tui/ClientShell.fs" />
     <Compile Include="Tui/ClientRequests.fs" />
     <Compile Include="Tui/ClientReads.fs" />
-    <Compile Include="Tui/ClientWorkspaceReads.fs" />
     <Compile Include="Tui/ClientState.fs" />
     <Compile Include="Tui/ClientDrafts.fs" />
     <Compile Include="Tui/ClientNotifications.fs" />
@@ -122,14 +118,12 @@
     <Compile Include="Tui/RenamePanel.fs" />
     <Compile Include="Tui/SessionsPanel.fs" />
     <Compile Include="Tui/HistorySearchPanel.fs" />
-    <Compile Include="Tui/ReferencesPanel.fs" />
-    <Compile Include="Tui/ReaderPanel.fs" />
-    <Compile Include="Tui/WorkspacePanel.fs" />
     <Compile Include="Tui/ModelPanel.fs" />
     <Compile Include="Tui/SettingsPanel.fs" />
     <Compile Include="Tui/SetupPanel.fs" />
     <Compile Include="Tui/RewindPanel.fs" />
     <Compile Include="Tui/ClosePanel.fs" />
+    <Compile Include="Tui/LeavePanel.fs" />
     <Compile Include="Tui/CallPanel.fs" />
     <Compile Include="Tui/BudgetPanel.fs" />
     <Compile Include="Tui/ToolsPanel.fs" />
@@ -137,17 +131,15 @@
     <Compile Include="Tui/ClientPresentation.fs" />
     <Compile Include="Tui/ClientTransition.fs" />
     <Compile Include="Tui/AvatarView.fs" />
+    <Compile Include="Tui/LocalPaths.fs" />
     <Compile Include="Tui/TerminalClientRuntime.fs" />
     <Compile Include="Tui/TerminalClientView.fs" />
     <Compile Include="Tui/TerminalClient.fs" />
     <Compile Include="UnicodeText.fs" />
     <Compile Include="HostFilePath.fs" />
-    <Compile Include="HostFileContracts.fs" />
     <Compile Include="ContentMedia.fs" />
     <Compile Include="ImageColorProfile.fs" />
     <Compile Include="ImagePreparation.fs" />
-    <Compile Include="HostFileRead.fs" />
-    <Compile Include="HostFileSearch.fs" />
     <Compile Include="AgentDirectory.fs" />
     <Compile Include="HttpBody.fs" />
     <Compile Include="Model/ProviderTypes.fs" />
@@ -163,7 +155,6 @@
     <Compile Include="Providers/MessagesDialect.fs" />
     <Compile Include="Providers/ChatDialect.fs" />
     <Compile Include="Providers/ProviderTransport.fs" />
-    <Compile Include="Providers/LegacyAuth.fs" />
     <Compile Include="Providers/ProviderAdapters.fs" />
     <Compile Include="McpContracts.fs" />
     <Compile Include="McpStdioTransport.fs" />
@@ -187,7 +178,6 @@
     <Compile Include="ClientTransport.fs" />
     <Compile Include="InProcessTransport.fs" />
     <Compile Include="HttpInput.fs" />
-    <Compile Include="ClientWorkspace.fs" />
     <Compile Include="ClientSettings.fs" />
     <Compile Include="Maintenance.fs" />
     <Compile Include="HttpClientConnection.fs" />
@@ -199,6 +189,7 @@
     <Compile Include="Backend/BackendPresentation.fs" />
     <Compile Include="Backend/Composition.fs" />
     <Compile Include="Backend/AgentBackend.fs" />
+    <Compile Include="Supervisor.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

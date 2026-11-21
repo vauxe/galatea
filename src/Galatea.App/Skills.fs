@@ -46,7 +46,7 @@ module Skills =
         Error(SkillsFailure.InvalidSkill(sprintf "%s: %s" source reason))
 
     let private containsLink path =
-        Path.GetFullPath path |> HostFileAuthority.containsLink
+        Path.GetFullPath path |> HostFilePath.containsLink
 
     let private validName (value: string) =
         value.Length > 0

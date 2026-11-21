@@ -94,51 +94,6 @@ let private item: HistoryItem =
       metadata = None
       availability = ContentAvailability.Exact }
 
-let private textSource: CaptureSource =
-    { kind = CaptureKind.Diff
-      id = "diff-1"
-      version = Some "v1"
-      path = Some "a.fs"
-      baseVersion = Some "base"
-      target = Some "target"
-      rangeStart = Some 1L
-      rangeEnd = Some 4L }
-
-let private fileCapture: CapturedContent =
-    { token = "token-file"
-      digest = hex "body"
-      media_type = "text/plain"
-      byte_length = 4L
-      preview = Some "body"
-      preview_truncated = false
-      origin = CaptureOrigin.File("a.txt", 0L, 4L) }
-
-let private textCapture: CapturedContent =
-    { token = "token-text"
-      digest = hex "pasted"
-      media_type = "text/plain"
-      byte_length = 6L
-      preview = None
-      preview_truncated = false
-      origin = CaptureOrigin.Text textSource }
-
-let private preview: WorkspaceText =
-    { path = "a.fs"
-      version = "v1"
-      text = Some "héllo"
-      rangeStart = 0L
-      rangeEnd = 6L
-      totalBytes = 6L
-      comparison = None
-      mediaType = Some "text/plain"
-      lineStart = Some 1L }
-
-let private diff: WorkspaceText =
-    { preview with
-        comparison = Some DiffComparison.IndexToWorkingTree
-        mediaType = None
-        lineStart = None }
-
 let private capabilities: CapabilityPage =
     { session_id = "s"
       version = "v"
@@ -239,14 +194,7 @@ let private values: (string * Notification) list =
             session = None
             code = ProblemCode.InvalidRequest
             text = "bad" }
-      "history draft",
-      Notification.History(
-          "h",
-          HistoryReply.InputDraft
-              { input = "input-1"
-                text = "draft"
-                references = [ fileCapture; textCapture ] }
-      )
+      "history draft", Notification.History("h", HistoryReply.InputDraft { input = "input-1"; text = "draft" })
       "history conversation",
       Notification.History(
           "h",
@@ -307,91 +255,6 @@ let private values: (string * Notification) list =
                 text = None
                 base64 = Convert.ToBase64String [| 0uy; 255uy; 1uy |] }
       )
-      "workspace list",
-      Notification.Workspace(
-          "w",
-          WorkspaceReply.List
-              { path = "/work"
-                items =
-                  [ { name = "a"
-                      path = "/work/a"
-                      directory = true
-                      link = false
-                      git =
-                        Some
-                            { staged = true
-                              unstaged = false
-                              untracked = false
-                              conflicted = true } }
-                    { name = "b"
-                      path = "/work/b"
-                      directory = false
-                      link = true
-                      git = None } ]
-                cursor = Some "next"
-                repository = Some "/work" }
-      )
-      "workspace list complete",
-      Notification.Workspace(
-          "w",
-          WorkspaceReply.List
-              { path = "/work"
-                items = []
-                cursor = None
-                repository = None }
-      )
-      "workspace search",
-      Notification.Workspace(
-          "w",
-          WorkspaceReply.Search
-              { hits =
-                  [ { path = "a.fs"
-                      kind = SearchHitKind.Text
-                      line = Some 3L
-                      column = Some 5L
-                      preview = Some "let x"
-                      preview_truncated = true }
-                    { path = "b"
-                      kind = SearchHitKind.Directory
-                      line = None
-                      column = None
-                      preview = None
-                      preview_truncated = false } ]
-                continuation = Some "k"
-                skipped_excluded = 1L
-                skipped_links = 0L
-                skipped_binary = 2L
-                skipped_oversized = 0L }
-      )
-      "workspace preview", Notification.Workspace("w", WorkspaceReply.Preview preview)
-      "workspace preview binary",
-      Notification.Workspace(
-          "w",
-          WorkspaceReply.Preview
-              { preview with
-                  text = None
-                  lineStart = None }
-      )
-      "workspace status",
-      Notification.Workspace(
-          "w",
-          WorkspaceReply.GitStatus
-              { repository = "/work"
-                entries =
-                  [ { path = "a"
-                      index = "M"
-                      worktree = " "
-                      untracked = false
-                      conflicted = false
-                      renamed_from = Some "old" } ]
-                cursor = Some "n"
-                total_entries = 5L
-                source_version = "sv" }
-      )
-      "workspace diff", Notification.Workspace("w", WorkspaceReply.GitDiff("/work", diff))
-      "workspace mkdir", Notification.Workspace("w", WorkspaceReply.Mkdir("/work/new", true))
-      "workspace capture file", Notification.Workspace("w", WorkspaceReply.Capture fileCapture)
-      "workspace capture text", Notification.Workspace("w", WorkspaceReply.Capture textCapture)
       "settings", Notification.Settings("s", settings)
       "settings defaults", Notification.Settings("s", SettingsFixtures.defaults)
       "capabilities", Notification.Capabilities("c", capabilities)
@@ -728,11 +591,6 @@ let tests =
                   "history"
 
               Expect.equal
-                  (decode """{"kind":"workspace","id":"w","operation":"unknown","items":{}}""")
-                  (problemOf "w" "$.operation is not a known workspace operation.")
-                  "operation"
-
-              Expect.equal
                   (decode """{"kind":"renamed","id":"n","items":{"session":" "}}""")
                   (problemOf "n" "$.items.session must not be empty.")
                   "rename"
@@ -781,7 +639,7 @@ let tests =
               Expect.equal
                   (decode """{"kind":"unknown"}""")
                   (Error
-                      "$.kind must be one of: quitting, host, accepted, session, call, control, reply, delta, problem, history, sessions, workspace, settings, renamed")
+                      "$.kind must be one of: quitting, host, accepted, session, call, control, reply, delta, problem, history, sessions, settings, renamed")
                   "kind"
 
           testCase "Session snapshot rules name their path"

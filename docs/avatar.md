@@ -46,12 +46,10 @@ Preserve existing preferences when editing this file.
 Use absolute paths appropriate for the host operating system.
 Models and their textures are user-supplied; retain their original usage terms.
 
-4. Start the ordinary application or attached terminal client:
+4. Start the terminal client:
 
 ```sh
 dotnet run --project src/Galatea.App -c Release --no-build
-# Or connect to an existing shared host:
-dotnet run --project src/Galatea.App -c Release --no-build -- open
 ```
 
 Avatar options load at client startup.
@@ -282,10 +280,10 @@ Pose evaluation expands Group Morphs, applies Bone Morphs, propagates rotation a
 The conversation reserves space for normal input padding, status, required controls, and at least four reading rows.
 The composer grows with explicit newlines or wrapped text, up to six visible input rows.
 Stage placement adapts to viewport geometry and the selected `AvatarStageMode` (`avatar.layout`, the clickable `[Split]`/`[Cinema]`/`[Full]` pill in the stage footer bar, background double-click, or `Stage layout` in `/` and `Ctrl+P`) through `AvatarLayout`:
-- `Split` (default): on wide viewports (`>= 110` columns and `>= 18` rows), `LeftStage` allocates `44%` of terminal width (`32`–`112` columns while preserving at least `66` conversation columns) without a vertical divider rule. On ultra-wide viewports (`>= 132` columns), opening a right Inspector drawer retains a co-reading `LeftStage` (`20%` width, `24`–`48` columns) and biases gaze rightward (`+0.30` X). On medium viewports (`60`–`109` columns) with at least `12` rows remaining above the minimum conversation area, `TopCameo` expands up to half the viewport height and yields height as the multiline composer grows.
-- `Cinema`: on viewports with `>= 60` columns and at least `12` rows above a compact bottom dialog strip (`25%` height, bounded to `12`–`15` rows), `TopCameo` spans full terminal width across ~`70%`–`80%` of the screen while keeping live conversation reading and the composer docked below; opening a right drawer falls back to co-reading `LeftStage`.
+- `Split` (default): on wide viewports (`>= 110` columns and `>= 18` rows), `LeftStage` allocates `44%` of terminal width (`32`–`112` columns while preserving at least `66` conversation columns) without a vertical divider rule. On medium viewports (`60`–`109` columns) with at least `12` rows remaining above the minimum conversation area, `TopCameo` expands up to half the viewport height and yields height as the multiline composer grows.
+- `Cinema`: on viewports with `>= 60` columns and at least `12` rows above a compact bottom dialog strip (`25%` height, bounded to `12`–`15` rows), `TopCameo` spans full terminal width across ~`70%`–`80%` of the screen while keeping live conversation reading and the composer docked below.
 - `Full`: `FullStage` fills the terminal above a 1-row footer strip that displays live assistant subtitles or a `Type anywhere or click here to message Galatea…` prompt alongside clickable mode and layout pills. Typing any text, pasting, clicking the prompt, or pressing `Enter` automatically expands the bottom composer without leaving `Full` mode; submitting the message (or pressing `Esc` on an empty composer) collapses the composer back to the full-screen stage, while pressing `Esc` on `FullStage` or clicking `[Full]` returns to `Split`.
-- `Hidden`: insufficient width or height, `BottomSheet` panels, or split drawers below `132` columns hide the avatar and pause its animation clock before crowding the conversation area.
+- `Hidden`: insufficient width or height, or `BottomSheet` panels hide the avatar and pause its animation clock before crowding the conversation area.
 
 When `width >= 28` and `height >= 7`, the bottom row of the stage sits outside the 3D pixel rectangle so Sixel and Kitty graphics never occlude its controls. In `Split` and `Cinema` modes this strip shows mouse guidance (`Drag orbit · Right-drag pan · Scroll zoom`) on the left and clickable `[Chars]`/`[Braille]`/`[Graphics]`, `[Split]`/`[Cinema]`/`[Full]`, and contextual `[Reset]` (shown whenever the camera moves away from its default pose) pills on the right.
 

@@ -26,8 +26,6 @@ let private query writer kind id (json: string) cancellation =
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
                       Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
-                  elif kind = "workspace" then
-                      WorkspaceResponseFixtures.forRequest id None document.RootElement
                   else
                       (if kind = "history" then
                            HistoryResponseFixtures.notification (id, document.RootElement)

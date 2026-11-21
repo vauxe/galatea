@@ -41,13 +41,6 @@ module internal ClientRequests =
                     RequestSource.Content digest
                 | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, entry, field, _) }), _ ->
                     RequestSource.RecordText(record, entry, field)
-                | Request.Workspace(_, { action = WorkspaceAction.List(path, _, _, _) }), _ ->
-                    RequestSource.Directory path
-                | Request.Workspace(_, { action = WorkspaceAction.CaptureText(_, source) }), _ ->
-                    // A retry for the same selection owns its previous failure, even after the source changes.
-                    RequestSource.TextCapture { source with version = None }
-                | Request.Workspace(_, { action = WorkspaceAction.CaptureFile(path, offset, maximum, _) }), _ ->
-                    RequestSource.FileCapture(path, offset, maximum)
                 | _ -> RequestSource.Operation
 
             FeedbackOwner.Request(pending.target, pending.operation, source)
@@ -74,39 +67,9 @@ module internal ClientRequests =
         else
             state.feedback
 
-    let private directoryPath (state: ClientSnapshot) (pending: PendingRequest) =
-        match pending.request with
-        | Request.Workspace(_, { action = WorkspaceAction.List(path, _, _, _) }) ->
-            let workdir = state.conversations[pending.target].workdir
-
-            let path =
-                try
-                    Path.GetFullPath(path, Path.GetFullPath workdir)
-                    |> Path.TrimEndingDirectorySeparator
-                with
-                | :? ArgumentException
-                | :? NotSupportedException -> path
-
-            Some path
-        | _ -> None
-
-    let ownsDirectory (pending: PendingRequest) (state: ClientSnapshot) =
-        pending.current
-        && pending.view
-           |> Option.bind state.panels.TryFind
-           |> Option.exists (fun panel ->
-               panel.owner = pending.target
-               && (panel.name = PanelKind.Files || panel.name = PanelKind.Reference))
-
     /// Pending reads contain their page identity; navigation needs no second request index.
     let retainPages (state: ClientSnapshot) =
         { state with
-            pending =
-                state.pending
-                |> Map.filter (fun _ pending ->
-                    match pending.request, pending.view with
-                    | Request.Workspace(_, { action = WorkspaceAction.List _ }), Some _ -> ownsDirectory pending state
-                    | _ -> true)
             interaction =
                 { state.interaction with
                     referenceOrigin =
@@ -115,103 +78,24 @@ module internal ClientRequests =
                             ClientPanels.forTarget target state
                             |> List.exists (fun panel -> panel.name = PanelKind.Reference)) } }
 
-    /// A workspace request belongs to the binding that issued it, even after changing back.
+    /// Reference candidates belong to the working directory they were listed in.
     let invalidateWorkspace (before: ClientSnapshot) (state: ClientSnapshot) =
         let changed =
             state.presentationUpdates
-            |> Seq.choose (fun target ->
+            |> Seq.filter (fun target ->
                 match before.conversations.TryFind target, state.conversations.TryFind target with
-                | Some previous, Some view when previous.workdir <> view.workdir -> Some(target, view)
-                | _ -> None)
-            |> Map.ofSeq
+                | Some previous, Some view -> previous.workdir <> view.workdir
+                | _ -> false)
+            |> Set.ofSeq
 
         if changed.IsEmpty then
             state
         else
-            let retired, pending =
-                state.pending
-                |> Map.partition (fun _ pending ->
-                    changed.ContainsKey pending.target
-                    && match pending.request with
-                       | Request.Workspace _ -> true
-                       | _ -> false)
-
-            let state =
-                { state with
-                    pending = pending
-                    feedback =
-                        (state.feedback, retired)
-                        ||> Map.fold (fun feedback _ pending -> ClientFeedback.resolve (requestOwner pending) feedback)
-                        |> ClientFeedback.select state.selected
-                    panelStates =
-                        (state.panelStates, changed)
-                        ||> Map.fold (fun models target view ->
-                            models
-                            |> Map.change
-                                target
-                                (Option.map (ConversationPanelState.ensureWorkspace (target, view.workdir)))) }
-
-            let droppedReaderIds =
-                state.panels
-                |> Map.toSeq
-                |> Seq.choose (fun (id, panel) ->
-                    if
-                        changed.ContainsKey panel.owner
-                        && (panel.reader
-                            |> Option.exists (fun reader -> reader.source <> ReaderSource.Capture))
-                    then
-                        Some id
-                    else
-                        None)
-                |> Set.ofSeq
-
-            let remainingNavigation =
-                state.interaction.navigation
-                |> List.filter (fun frame -> not (droppedReaderIds.Contains frame.pageId))
-
-            let activePanel, remainingNavigation =
-                match state.activePanel with
-                | Some id when droppedReaderIds.Contains id ->
-                    match remainingNavigation with
-                    | head :: tail -> Some head.pageId, tail
-                    | [] -> None, []
-                | active -> active, remainingNavigation
-
-            let state =
-                { state with
-                    activePanel = activePanel
-                    panels = state.panels |> Map.filter (fun id _ -> not (droppedReaderIds.Contains id))
-                    interaction =
-                        { state.interaction with
-                            navigation = remainingNavigation
-                            searchReturn =
-                                state.interaction.searchReturn
-                                |> Option.filter (fun frame -> not (droppedReaderIds.Contains frame.pageId))
-                            editors =
-                                (state.interaction.editors, state.panels)
-                                ||> Map.fold (fun editors _ panel ->
-                                    if changed.ContainsKey panel.owner then
-                                        editors.Remove(EditorKey.Page(panel.viewIdentity, PanelField.Path))
-                                    else
-                                        editors) } }
-
             ClientPanels.map
                 (fun target panel ->
-                    if
-                        changed.ContainsKey target
-                        && (List.contains panel.name [ PanelKind.Files; PanelKind.Changes; PanelKind.Reference ]
-                            || panel.request |> Option.exists retired.ContainsKey)
-                    then
-                        let cleared =
-                            panel
-                            |> ClientPanel.withData None
-                            |> ClientPanel.withTree DirectoryTree.empty
-                            |> ClientPanel.withSearchSource None
-
-                        { cleared with
-                            request = None
-                            view = PanelViewState.resetWorkspace panel.view
-                            notice = Some "Workspace changed. Refresh to browse." }
+                    if changed.Contains target && panel.name = PanelKind.Reference then
+                        { panel with
+                            state = PanelState.Reference None }
                     else
                         panel)
                 state
@@ -252,25 +136,11 @@ module internal ClientRequests =
             let id = Request.id request
 
             let owner = requestOwner pending
-            let directory = directoryPath state pending
 
             let supersedes previous =
-                if isDefaultSave previous.request then
-                    false
-                else
-                    match directory, directoryPath state previous with
-                    | Some path, Some previousPath ->
-                        previous.target = target
-                        && previous.view = view
-                        && String.Equals(
-                            path,
-                            previousPath,
-                            if OperatingSystem.IsWindows() then
-                                StringComparison.OrdinalIgnoreCase
-                            else
-                                StringComparison.Ordinal
-                        )
-                    | _ -> previous.view = view && requestOwner previous = owner
+                not (isDefaultSave previous.request)
+                && previous.view = view
+                && requestOwner previous = owner
 
             let order =
                 match request with

@@ -19,7 +19,6 @@ type HostConfiguration =
     { model: ProviderConfiguration
       maxClients: int
       localRoot: string option
-      localExcluded: string list
       mcp: McpMountOptions list
       sandbox: DockerSandboxConfig option
       permissions: PermissionPolicy
@@ -48,9 +47,7 @@ type ModelDto =
       context_window: int64 option
       reasoning_effort: string option }
 
-type LocalDto =
-    { root: string option
-      excluded: string list option }
+type LocalDto = { root: string option }
 
 type ToolsDto = { local: LocalDto option }
 
@@ -284,11 +281,7 @@ module Config =
             let! provider = validateModel dto.model
             let local = dto.tools |> Option.bind _.local
             let localRoot = local |> Option.bind _.root
-            let excluded = local |> Option.bind _.excluded |> Option.defaultValue []
             do! optionalAbsolute "$.tools.local.root" localRoot
-
-            for index, path in List.indexed excluded do
-                do! absolute $"$.tools.local.excluded[%d{index}]" path
 
             let! sandbox =
                 dto.sandbox
@@ -323,8 +316,7 @@ module Config =
                   sandbox = sandbox
                   permissions = permissions
                   mcp = mounts
-                  localRoot = localRoot
-                  localExcluded = excluded }
+                  localRoot = localRoot }
         }
 
     let parse (raw: string) : Result<HostConfiguration, string> =
@@ -372,7 +364,7 @@ module Config =
                     (Path.TrimEndingDirectorySeparator projectDirectory)
             then
                 return fallback
-            elif HostFileAuthority.containsLink path then
+            elif HostFilePath.containsLink path then
                 return! Error "Project configuration must not use links."
             else
                 let attributes =

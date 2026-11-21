@@ -37,17 +37,16 @@ let tests =
               [ testCase "shared terminal retains normal composer geometry and required controls"
                 <| fun _ ->
                     for draftRows in 1..6 do
-                        for reference in [ false; true ] do
-                            for shell in [ false; true ] do
-                                for jump in [ false; true ] do
-                                    let full = TerminalLayout.calculate 100 45 draftRows true reference shell jump
-                                    let rows = TerminalLayout.minimumConversationRows 45 full
-                                    let shared = TerminalLayout.calculate 100 rows draftRows true reference shell jump
-                                    Expect.equal shared.composerRows draftRows "all input rows remain visible"
-                                    Expect.equal shared.composerGapRows full.composerGapRows "symmetric input padding"
-                                    Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
-                                    Expect.equal shared.supportingRows full.supportingRows "supporting controls"
-                                    Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
+                        for shell in [ false; true ] do
+                            for jump in [ false; true ] do
+                                let full = TerminalLayout.calculate 45 draftRows true shell jump
+                                let rows = TerminalLayout.minimumConversationRows 45 full
+                                let shared = TerminalLayout.calculate rows draftRows true shell jump
+                                Expect.equal shared.composerRows draftRows "all input rows remain visible"
+                                Expect.equal shared.composerGapRows full.composerGapRows "symmetric input padding"
+                                Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
+                                Expect.equal shared.supportingRows full.supportingRows "supporting controls"
+                                Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
                 testCase "idle footer advertises / commands"
                 <| fun _ ->
                     let empty = draft ""
@@ -61,24 +60,8 @@ let tests =
                         (TextWidth.measure narrow.text)
                         38
                         "narrow hint fits available footer width"
-                testCase "send hints belong to the editor rather than its region"
+                testCase "compact drafts retain the Send hint"
                 <| fun _ ->
-                    let references =
-                        let baseState = draft "/"
-
-                        { baseState with
-                            interaction =
-                                { baseState.interaction with
-                                    terminal =
-                                        { baseState.interaction.terminal with
-                                            FocusedKey = "composer:references"
-                                            FocusedRegion = "composer" } } }
-
-                    Expect.equal
-                        (footer 80 references).text
-                        "Enter References · Esc Back"
-                        "the hint names the actual button action"
-
                     Expect.equal
                         (ClientComposer.layout 40 8 (draft "text")).supportingRows
                         1
@@ -163,19 +146,15 @@ let tests =
                         "focus-only changes keep the footer geometry"
                 testCase "compact layouts preserve controls and reclaim decoration first"
                 <| fun _ ->
-                    let crowded = TerminalLayout.calculate 40 12 6 true true true true
+                    let crowded = TerminalLayout.calculate 12 6 true true true
 
-                    Expect.isGreaterThanOrEqual
-                        crowded.workRows
-                        4
-                        "reading remains usable with references shell and jump"
+                    Expect.isGreaterThanOrEqual crowded.workRows 4 "reading remains usable with shell and jump"
 
-                    Expect.equal crowded.composerGapRows 1 "symmetric padding fits after dropping the outer margin"
-                    Expect.equal crowded.bottomPaddingRows 0 "outer decoration yields to work"
+                    Expect.equal crowded.composerGapRows 1 "symmetric padding fits beside shell and jump rows"
 
                     for rows in [ 6..40 ] do
-                        for reference, shell, jump in [ false, false, false; true, true, true; true, false, true ] do
-                            let layout = TerminalLayout.calculate 40 rows 6 true reference shell jump
+                        for shell, jump in [ false, false; true, true; false, true ] do
+                            let layout = TerminalLayout.calculate rows 6 true shell jump
 
                             if rows >= layout.minimumRows then
                                 let allocated =
@@ -185,7 +164,6 @@ let tests =
                                     + layout.bottomPaddingRows
                                     + layout.supportingRows
                                     + 1
-                                    + (if reference then 1 else 0)
                                     + (if shell then 1 else 0)
                                     + (if jump then 1 else 0)
 

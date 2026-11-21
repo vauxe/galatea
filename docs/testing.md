@@ -66,8 +66,6 @@ These checks cover complete interaction journeys, responsiveness, and acceptance
 Use [Client protocol](client.md) for wire contracts, [Client architecture](../src/Galatea.App/Tui/README.md) for state and rendering, and [Terminal client](terminal-client.md) for interaction requirements.
 [Implementation status](status.md#verification) records verification boundaries and outstanding acceptance.
 
-Workspace browser and capture acceptance applies only when those optional features are enabled.
-Existing feature tests remain useful regression coverage.
 Question tests cover keyboard choices, free text, draft preservation, reconnect, stale questions, and duplicate submissions.
 Permission prompt tests distinguish the decision from the execution result and preserve the literal command or path.
 Check waiting for the user, approval, denial, `Auto` classification, cancellation, and the separate execution outcome.
@@ -93,7 +91,7 @@ These scenarios cover important state boundaries; they do not exhaust every poss
 | Stop and continue | Esc dismisses local interactions before interrupting work. Preserve the draft. Stop and Compact need no confirmation page. |
 | Questions and approvals | Keep answer drafts separate. Repeated confirmation uses the original identity. A late answer cannot answer a newer question. |
 | Recall, rewind, and fork | Recall copies input without changing history. Rewind selects a prior turn. Fork preserves the source. Confirm uncertain operations through their original actions. |
-| References and files | Capture complete content before submission. Preserve newer attachments when older captures or receipts arrive. Inspection and copying never submit context implicitly. |
+| References and files | `@` completion lists only the conversation's working directory and inserts the chosen path as text. Late path results cannot replace a newer query. Inspection and copying never submit context implicitly. |
 | Navigation and settings | Return to the original draft and focus. Changing the highlighted Session does not retarget an operation. Settings drafts require explicit save. |
 | Delivery failure and reconnection | Retain the original payload and identity. Preserve newer drafts. Refresh facts without replaying mutations automatically. |
 | Shared Sessions and late results | Other clients can change the selected path. Reload history while retaining local drafts. Late results remain with their originating request. |
@@ -102,11 +100,10 @@ These scenarios cover important state boundaries; they do not exhaust every poss
 | Exit and restart | Preserve unconfirmed work during guarded keyboard exit. Explicit quit follows the host mode. Restart restores saved facts, not unsaved client drafts. |
 
 Preserve coverage for implemented behavior and failure contracts.
-For workspace text, test malformed ranges, UTF-8 alignment, version changes, duplicate replies, and independent picker and reader ownership.
-For lists, test multiple pages, covered responses, Back navigation, stale cursors, and changed Git versions.
-Reject malformed directory, search, and capture responses before they change accepted data or drafts.
+For history text, test malformed ranges, UTF-8 alignment, duplicate replies, and independent picker and reader ownership.
+For lists, test multiple pages, covered responses, Back navigation, and stale cursors.
+Reject malformed history and Session responses before they change accepted data or drafts.
 
-Check real backend workspace responses against the shared validators.
 Invalid replies must preserve content and report failure, including replies to saved return panels.
 Shared terminal fixtures live under `tests/TerminalSupport`.
 The App test harness injects interface operations.
@@ -132,7 +129,7 @@ current verification boundaries.
 | boundary | required cases |
 |---|---|
 | interface and lifetime | Test malformed script input, strict typed boundaries, request matching, stale results, and multiple clients sharing one Session. Test quit, terminal closure, signals, owned-process cleanup, and storage failure. |
-| script interface | Test one or several requests, EOF while work runs, waiting for input, limits, broken output, and explicit quit. Verify standalone draining and shutdown. Verify attached-client disconnection without host shutdown and truthful exit status. |
+| script interface | Test one or several requests, EOF while work runs, waiting for input, limits, broken output, and explicit quit. Verify headless draining and shutdown. Verify attached-client disconnection without host shutdown and truthful exit status. |
 | commit and effects | Test a batch containing a picker-dismissal key followed by text. Test blocked sends while input and events continue. Test old picker results, old connection results, and shutdown with pending effects. Verify that repeated drawing emits no actions and changes no state. |
 | admission recovery | Test rejection before and after new typing. Verify preservation of the cursor, selection, undo history, and references. Test recovered-message ownership and return to the newer draft. Test reopening after unknown admission without replay, then explicit redelivery with the same identity. Verify host shutdown stops execution while attached-client disconnection preserves it. |
 | status and controls | Test absent estimates, absent budgets, spent budgets, root and child scope, and disconnection. Test links and return navigation. Verify the difference between Clear and Stop. Verify the distinction between effective and pending bindings. |
@@ -253,16 +250,17 @@ For transport measurements, record receipt latency, event delivery, input respon
 
 These tests cover the terminal and script clients.
 
-Test standalone quit, terminal closure, and supported termination signals during model requests, tools, and child agents.
-Verify that no new work starts after shutdown begins and that no process detaches to continue it.
+Test host shutdown (**Quit agent**, `galatea stop`, and supported termination signals) during model requests, tools, and child agents.
+Verify that no new work starts after shutdown begins and that no process other than the background host detaches to continue it.
 Check owned process trees and terminal restoration, including failed or timed-out cleanup. Forced termination cannot establish that shutdown handlers ran.
 
-Test standalone script EOF with accepted work, a pending permission prompt, and a spent budget.
+Test headless script EOF with accepted work, a pending permission prompt, and a spent budget.
 Accepted model steps finish in the same foreground process; explicit quit, signals, and broken stdout stop it.
 Verify the exit status and the absence of hidden execution after exit.
 
 Test restart after interrupted tasks: their outcomes are unknown or cancelled, and no tool call is replayed.
 Test attached-client Quit, silent connection loss, and slow-client eviction. Disconnection leaves the shared host's work unchanged.
+Quit with running Sessions offers to keep or stop that work. The background host starts once per application data directory, survives its launching terminal, and exits after its idle period; process tests that start it stop it with `galatea stop`.
 Verify the distinction between Stop work, Close Session, and Quit agent. Reconnect refreshes history without resubmitting actions.
 
 Test several terminal windows and script clients submitting to one Session: ordered messages, synchronized results, local drafts, and one loop.

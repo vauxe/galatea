@@ -6,9 +6,9 @@ It also contains the [Protocol](Protocol/README.md), [Terminal](Terminal/README.
 ## Startup path
 
 `Program` routes command-line arguments and owns foreground shutdown signals.
-Default launch runs `AgentBackend.standalone` with [InProcessTransport](InProcessTransport.fs) for direct client operations.
-`serve` runs `AgentBackend.start` over [HttpInput](HttpInput.fs); `open` attaches with [HttpClientConnection](HttpClientConnection.fs).
-Interactive streams select the terminal client; redirected streams select `ScriptClient` for plain text or JSONL.
+An interactive launch, `attach`, and `list` find or start the background host through [Supervisor](Supervisor.fs) and attach with [HttpClientConnection](HttpClientConnection.fs).
+`host` runs `AgentBackend.start` over [HttpInput](HttpInput.fs) under the supervisor lock; the background form detaches and exits when idle.
+A redirected launch runs `AgentBackend.standalone` with [InProcessTransport](InProcessTransport.fs) and `ScriptClient` for plain text or JSONL.
 
 `AgentBackend` loads configuration, builds services through [Composition](Backend/Composition.fs) (provider adapter and tool set), opens the store, publishes the host record, settles orphaned roots, and serves client requests.
 `AgentService` owns the core `Host` for one transport and the client presentation state; [BackendProjection](Backend/BackendProjection.fs) and [BackendPresentation](Backend/BackendPresentation.fs) turn stored messages and tasks into protocol values as pure functions.
@@ -18,7 +18,7 @@ Startup failure or exit closes MCP mounts and other acquired resources within th
 
 | files | responsibility |
 |---|---|
-| [Program.fs](Program.fs), [InProcessTransport.fs](InProcessTransport.fs), [ScriptClient.fs](ScriptClient.fs), [AuthCommands.fs](AuthCommands.fs) | Foreground execution, direct clients, script EOF policy, and authentication commands. |
+| [Program.fs](Program.fs), [Supervisor.fs](Supervisor.fs), [InProcessTransport.fs](InProcessTransport.fs), [ScriptClient.fs](ScriptClient.fs), [AuthCommands.fs](AuthCommands.fs) | Commands, the background host's start and detachment, headless script hosts, script EOF policy, and authentication commands. |
 | [Backend/](Backend/) | Client protocol on the core host: composition, request handling, projection, presentation, Session files, and instruction assembly. |
 | [ClientTransport.fs](ClientTransport.fs), [HttpInput.fs](HttpInput.fs), [HttpClientConnection.fs](HttpClientConnection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Transports, the private host registry, and bounded HTTP communication. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Configuration, application data initialization, backup, and restore. |
@@ -29,7 +29,7 @@ Startup failure or exit closes MCP mounts and other acquired resources within th
 | [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Installed Skills and plugin packages. |
 | [DockerSandbox.fs](DockerSandbox.fs), [ExecutionEnvironment.fs](ExecutionEnvironment.fs), [ShellProcess.fs](ShellProcess.fs) | Docker Sandbox activation and policy checks, command planning, and process launch. |
 | [OwnedProcess.fs](OwnedProcess.fs), [LinuxChildProcesses.fs](LinuxChildProcesses.fs), [WindowsProcessJob.fs](WindowsProcessJob.fs), [HelperProcess.fs](HelperProcess.fs), [ResourceCleanup.fs](ResourceCleanup.fs) | Process ownership, descendant cleanup, and bounded cleanup waits. |
-| [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs), `HostFile*.fs` | Client file and Git inspection, settings updates, and bounded host reads (Linux opens files beneath a root descriptor). |
+| [ClientSettings.fs](ClientSettings.fs), [HostFilePath.fs](HostFilePath.fs) | Settings reads and updates, and lexical path and link checks. |
 | [ImagePreparation.fs](ImagePreparation.fs), [ImageColorProfile.fs](ImageColorProfile.fs), [ContentMedia.fs](ContentMedia.fs) | Image decoding, normalization, and resizing. |
 | [StrictJson.fs](StrictJson.fs), [Text.fs](Text.fs), [UnicodeText.fs](UnicodeText.fs), [BoundedIO.fs](BoundedIO.fs), [HttpBody.fs](HttpBody.fs), [ResultWorkflow.fs](ResultWorkflow.fs) | Strict decoding, text and digest values, bounded I/O, and the `result` workflow. |
 

@@ -6,11 +6,7 @@ type PanelKind =
     | Settings
     | Model
     | Setup
-    | Files
-    | Changes
     | Reference
-    | References
-    | Reader
     | Sessions
     | Search
     | Status
@@ -24,6 +20,7 @@ type PanelKind =
     | Notice
     | Rename
     | Close
+    | Leave
     | Rewind
 
     member this.key =
@@ -31,11 +28,7 @@ type PanelKind =
         | PanelKind.Settings -> "settings"
         | PanelKind.Model -> "model"
         | PanelKind.Setup -> "setup"
-        | PanelKind.Files -> "files"
-        | PanelKind.Changes -> "changes"
         | PanelKind.Reference -> "reference"
-        | PanelKind.References -> "references"
-        | PanelKind.Reader -> "reader"
         | PanelKind.Sessions -> "sessions"
         | PanelKind.Search -> "search"
         | PanelKind.Status -> "status"
@@ -49,6 +42,7 @@ type PanelKind =
         | PanelKind.Notice -> "notice"
         | PanelKind.Rename -> "rename"
         | PanelKind.Close -> "close"
+        | PanelKind.Leave -> "leave"
         | PanelKind.Rewind -> "rewind"
 
 [<RequireQualifiedAccess>]
@@ -56,7 +50,6 @@ type PanelListSlot =
     | Main
     | Parts
     | Links
-    | Files
     | BlockedCalls
     | ModelChoices
     | ReasoningChoices
@@ -69,7 +62,6 @@ type PanelListSlot =
         | PanelListSlot.Main -> ""
         | PanelListSlot.Parts -> "parts"
         | PanelListSlot.Links -> "links"
-        | PanelListSlot.Files -> "files"
         | PanelListSlot.BlockedCalls -> "blocked-calls"
         | PanelListSlot.ModelChoices -> "model-choices"
         | PanelListSlot.ReasoningChoices -> "reasoning-choices"
@@ -279,7 +271,6 @@ type AvatarControl =
 [<RequireQualifiedAccess>]
 type ComposerControl =
     | Editor
-    | References
     | Sharing
     | MessageMode
 
@@ -287,15 +278,11 @@ type ComposerControl =
     member this.key =
         match this with
         | ComposerControl.Editor -> "composer:editor"
-        | ComposerControl.References -> "composer:references"
         | ComposerControl.Sharing -> "composer:sharing"
         | ComposerControl.MessageMode -> "composer:message-mode"
 
     static member tryOfKey key =
-        [ ComposerControl.Editor
-          ComposerControl.References
-          ComposerControl.Sharing
-          ComposerControl.MessageMode ]
+        [ ComposerControl.Editor; ComposerControl.Sharing; ComposerControl.MessageMode ]
         |> List.tryFind (fun control -> control.key = key)
 
 [<RequireQualifiedAccess>]

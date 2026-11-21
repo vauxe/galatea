@@ -239,7 +239,7 @@ let tests =
                                     readers =
                                         initial.interaction.readers
                                             .Add(ReaderKey.Conversation "draft", source)
-                                            .Add((ReaderKey.Panel("draft", PanelKind.Reader, None)), source) } }
+                                            .Add((ReaderKey.Panel("draft", PanelKind.Item, None)), source) } }
 
                     let bounds key =
                         match key with
@@ -249,7 +249,7 @@ let tests =
                                   Y = 1
                                   Width = 98
                                   Height = 18 }
-                        | "reader:display" ->
+                        | "item:display" ->
                             Some
                                 { X = 51
                                   Y = 3
@@ -263,7 +263,7 @@ let tests =
                     let conversation = prepared.interaction.readers[ReaderKey.Conversation "draft"]
 
                     let file =
-                        prepared.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Reader, None))]
+                        prepared.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Item, None))]
 
                     let repeated =
                         ClientPresentation.prepareReaderLayouts
@@ -288,7 +288,7 @@ let tests =
                     Expect.isTrue
                         (obj.ReferenceEquals(
                             file.Rows[0],
-                            updated.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Reader, None))].Rows[0]
+                            updated.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Item, None))].Rows[0]
                         ))
                         "source reconciliation retains the prepared cache"
                 testCase "rendering panels keeps the client snapshot and emits no interaction actions"
@@ -311,7 +311,6 @@ let tests =
                         [ PanelKind.Sessions
                           PanelKind.Search
                           PanelKind.Reference
-                          PanelKind.Files
                           PanelKind.Settings
                           PanelKind.Help ] do
                         let snapshot =
@@ -580,53 +579,7 @@ let tests =
 
                     Expect.isEmpty
                         (ClientState.panelState received).browserCache.browsers
-                        "late query does not enter B's panel cache"
-
-                testCase "reader response updates its cache under an open picker"
-                <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "draft"
-
-                    let preview =
-                        WorkspaceResponseFixtures.query
-                            WorkspaceOperation.Preview
-                            [ "path", JsonFixture.value "note.txt" ]
-                            initial
-
-                    let reading, _ = (ClientTransition.update 120 40) (ClientEvent.Act preview) initial
-                    let requestId = reading.panel.Value.request.Value
-
-                    let covered, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Files))
-                            reading
-
-                    let data =
-                        HostJson.serializeToElement
-                            {| path = (absolutePath "/project/note.txt")
-                               source_version = "preview-v1"
-                               media_type = "text/plain"
-                               text = "preview"
-                               range_start = 0
-                               range_end = 7
-                               file_byte_length = 7
-                               complete = true |}
-
-                    let received, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(WorkspaceResponseFixtures.forRequest (requestId) None (data)))
-                            covered
-
-                    Expect.equal received.panel.Value.name PanelKind.Files "picker remains open"
-
-                    let readerPanel =
-                        received.panels
-                        |> Map.values
-                        |> Seq.find (fun panel -> panel.owner = "draft" && panel.name = PanelKind.Reader)
-
-                    Expect.equal
-                        (readerPanel.data |> Option.bind ClientPanelData.workspaceText |> Option.get).path
-                        (absolutePath "/project/note.txt")
-                        "reader cache follows its own response" ]
+                        "late query does not enter B's panel cache" ]
           testList
               "integration"
               [ testCaseTask "rename panel accepts a Unicode title through its editor"

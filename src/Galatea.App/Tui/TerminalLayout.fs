@@ -6,7 +6,6 @@ open Galatea.Avatar
 type PanelSurface =
     | DockedGate
     | BottomSheet
-    | RightDrawer
     | ReferencePopup
 
 [<RequireQualifiedAccess>]
@@ -23,27 +22,20 @@ type TerminalLayout =
       supportingRows: int
       bottomPaddingRows: int
       minimumRows: int
-      workRows: int
-      drawerColumns: int option }
+      workRows: int }
 
 module TerminalLayout =
-    let isFileBrowser name =
-        name = PanelKind.Files || name = PanelKind.Changes
-
     let isBrowser name =
-        isFileBrowser name || name = PanelKind.Sessions || name = PanelKind.Search
+        name = PanelKind.Sessions || name = PanelKind.Search
 
     let panelSurface =
         function
         | PanelKind.Question
         | PanelKind.Rewind
         | PanelKind.Rename
-        | PanelKind.Close -> PanelSurface.DockedGate
+        | PanelKind.Close
+        | PanelKind.Leave -> PanelSurface.DockedGate
         | PanelKind.Reference -> PanelSurface.ReferencePopup
-        | PanelKind.Reader
-        | PanelKind.Files
-        | PanelKind.Changes
-        | PanelKind.References -> PanelSurface.RightDrawer
         | PanelKind.Call
         | PanelKind.Item
         | PanelKind.Diagnostics
@@ -64,18 +56,7 @@ module TerminalLayout =
     let isBottomSheet name =
         panelSurface name = PanelSurface.BottomSheet
 
-    let isRightDrawer name =
-        panelSurface name = PanelSurface.RightDrawer
-
-    let coversConversation (layout: TerminalLayout) (panelOpt: PanelKind option) =
-        match panelOpt with
-        | Some name ->
-            match panelSurface name with
-            | PanelSurface.BottomSheet -> true
-            | PanelSurface.RightDrawer -> layout.drawerColumns.IsNone
-            | PanelSurface.DockedGate
-            | PanelSurface.ReferencePopup -> false
-        | None -> false
+    let coversConversation (panelOpt: PanelKind option) = panelOpt |> Option.exists isBottomSheet
 
     let avatarStageLayout columns rows conversationRows avatarEnabled =
         if not avatarEnabled then
@@ -93,11 +74,6 @@ module TerminalLayout =
         else
             match panelOpt with
             | Some name when isBottomSheet name -> AvatarLayout.Hidden
-            | Some name when isRightDrawer name ->
-                if columns >= 132 && rows >= 18 then
-                    AvatarLayout.LeftStage(min 48 (max 24 (columns * 20 / 100)))
-                else
-                    AvatarLayout.Hidden
             | _ -> avatarStageLayout columns rows conversationRows true
 
     let avatarStageLayoutForModeWithDialog
@@ -118,8 +94,6 @@ module TerminalLayout =
             | AvatarStageMode.Cinema ->
                 match panelOpt with
                 | Some name when isBottomSheet name -> AvatarLayout.Hidden
-                | Some name when isRightDrawer name ->
-                    avatarStageLayoutForPanel columns rows conversationRows true panelOpt
                 | _ ->
                     let dialogRows = max conversationRows (min 15 (rows * 25 / 100))
 
@@ -155,15 +129,11 @@ module TerminalLayout =
 
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
-    let calculate columns rows draftRows supporting reference shell jump =
+    let calculate rows draftRows supporting shell jump =
         let supportingRows = if rows >= 12 || supporting then 1 else 0
 
         let essentialRows =
-            1
-            + supportingRows
-            + (if reference then 1 else 0)
-            + (if shell then 1 else 0)
-            + (if jump then 1 else 0)
+            1 + supportingRows + (if shell then 1 else 0) + (if jump then 1 else 0)
 
         // Reclaim decoration before reducing the four-row reading area.
         let spare = rows - essentialRows - 5
@@ -176,20 +146,13 @@ module TerminalLayout =
         let composerRows = max 1 (min (min 6 draftRows) (available - 4))
         let workRows = max 0 (available - composerRows)
 
-        let drawerColumns =
-            if columns >= 108 && workRows >= 10 then
-                Some(min 68 (max 42 (columns * 44 / 100)))
-            else
-                None
-
         { headerRows = 1
           composerRows = composerRows
           composerGapRows = composerGapRows
           supportingRows = supportingRows
           bottomPaddingRows = bottomPaddingRows
           minimumRows = max 6 (essentialRows + 2)
-          workRows = workRows
-          drawerColumns = drawerColumns }
+          workRows = workRows }
 
     /// Keep normal composer decoration and four reading rows when sharing the terminal.
     let minimumConversationRows rows (layout: TerminalLayout) = max 12 (rows - layout.workRows + 5)

@@ -577,96 +577,9 @@ let tests =
                         (Ok(SettingsRequest.SetDefaults("version", [ SettingEdit.Kind None ])))
                         "empty editor still clears the setting"
 
-                testCase "nested capture encoding preserves escaped text and encoded source limits"
-                <| fun () ->
-                    let text = "中文🙂\"\n<selection>"
-
-                    let source =
-                        { kind = CaptureKind.Text
-                          id = text
-                          version = None
-                          path = None
-                          baseVersion = None
-                          target = None
-                          rangeStart = None
-                          rangeEnd = None }
-
-                    let request =
-                        Request.Workspace(
-                            "capture",
-                            { target = WorkspaceTarget.Session "s"
-                              action = WorkspaceAction.CaptureText(text, source) }
-                        )
-
-                    let captured =
-                        { WorkspaceResponseFixtures.captured "token" "/capture" text with
-                            origin = CaptureOrigin.Text source }
-
-                    let reply = Notification.Workspace("capture", WorkspaceReply.Capture captured)
-
-                    for _ in 1..2 do
-                        Expect.equal
-                            (ClientProtocol.encode request |> Protocol.decode 16384 |> ok)
-                            request
-                            "nested source survives repeated request encoding"
-
-                        Expect.equal
-                            (Protocol.encode reply |> ClientProtocol.decode 16384 |> ok)
-                            reply
-                            "nested source survives repeated reply encoding"
-
-                    Expect.isError
-                        (CaptureSource.validate
-                            { source with
-                                path = Some(String.replicate 800 "\u0001") })
-                        "escaped provenance is bounded by encoded bytes"
-
                 testCase "fixed operations decode to the same types used by handlers"
                 <| fun () ->
-                    let directory = Path.GetFullPath "."
-
-                    let source =
-                        { kind = CaptureKind.Text
-                          id = "selection"
-                          version = None
-                          path = None
-                          baseVersion = None
-                          target = None
-                          rangeStart = None
-                          rangeEnd = None }
-
-                    let actions =
-                        [ WorkspaceAction.List(".", None, 128, false)
-                          WorkspaceAction.Search(".", "needle", WorkspaceSearchMode.Text, None, 50)
-                          WorkspaceAction.Preview("file", PreviewPosition.Line 7, 4096)
-                          WorkspaceAction.Preview("file", PreviewPosition.Offset 2147483648L, 4096)
-                          WorkspaceAction.GitStatus(".", Some "cursor", 50)
-                          WorkspaceAction.GitDiff("file", true, 9L, 4096, Some "version")
-                          WorkspaceAction.Mkdir "new"
-                          WorkspaceAction.CaptureFile("file", 4L, Some 100, Some "version")
-                          WorkspaceAction.CaptureText("selected", source) ]
-
-                    for target in [ WorkspaceTarget.Directory directory; WorkspaceTarget.Session "selected" ] do
-                        for action in actions do
-                            let original = Request.Workspace("operation", { target = target; action = action })
-                            let wire = ClientProtocol.encode original
-
-                            match Protocol.decode 4096 wire |> ok with
-                            | Request.Workspace(id, actual) ->
-                                Expect.equal id "operation" "request identity retained"
-
-                                Expect.equal
-                                    actual
-                                    { target = target; action = action }
-                                    "typed arguments survive transport"
-
-                                Expect.equal
-                                    (ClientProtocol.encode (Request.Workspace(id, actual)))
-                                    wire
-                                    "encoding is stable"
-                            | _ -> failtest "Expected a typed workspace request."
-
-                    for kind, field in [ "workspace", "operation"; "settings", "operation"; "control", "control" ] do
+                    for kind, field in [ "settings", "operation"; "control", "control" ] do
                         for value in [ "\"unknown\""; "null"; "7" ] do
                             let wire = sprintf "{\"id\":\"invalid\",\"kind\":\"%s\",\"%s\":%s}" kind field value
 
@@ -791,7 +704,7 @@ let tests =
                 testCase "message targets and first binding survive client codec round-trip"
                 <| fun () ->
                     let raw =
-                        """{"kind":"message","id":"one","session_id":"session-123","text":"context","context_only":true,"capture":{"command":"printf hi","exit_code":0},"captures":["token"]}"""
+                        """{"kind":"message","id":"one","session_id":"session-123","text":"context","context_only":true,"capture":{"command":"printf hi","exit_code":0}}"""
 
                     let request = Protocol.decode 1_048_576 raw |> ok
                     let again = ClientProtocol.encode request |> Protocol.decode 1_048_576 |> ok
@@ -801,7 +714,6 @@ let tests =
                         Expect.equal (Message.selector message) None "no selector is inferred from a Session ID"
                         Expect.equal (Message.sessionId message) (Some "session-123") "explicit target survives"
                         Expect.isTrue message.context_only "context-only flag survives"
-                        Expect.equal message.captures [ "token" ] "capture tokens survive"
                     | _ -> failtest "expected message"
 
                     Expect.isError
@@ -963,8 +875,8 @@ let tests =
                     task {
                         use output = new StringWriter()
                         use writer = new ClientOutput(output, 2_000_000L, ignore, CancellationToken.None)
-                        let payload = WorkspaceReply.Mkdir(String.replicate 1_100_000 "x", false)
-                        writer.Send(NotificationLine.encode (Notification.Workspace("large-query", payload)))
+                        let payload = String.replicate 1_100_000 "x"
+                        writer.Send(NotificationLine.encode (Notification.Renamed("large-query", payload)))
                         do! writer.Complete()
                         let line = output.ToString().Trim()
                         Expect.isLessThan (Encoding.UTF8.GetByteCount line) 1_048_576 "fallback fits the client decoder"

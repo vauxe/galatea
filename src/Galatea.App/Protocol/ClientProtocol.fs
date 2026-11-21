@@ -58,12 +58,6 @@ module NotificationWire =
           view: string
           items: JsonElement option }
 
-    type Workspace =
-        { kind: string
-          id: string
-          operation: string
-          items: JsonElement option }
-
     type Items =
         { kind: string
           id: string
@@ -83,7 +77,6 @@ module ClientProtocol =
                    question_id = question
                    text = answer |}
         | Request.QuitAgent id -> JsonSerializer.Serialize {| kind = "quit_agent"; id = id |}
-        | Request.Workspace(id, request) -> (WorkspaceRequest.toJson id request).ToJsonString()
         | Request.Settings(id, request) -> (SettingsRequest.toJson id request).ToJsonString()
         | Request.ReadHistory(id, request) -> (HistoryRead.toJson id request).ToJsonString()
         | Request.Control(id, request) -> (ControlRequest.toJson id request).ToJsonString()
@@ -109,7 +102,6 @@ module ClientProtocol =
 
             JsonOut.text root "text" message.text
             root.Add("attachments", JsonSerializer.SerializeToNode message.attachments)
-            root.Add("captures", JsonSerializer.SerializeToNode message.captures)
             JsonOut.flag root "context_only" message.context_only
 
             message.capture
@@ -194,20 +186,6 @@ module ClientProtocol =
             return! decodeBody wire.id items
         }
 
-    let private workspace =
-        correlated (fun root ->
-            result {
-                let! wire = StrictJson.decodeElement<NotificationWire.Workspace> root
-                let! operation = WorkspaceOperation.parse wire.operation
-                let! items = wire.items |> ofOption "$.items is required"
-
-                let! reply =
-                    WorkspaceResponse.decode operation items
-                    |> Result.mapError (StrictJson.under "$.items")
-
-                return Notification.Workspace(wire.id, reply)
-            })
-
     let private settings =
         correlated (
             itemsReply (fun id items ->
@@ -272,7 +250,6 @@ module ClientProtocol =
                   |> Result.mapError (StrictJson.under "$.items")
                   |> Result.map (fun page -> Notification.Sessions(id, page)))
           )
-          "workspace", workspace
           "settings", settings
           "renamed", renamed ]
 

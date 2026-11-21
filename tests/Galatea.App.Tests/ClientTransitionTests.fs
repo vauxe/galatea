@@ -229,8 +229,7 @@ let tests =
 
                     let draft =
                         { input = "turn-input"
-                          text = String.replicate 8000 "原文"
-                          references = [] }
+                          text = String.replicate 8000 "原文" }
 
                     let rewinding, effects =
                         step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) preparing
@@ -281,7 +280,6 @@ let tests =
 
                     for navigation in
                         [ ClientAction.OpenPanel PanelKind.Settings
-                          ClientAction.OpenWorkspace
                           ClientAction.ShowConversation
                           ClientAction.NewSession "other" ] do
                         let left, _ = apply navigation preparing
@@ -307,46 +305,6 @@ let tests =
 
                     Expect.isEmpty effects "editing during preparation cancels mutation"
                     Expect.equal (ClientState.composerEditor unchanged).Text "keep" "newer draft stays exact"
-                testCase "Session workdir snapshots invalidate covered workspace requests"
-                <| fun () ->
-                    let step event state =
-                        ClientTransition.update 100 30 event state |> fst
-
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> step (ClientEvent.Received(Notification.Session session))
-
-                    let opened =
-                        initial |> step (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Changes))
-
-                    let id = opened.panel.Value.request.Value
-
-                    let covered =
-                        opened |> step (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
-
-                    let changed =
-                        { session with
-                            revision = 1L
-                            binding =
-                                { session.binding with
-                                    workdir = (absolutePath "/other") } }
-
-                    let moved = covered |> step (ClientEvent.Received(Notification.Session changed))
-                    Expect.isFalse (moved.pending.ContainsKey id) "snapshot retires old binding requests"
-
-                    let late =
-                        moved
-                        |> step (
-                            ClientEvent.Received(WorkspaceResponseFixtures.forRequest (id) None (JsonFixture.empty))
-                        )
-
-                    let restored = late |> step (ClientEvent.Act ClientAction.ClosePanel)
-
-                    Expect.isEmpty restored.panel.Value.gitStatusEntries "late result cannot repopulate workspace cache"
-
-                    Expect.isNone restored.panel.Value.request "covered request is cleared"
-                    Expect.isNone restored.panel.Value.data "Back cannot restore old binding data"
-
                 testCase "reference entry and dismissal are complete client transitions"
                 <| fun () ->
                     let step action state =
@@ -386,6 +344,151 @@ let tests =
                     Expect.isNone quoted.panel "a marker inside code is ordinary text"
                     let shell = initial |> step (ClientAction.InsertComposerText "!")
                     Expect.isTrue (ClientState.conversation shell).shellMode "shell prefix changes the input mode"
+
+                testCase "leaving a shared host with running work asks whether to keep or stop it"
+                <| fun () ->
+                    let receive notification state =
+                        ClientTransition.update 100 30 (ClientEvent.Received notification) state |> fst
+
+                    let attached mode state =
+                        state
+                        |> receive (
+                            Notification.Host
+                                { instance = session.instance
+                                  mode = mode }
+                        )
+                        |> receive (
+                            Notification.Session
+                                { session with
+                                    state = SessionRunState.Running }
+                        )
+
+                    let shared =
+                        ClientState.create (absolutePath "/project") "main" |> attached HostMode.Shared
+
+                    let asked, effects = apply ClientAction.Quit shared
+
+                    Expect.equal
+                        (asked.panel |> Option.map _.name)
+                        (Some PanelKind.Leave)
+                        "running work opens the prompt"
+
+                    Expect.isFalse (List.contains ClientEffect.Quit effects) "the prompt does not quit yet"
+
+                    let _, kept = apply (ClientAction.Leave false) asked
+                    Expect.equal kept [ ClientEffect.Quit ] "keeping the work only leaves"
+
+                    let _, stopped = apply (ClientAction.Leave true) asked
+
+                    Expect.equal
+                        (stopped
+                         |> List.choose (function
+                             | ClientEffect.Send(Request.Control(_, control)) -> Some control
+                             | _ -> None))
+                        [ ControlRequest.Cancel "s" ]
+                        "stopping cancels each running Session first"
+
+                    Expect.equal (List.last stopped) ClientEffect.Quit "then the client leaves"
+
+                    let standalone =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> attached HostMode.Standalone
+
+                    let _, direct = apply ClientAction.Quit standalone
+                    Expect.equal direct [ ClientEffect.Quit ] "a standalone host stops with its client without asking"
+
+                    let idle =
+                        shared
+                        |> receive (
+                            Notification.Session
+                                { session with
+                                    revision = 2L
+                                    state = SessionRunState.Idle }
+                        )
+
+                    let _, quiet = apply ClientAction.Quit idle
+                    Expect.equal quiet [ ClientEffect.Quit ] "without running work the client leaves directly"
+
+                testCase "reference completion searches locally and inserts the chosen path as text"
+                <| fun () ->
+                    let step event state =
+                        ClientTransition.update 100 30 event state
+
+                    let initial =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> step (ClientEvent.Act(ClientAction.SetEditor(EditorKey.Message "main", TextEditor("see "))))
+                        |> fst
+
+                    let typed =
+                        [ "@"; "n"; "o" ]
+                        |> List.fold
+                            (fun state part ->
+                                state |> step (ClientEvent.Act(ClientAction.InsertComposerText part)) |> fst)
+                            initial
+
+                    let editor = typed.interaction.editors[EditorKey.Message "main"]
+
+                    let _, effects =
+                        typed
+                        |> step (ClientEvent.ReferenceSearchDue("main", EditorKey.Message "main", editor.Version, "no"))
+
+                    Expect.equal
+                        effects
+                        [ ClientEffect.SearchPaths("main", absolutePath "/project", "no") ]
+                        "the due query lists the conversation directory locally"
+
+                    let stale, _ = typed |> step (ClientEvent.PathsFound("main", "n", [ "old.txt" ]))
+                    Expect.isEmpty (ClientComposer.referenceCandidates stale) "paths for an older query are ignored"
+
+                    let found, _ =
+                        typed
+                        |> step (ClientEvent.PathsFound("main", "no", [ "docs/note.txt"; "notes/" ]))
+
+                    Expect.equal
+                        (ClientComposer.referenceCandidates found)
+                        [ "docs/note.txt"; "notes/" ]
+                        "current paths are offered"
+
+                    let completed, effects =
+                        found |> step (ClientEvent.Act(ClientAction.CompleteReference "docs/note.txt"))
+
+                    Expect.isEmpty effects "completion needs no host request"
+
+                    Expect.equal
+                        completed.interaction.editors[EditorKey.Message "main"].Text
+                        "see @docs/note.txt "
+                        "the typed query is replaced by the path"
+
+                    Expect.isNone completed.panel "the picker closes"
+                    Expect.isNone completed.interaction.referenceOrigin "the insertion origin is consumed"
+
+                testCase "local path search is relative, case-insensitive, and skips generated directories"
+                <| fun () ->
+                    let root =
+                        System.IO.Path.Combine(
+                            System.IO.Path.GetTempPath(),
+                            "galatea-paths-" + Guid.NewGuid().ToString "N"
+                        )
+
+                    try
+                        for path in [ "src/Note.fs"; "node_modules/note.js"; ".git/note"; "notes/a.txt" ] do
+                            let file = System.IO.Path.Combine(root, path)
+
+                            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName file |> nonNull)
+                            |> ignore
+
+                            System.IO.File.WriteAllText(file, "")
+
+                        Expect.equal
+                            (LocalPaths.find root "note")
+                            [ "notes/"; "notes/a.txt"; "src/Note.fs" ]
+                            "matches are relative and generated directories are not searched"
+
+                        Expect.isEmpty
+                            (LocalPaths.find (System.IO.Path.Combine(root, "missing")) "")
+                            "a missing directory lists nothing"
+                    finally
+                        System.IO.Directory.Delete(root, true)
 
                 testCase "search reveal and return preserve the originating panel and draft without host callbacks"
                 <| fun () ->
@@ -1179,8 +1282,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                []
+                                editor.Version
                             ))
                             disconnected
 
@@ -1192,23 +1294,13 @@ let tests =
                         "draft is untouched"
 
                     Expect.isFalse (rejected.pending.ContainsKey "request") "request was not admitted locally"
-
-                testCase "session switch does not retarget a captured submission"
+                testCase "session switch does not retarget a submitted draft"
                 <| fun _ ->
-
-                    let reference = WorkspaceResponseFixtures.captured "captured-file" "file.txt" ""
-
                     let editor = TextEditor("from main")
 
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
                         |> withEditor (EditorKey.Message "main") editor
-
-                    let main = initial.conversations["main"]
-
-                    let initial =
-                        { initial with
-                            conversations = initial.conversations.Add("main", { main with references = [ reference ] }) }
 
                     let switched, _ = apply (ClientAction.NewSession "other") initial
 
@@ -1219,14 +1311,12 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                [ reference ]
+                                editor.Version
                             ))
                             switched
 
                     let sent = message effects
                     Expect.equal (Message.selector sent) (Some "main") "original conversation owns the message"
-                    Expect.equal sent.captures [ "captured-file" ] "captured references are used"
                     Expect.equal submitted.pending["request"].target "main" "reply routing keeps original target"
                     Expect.equal submitted.selected "other" "navigation remains on the new conversation"
 
@@ -1238,7 +1328,6 @@ let tests =
                     Expect.isFalse
                         (submitted.interaction.editors.ContainsKey(EditorKey.Message "other"))
                         "other draft is untouched"
-
                 testCase "new input after submission survives uncertain admission recovery"
                 <| fun _ ->
                     let editor = TextEditor("first")
@@ -1247,14 +1336,6 @@ let tests =
                         ClientState.create (absolutePath "/project") "main"
                         |> withEditor (EditorKey.Message "main") editor
 
-                    let reference = WorkspaceResponseFixtures.captured "capture" "file" ""
-
-                    let view = initial.conversations["main"]
-
-                    let initial =
-                        { initial with
-                            conversations = initial.conversations.Add("main", { view with references = [ reference ] }) }
-
                     let submitted, _ =
                         apply
                             (ClientAction.SubmitDraft(
@@ -1262,8 +1343,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                [ reference ]
+                                editor.Version
                             ))
                             initial
 
@@ -1287,98 +1367,15 @@ let tests =
                         "second"
                         "recovery does not move newer input"
 
-                    Expect.equal
-                        disconnected.conversations["main"].references
-                        []
-                        "submitted reference stays with its recovered request"
-
                     Expect.equal disconnected.recoveredDrafts["request"].text "first" "old text is separate"
-
-                    Expect.equal
-                        disconnected.recoveredDrafts["request"].references
-                        [ reference ]
-                        "old reference remains owned"
-
-                testCase "accepted receipt leaves references captured after submission alone"
+                testCase "rejection retains submitted text beside later input"
                 <| fun _ ->
-                    let oldReference = WorkspaceResponseFixtures.captured "same-token" "old" ""
-
-                    let freshReference = WorkspaceResponseFixtures.captured "same-token" "new" ""
-                    let editor = TextEditor("message")
-
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
-
-                    let view = initial.conversations["main"]
-
-                    let initial =
-                        { initial with
-                            conversations =
-                                initial.conversations.Add(
-                                    "main",
-                                    { view with
-                                        references = [ oldReference ] }
-                                ) }
-
-                    let submitted, _ =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "request",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version,
-                                [ oldReference ]
-                            ))
-                            initial
-
-                    Expect.isEmpty submitted.conversations["main"].references "submitted references leave the composer"
-
-                    let view = submitted.conversations["main"]
-
-                    let withNewReference =
-                        { submitted with
-                            conversations =
-                                submitted.conversations.Add(
-                                    "main",
-                                    { view with
-                                        references = [ freshReference ] }
-                                ) }
-
-                    let accepted, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
-                            withNewReference
-
-                    Expect.equal
-                        accepted.conversations["main"].references
-                        [ freshReference ]
-                        "late receipt keeps new reference"
-
-                testCase "rejection retains submitted text and references beside later input"
-                <| fun _ ->
-                    let oldReference = WorkspaceResponseFixtures.captured "old-token" "old" ""
-
-                    let newReference = WorkspaceResponseFixtures.captured "new-token" "new" ""
-
                     let editor = TextEditor("first")
 
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
                         |> withEditor (EditorKey.Message "main") editor
 
-                    let view = initial.conversations["main"]
-
-                    let initial =
-                        { initial with
-                            conversations =
-                                initial.conversations.Add(
-                                    "main",
-                                    { view with
-                                        references = [ oldReference ] }
-                                ) }
-
                     let submitted, _ =
                         apply
                             (ClientAction.SubmitDraft(
@@ -1386,8 +1383,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                [ oldReference ]
+                                editor.Version
                             ))
                             initial
 
@@ -1395,16 +1391,6 @@ let tests =
                         submitted.interaction.editors[(EditorKey.Message "main")].Insert "second"
 
                     let typing = submitted |> withEditor (EditorKey.Message "main") fresh
-                    let view = typing.conversations["main"]
-
-                    let typing =
-                        { typing with
-                            conversations =
-                                typing.conversations.Add(
-                                    "main",
-                                    { view with
-                                        references = [ newReference ] }
-                                ) }
 
                     let refused, _ =
                         (ClientTransition.update 120 40)
@@ -1422,21 +1408,12 @@ let tests =
                         "second"
                         "new input survives unchanged"
 
-                    Expect.equal
-                        refused.conversations["main"].references
-                        [ newReference ]
-                        "new reference stays with the newer draft"
-
-                    Expect.equal
-                        refused.recoveredDrafts["request"].references
-                        [ oldReference ]
-                        "old reference stays recovered"
+                    Expect.equal refused.recoveredDrafts["request"].text "first" "submitted text stays recovered"
 
                     Expect.equal
                         refused.recoveredDrafts["request"].admission
                         AdmissionState.Refused
                         "refusal is distinct from unknown"
-
                 testCase "stale editor version keeps the already-edited draft without duplication"
                 <| fun _ ->
                     let captured = TextEditor("first")
@@ -1453,8 +1430,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 captured.Text,
-                                captured.Version,
-                                []
+                                captured.Version
                             ))
                             initial
 
@@ -1480,7 +1456,6 @@ let tests =
                         refused.interaction.editors[(EditorKey.Message "main")].Text
                         "first more"
                         "stale snapshot is not duplicated"
-
                 testCase "rejection restores the exact submitted editor snapshot when no newer edit exists"
                 <| fun _ ->
                     let editor = TextEditor("alpha beta").SetCursor(2).SetCursor(7, true)
@@ -1496,8 +1471,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                []
+                                editor.Version
                             ))
                             initial
 
@@ -1518,7 +1492,6 @@ let tests =
                     Expect.equal restored.Selection editor.Selection "selection restored"
                     Expect.equal restored.Version editor.Version "undo history and version restored from snapshot"
                     Expect.isFalse (refused.recoveredDrafts.ContainsKey "request") "no duplicate recovery copy"
-
                 testCase "offline retry explains the prerequisite and never sends"
                 <| fun _ ->
                     let editor = TextEditor("request")
@@ -1534,8 +1507,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                []
+                                editor.Version
                             ))
                             initial
 
@@ -1557,7 +1529,6 @@ let tests =
                         "reconnect never resends the message"
 
                     Expect.isTrue (reconnected.pending.ContainsKey "id") "original request identity remains available"
-
                 testCase "capabilities keep the latest query and reject an old page"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
@@ -2144,432 +2115,6 @@ let tests =
                         (ClientNavigation.fallback focused "panel" targets |> Option.map _.Key)
                         (Some "settings:list:settings-fields")
                         "Settings opens directly onto its parameter list"
-
-                testCase "reference capture closes its matching panel in one state transition"
-                <| fun _ ->
-                    let id = "capture-request"
-
-                    let request =
-                        Request.Workspace(
-                            id,
-                            { target = WorkspaceTarget.Directory(absolutePath "/project")
-                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
-                        )
-
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
-
-                    let opened =
-                        { opened with
-                            interaction =
-                                { opened.interaction with
-                                    referenceOrigin = Some("main", 4)
-                                    editors =
-                                        Map.ofList [ (EditorKey.Message "main"), TextEditor("see @file").SetCursor 6 ] } }
-
-                    let waiting, _ = apply (ClientAction.SendRequest request) opened
-                    Expect.equal waiting.panel.Value.request (Some id) "capture request belongs to panel"
-
-                    use payload =
-                        JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "token-1" (absolutePath "/project/file") "content")
-                                .GetRawText()
-                        )
-
-                    let received, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                WorkspaceResponseFixtures.notification
-                                    WorkspaceOperation.Capture
-                                    (id)
-                                    (payload.RootElement)
-                            ))
-                            waiting
-
-                    Expect.isEmpty effects "capture completion needs no host follow-up"
-
-                    Expect.equal
-                        received.interaction.editors[(EditorKey.Message "main")].Text
-                        "see "
-                        "accepted token alone is replaced by the reference chip"
-
-                    Expect.isNone received.panel "matching reference panel closes"
-                    Expect.isNone received.interaction.referenceOrigin "insertion origin is consumed"
-                    Expect.equal received.conversations["main"].references[0].token "token-1" "reference is retained"
-                    let closed, _ = apply ClientAction.ClosePanel waiting
-
-                    let closed =
-                        { closed with
-                            interaction =
-                                { closed.interaction with
-                                    referenceOrigin = None } }
-
-                    let received, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                WorkspaceResponseFixtures.notification
-                                    WorkspaceOperation.Capture
-                                    (id)
-                                    (payload.RootElement)
-                            ))
-                            closed
-
-                    Expect.equal
-                        received.conversations["main"].references[0].token
-                        "token-1"
-                        "an accepted capture survives closing its picker"
-
-                    Expect.equal
-                        received.interaction.editors[(EditorKey.Message "main")].Text
-                        "see "
-                        "accepted token is removed from the original unchanged draft"
-
-
-                testCase "reference capture cannot change a newer composer draft"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
-                    let editor = TextEditor("see @file")
-
-                    let opened =
-                        { opened with
-                            interaction =
-                                { opened.interaction with
-                                    referenceOrigin = Some("main", 4)
-                                    editors = Map.ofList [ (EditorKey.Message "main"), editor ] } }
-
-                    let request =
-                        Request.Workspace(
-                            "stale-capture",
-                            { target = WorkspaceTarget.Directory(absolutePath "/project")
-                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
-                        )
-
-                    let waiting, _ = apply (ClientAction.SendRequest request) opened
-
-                    let newer =
-                        { waiting with
-                            interaction =
-                                { waiting.interaction with
-                                    editors = Map.ofList [ (EditorKey.Message "main"), editor.Insert "-new" ] } }
-
-                    use payload =
-                        JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "late-token" (absolutePath "/project/file") "content")
-                                .GetRawText()
-                        )
-
-                    let received, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                WorkspaceResponseFixtures.notification
-                                    WorkspaceOperation.Capture
-                                    ("stale-capture")
-                                    (payload.RootElement)
-                            ))
-                            newer
-
-                    Expect.equal
-                        received.interaction.editors[(EditorKey.Message "main")].Text
-                        "see @file-new"
-                        "newer draft survives"
-
-                    Expect.isEmpty (ClientState.conversation received).references "late capture is not attached"
-
-                testCase "pending capture keeps its draft until the reference can be sent"
-                <| fun _ ->
-                    let editor = TextEditor("Inspect these files")
-
-                    let ready = WorkspaceResponseFixtures.captured "ready-token" "ready.txt" ""
-
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
-
-                    let view = initial.conversations["main"]
-
-                    let initial =
-                        { initial with
-                            conversations = initial.conversations.Add("main", { view with references = [ ready ] }) }
-
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
-
-                    let request =
-                        Request.Workspace(
-                            "capture-1",
-                            { target = WorkspaceTarget.Directory(absolutePath "/project")
-                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
-                        )
-
-                    let waiting, _ = apply (ClientAction.SendRequest request) opened
-                    let closed, _ = apply ClientAction.ClosePanel waiting
-
-                    let blocked, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "message-1",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version,
-                                [ ready ]
-                            ))
-                            closed
-
-                    Expect.isEmpty effects "capture in progress prevents local message admission"
-                    Expect.isFalse (blocked.pending.ContainsKey "message-1") "message was not queued"
-
-                    Expect.equal
-                        blocked.interaction.editors[(EditorKey.Message "main")].Text
-                        editor.Text
-                        "text is retained"
-
-                    Expect.equal
-                        blocked.interaction.editors[(EditorKey.Message "main")].Version
-                        editor.Version
-                        "revision is retained"
-
-                    Expect.equal blocked.conversations["main"].references [ ready ] "existing reference remains ready"
-
-                    Expect.isTrue
-                        (blocked.notice
-                         |> Option.exists (fun notice -> notice.Contains("capture", StringComparison.OrdinalIgnoreCase)))
-                        "notice explains the capture wait"
-
-                    use payload =
-                        JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile
-                                "captured-token"
-                                (absolutePath "/project/file")
-                                "content")
-                                .GetRawText()
-                        )
-
-                    let captured, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                WorkspaceResponseFixtures.notification
-                                    WorkspaceOperation.Capture
-                                    ("capture-1")
-                                    (payload.RootElement)
-                            ))
-                            blocked
-
-                    Expect.equal
-                        (captured.conversations["main"].references |> List.map _.token)
-                        [ "ready-token"; "captured-token" ]
-                        "capture completes into its original unsent draft"
-
-                    let submitted, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "message-1",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version,
-                                captured.conversations["main"].references
-                            ))
-                            captured
-
-                    Expect.equal
-                        (message effects).captures
-                        [ "ready-token"; "captured-token" ]
-                        "both references are sent"
-
-                    Expect.equal
-                        submitted.interaction.editors[(EditorKey.Message "main")].Text
-                        ""
-                        "accepted draft clears"
-
-                    Expect.isEmpty submitted.conversations["main"].references "sent references leave the composer"
-
-                testCase "pending capture in one conversation does not block another"
-                <| fun _ ->
-                    let request =
-                        Request.Workspace(
-                            "capture-main",
-                            { target = WorkspaceTarget.Directory(absolutePath "/project")
-                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
-                        )
-
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
-                    let waiting, _ = apply (ClientAction.SendRequest request) opened
-                    let other, _ = apply (ClientAction.NewSession "other") waiting
-                    let editor = TextEditor("Other conversation")
-                    let other = other |> withEditor (EditorKey.Message "other") editor
-
-                    let submitted, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "message-other",
-                                "other",
-                                (EditorKey.Message "other"),
-                                editor.Text,
-                                editor.Version,
-                                []
-                            ))
-                            other
-
-                    Expect.equal (Message.selector (message effects)) (Some "other") "other conversation sends normally"
-                    Expect.equal submitted.interaction.editors[(EditorKey.Message "other")].Text "" "other draft clears"
-                    Expect.isTrue (submitted.pending.ContainsKey "capture-main") "main capture remains pending"
-
-                testCase "empty draft with only a pending capture reports the wait"
-                <| fun _ ->
-                    let editor = TextEditor()
-
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
-
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
-
-                    let request =
-                        Request.Workspace(
-                            "capture-empty",
-                            { target = WorkspaceTarget.Directory(absolutePath "/project")
-                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
-                        )
-
-                    let waiting, _ = apply (ClientAction.SendRequest request) opened
-                    let closed, _ = apply ClientAction.ClosePanel waiting
-
-                    let blocked, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "message-empty",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version,
-                                []
-                            ))
-                            closed
-
-                    Expect.isEmpty effects "empty draft does not send while capture is pending"
-                    Expect.isFalse (blocked.pending.ContainsKey "message-empty") "empty message was not queued"
-
-                    Expect.equal
-                        blocked.interaction.editors[(EditorKey.Message "main")].Version
-                        editor.Version
-                        "editor is untouched"
-
-                    Expect.isTrue
-                        (blocked.notice
-                         |> Option.exists (fun notice -> notice.Contains("capture", StringComparison.OrdinalIgnoreCase)))
-                        "notice explains why empty draft is waiting"
-
-                testCase "capture failure keeps the draft and permits an explicit resend"
-                <| fun _ ->
-                    let editor = TextEditor("Inspect the file")
-
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") editor
-
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
-
-                    let request =
-                        Request.Workspace(
-                            "capture-failed",
-                            { target = WorkspaceTarget.Directory(absolutePath "/project")
-                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
-                        )
-
-                    let waiting, _ = apply (ClientAction.SendRequest request) opened
-
-                    let failed, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Problem
-                                    { id = Some "capture-failed"
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = "source changed" }
-                            ))
-                            waiting
-
-                    Expect.equal
-                        failed.interaction.editors[(EditorKey.Message "main")].Text
-                        editor.Text
-                        "failed capture keeps text"
-
-                    Expect.equal
-                        failed.interaction.editors[(EditorKey.Message "main")].Version
-                        editor.Version
-                        "failed capture keeps revision"
-
-                    Expect.isEmpty failed.conversations["main"].references "failed capture creates no reference"
-
-                    let dismissed, _ = apply ClientAction.ClosePanel failed
-
-                    let submitted, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "message-after-failure",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version,
-                                []
-                            ))
-                            dismissed
-
-                    Expect.equal
-                        (message effects).captures
-                        []
-                        "operator can explicitly send without the failed reference"
-
-                    Expect.equal
-                        submitted.interaction.editors[(EditorKey.Message "main")].Text
-                        ""
-                        "explicit send clears text"
-
-                testCase "old capture response does not close a reopened reference picker"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
-
-                    let request =
-                        Request.Workspace(
-                            "old-capture",
-                            { target = WorkspaceTarget.Directory(absolutePath "/project")
-                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
-                        )
-
-                    let waiting, _ = apply (ClientAction.SendRequest request) opened
-                    let closed, _ = apply ClientAction.ClosePanel waiting
-                    let reopened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) closed
-
-                    use payload =
-                        JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "old-token" (absolutePath "/project/file") "content")
-                                .GetRawText()
-                        )
-
-                    let received, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                WorkspaceResponseFixtures.notification
-                                    WorkspaceOperation.Capture
-                                    ("old-capture")
-                                    (payload.RootElement)
-                            ))
-                            reopened
-
-                    Expect.equal
-                        (received.panel |> Option.map _.name)
-                        (Some PanelKind.Reference)
-                        "new picker stays open"
-
-                    Expect.equal received.panel.Value.request None "old request does not own the new picker"
-
-                    Expect.equal
-                        received.conversations["main"].references[0].token
-                        "old-token"
-                        "capture stays with draft"
 
                 testCase "Git branch refresh coalesces and rejects a stale directory result"
                 <| fun _ ->

@@ -237,7 +237,7 @@ let private startClient repository agentDirectory (environmentOverrides: Map<str
                         |> List.map (fun (key, value) -> key + "=" + value)
 
                     use arguments =
-                        new CStringVector([ "dotnet"; typeof<HostConfiguration>.Assembly.Location; "open" ])
+                        new CStringVector([ "dotnet"; typeof<HostConfiguration>.Assembly.Location; "attach" ])
 
                     use variables = new CStringVector(environment)
                     let mutable pid = 0
@@ -907,44 +907,8 @@ let private run () =
                 while DateTime.UtcNow < deadline do
                     pump false
 
-            write "\u0010files\r"
-            let! browser = nextWorkRequest ()
-            Expect.equal (requireText browser "kind") "workspace" "Files opens while work is active"
-            Expect.equal (requireText browser "operation") "list" "Files requests a directory listing"
-
-            do!
-                emit (
-                    "{\"kind\":\"workspace\",\"operation\":\"list\",\"id\":"
-                    + JsonSerializer.Serialize(requireText browser "id")
-                    + ",\"items\":"
-                    + (WorkspaceResponseFixtures.emptyDirectory repository).GetRawText()
-                    + "}"
-                )
-
-
-            until
-                (fun () -> screen.Contains "Path or name" && not ((screen.Rows |> hasComposerBorder)))
-                "full-screen Files"
-
-            write "\u0003"
-
-            until
-                (fun () ->
-                    let rows = screen.Rows
-
-                    (rows[rows.Length - 4].StartsWith("┃ ", StringComparison.Ordinal)
-                     || rows[rows.Length - 4].StartsWith("┃· ", StringComparison.Ordinal))
-                    && not (rows |> hasComposerBorder)
-                    && not (screen.Contains "Path or name"))
-                "Ctrl+C leaves Files"
-
+            // Let the client record the Escape cancellation receipt before the next cancel.
             shortWait ()
-
-            Expect.isFalse
-                (requests.ToArray()
-                 |> Array.exists (fun request -> requireText request "kind" = "control"))
-                "Ctrl+C dismisses Files without cancelling background work"
-
             write "\u0003"
             let! cancelled = nextWorkRequest ()
             Expect.equal (requireText cancelled "kind") "control" "Ctrl+C sends a control while work is active"
@@ -1001,6 +965,9 @@ let private run () =
             shortWait ()
             Expect.isTrue requests.IsEmpty "restored first draft waits behind the new creation observation"
             write "\u0004"
+            // The admitted Session still runs, so leaving first asks whether to keep that work.
+            until (fun () -> screen.Contains "Keep running in background") "leave prompt for running work"
+            write "\r"
             shortWait ()
             Expect.isNone exitStatus "the client waits for both message admissions before exiting"
 
@@ -1050,7 +1017,6 @@ let private run () =
 
 let private runKeyboardWorkflow () =
     task {
-        let repository = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
         let data =
             Path.Combine(Path.GetTempPath(), "galatea-pty-workflow-" + Guid.NewGuid().ToString("N"))
@@ -1092,7 +1058,7 @@ let private runKeyboardWorkflow () =
 
         try
             use backend = new PtyBackend(agent)
-            let childPid, masterFd = startClient repository agent environment
+            let childPid, masterFd = startClient workspace agent environment
             pid <- childPid
             master <- masterFd
             let requests = backend.Requests
@@ -1212,13 +1178,10 @@ let private runKeyboardWorkflow () =
                     use document = JsonDocument.Parse(json: string)
 
                     let notification =
-                        if kind = "workspace" then
-                            WorkspaceResponseFixtures.forRequest id None document.RootElement
+                        if kind = "history" then
+                            HistoryResponseFixtures.notification (id, document.RootElement)
                         else
-                            (if kind = "history" then
-                                 HistoryResponseFixtures.notification (id, document.RootElement)
-                             else
-                                 QueryResponseFixtures.notification (kind, id, document.RootElement))
+                            QueryResponseFixtures.notification (kind, id, document.RootElement)
 
                     return! send notification
                 }
@@ -1316,101 +1279,18 @@ let private runKeyboardWorkflow () =
             write "\r"
             write "\u001b"
             settle ()
-            write "\u0010files\r"
-
-            let! files =
-                expectRequest "draft workspace list" (fun request ->
-                    text "kind" request = "workspace" && text "operation" request = "list")
-
-
-            do!
-                respond
-                    "workspace"
-                    (text "id" files)
-                    ((WorkspaceResponseFixtures.emptyDirectory (text "workdir" files)).GetRawText())
-
-            until (fun () -> screen.Contains "Options") "Files panel"
-            Expect.isFalse (screen.Contains "Use directory") "Files hides directory binding until Options opens"
-            Expect.isFalse (screen.Contains "Show ignored") "Files hides ignored-file control"
-            Expect.isFalse (screen.Contains "Create directory") "Files hides directory creation"
-            Expect.isFalse (screen.Contains "Diff:") "Files has no Git comparison control"
-            write "\u001b[F"
+            // `@` completion lists the launch directory locally; Enter inserts the path as text.
+            write "@note"
+            until (fun () -> screen.Contains "note.txt") "local reference candidate"
             settle ()
-            write "\u007f"
-            settle ()
-            write workspace
-            until (fun () -> screen.Contains "galatea-pty-workflow-") "directory entered"
-
-            write "\t"
-            pump false
-
             write "\r"
-            until (fun () -> screen.Contains "Use directory") "Files options"
-
-            for _ in 1..5 do
-                write "\t"
-                pump false
-
-            write "\r"
-            write "\u001b"
-            settle ()
-            write "@note\r"
-
-            let! search =
-                expectRequest "reference search" (fun request ->
-                    text "kind" request = "workspace" && text "operation" request = "search")
-
-
-            let searchBody =
-                HostJson.serialize
-                    {| complete = true
-                       skipped_excluded = 0
-                       skipped_links = 0
-                       skipped_binary = 0
-                       skipped_oversized = 0
-                       hits =
-                        [| {| path = referenceFile
-                              preview = "workspace reference"
-                              kind = "File"
-                              line = (None: int option)
-                              column = (None: int option)
-                              preview_truncated = false |} |]
-                       continuation = "" |}
-
-            do! respond "workspace" (text "id" search) searchBody
-
-            until
-                (fun () -> screen.Contains("▍ " + referenceFile.Substring(0, min 24 referenceFile.Length)))
-                "reference result"
-
-            write "\u001b[B"
-            pump false
-            write "\r"
-
-            let! capture =
-                expectRequest "reference capture" (fun request ->
-                    text "kind" request = "workspace" && text "operation" request = "capture")
-
-            Expect.equal (text "path" capture) referenceFile "keyboard chose the reference"
-
-            let captureBody =
-                (WorkspaceResponseFixtures.captureFile "capture-pty" referenceFile "workspace reference").GetRawText()
-
-            do! respond "workspace" (text "id" capture) captureBody
-            until (fun () -> screen.Contains "References (1)") "captured reference"
+            until (fun () -> screen.Contains "@note.txt") "reference inserted into the draft"
             settle ()
             write "review this note\r"
             let! first = expectRequest "first message" (fun request -> text "kind" request = "message")
-            Expect.equal (text "text" first) "review this note" "message text"
+            Expect.equal (text "text" first) "@note.txt review this note" "the reference travels as text"
             Expect.equal (text "model" first) "custom-model" "chosen model applies to first message"
-            Expect.equal (text "workdir" first) workspace "chosen directory applies to first message"
-
-            let captures =
-                first.GetProperty("captures").EnumerateArray()
-                |> Seq.map _.GetString()
-                |> Seq.toList
-
-            Expect.equal captures [ "capture-pty" ] "retained reference travels by token"
+            Expect.equal (text "workdir" first) workspace "the launch directory applies to the first message"
             let selector = text "session" first
             do! send (Notification.Accepted(text "id" first, "workflow-session", "first-input", 1L))
 
@@ -1495,112 +1375,6 @@ let private runKeyboardWorkflow () =
                 "fake clipboard captured complete reply"
 
             Expect.equal (File.ReadAllText clipboard) "reply selection marker" "fake clipboard receives exact reply"
-            write "\u0010changes\r"
-
-            let! changes =
-                expectRequest "Git changes" (fun request ->
-                    text "kind" request = "workspace" && text "operation" request = "git_status")
-
-
-            let changesBody =
-                HostJson.serialize
-                    {| repository = workspace
-                       complete = true
-                       source_version = "status-v1"
-                       total_entries = 1
-                       entries =
-                        [| {| path = referenceFile
-                              index = " "
-                              worktree = "M"
-                              untracked = false
-                              conflicted = false
-                              renamed_from = (None: string option) |} |]
-                       cursor = "" |}
-
-            do! respond "workspace" (text "id" changes) changesBody
-            until (fun () -> screen.Contains "M /tm") "changed file"
-            Expect.isTrue (screen.Contains "Diff:") "Changes exposes its comparison control"
-            Expect.isTrue (screen.Contains "Refresh") "Changes keeps its direct refresh action"
-            Expect.isFalse (screen.Contains "Path or name") "Changes has no file search field"
-            Expect.isFalse (screen.Contains "Show ignored") "Changes omits file-only options"
-
-            for _ in 1..4 do
-                write "\t"
-                settle ()
-
-            write "\r"
-
-            let! diff =
-                expectRequest "Git diff" (fun request ->
-                    text "kind" request = "workspace" && text "operation" request = "git_diff")
-
-            Expect.equal (text "path" diff) referenceFile "diff targets selected file"
-            let diffText = "diff --git a/note.txt b/note.txt\n+workflow diff marker\n"
-            let diffLength = Encoding.UTF8.GetByteCount diffText
-
-            let diffBody =
-                HostJson.serialize
-                    {| path = referenceFile
-                       repository = workspace
-                       comparison = "index to working tree"
-                       diff = diffText
-                       range_start = 0
-                       range_end = diffLength
-                       total_bytes = diffLength
-                       source_version = "git-version-pty"
-                       complete = true |}
-
-            do! respond "workspace" (text "id" diff) diffBody
-            until (fun () -> screen.Contains "workflow diff marker") "visible Git diff"
-            write "\u001b"
-            until (fun () -> not (screen.Contains "workflow diff marker")) "diff reader dismissed"
-            write "\u001b"
-            settle ()
-
-            until
-                (fun () ->
-                    screen.Cursor
-                    |> Option.exists (fun struct (_, row) -> screen.Rows[row].Contains('┃')))
-                "composer cursor after dismissing the diff"
-
-            write "@note\r"
-
-            let! secondSearch =
-                expectRequest "second reference search" (fun request ->
-                    text "kind" request = "workspace" && text "operation" request = "search")
-
-            do! respond "workspace" (text "id" secondSearch) searchBody
-            settle ()
-            write "\u001b[B"
-            pump false
-            write "\r"
-
-            let! secondCapture =
-                expectRequest "second reference capture" (fun request ->
-                    text "kind" request = "workspace" && text "operation" request = "capture")
-
-            do! respond "workspace" (text "id" secondCapture) captureBody
-            settle ()
-            write "\u001b[Z"
-            pump false
-            write "\r"
-            until (fun () -> screen.Contains "1 retained reference") "references panel"
-            settle ()
-            write "\r"
-            until (fun () -> screen.Contains "workspace reference") "captured reference reader"
-            until (fun () -> screen.Contains "Remove reference") "reference actions"
-
-            for _ in 1..2 do
-                write "\t"
-                settle ()
-
-            write "\r"
-
-            until
-                (fun () ->
-                    not (screen.Contains "Remove reference")
-                    && not (screen.Contains "References (1)"))
-                "reference removed"
 
             let child =
                 { snapshot with

@@ -24,13 +24,9 @@ let private wireModules =
           "SessionsWire"
           "HistoryWire"
           "SettingsWire"
-          "WorkspaceWire"
-          "CaptureSourceWire"
           "NotificationWire"
           "SnapshotWire"
-          "HistoryReplyWire"
-          "WorkspaceReplyWire"
-          "WorkspaceTextWire" ]
+          "HistoryReplyWire" ]
 
 let private flags = BindingFlags.Public ||| BindingFlags.NonPublic
 
@@ -145,7 +141,7 @@ let private generate () =
 
     root["description"] <-
         JsonValue.Create
-            "Shapes of the JSON objects clients send and receive, generated from the protocol's wire records. docs/client.md defines their meaning. Members typed `true` are JSON values: reply `items` whose shape depends on `view` or `operation` (see the HistoryReplyWire and WorkspaceReplyWire definitions), or settings edits where absent keeps a value and null clears it. Do not edit; run the protocol schema test with GALATEA_UPDATE_SCHEMA=1 to regenerate."
+            "Shapes of the JSON objects clients send and receive, generated from the protocol's wire records. docs/client.md defines their meaning. Members typed `true` are JSON values: reply `items` whose shape depends on `view` (see the HistoryReplyWire definitions), or settings edits where absent keeps a value and null clears it. Do not edit; run the protocol schema test with GALATEA_UPDATE_SCHEMA=1 to regenerate."
 
     root["x-protocol-version"] <- JsonValue.Create(WireProtocol.version: int64)
     root["x-problem-codes"] <- strings (keys typeof<ProblemCode>)

@@ -57,7 +57,7 @@ let eventually (seconds: float) label predicate =
             do! Task.Delay 20
     }
 
-/// The endpoint `galatea open` would choose: the only live shared host, or None when there is none.
+/// The endpoint `galatea attach` would choose: the only live shared host, or None when there is none.
 let internal sharedEndpoint directory =
     match
         BackendDiscovery.list directory

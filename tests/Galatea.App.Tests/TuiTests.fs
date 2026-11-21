@@ -235,7 +235,6 @@ let tests =
                         (SessionDisplay.snapshot refreshed.sessions["s"])
                         "中文标题 🌟"
                         "notification updates title"
-
                 testCase "rename refusal keeps the title and reports the error"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
@@ -271,7 +270,6 @@ let tests =
                         (SessionDisplay.snapshot refused.sessions["s"])
                         "Before"
                         "failed rename does not change title"
-
                 testCase "session display falls back to preview then generic label"
                 <| fun _ ->
                     Expect.equal
@@ -308,7 +306,6 @@ let tests =
                         (SessionDisplay.listed (QueryResponseFixtures.entry listed))
                         "日程"
                         "list uses same display rule"
-
                 testCase "new Session queues later messages until the first admission"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp/chosen" "main"
@@ -352,16 +349,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/tmp/chosen" "main"
 
-                    let reference = WorkspaceResponseFixtures.captured "capture" "attached.txt" ""
-
-                    let view = ClientState.conversation initial
-
-                    let initial =
-                        { initial with
-                            conversations = initial.conversations.Add("main", { view with references = [ reference ] }) }
-
                     let first, effects = act (ClientAction.SendMessage("one", "first")) initial
-                    Expect.equal (sentMessage effects).captures [ "capture" ] "admission carries the draft reference"
+                    Expect.equal (sentMessage effects).text "first" "admission carries the draft"
                     let waiting, _ = act (ClientAction.SendMessage("two", "second")) first
 
                     let refused, effects =
@@ -388,11 +377,6 @@ let tests =
                         "dependent request retains its own recovered text"
 
                     Expect.isEmpty refused.queued "dependent request cannot send later"
-
-                    Expect.equal
-                        refused.recoveredDrafts["one"].references
-                        [ reference ]
-                        "rejection retains reference with its original message"
 
                     Expect.isFalse
                         ((ClientState.conversation refused).items.ContainsKey "pending:one")
@@ -476,49 +460,6 @@ let tests =
                         accepted.sessions["s"].running_calls
                         1
                         "accepting a message does not interrupt the active Call"
-                testCase "shared shell output does not capture or consume a message reference"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let reference = WorkspaceResponseFixtures.captured "capture" "file" ""
-
-                    let view = ClientState.conversation initial
-
-                    let initial =
-                        { initial with
-                            conversations = initial.conversations.Add("main", { view with references = [ reference ] }) }
-
-                    let result =
-                        { command = "pwd"
-                          directory = "/tmp"
-                          stdout = "/tmp"
-                          stderr = ""
-                          exitCode = Some 0
-                          interrupted = false
-                          truncated = false
-                          captured = true
-                          screenOmitted = false
-                          partial = false
-                          problem = None }
-
-                    let sharing, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.ShellFinished("main", "run", true, result))
-                            initial
-
-                    let sent = sentMessage effects
-                    Expect.isTrue sent.context_only "shell record is context-only"
-                    Expect.isEmpty sent.captures "user's message reference is excluded"
-
-                    let admitted, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Accepted(sent.id, "s", "i", 1L)))
-                            sharing
-
-                    Expect.equal
-                        (ClientState.conversation admitted).references
-                        [ reference ]
-                        "reference remains for composer"
                 testCase "one shell action owns a noninteractive effect and shares capture completeness once"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
@@ -653,24 +594,12 @@ let tests =
 
                     Expect.isNone (ClientJson.field "reasoning_effort" payload) "omitted override stays omitted"
                     Expect.equal (ClientJson.text "workdir" payload) "/other" "directory updated"
-                testCase "workspace and detail queries use session_id while settings are untargeted"
+                testCase "detail queries use session_id while settings are untargeted"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
 
                     let bound, _ =
                         (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let workspace = WorkspaceResponseFixtures.query WorkspaceOperation.List [] bound
-
-                    let _, effects = act workspace bound
-
-                    let payload =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(WorkspaceRequest(_, body)) -> Some body
-                            | _ -> None)
-
-                    Expect.equal (ClientJson.text "session_id" payload) "s" "workspace uses ID"
 
                     let settings = ClientAction.QuerySettings(SettingsRequest.Get None)
 
@@ -955,75 +884,6 @@ let tests =
                         accepted.sessions["s"].binding
                         session.binding
                         "receipt does not invent a resulting binding"
-                testCase
-                    "background updates preserve selection and late query responses do not reopen a dismissed panel"
-                <| fun _ ->
-                    let initial = ClientState.create (TestPaths.absolutePath "/tmp") "main"
-                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Files) initial
-
-                    let requestId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(WorkspaceRequest(id, _) as request) ->
-                                Expect.equal
-                                    (request |> ClientProtocol.encode |> Protocol.decode 65536)
-                                    (Ok request)
-                                    "emitted workspace request satisfies the wire contract"
-
-                                Some id
-                            | _ -> None)
-
-                    let dismissed, _ = act ClientAction.ClosePanel opened
-
-                    let background =
-                        { session with
-                            session = "background-session"
-                            selector = "background" }
-
-                    let withSession, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session background))
-                            dismissed
-
-                    Expect.equal withSession.selected "main" "background Session notification does not switch views"
-                    Expect.isNone withSession.panel "background notification does not open a panel"
-
-                    let withReply, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Reply(
-                                    "background-session",
-                                    "background-call",
-                                    1L,
-                                    "background reply",
-                                    None
-                                )
-                            ))
-                            withSession
-
-                    Expect.equal withReply.selected "main" "background reply does not switch views"
-                    Expect.isNone withReply.panel "background reply leaves panels closed"
-
-                    Expect.equal
-                        withReply.conversations["background-session"].items["call:background-call"].text
-                        "background reply"
-                        "background reply is stored with its source Session"
-
-                    use data = JsonDocument.Parse "{\"entries\":[]}"
-
-                    let afterLateResponse, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                WorkspaceResponseFixtures.forRequest (requestId) None (data.RootElement)
-                            ))
-                            withReply
-
-                    Expect.equal afterLateResponse.selected "main" "late response preserves the user's selection"
-                    Expect.isNone afterLateResponse.panel "late response cannot reopen the dismissed panel"
-
-                    Expect.isFalse
-                        (afterLateResponse.pending.ContainsKey requestId)
-                        "late response retires its own request"
                 testCase "effective settings seed only unbound choices"
                 <| fun _ ->
                     let state = ClientState.create "/tmp" "main"
@@ -2264,71 +2124,7 @@ let tests =
                             more
 
                     let _, redundant = act (ClientAction.LoadContentPart("input:1", 0)) complete
-                    Expect.isEmpty redundant "complete content does not fetch another range"
-                testCase "capture receipt clears only its own panel loading marker"
-                <| fun _ ->
-                    let initial = ClientState.create (TestPaths.absolutePath "/tmp") "main"
-                    let id = "capture-request"
-
-                    let request =
-                        Request.Workspace(
-                            id,
-                            { target = WorkspaceTarget.Directory(TestPaths.absolutePath "/tmp")
-                              action = WorkspaceAction.CaptureFile((TestPaths.absolutePath "/tmp/a"), 0L, None, None) }
-                        )
-
-                    let panel =
-                        { saveOnClose = true
-                          view = PanelViewState.Empty
-                          viewIdentity = 0L
-                          owner = initial.selected
-                          state =
-                            PanelState.Files
-                                { WorkspacePanelState.Empty with
-                                    data =
-                                        Some(
-                                            WorkspaceReply.Preview
-                                                { path = TestPaths.absolutePath "/tmp/a"
-                                                  version = "v1"
-                                                  text = Some "content"
-                                                  rangeStart = 0L
-                                                  rangeEnd = 7L
-                                                  totalBytes = 7L
-                                                  comparison = None
-                                                  mediaType = Some "text/plain"
-                                                  lineStart = Some 1L }
-                                        ) }
-                          request = Some id
-                          notice = None }
-
-                    let pending, _ =
-                        act
-                            (ClientAction.SendRequest request)
-                            { initial with
-                                activePanel = Some 1L
-                                viewSequence = 1L
-                                panels = initial.panels.Add(1L, panel) }
-
-                    use captured =
-                        JsonDocument.Parse(
-                            (WorkspaceResponseFixtures.captureFile "token-1" (TestPaths.absolutePath "/tmp/a") "content")
-                                .GetRawText()
-                        )
-
-                    let received, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                WorkspaceResponseFixtures.notification
-                                    WorkspaceOperation.Capture
-                                    (id)
-                                    (captured.RootElement)
-                            ))
-                            pending
-
-                    Expect.isNone received.panel.Value.request "matching capture clears Loading"
-                    Expect.isSome received.panel.Value.data "preview remains available"
-                    Expect.equal received.panel.Value.data panel.data "capture preserves the exact preview"
-                    Expect.equal (ClientState.conversation received).references.Length 1 "reference is captured" ]
+                    Expect.isEmpty redundant "complete content does not fetch another range" ]
           testList
               "integration"
               [ testCaseTask "clients share an explicit host and disconnect preserves admitted work"
@@ -2351,6 +2147,7 @@ let tests =
                                     AgentBackend.start
                                         Composition.services
                                         directory
+                                        None
                                         (fun () -> ready.SetResult())
                                         hostStop.Token
 
@@ -2571,7 +2368,10 @@ let tests =
                         Directory.CreateDirectory root |> ignore
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
                         use hostStop = new CancellationTokenSource()
-                        let host = AgentBackend.start Composition.services directory ignore hostStop.Token
+
+                        let host =
+                            AgentBackend.start Composition.services directory None ignore hostStop.Token
+
                         let ready = DateTime.UtcNow.AddSeconds 5.
 
                         while not (Fixtures.hasSharedHost directory) && DateTime.UtcNow < ready do
@@ -2600,7 +2400,6 @@ let tests =
                                                                     )
                                                                   text = String('中', 180000)
                                                                   attachments = []
-                                                                  captures = []
                                                                   context_only = false
                                                                   capture = None }
 

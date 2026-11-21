@@ -17,9 +17,6 @@ Wire snapshots carry client data without exposing database records.
 | [CapabilityPage.fs](CapabilityPage.fs) | Define capability pages and validate entries, bindings, and pagination data. |
 | [HistorySlices.fs](HistorySlices.fs) | Validate retained text and content responses and expose typed byte slices to clients. |
 | [SettingsContracts.fs](SettingsContracts.fs) | Define settings requests, edits, snapshots, and capability-query arguments. |
-| [WorkspaceContracts.fs](WorkspaceContracts.fs) | Define working-directory request targets, operation arguments, and capture provenance. |
-| [WorkspaceResponse.fs](WorkspaceResponse.fs) | Define typed workspace results and validate their serialized fields. |
-| [WorkspaceText.fs](WorkspaceText.fs) | Decode file previews and Git diffs with explicit byte ranges and source metadata. |
 | [Protocol.fs](Protocol.fs) | Define shared request operations, response matching, notifications, and the injected client communication interface. Decode requests and encode notifications. Read bounded UTF-8 lines. |
 | [ClientProtocol.fs](ClientProtocol.fs) | Encode client requests and decode notifications. |
 

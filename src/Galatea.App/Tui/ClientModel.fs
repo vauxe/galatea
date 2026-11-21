@@ -170,7 +170,6 @@ type ClientPanelData =
     | Question of QuestionSnapshot
     | History of HistoryPage
     | Settings of SettingsSnapshot
-    | Workspace of WorkspaceReply
     | Sessions of SessionPage
 
 module ClientPanelData =
@@ -183,14 +182,6 @@ module ClientPanelData =
         function
         | ClientPanelData.Settings value -> Some value
         | _ -> None
-
-    let workspace =
-        function
-        | ClientPanelData.Workspace reply -> Some reply
-        | _ -> None
-
-    let workspaceText data =
-        workspace data |> Option.bind WorkspaceReply.text
 
 [<RequireQualifiedAccess>]
 type BindingChoice =
@@ -244,8 +235,7 @@ type Conversation =
       shellMode: bool
       shareShell: bool
       shellRunning: string option
-      shellPending: bool
-      references: CapturedContent list }
+      shellPending: bool }
 
     member this.model = this.modelChoice.value
     member this.effort = this.effortChoice.value
@@ -348,95 +338,33 @@ module ConversationItems =
                     |> List.map (fun id -> if id = oldId then newId else id)
                     |> List.distinct }
 
-type DirectoryTree =
-    { root: string
-      pages: Map<string, DirectoryPage>
-      expanded: Set<string> }
-
-module DirectoryTree =
-    let empty =
-        { root = ""
-          pages = Map.empty
-          expanded = Set.empty }
-
-[<RequireQualifiedAccess>]
-type DirectoryAction =
-    | Expand of string
-    | Collapse of string
-    | Clear
-    | SetRoot of string
-
 /// Interaction values belong to a navigation page, including when another page covers it.
 type PanelViewState =
     { listSelections: Map<PanelListKey, string>
       expandedSessions: Set<string>
       focusedSessionId: string option
       attentionOnly: bool
-      stateFilter: SessionRunState option
-      fileSearch: string
-      fileSearchDirectory: string
-      showIgnored: bool
-      workspaceOptions: bool
-      staged: bool }
+      stateFilter: SessionRunState option }
 
     static member Empty =
         { listSelections = Map.empty
           expandedSessions = Set.empty
           focusedSessionId = None
           attentionOnly = false
-          stateFilter = None
-          fileSearch = ""
-          fileSearchDirectory = "."
-          showIgnored = false
-          workspaceOptions = false
-          staged = false }
+          stateFilter = None }
 
-/// Workspace browser data cannot contain settings or conversation-history replies.
-type WorkspacePanelState =
-    { data: WorkspaceReply option
-      tree: DirectoryTree
-      searchSource: (string * string) option }
-
-    static member Empty =
-        { data = None
-          tree = DirectoryTree.empty
-          searchSource = None }
-
-[<RequireQualifiedAccess>]
-type ReaderSource =
-    | File
-    | Diff
-    | Capture
-
-    member this.key =
-        match this with
-        | ReaderSource.File -> "files"
-        | ReaderSource.Diff -> "changes"
-        | ReaderSource.Capture -> "reference"
-
-type ReaderPanelState =
-    { source: ReaderSource
-      path: string
-      data: WorkspaceReply option }
-
-    static member Empty =
-        { source = ReaderSource.File
-          path = ""
-          data = None }
+/// Local paths matching the text typed after `@`, for the reference completion popup.
+type ReferenceSearch = { query: string; paths: string list }
 
 [<RequireQualifiedAccess>]
 type PanelState =
     | Settings of SettingsSnapshot option
     | Model of SettingsSnapshot option
     | Setup of SettingsSnapshot option
-    | Files of WorkspacePanelState
-    | Changes of WorkspacePanelState
-    | Reference of WorkspacePanelState
+    | Reference of ReferenceSearch option
     | Search of HistoryPage option
     | Rewind of HistoryPage option
     | Question of QuestionSnapshot option
-    | Reader of ReaderPanelState
-    | References
     | Sessions of SessionPage option
     | Status
     | Budget
@@ -448,20 +376,17 @@ type PanelState =
     | Notice
     | Rename
     | Close
+    | Leave
 
     member this.kind =
         match this with
         | PanelState.Settings _ -> PanelKind.Settings
         | PanelState.Model _ -> PanelKind.Model
         | PanelState.Setup _ -> PanelKind.Setup
-        | PanelState.Files _ -> PanelKind.Files
-        | PanelState.Changes _ -> PanelKind.Changes
         | PanelState.Reference _ -> PanelKind.Reference
         | PanelState.Search _ -> PanelKind.Search
         | PanelState.Rewind _ -> PanelKind.Rewind
         | PanelState.Question _ -> PanelKind.Question
-        | PanelState.Reader _ -> PanelKind.Reader
-        | PanelState.References -> PanelKind.References
         | PanelState.Sessions _ -> PanelKind.Sessions
         | PanelState.Status -> PanelKind.Status
         | PanelState.Budget -> PanelKind.Budget
@@ -473,6 +398,7 @@ type PanelState =
         | PanelState.Notice -> PanelKind.Notice
         | PanelState.Rename -> PanelKind.Rename
         | PanelState.Close -> PanelKind.Close
+        | PanelState.Leave -> PanelKind.Leave
 
 module PanelState =
     let create =
@@ -480,14 +406,10 @@ module PanelState =
         | PanelKind.Settings -> PanelState.Settings None
         | PanelKind.Model -> PanelState.Model None
         | PanelKind.Setup -> PanelState.Setup None
-        | PanelKind.Files -> PanelState.Files WorkspacePanelState.Empty
-        | PanelKind.Changes -> PanelState.Changes WorkspacePanelState.Empty
-        | PanelKind.Reference -> PanelState.Reference WorkspacePanelState.Empty
+        | PanelKind.Reference -> PanelState.Reference None
         | PanelKind.Search -> PanelState.Search None
         | PanelKind.Rewind -> PanelState.Rewind None
         | PanelKind.Question -> PanelState.Question None
-        | PanelKind.Reader -> PanelState.Reader ReaderPanelState.Empty
-        | PanelKind.References -> PanelState.References
         | PanelKind.Sessions -> PanelState.Sessions None
         | PanelKind.Status -> PanelState.Status
         | PanelKind.Budget -> PanelState.Budget
@@ -499,20 +421,17 @@ module PanelState =
         | PanelKind.Notice -> PanelState.Notice
         | PanelKind.Rename -> PanelState.Rename
         | PanelKind.Close -> PanelState.Close
+        | PanelKind.Leave -> PanelState.Leave
 
     let data =
         function
         | PanelState.Settings value
         | PanelState.Model value
         | PanelState.Setup value -> value |> Option.map ClientPanelData.Settings
-        | PanelState.Files value
-        | PanelState.Changes value
-        | PanelState.Reference value -> value.data |> Option.map ClientPanelData.Workspace
         | PanelState.Search value
         | PanelState.Rewind value -> value |> Option.map ClientPanelData.History
         | PanelState.Question value -> value |> Option.map ClientPanelData.Question
         | PanelState.Sessions value -> value |> Option.map ClientPanelData.Sessions
-        | PanelState.Reader value -> value.data |> Option.map ClientPanelData.Workspace
         | _ -> None
 
     /// Replies reach a panel through its request identity, so data of another
@@ -526,20 +445,6 @@ module PanelState =
             | PanelState.Model _ -> PanelState.Model settings
             | PanelState.Setup _ -> PanelState.Setup settings
             | _ -> PanelState.Settings settings
-        | (PanelState.Files current | PanelState.Changes current | PanelState.Reference current),
-          (None | Some(ClientPanelData.Workspace _)) ->
-            let current =
-                { current with
-                    data = value |> Option.bind ClientPanelData.workspace }
-
-            match state with
-            | PanelState.Changes _ -> PanelState.Changes current
-            | PanelState.Reference _ -> PanelState.Reference current
-            | _ -> PanelState.Files current
-        | PanelState.Reader current, (None | Some(ClientPanelData.Workspace _)) ->
-            PanelState.Reader
-                { current with
-                    data = value |> Option.bind ClientPanelData.workspace }
         | PanelState.Search _, None -> PanelState.Search None
         | PanelState.Search _, Some(ClientPanelData.History page) -> PanelState.Search(Some page)
         | PanelState.Rewind _, None -> PanelState.Rewind None
@@ -550,25 +455,6 @@ module PanelState =
         | PanelState.Sessions _, Some(ClientPanelData.Sessions page) -> PanelState.Sessions(Some page)
         | _, None -> state
         | _, Some _ -> invalidOp ("The " + state.kind.key + " panel cannot hold reply data of another kind.")
-
-    let reader =
-        function
-        | PanelState.Reader value -> Some value
-        | _ -> None
-
-    let workspace =
-        function
-        | PanelState.Files value
-        | PanelState.Changes value
-        | PanelState.Reference value -> Some value
-        | _ -> None
-
-    let mapWorkspace change =
-        function
-        | PanelState.Files value -> PanelState.Files(change value)
-        | PanelState.Changes value -> PanelState.Changes(change value)
-        | PanelState.Reference value -> PanelState.Reference(change value)
-        | state -> state
 
 /// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
@@ -582,17 +468,6 @@ type ClientPanel =
 
     member this.name = this.state.kind
     member this.data = PanelState.data this.state
-    member this.reader = PanelState.reader this.state
-
-    member this.tree =
-        this.state
-        |> PanelState.workspace
-        |> Option.map _.tree
-        |> Option.defaultValue DirectoryTree.empty
-
-    member this.searchSource =
-        this.state |> PanelState.workspace |> Option.bind _.searchSource
-
     member this.viewPrefix = "page:" + string<int64> this.viewIdentity + ":"
     member this.listViewKey(slot: PanelListSlot) = this.viewPrefix + slot.key
 
@@ -609,31 +484,10 @@ type ClientPanel =
             |> Map.ofList)
         |> Option.defaultValue Map.empty
 
-    member this.gitStatus =
-        this.state
-        |> PanelState.workspace
-        |> Option.bind _.data
-        |> Option.bind (function
-            | WorkspaceReply.GitStatus page -> Some page
-            | _ -> None)
-
-    member this.gitStatusEntries =
-        this.gitStatus
-        |> Option.map (fun page -> page.entries |> List.map (fun entry -> entry.path, entry) |> Map.ofList)
-        |> Option.defaultValue Map.empty
-
 module ClientPanel =
     let withData data (panel: ClientPanel) =
         { panel with
             state = PanelState.withData data panel.state }
-
-    let withTree tree (panel: ClientPanel) =
-        { panel with
-            state = PanelState.mapWorkspace (fun value -> { value with tree = tree }) panel.state }
-
-    let withSearchSource source (panel: ClientPanel) =
-        { panel with
-            state = PanelState.mapWorkspace (fun value -> { value with searchSource = source }) panel.state }
 
     let create owner name data =
         { saveOnClose = true
@@ -662,48 +516,6 @@ module ClientPanel =
 
             panel
             |> withData (Some(ClientPanelData.Sessions { page with entries = entries }))
-        | Request.Workspace(_, { action = WorkspaceAction.List(_, cursor, _, _) }),
-          ClientPanelData.Workspace(WorkspaceReply.List page) ->
-            let previous =
-                if cursor.IsSome then
-                    panel.tree.pages.TryFind page.path
-                    |> Option.map _.items
-                    |> Option.defaultValue []
-                else
-                    []
-
-            let page =
-                { page with
-                    items = previous @ page.items |> List.distinctBy _.path }
-
-            panel
-            |> withData None
-            |> withSearchSource None
-            |> withTree
-                { panel.tree with
-                    root = if panel.tree.root = "" then page.path else panel.tree.root
-                    pages = panel.tree.pages.Add(page.path, page) }
-        | Request.Workspace(_, { action = WorkspaceAction.GitStatus(_, cursor, _) }),
-          ClientPanelData.Workspace(WorkspaceReply.GitStatus page) ->
-            let previous =
-                if cursor.IsSome then
-                    panel.gitStatus |> Option.map _.entries |> Option.defaultValue []
-                else
-                    []
-
-            panel
-            |> withData (
-                Some(
-                    ClientPanelData.Workspace(
-                        WorkspaceReply.GitStatus
-                            { page with
-                                entries = previous @ page.entries }
-                    )
-                )
-            )
-        | Request.Workspace(_, { action = WorkspaceAction.Search(path, query, _, _, _) }),
-          ClientPanelData.Workspace(WorkspaceReply.Search _) ->
-            panel |> withData (Some data) |> withSearchSource (Some(query, path))
         | _ -> panel |> withData (Some data)
 
 module internal SettingFields =
@@ -825,31 +637,10 @@ module SettingsPanelDraftState =
           selectedSessionField = None }
 
 type SavedBrowserCache =
-    { workspaceOwner: (string * string) option
-      browsers: Map<PanelKind, ClientPanel> }
+    { browsers: Map<PanelKind, ClientPanel> }
 
 module SavedBrowserCache =
-    let empty =
-        { workspaceOwner = None
-          browsers = Map.empty }
-
-    let ensureWorkspace owner cache =
-        if cache.workspaceOwner = Some owner then
-            cache
-        else
-            let keepReader =
-                cache.browsers.TryFind PanelKind.Reader
-                |> Option.bind _.reader
-                |> Option.exists (fun reader -> reader.source = ReaderSource.Capture)
-
-            let browsers = cache.browsers.Remove(PanelKind.Files).Remove(PanelKind.Changes)
-
-            { workspaceOwner = Some owner
-              browsers =
-                if keepReader then
-                    browsers
-                else
-                    browsers.Remove PanelKind.Reader }
+    let empty = { browsers = Map.empty }
 
 type ConversationPanelState =
     { item: ItemInspectionState
@@ -873,12 +664,8 @@ type PanelAction =
     | SelectList of PanelListKey * string
     | SetAttentionOnly of bool
     | SetStateFilter of SessionRunState option
-    | SetStaged of bool
-    | SetWorkspaceOptions of bool
-    | SetShowIgnored of bool
     | SetFocusedSession of string option
     | ToggleExpandedSession of string
-    | SetFileSearch of query: string * directory: string
 
 
 module PanelViewState =
@@ -889,9 +676,6 @@ module PanelViewState =
                 listSelections = model.listSelections.Add(key, value) }
         | PanelAction.SetAttentionOnly value -> { model with attentionOnly = value }
         | PanelAction.SetStateFilter value -> { model with stateFilter = value }
-        | PanelAction.SetStaged value -> { model with staged = value }
-        | PanelAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
-        | PanelAction.SetShowIgnored value -> { model with showIgnored = value }
         | PanelAction.SetFocusedSession id -> { model with focusedSessionId = id }
         | PanelAction.ToggleExpandedSession id ->
             { model with
@@ -900,18 +684,8 @@ module PanelViewState =
                         model.expandedSessions.Remove id
                     else
                         model.expandedSessions.Add id }
-        | PanelAction.SetFileSearch(query, directory) ->
-            { model with
-                fileSearch = query
-                fileSearchDirectory = directory }
         | _ -> model
 
-
-    let resetWorkspace (model: PanelViewState) =
-        { model with
-            listSelections = Map.empty
-            fileSearch = ""
-            fileSearchDirectory = "." }
 
 module ConversationPanelState =
     let empty =
@@ -919,15 +693,6 @@ module ConversationPanelState =
           selectedCall = ""
           settings = SettingsPanelDraftState.empty
           browserCache = SavedBrowserCache.empty }
-
-    let ensureWorkspace owner (model: ConversationPanelState) =
-        let browserCache = SavedBrowserCache.ensureWorkspace owner model.browserCache
-
-        if obj.ReferenceEquals(browserCache, model.browserCache) then
-            model
-        else
-            { model with
-                browserCache = browserCache }
 
 /// A projection of the pending protocol request, not separately stored state.
 type RecordRead =
@@ -965,7 +730,6 @@ type RequestContext =
     | PrepareRewind of editorVersion: int64 * text: string
     | RestorePrompt of InputDraft
     | ContentBytes of ContentReadTarget
-    | Capture of draft: (EditorKey * int64 * int * int) option
     | SettingsRead of panel: PanelKind
     | Configuration
     | SessionMetadata
@@ -1007,27 +771,19 @@ type PendingRequest =
           RequestContext.ContentBytes target -> Some(target, digest, range)
         | _ -> None
 
-    member this.referenceDraft =
-        match this.context with
-        | RequestContext.Capture draft -> draft
-        | _ -> None
-
 type SubmittedDraft =
-    { references: CapturedContent list
-      editor: (TextEditor * int64) option
+    { editor: (TextEditor * int64) option
       recoveryPresented: bool }
 
 type RecoveredDraft =
     { target: string
       text: string
-      references: CapturedContent list
       editor: TextEditor
       admission: AdmissionState }
 
 type RetainedNewerDraft =
     { recovered: RecoveredDraft
-      editor: TextEditor
-      references: CapturedContent list }
+      editor: TextEditor }
 
 type DraftRecoveryStore =
     { submitted: Map<string, SubmittedDraft>
@@ -1180,7 +936,6 @@ type ClientSnapshot =
 type ClientAction =
     | FromPage of page: int64 * actions: ClientAction list
     | AnswerQuestion of session: string * question: string * text: string
-    | UpdateDirectory of page: int64 * action: DirectoryAction
     | NewSession of string
     | SelectSession of string
     | VisitSession of session: string * destination: ClientAction
@@ -1217,17 +972,9 @@ type ClientAction =
     | UpdatePanel of owner: PanelOwner * PanelAction
     | ClosePanel
     | RestorePanel of int64
-    | OpenWorkspace
-    | InspectReference of string
     | ShowConversation
     | SendMessage of id: string * text: string
-    | SubmitDraft of
-        id: string *
-        target: string *
-        editorKey: EditorKey *
-        text: string *
-        editorVersion: int64 *
-        references: CapturedContent list
+    | SubmitDraft of id: string * target: string * editorKey: EditorKey * text: string * editorVersion: int64
     | RetryPending of id: string
     | RestoreRecovered of id: string
     | ReturnNewerDraft of id: string
@@ -1236,7 +983,6 @@ type ClientAction =
     | CopyRecovered of id: string
     | RefreshCapabilities of query: string * cursor: string option
     | QuerySessions of SessionsQuery
-    | QueryWorkspace of WorkspaceRequest
     | QuerySettings of SettingsRequest
     | QueryHistory of request: HistoryRead
     | QueryConfiguration
@@ -1259,7 +1005,8 @@ type ClientAction =
     | CompactContext
     /// Switches the selected Session to the next permission mode: default, accept edits, plan, auto.
     | CyclePermissionMode
-    | RemoveReference of string
+    /// Replaces the `@query` being typed with `@path `.
+    | CompleteReference of path: string
     | CopyLatest
     | CopySelection of readerKey: ReaderKey
     | CopyItem of displayId: string * content: CopyContent
@@ -1269,6 +1016,8 @@ type ClientAction =
     | Progress of string
     | DismissNotice
     | Quit
+    /// Leave the background host; with `stop`, first stop the work of every running Session.
+    | Leave of stop: bool
     | QuitAgent
 
 [<RequireQualifiedAccess>]
@@ -1278,6 +1027,8 @@ type ClientEvent =
     | Disconnected of string
     | Reconnected
     | ReferenceSearchDue of target: string * editorKey: EditorKey * version: int64 * query: string
+    /// Local paths found for a reference query, relative to the conversation's working directory.
+    | PathsFound of target: string * query: string * paths: string list
     | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
     | ClipboardFinished of operation: string * target: string * result: Result<unit, string>
     | SelectionCopied of readerKey: ReaderKey * snapshot: TranscriptState
@@ -1288,6 +1039,8 @@ type ClientEvent =
 [<RequireQualifiedAccess>]
 type ClientEffect =
     | DelayReferenceSearch of target: string * editorKey: EditorKey * version: int64 * query: string
+    /// Lists local paths under a directory whose relative path contains the query.
+    | SearchPaths of target: string * directory: string * query: string
     | Send of Request
     | Copy of string
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
@@ -1310,40 +1063,6 @@ module internal ClientPanels =
         { state with
             panels = state.panels |> Map.change id (Option.map transform) }
 
-    /// A conversation's reader page lives in exactly one place: the active page,
-    /// another retained page, or the conversation's saved browser snapshot.
-    let readerPanel target (state: ClientSnapshot) =
-        state.panel
-        |> Option.filter (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
-        |> Option.orElseWith (fun () ->
-            state.panels
-            |> Map.values
-            |> Seq.tryFind (fun panel -> panel.owner = target && panel.name = PanelKind.Reader))
-        |> Option.orElseWith (fun () ->
-            state.panelStates.TryFind target
-            |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader))
-
-    /// Apply one change to every reader page, wherever it is retained.
-    let mapReaders transform (state: ClientSnapshot) =
-        { state with
-            panels =
-                state.panels
-                |> Map.map (fun _ panel ->
-                    if panel.name = PanelKind.Reader then
-                        transform panel
-                    else
-                        panel)
-            panelStates =
-                state.panelStates
-                |> Map.map (fun _ model ->
-                    match model.browserCache.browsers.TryFind PanelKind.Reader with
-                    | Some panel ->
-                        { model with
-                            browserCache =
-                                { model.browserCache with
-                                    browsers = model.browserCache.browsers.Add(PanelKind.Reader, transform panel) } }
-                    | None -> model) }
-
     let private openWith reuse name data (state: ClientSnapshot) =
         let id = state.viewSequence + 1L
 
@@ -1355,15 +1074,11 @@ module internal ClientPanels =
             (if reuse then
                  model.browserCache.browsers.TryFind name
                  |> Option.orElseWith (fun () ->
-                     if TerminalLayout.isBrowser name || name = PanelKind.Reader then
+                     if TerminalLayout.isBrowser name then
                          state.panels
                          |> Map.values
                          |> Seq.tryFind (fun p -> p.owner = state.selected && p.name = name)
-                         |> Option.map (fun p ->
-                             if name = PanelKind.Reader then
-                                 p
-                             else
-                                 { p with request = None })
+                         |> Option.map (fun p -> { p with request = None })
                      else
                          None)
              else
@@ -1416,16 +1131,7 @@ module internal ClientPanels =
         state.pending.TryFind id
         |> Option.filter (fun request -> request.target = target)
         |> Option.bind _.view
-        |> Option.bind (fun view ->
-            state.panels.TryFind view
-            |> Option.orElseWith (fun () ->
-                state.panels
-                |> Map.values
-                |> Seq.tryFind (fun p -> p.owner = target && p.name = PanelKind.Reader && p.viewIdentity = view))
-            |> Option.orElseWith (fun () ->
-                state.panelStates.TryFind target
-                |> Option.bind (fun m -> m.browserCache.browsers.TryFind PanelKind.Reader)
-                |> Option.filter (fun p -> p.viewIdentity = view)))
+        |> Option.bind (fun view -> state.panels.TryFind view)
         |> Option.filter (fun panel -> panel.request = Some id)
 
     let reply (pending: PendingRequest) id transform state =
@@ -1434,38 +1140,7 @@ module internal ClientPanels =
             if state.panels.ContainsKey view then
                 update view (fun panel -> if panel.request = Some id then transform panel else panel) state
             else
-                match
-                    state.panels
-                    |> Map.tryPick (fun k p ->
-                        if
-                            p.owner = pending.target
-                            && p.name = PanelKind.Reader
-                            && p.viewIdentity = view
-                            && p.request = Some id
-                        then
-                            Some k
-                        else
-                            None)
-                with
-                | Some k -> update k transform state
-                | None ->
-                    { state with
-                        panelStates =
-                            state.panelStates
-                            |> Map.change
-                                pending.target
-                                (Option.map (fun model ->
-                                    match model.browserCache.browsers.TryFind PanelKind.Reader with
-                                    | Some panel when panel.viewIdentity = view && panel.request = Some id ->
-                                        { model with
-                                            browserCache =
-                                                { model.browserCache with
-                                                    browsers =
-                                                        model.browserCache.browsers.Add(
-                                                            PanelKind.Reader,
-                                                            transform panel
-                                                        ) } }
-                                    | _ -> model)) }
+                state
         | None -> state
 
     let retain (state: ClientSnapshot) =
@@ -1492,7 +1167,7 @@ module internal ClientPanels =
             ||> Map.fold (fun models _ panel ->
                 if
                     panel.saveOnClose
-                    && (TerminalLayout.isBrowser panel.name || panel.name = PanelKind.Reader)
+                    && TerminalLayout.isBrowser panel.name
                     && not (owners.Contains(panel.owner, panel.name))
                 then
                     let model =
@@ -1504,13 +1179,7 @@ module internal ClientPanels =
                             browserCache =
                                 { model.browserCache with
                                     browsers =
-                                        model.browserCache.browsers.Add(
-                                            panel.name,
-                                            if panel.name = PanelKind.Reader then
-                                                panel
-                                            else
-                                                { panel with request = None }
-                                        ) } }
+                                        model.browserCache.browsers.Add(panel.name, { panel with request = None }) } }
                     )
                 else
                     models)
@@ -1567,15 +1236,6 @@ module ClientCommands =
           { name = "Settings"
             purpose = "Session & global configuration"
             action = ClientAction.OpenPanel PanelKind.Settings }
-          { name = "Files"
-            purpose = "Workspace files"
-            action = ClientAction.OpenPanel PanelKind.Files }
-          { name = "Changes"
-            purpose = "Git changes & diffs"
-            action = ClientAction.OpenPanel PanelKind.Changes }
-          { name = "Workspace"
-            purpose = "Workspace files & diffs"
-            action = ClientAction.OpenWorkspace }
           { name = "Tools"
             purpose = "Allowed tools & host capabilities"
             action = ClientAction.OpenPanel PanelKind.Tools }

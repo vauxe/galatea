@@ -28,8 +28,8 @@ With a real model, the agent reads and edits files and runs shell commands in th
 Each action follows the [permission mode and rules](docs/configuration.md#permissions): by default the client asks before edits and commands.
 Commands run on the host unless a [Docker Sandbox](docs/execution.md#docker-sandbox) is configured.
 
-Press `Ctrl+P` to find actions. Choose **Quit** to exit; the default launch owns its backend, so exiting stops the work.
-Run `galatea serve` for a shared host and `galatea open` to attach more windows. See [commands](docs/configuration.md#commands).
+Press `Ctrl+P` to find actions. Choose **Quit** to leave. Conversations run in a background host that keeps working after you leave; when work is running, Quit asks whether to keep it or stop it.
+Run `galatea attach` to return, more than once for several identical windows, and `galatea stop` to stop the host. See [commands](docs/configuration.md#commands).
 The [terminal guide](docs/terminal-client.md) describes shortcuts and local commands.
 Add preferences or a fictional role through [user instructions](docs/configuration.md#user-and-workspace-instructions).
 

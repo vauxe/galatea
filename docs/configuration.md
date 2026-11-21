@@ -54,17 +54,28 @@ Run `galatea --help` for commands and `galatea auth --help` for authentication a
 
 | command | behavior |
 |---|---|
-| `galatea` | Run a host and its client in one foreground process. An interactive terminal selects the terminal client; redirected input or output selects the script interface. Exiting stops the work. |
-| `galatea serve` | Run a shared host in the foreground until Ctrl+C or Quit. It reports readiness and attach instructions on stderr. |
-| `galatea open [instance]` | Attach to a shared host. With several shared hosts, name one by an instance prefix; without one, the command lists them. Closing the client leaves the host running. |
+| `galatea` | In an interactive terminal, open the terminal client on a new conversation in the background host, starting the host when none runs. Leaving keeps the host and its work running. With redirected input or output, run a headless host in this process for the script interface; see below. |
+| `galatea attach [session]` | Open the terminal client on an existing Session, named by the selector that `galatea list` prints, starting the background host when needed. With redirected input or output, relay the script interface to the background host. |
+| `galatea list` | Print each Session's selector, state, title, and working directory, one per line, starting the background host when needed. |
+| `galatea stop [session]` | Stop a Session's running work, or without a Session, stop the background host and all its work. It never starts a host. |
+| `galatea host` | Run the host in this terminal instead of the background until Ctrl+C or **Quit agent**. It reports readiness on stderr. |
 | `galatea backup <destination>` | Back up the store while no host has it open. |
 | `galatea restore <source>` | Restore a backup into a new application data directory. |
 | `galatea auth <action> [auth-file]` | Manage a ChatGPT registration: `login`, `consent`, `status`, `models`, `logout`. |
 
-Several hosts can use one application data directory at once. Each root Session runs in the host that claimed it.
-A client shows a Session that another live host runs as read-only and names that host; a request that needs the Session is refused with `galatea open <instance>`.
+### Background host
 
-After script EOF, a standalone host waits for accepted model steps to finish and exits; background tasks end with the process.
+One background host serves each application data directory; `hosts/supervisor.lock` keeps a second one from starting.
+A launch that finds no shared host starts `galatea host --background`, which leaves the terminal's session, writes diagnostics to `hosts/supervisor.log`, and keeps running after the terminal closes.
+It exits after five minutes with no attached client and no running or waiting Session. `galatea stop` stops it at once.
+The background host takes its environment, including provider credentials, from the command that started it. Run `galatea stop` after changing credentials or configuration; the next launch starts a fresh host.
+
+When an interactive client leaves while Sessions are running, it asks whether to keep that work running in the background or stop it first. **Quit agent** stops the host and all its Sessions.
+
+Several hosts can use one application data directory at once: the background host, `galatea host`, and headless script hosts. Each root Session runs in the host that claimed it.
+A client shows a Session that another live host runs as read-only and names that host; a request that needs the Session is refused until that host stops.
+
+After script EOF, a headless host waits for accepted model steps to finish and exits; background tasks end with the process.
 A signal, a broken output pipe, or Quit starts shutdown. Attached script EOF waits for pending responses, then disconnects.
 
 Startup fixes configuration and credential sources. Restart the host after changing configuration or the launch environment.
@@ -144,16 +155,15 @@ Rules are `Tool` or `Tool(pattern)`. [Agent core](agent.md#permissions) defines 
 Only this file supplies rules. Project configuration cannot grant authority.
 Answering a permission prompt with **Always allow** appends the suggested rules to `permissions.allow` here (an atomic replace that is refused if the file changed meanwhile) and applies the saved rules to later calls without a restart.
 
-### Local file access
+### Workspace root
 
 ```json
-{"model":{"kind":"stub"},"tools":{"local":{"root":"/absolute/workspace","excluded":["/absolute/workspace/secrets"]}}}
+{"model":{"kind":"stub"},"tools":{"local":{"root":"/absolute/workspace"}}}
 ```
 
-`tools.local.root` is an absolute ceiling for client workspace browsing and workspace instruction loading. Without it, client operations use the selected directory.
-`excluded` lists absolute paths those reads skip. They also skip the application data directory and refuse links.
-On Linux, reads open each file beneath a descriptor for the root, so a directory replaced with a link after the path checks is still refused.
-These settings do not restrict the agent's tools; permission rules and the shell backend do. See [Execution](execution.md).
+`tools.local.root` is the absolute directory where [workspace instruction](#user-and-workspace-instructions) loading starts; `AGENTS.md` files from there down to the working directory apply. Without it, only the working directory's file applies.
+It does not restrict the agent's tools; permission rules and the shell backend do. See [Execution](execution.md).
+The terminal client completes `@path` references by listing the conversation's working directory itself; that listing grants the agent nothing.
 
 ### Docker Sandbox
 

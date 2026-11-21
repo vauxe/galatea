@@ -11,7 +11,7 @@ module internal ChatGptAuth =
 
     type RefreshResult =
         | Refreshed of Tokens
-        | Rejected of ProviderFault
+        | Rejected of error: Galatea.Agent.ProviderError * code: string option
         /// The refresh token never left this process, so the server cannot have consumed the grant.
         | NotSent of exn
 
@@ -30,7 +30,7 @@ module internal ChatGptAuth =
                     cancellation
 
             match result with
-            | ChatGptOAuth.Rejected error -> return Rejected error
+            | ChatGptOAuth.Rejected(error, code) -> return Rejected(error, code)
             | ChatGptOAuth.NotSent failure -> return NotSent failure
             | Granted root ->
                 let next = tokens DateTimeOffset.UtcNow (Some current) root
@@ -95,8 +95,8 @@ module internal ChatGptAuth =
                                 ChatGptCredentials.write path { registration with tokens = Some next }
                                 File.Delete marker
                                 current <- next
-                            | Rejected error ->
-                                let revoked = Option.exists ProviderErrors.isInvalidGrant error.code
+                            | Rejected(error, code) ->
+                                let revoked = Option.exists ProviderErrors.isInvalidGrant code
 
                                 if revoked then
                                     ChatGptCredentials.write path { registration with tokens = None }
@@ -109,7 +109,14 @@ module internal ChatGptAuth =
                                     else
                                         "ChatGPT token refresh was rejected."
 
-                                raise (ProviderErrors.Failure(error, ExecutionEvidence.NotStarted, detail))
+                                raise (
+                                    ProviderErrors.Failure(
+                                        { error with
+                                            started = false
+                                            message = detail + " " + error.message },
+                                        code
+                                    )
+                                )
                             | NotSent failure ->
                                 File.Delete marker
                                 raise failure

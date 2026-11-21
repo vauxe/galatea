@@ -43,22 +43,14 @@ module internal TerminalClientView =
             || choice.name = "Rename session"
             || choice.name = "Close session"
             || choice.name = "Fork conversation"
+            || choice.name = "Search"
+            || choice.name = "Edit previous prompt"
         then
             "Session"
         elif
-            choice.name = "Workspace"
-            || choice.name = "Files"
-            || choice.name = "Changes"
-            || choice.name = "Search"
-        then
-            "Workspace"
-        elif
-            choice.name = "Goal"
-            || choice.name = "Budget"
-            || choice.name = "Tools"
+            choice.name = "Tools"
             || choice.name = "Compact context"
-            || choice.name = "Pause"
-            || choice.name = "Resume"
+            || choice.name = "Permission mode"
             || choice.name = "Stop"
             || choice.name = "Answer question"
         then
@@ -162,11 +154,6 @@ module internal TerminalClientView =
                 elif choice.name.StartsWith("Model: ", StringComparison.Ordinal) then
                     [ kvPreview "Current" modelLabel, palette.Accent
                       kvPreview "Effort" effortLabel, palette.Muted ]
-                elif choice.name = "Stop work" then
-                    [ "Status · Config · Tools · Budget", palette.Muted ]
-                elif choice.name = "Workspace" then
-                    [ "Files · Changes", palette.Muted
-                      kvPreview "Workdir" conversation.workdir, palette.Foreground ]
                 elif choice.name = "Status" then
                     [ "Status · Config · Tools · Budget", palette.Muted
                       kvPreview "Session" sessionName, palette.Accent
@@ -197,7 +184,6 @@ module internal TerminalClientView =
         (palette: TerminalPalette)
         (act: ClientAction -> unit)
         (effectiveWorkRows: int)
-        (references: CapturedContent list)
         (parentSessionId: string option)
         (childSessions: SessionSnapshot list)
         (rackWidth: int)
@@ -214,33 +200,6 @@ module internal TerminalClientView =
             |> Ui.fixedHeight 1
             |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> action ()))
 
-
-        if not references.IsEmpty then
-            items.Add(
-                sectionTitle (sprintf "References · %d" references.Length) (fun () ->
-                    act (ClientAction.OpenPanel PanelKind.References))
-            )
-
-            for reference in references |> List.truncate 4 do
-                let fileName =
-                    match System.IO.Path.GetFileName reference.label with
-                    | null
-                    | "" -> reference.label
-                    | name -> name
-
-                let seal = shortDigest reference.digest
-
-                items.Add(
-                    Ui.spans
-                        Ellipsis
-                        [ [ Ui.span ("  @" + safe fileName) (TerminalTheme.foreground palette.Foreground)
-                            Ui.span (" · " + seal) (TerminalTheme.foreground palette.Muted) ] ]
-                    |> Ui.fixedHeight 1
-                    |> Ui.bind (fun bindings ->
-                        bindings.Click <- Some(fun _ -> act (ClientAction.InspectReference reference.token)))
-                )
-
-            items.Add(Ui.empty |> Ui.fixedHeight 1)
 
         if parentSessionId.IsSome || not childSessions.IsEmpty then
             items.Add(sectionTitle "Subagents" (fun () -> act (ClientAction.OpenPanel PanelKind.Sessions)))
@@ -440,7 +399,7 @@ module internal TerminalClientView =
             match host.State.panel with
             | Some panel when panel.name = PanelKind.Reference ->
                 actReference (fun _ -> ClientAction.SearchReferences snapshot.selected)
-            | panelOpt when TerminalLayout.coversConversation layout (panelOpt |> Option.map _.name) -> ()
+            | panelOpt when TerminalLayout.coversConversation (panelOpt |> Option.map _.name) -> ()
             | _ -> host.Act ClientAction.SubmitComposer
 
         let suggestion disabledReason (name: string, description, run) =
@@ -487,7 +446,6 @@ module internal TerminalClientView =
                         safe (ClientChrome.abbreviate 40 recovered.text)
                         + " · "
                         + recovered.admission.label
-                        + sprintf " · %d references" recovered.references.Length
 
                     [ "Restore recovered message", description, (fun () -> host.Act(ClientAction.RestoreRecovered id))
                       "Copy recovered message", description, (fun () -> host.Act(ClientAction.CopyRecovered id)) ])
@@ -651,8 +609,6 @@ module internal TerminalClientView =
                 [ "New session"
                   "Sessions"
                   "Settings"
-                  "Workspace"
-                  "Goal"
                   "Status"
                   "Search"
                   "Shell"
@@ -740,9 +696,7 @@ module internal TerminalClientView =
                     host.State.panel
                     |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
                 then
-                    if ClientState.hasPendingCapture host.State.selected host.State then
-                        actReference (fun _ -> ClientAction.Progress "Attaching reference…")
-                    elif (referenceCandidates ()).IsEmpty then
+                    if (referenceCandidates ()).IsEmpty then
                         actReference (fun _ -> ClientAction.SearchReferences snapshot.selected)
                     else
                         acceptReference ()
@@ -808,11 +762,11 @@ module internal TerminalClientView =
                             let candidates = referenceCandidates ()
 
                             if not candidates.IsEmpty then
-                                let selected = referenceSelected () |> Option.map _.path
+                                let selected = referenceSelected ()
 
                                 let index =
                                     candidates
-                                    |> List.tryFindIndex (fun item -> Some(item.path) = selected)
+                                    |> List.tryFindIndex (fun path -> Some path = selected)
                                     |> Option.defaultValue 0
 
                                 let next = (index - direction + candidates.Length) % candidates.Length
@@ -823,7 +777,7 @@ module internal TerminalClientView =
                                         PanelAction.SelectList(
                                             { panel = PanelKind.Reference
                                               slot = PanelListSlot.Completion },
-                                            candidates[next].path
+                                            candidates[next]
                                         )
                                     ))
                         elif not (host.BrowseInput direction) then
@@ -884,7 +838,7 @@ module internal TerminalClientView =
                     match host.State.panel with
                     | Some panel when panel.name = PanelKind.Reference ->
                         host.SetCurrentEditor((host.CurrentEditor()).Insert part)
-                    | panelOpt when TerminalLayout.coversConversation layout (panelOpt |> Option.map _.name) -> ()
+                    | panelOpt when TerminalLayout.coversConversation (panelOpt |> Option.map _.name) -> ()
                     | _ -> host.Act(ClientAction.InsertComposerText part)
 
                     true)
@@ -903,7 +857,7 @@ module internal TerminalClientView =
                     match host.State.panel with
                     | Some panel when panel.name = PanelKind.Reference ->
                         host.SetCurrentEditor((host.CurrentEditor()).Insert text)
-                    | panelOpt when TerminalLayout.coversConversation layout (panelOpt |> Option.map _.name) -> ()
+                    | panelOpt when TerminalLayout.coversConversation (panelOpt |> Option.map _.name) -> ()
                     | _ -> host.SetCurrentEditor((host.CurrentEditor()).Insert text))
 
             let pasteIntoComposer (pasted: string) =
@@ -990,22 +944,14 @@ module internal TerminalClientView =
 
         let dockedGateRows =
             match snapshot.panel with
-            | Some panel when panel.name = PanelKind.Rename || panel.name = PanelKind.Close -> min 7 effectiveWorkRows
+            | Some panel when
+                panel.name = PanelKind.Rename
+                || panel.name = PanelKind.Close
+                || panel.name = PanelKind.Leave
+                ->
+                min 7 effectiveWorkRows
             | _ when effectiveWorkRows >= 12 -> min 12 (max 7 (effectiveWorkRows * 45 / 100))
             | _ -> effectiveWorkRows
-
-        let drawerPanel =
-            layout.drawerColumns
-            |> Option.bind (fun _ ->
-                match snapshot.panel, snapshot.activePanel with
-                | Some panel, Some pageId when TerminalLayout.isRightDrawer panel.name -> Some(pageId, panel)
-                | _ -> None)
-
-        let narrowDrawerSheet =
-            match snapshot.panel, snapshot.activePanel with
-            | Some panel, Some pageId when TerminalLayout.isRightDrawer panel.name && drawerPanel.IsNone ->
-                Some(pageId, panel)
-            | _ -> None
 
         let bottomSheetPanel =
             match snapshot.panel, snapshot.activePanel with
@@ -1018,24 +964,16 @@ module internal TerminalClientView =
 
         let panelWidget (pageId: int64) (panel: ClientPanel) =
             let width =
-                match drawerPanel, layout.drawerColumns with
-                | Some(_, active), Some drawerWidth when active.name = panel.name -> max 1 (drawerWidth - 2)
-                | _ ->
-                    match TerminalLayout.panelSurface panel.name with
-                    | PanelSurface.DockedGate -> columns
-                    | PanelSurface.BottomSheet -> bottomSheetInnerWidth
-                    | PanelSurface.ReferencePopup -> max 1 (columns - 6)
-                    | PanelSurface.RightDrawer -> max 1 (columns - 2)
+                match TerminalLayout.panelSurface panel.name with
+                | PanelSurface.DockedGate -> columns
+                | PanelSurface.BottomSheet -> bottomSheetInnerWidth
+                | PanelSurface.ReferencePopup -> max 1 (columns - 6)
 
             let height =
-                match drawerPanel, layout.drawerColumns with
-                | Some(_, active), Some _ when active.name = panel.name -> effectiveWorkRows
-                | _ ->
-                    match TerminalLayout.panelSurface panel.name with
-                    | PanelSurface.DockedGate -> dockedGateRows
-                    | PanelSurface.BottomSheet -> max 1 (sheetRows - bottomSheetTopPad)
-                    | PanelSurface.ReferencePopup -> max 1 (min 18 effectiveWorkRows - 2)
-                    | PanelSurface.RightDrawer -> sheetRows
+                match TerminalLayout.panelSurface panel.name with
+                | PanelSurface.DockedGate -> dockedGateRows
+                | PanelSurface.BottomSheet -> max 1 (sheetRows - bottomSheetTopPad)
+                | PanelSurface.ReferencePopup -> max 1 (min 18 effectiveWorkRows - 2)
 
             (host.Panels())
                 .Render(
@@ -1048,10 +986,7 @@ module internal TerminalClientView =
                     unread = snapshot.interaction.unreadConversations.Contains snapshot.selected
                 )
 
-        let hasRackSignals =
-            not conversation.references.IsEmpty
-            || not childSessions.IsEmpty
-            || parentSessionId.IsSome
+        let hasRackSignals = not childSessions.IsEmpty || parentSessionId.IsSome
 
         let liveRackVisible =
             snapshot.panel.IsNone
@@ -1063,7 +998,7 @@ module internal TerminalClientView =
             not liveRackVisible
             && (not childSessions.IsEmpty || parentSessionId.IsSome)
             && effectiveWorkRows >= 8
-            && not (TerminalLayout.coversConversation layout (snapshot.panel |> Option.map _.name))
+            && not (TerminalLayout.coversConversation (snapshot.panel |> Option.map _.name))
 
         let conversationView =
             let padding = if effectiveWorkRows >= 8 then 1 else 0
@@ -1072,14 +1007,7 @@ module internal TerminalClientView =
             let withRack =
                 if liveRackVisible then
                     let rack =
-                        buildLiveRack
-                            host.Palette
-                            host.Act
-                            effectiveWorkRows
-                            conversation.references
-                            parentSessionId
-                            childSessions
-                            28
+                        buildLiveRack host.Palette host.Act effectiveWorkRows parentSessionId childSessions 28
 
                     Ui.horizontal [ padded |> Ui.fillWidth; rack ] |> Ui.fill
                 else
@@ -1148,49 +1076,18 @@ module internal TerminalClientView =
                 else
                     renderPanel FocusRegion.Panel true activePageId gatePanel
             | _ ->
-                match drawerPanel, layout.drawerColumns with
-                | Some(activePageId, active), Some drawerWidth ->
-                    let separator = TerminalTheme.foreground host.Palette.Hairline
-
-                    let divider =
-                        Ui.styled separator (String.replicate (max 1 effectiveWorkRows) "│\n")
-                        |> Ui.fixedWidth 1
-                        |> Ui.fillHeight
-
+                match bottomSheetPanel with
+                | Some(activePageId, active) ->
                     let scrolling =
-                        not (TerminalLayout.isBrowser active.name) && active.name <> PanelKind.Reader
+                        active.name = PanelKind.Sessions || (not (TerminalLayout.isBrowser active.name))
 
-                    let drawerBody =
-                        Ui.vertical [ renderPanel FocusRegion.Panel scrolling activePageId active |> Ui.fill ]
-                        |> Ui.pad 1 1 0 0
-                        |> Ui.fixedWidth drawerWidth
+                    let sidePad = max 1 ((columns - bottomSheetInnerWidth) / 2)
 
-                    Ui.horizontal [ conversationView |> Ui.fillWidth; divider; drawerBody ]
+                    renderPanel FocusRegion.Panel scrolling activePageId active
+                    |> Ui.pad sidePad sidePad bottomSheetTopPad 0
+                    |> Ui.key "inspector.sheet"
                     |> Ui.fill
-                | _ ->
-                    match bottomSheetPanel with
-                    | Some(activePageId, active) ->
-                        let scrolling =
-                            active.name = PanelKind.Sessions
-                            || (not (TerminalLayout.isBrowser active.name) && active.name <> PanelKind.Reader)
-
-                        let sidePad = max 1 ((columns - bottomSheetInnerWidth) / 2)
-
-                        renderPanel FocusRegion.Panel scrolling activePageId active
-                        |> Ui.pad sidePad sidePad bottomSheetTopPad 0
-                        |> Ui.key "inspector.sheet"
-                        |> Ui.fill
-                    | None ->
-                        match narrowDrawerSheet with
-                        | Some(activePageId, active) ->
-                            let scrolling =
-                                not (TerminalLayout.isBrowser active.name) && active.name <> PanelKind.Reader
-
-                            Ui.vertical [ renderPanel FocusRegion.Panel scrolling activePageId active |> Ui.fill ]
-                            |> Ui.pad 1 1 0 0
-                            |> Ui.key "inspector.sheet"
-                            |> Ui.fill
-                        | None -> conversationView
+                | None -> conversationView
 
         let screen =
             ClientBottomPane.render

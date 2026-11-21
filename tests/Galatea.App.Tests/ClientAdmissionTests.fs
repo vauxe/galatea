@@ -222,13 +222,12 @@ let tests =
                             Expect.equal updated.conversations initial.conversations "no pending item is shown"
                             Expect.stringContains updated.notice.Value "Shorten it" "the notice explains recovery"
 
-                testCase "cumulative draft over the UTF-8 limit keeps the editor and references"
+                testCase "cumulative draft over the UTF-8 limit keeps the editor"
                 <| fun () ->
                     let first = String.replicate 40_000 "a"
                     let second = String.replicate 25_537 "b"
                     let editor = TextEditor(first).Insert(second).SetCursor(12)
 
-                    let reference = WorkspaceResponseFixtures.captured "ready" "file" ""
 
                     let initial = ClientState.create "/project" "main"
 
@@ -236,13 +235,7 @@ let tests =
                         { initial with
                             interaction =
                                 { initial.interaction with
-                                    editors = initial.interaction.editors.Add((EditorKey.Message "main"), editor) }
-                            conversations =
-                                initial.conversations.Add(
-                                    "main",
-                                    { initial.conversations["main"] with
-                                        references = [ reference ] }
-                                ) }
+                                    editors = initial.interaction.editors.Add((EditorKey.Message "main"), editor) } }
 
                     let refused, effects =
                         apply
@@ -251,14 +244,13 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                [ reference ]
+                                editor.Version
                             ))
                             initial
 
                     Expect.isEmpty effects "no request is sent"
                     Expect.equal (unconfirmed refused) 0 "no admission slot is taken"
-                    Expect.equal refused.conversations initial.conversations "references and timeline remain unchanged"
+                    Expect.equal refused.conversations initial.conversations "the timeline remains unchanged"
                     Expect.equal refused.submittedDrafts initial.submittedDrafts "no submitted snapshot is recorded"
 
                     let kept = refused.interaction.editors[(EditorKey.Message "main")]
@@ -268,26 +260,18 @@ let tests =
                         (editor.Text, editor.Cursor, editor.Version, editor.CanUndo)
                         "the complete edited draft remains available"
 
-                    Expect.stringContains refused.notice.Value "file reference" "the notice offers a smaller input path"
-
-                testCase "creation queue limit preserves the exact rejected draft and references"
+                    Expect.stringContains refused.notice.Value "@path" "the notice offers a smaller input path"
+                testCase "creation queue limit preserves the exact rejected draft"
                 <| fun () ->
                     let full = ClientState.create "/project" "main" |> fill
                     let editor = TextEditor("keep this draft").SetCursor(4)
 
-                    let reference = WorkspaceResponseFixtures.captured "ready" "file" ""
 
                     let full =
                         { full with
                             interaction =
                                 { full.interaction with
-                                    editors = full.interaction.editors.Add((EditorKey.Message "main"), editor) }
-                            conversations =
-                                full.conversations.Add(
-                                    "main",
-                                    { full.conversations["main"] with
-                                        references = [ reference ] }
-                                ) }
+                                    editors = full.interaction.editors.Add((EditorKey.Message "main"), editor) } }
 
                     let refused, effects =
                         apply
@@ -296,8 +280,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                [ reference ]
+                                editor.Version
                             ))
                             full
 
@@ -309,10 +292,7 @@ let tests =
                     Expect.equal (unconfirmed refused) ClientState.messageAdmissionLimit "overflow was not admitted"
                     Expect.isEmpty effects "refusal sends no request"
 
-                    Expect.equal
-                        refused.conversations
-                        full.conversations
-                        "no phantom transcript entry or moved reference"
+                    Expect.equal refused.conversations full.conversations "no phantom transcript entry"
 
                     let kept = refused.interaction.editors[(EditorKey.Message "main")]
 
@@ -322,7 +302,6 @@ let tests =
                         "editor stays intact"
 
                     Expect.stringContains refused.notice.Value "awaiting admission" "the refusal explains the limit"
-
                 testCase "the limit spans Sessions and receipts release capacity before model replies"
                 <| fun () ->
                     let initial = ClientState.create "/project" "main"
@@ -414,8 +393,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                []
+                                editor.Version
                             ))
                             restored
 
@@ -427,116 +405,6 @@ let tests =
                              | ClientEffect.Send(Request.Message _) -> true
                              | _ -> false))
                         "retry is transmitted"
-
-                testCase "new reference-only draft keeps older recovery separate on refusal or disconnect"
-                <| fun () ->
-                    let oldReference = WorkspaceResponseFixtures.captured "old" "old.txt" ""
-
-                    let newReference = WorkspaceResponseFixtures.captured "new" "new.txt" ""
-
-                    for disconnect in [ false; true ] do
-                        let initial = ClientState.create "/project" "main"
-                        let editor = TextEditor("submitted").SetCursor(3)
-
-                        let initial =
-                            { initial with
-                                conversations =
-                                    initial.conversations.Add(
-                                        "main",
-                                        { initial.conversations["main"] with
-                                            session = Some "session"
-                                            references = [ oldReference ] }
-                                    )
-                                interaction =
-                                    { initial.interaction with
-                                        editors = initial.interaction.editors.Add((EditorKey.Message "main"), editor) } }
-
-                        let submitted, _ =
-                            apply
-                                (ClientAction.SubmitDraft(
-                                    "request",
-                                    "main",
-                                    (EditorKey.Message "main"),
-                                    editor.Text,
-                                    editor.Version,
-                                    [ oldReference ]
-                                ))
-                                initial
-
-                        let newer =
-                            { submitted with
-                                conversations =
-                                    submitted.conversations.Add(
-                                        "main",
-                                        { submitted.conversations["main"] with
-                                            references = [ newReference ] }
-                                    ) }
-
-                        let recovered, _ =
-                            if disconnect then
-                                (ClientTransition.update 120 40) (ClientEvent.Disconnected "lost") newer
-                            else
-                                (ClientTransition.update 120 40)
-                                    (ClientEvent.Received(
-                                        Notification.Problem
-                                            { id = Some "request"
-                                              session = None
-                                              code = ProblemCode.Refused
-                                              text = "refused" }
-                                    ))
-                                    newer
-
-                        Expect.equal
-                            recovered.interaction.editors[(EditorKey.Message "main")].Text
-                            ""
-                            "new reference-only draft stays empty"
-
-                        Expect.equal
-                            recovered.conversations["main"].references
-                            [ newReference ]
-                            "new reference stays attached"
-
-                        Expect.equal
-                            recovered.recoveredDrafts["request"].references
-                            [ oldReference ]
-                            "old reference stays recovered"
-
-                        let restored, effects = apply (ClientAction.RestoreRecovered "request") recovered
-                        Expect.isEmpty effects "restore sends nothing"
-
-                        Expect.equal
-                            restored.conversations["main"].references
-                            [ oldReference ]
-                            "recovered references become active without mixing"
-
-                        Expect.equal
-                            restored.interaction.editors[(EditorKey.Message "main")].Cursor
-                            editor.Cursor
-                            "recovered editor retains its cursor"
-
-                        Expect.isTrue
-                            (restored.retainedNewerDrafts.ContainsKey "request")
-                            "the newer draft remains available for return"
-
-                        Expect.equal
-                            restored.interaction.editors[(EditorKey.Message "main")].Text
-                            editor.Text
-                            "old text restores"
-
-                        let returned, _ = apply (ClientAction.ReturnNewerDraft "request") restored
-
-                        Expect.equal
-                            returned.conversations["main"].references
-                            [ newReference ]
-                            "newer references return with their empty editor"
-
-                        Expect.equal
-                            returned.interaction.editors[(EditorKey.Message "main")].Text
-                            ""
-                            "newer editor returns"
-
-                        Expect.isTrue (returned.recoveredDrafts.ContainsKey "request") "recovered request remains"
-
                 testCase "recovery swaps full editor histories and keeps request identity separate"
                 <| fun () ->
                     let submittedEditor = TextEditor("failed").SetCursor(3).Insert("-").SetCursor(2)
@@ -566,8 +434,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 submittedEditor.Text,
-                                submittedEditor.Version,
-                                []
+                                submittedEditor.Version
                             ))
                             initial
 
@@ -649,7 +516,6 @@ let tests =
                         refusedSecond.interaction.editors[(EditorKey.Message "main")].Text
                         submittedEditor.Text
                         "active recovery is unchanged"
-
                 testCase "late admission receipt updates a restored request before returning newer typing"
                 <| fun () ->
                     let editor = TextEditor("uncertain")
@@ -668,8 +534,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                []
+                                editor.Version
                             ))
                             initial
 
@@ -736,12 +601,10 @@ let tests =
                         apply (ClientAction.RetryPending "request") returnedAfterRejection
 
                     Expect.isEmpty retryEffects "rejected request has no pending admission to retry"
-
                 testCase "repeated disconnect does not duplicate an automatically restored draft"
                 <| fun () ->
                     let editor = TextEditor("uncertain").SetCursor(3)
 
-                    let reference = WorkspaceResponseFixtures.captured "capture" "file" ""
 
                     let initial = ClientState.create "/project" "main"
 
@@ -751,8 +614,7 @@ let tests =
                                 initial.conversations.Add(
                                     "main",
                                     { initial.conversations["main"] with
-                                        session = Some "session"
-                                        references = [ reference ] }
+                                        session = Some "session" }
                                 )
                             interaction =
                                 { initial.interaction with
@@ -765,8 +627,7 @@ let tests =
                                 "main",
                                 (EditorKey.Message "main"),
                                 editor.Text,
-                                editor.Version,
-                                [ reference ]
+                                editor.Version
                             ))
                             initial
 
@@ -788,7 +649,6 @@ let tests =
                         editor.Version
                         "undo history survives"
 
-                    Expect.equal again.conversations["main"].references [ reference ] "reference restores once"
                     Expect.isTrue (ClientState.isRestored "request" again) "uncertain request remains retryable"
 
                     let accepted, _ =
@@ -814,15 +674,9 @@ let tests =
                             ))
                             again
 
-                    Expect.equal
-                        refused.conversations["main"].references
-                        [ reference ]
-                        "rejection does not duplicate reference"
-
                     Expect.isFalse (ClientState.isRestored "request" refused) "rejection ends retry state"
                     let _, retryEffects = apply (ClientAction.RetryPending "request") refused
                     Expect.isEmpty retryEffects "resolved rejection has no request to resend"
-
                 testCase "capacity refusal keeps completed shell output local and labels it unshared"
                 <| fun () ->
                     let full = ClientState.create "/project" "main" |> fill

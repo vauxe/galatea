@@ -48,8 +48,6 @@ let private respond (writer: ClientConnectionFixture) kind id (json: string) can
                 writer
                 ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
                       Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
-                  elif kind = "workspace" then
-                      WorkspaceResponseFixtures.forRequest id None document.RootElement
                   else
                       (if kind = "history" then
                            HistoryResponseFixtures.notification (id, document.RootElement)
@@ -719,91 +717,12 @@ let tests =
                                     })
 
                     }
-                testCaseTask "fullscreen file browsing exposes status details while preserving its query"
-                <| fun () ->
-                    task {
-                        do!
-                            withClient (fun presentation reader writer _ _ cancellation ->
-                                task {
-                                    presentation.Push("\u0010files\r")
-                                    let! awaited79 = nextUserRequest reader writer cancellation
-
-                                    match awaited79 with
-                                    | WorkspaceRequest(id, _) ->
-                                        do!
-                                            respond
-                                                writer
-                                                "workspace"
-                                                id
-                                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath()))
-                                                    .GetRawText())
-                                                cancellation
-
-                                    | request -> failtestf "Expected file browser query, got %A" request
-
-                                    do! presentation.WaitFor("Path or name", cancellation) |> waitUnit
-
-                                    Expect.stringContains
-                                        presentation.Screen
-                                        "New conversation"
-                                        "fullscreen keeps the target"
-
-                                    presentation.Push("\u0001\u000bneedle")
-
-                                    do!
-                                        eventually presentation cancellation "browser query entered" (fun () ->
-                                            presentation.FocusedEditor = Some("needle", 6))
-
-                                    presentation.Push("\u0010status\r")
-
-                                    do!
-                                        eventually presentation cancellation "status connected row" (fun () ->
-                                            presentation.Screen.Split('\n')
-                                            |> Array.exists (fun r ->
-                                                r.Contains "Connection" && r.Contains "connected"))
-
-                                    Expect.isTrue
-                                        (presentation.Screen.Split('\n')
-                                         |> Array.exists (fun r ->
-                                             r.Contains "Conversation" && r.Contains "New conversation"))
-                                        "status explains the target"
-
-                                    presentation.Push("\u001b")
-
-                                    do!
-                                        eventually presentation cancellation "browser query restored" (fun () ->
-                                            presentation.FocusedNode
-                                            |> Option.exists (fun node ->
-                                                node.MetricName = "files:entry:Path or name")
-                                            && presentation.FocusedEditor = Some("needle", 6))
-
-                                    return! expectNoUserRequest reader writer cancellation
-                                })
-
-                    }
                 testCaseTask "open status details follow disconnection and copy the current state"
                 <| fun () ->
                     task {
                         do!
-                            withClient (fun presentation reader writer peer copies cancellation ->
+                            withClient (fun presentation _ _ peer copies cancellation ->
                                 task {
-                                    presentation.Push("\u0010files\r")
-                                    let! awaited87 = nextUserRequest reader writer cancellation
-
-                                    match awaited87 with
-                                    | WorkspaceRequest(id, _) ->
-                                        do!
-                                            respond
-                                                writer
-                                                "workspace"
-                                                id
-                                                ((WorkspaceResponseFixtures.emptyDirectory (Path.GetTempPath()))
-                                                    .GetRawText())
-                                                cancellation
-
-                                    | request -> failtestf "Expected file browser query, got %A" request
-
-                                    do! presentation.WaitFor("Path or name", cancellation) |> waitUnit
                                     presentation.Push("\u0010status\r")
 
                                     do!
@@ -1086,43 +1005,6 @@ let tests =
                                 })
 
                     }
-                testCaseTask "diff opens Changes and requests the workspace Git status"
-                <| fun () ->
-                    task {
-                        do!
-                            withClient (fun presentation reader writer _ _ cancellation ->
-                                task {
-                                    presentation.Push("\u0010diff\r")
-                                    let! awaited109 = nextUserRequest reader writer cancellation
-
-                                    match awaited109 with
-                                    | WorkspaceRequest(id, body) ->
-                                        Expect.equal
-                                            (ClientJson.text "operation" body)
-                                            "git_status"
-                                            "diff queries Git status"
-
-                                        do!
-                                            respond
-                                                writer
-                                                "workspace"
-                                                id
-                                                """{"repository":"/tmp","entries":[{"path":"edited.fs","index":" ","worktree":"M","untracked":false,"conflicted":false}],"complete":true,"source_version":"v1","total_entries":1}"""
-                                                cancellation
-
-                                    | request -> failtestf "Expected a workspace Git status query, got %A" request
-
-                                    do! presentation.WaitFor("edited.fs", cancellation) |> waitUnit
-
-                                    Expect.stringContains
-                                        presentation.Screen
-                                        "Diff: index → working tree"
-                                        "Changes is open"
-
-                                    return! expectNoUserRequest reader writer cancellation
-                                })
-
-                    }
                 testCaseTask "compact executes directly on the current Session"
                 <| fun () ->
                     task {
@@ -1184,82 +1066,6 @@ let tests =
                                     | other -> failtestf "Expected compact, got %A" other
 
                                     do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
-                                    return! expectNoUserRequest reader writer cancellation
-                                })
-
-                    }
-                testCaseTask "clicking a local reply link sends only workspace preview"
-                <| fun () ->
-                    task {
-                        do!
-                            withClient (fun presentation reader writer _ _ cancellation ->
-                                task {
-                                    let session =
-                                        { session = "session-id"
-                                          selector = "main"
-                                          title = None
-                                          preview = ""
-                                          parent = None
-                                          state = SessionRunState.Idle
-                                          binding =
-                                            { model = "echo"
-                                              reasoning_effort = Some "high"
-                                              workdir = Path.GetTempPath()
-                                              tools = []
-                                              permission_mode = SessionPermissionMode.Default }
-                                          question = None
-                                          budget_owner = "session-id"
-                                          budget_limit = None
-                                          balance = None
-                                          instance = "fixture"
-                                          revision = 0L
-                                          history_position = 0L
-                                          path_position = 0L
-                                          active_calls = []
-                                          tokens_charged = 0L
-                                          blocked_calls = []
-                                          running_calls = 0
-                                          owner_host = None
-                                          context =
-                                            { estimated_tokens = None
-                                              window_tokens = 10000L } }
-
-                                    do! send writer (Notification.Session session) cancellation
-
-                                    do!
-                                        send
-                                            writer
-                                            (Notification.Reply(
-                                                "session-id",
-                                                "call",
-                                                1L,
-                                                "[open file](src/A.fs:42)",
-                                                None
-                                            ))
-                                            cancellation
-
-                                    do! presentation.WaitFor("open file", cancellation) |> waitUnit
-                                    clickText presentation "open file"
-                                    let! awaited121 = nextUserRequest reader writer cancellation
-
-                                    match awaited121 with
-                                    | WorkspaceRequest(_, body) ->
-                                        Expect.equal
-                                            (ClientJson.text "operation" body)
-                                            "preview"
-                                            "link requests preview"
-
-                                        Expect.equal
-                                            (ClientJson.text "path" body)
-                                            "src/A.fs"
-                                            "link passes the relative path"
-
-                                        Expect.equal
-                                            (body.GetProperty("line").GetInt64())
-                                            42L
-                                            "link passes the source line"
-                                    | request -> failtestf "Expected one workspace preview, got %A" request
-
                                     return! expectNoUserRequest reader writer cancellation
                                 })
 

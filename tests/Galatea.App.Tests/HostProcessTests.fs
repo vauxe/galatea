@@ -68,7 +68,7 @@ let private start dataDirectory work arguments =
     Process.Start info |> Option.ofObj |> Option.get
 
 type private Client(data, work) =
-    let child = start data work [ "open" ]
+    let child = start data work [ "attach" ]
     let errors = child.StandardError.ReadToEndAsync()
     let events = Channel.CreateUnbounded<JsonElement>()
     let mutable closed = false
@@ -487,7 +487,7 @@ let tests =
                                     let invalid = "{invalid configuration"
                                     File.WriteAllText(config, invalid)
 
-                                    for arguments in [ [ "serve" ]; [ "auth"; "status" ] ] do
+                                    for arguments in [ [ "host" ]; [ "auth"; "status" ] ] do
                                         let! code, output, errors = command root root arguments
                                         Expect.equal code 2 "invalid configuration refuses startup"
                                         Expect.isEmpty output "errors do not enter machine-readable output"
@@ -768,7 +768,7 @@ let tests =
                                                    mcp = mounts |}
                                         )
 
-                                        use host = start data root [ "serve" ]
+                                        use host = start data root [ "host" ]
                                         let errors = host.StandardError.ReadToEndAsync()
                                         let output = host.StandardOutput.ReadToEndAsync()
                                         let identities = ResizeArray<int * int64>()
@@ -918,7 +918,7 @@ let tests =
                                                      args = [ fixture; owner; "bad"; owner + ".escaped" ] |} ] |}
                                     )
 
-                                    use host = start data root [ "serve" ]
+                                    use host = start data root [ "host" ]
                                     let errors = host.StandardError.ReadToEndAsync()
                                     let output = host.StandardOutput.ReadToEndAsync()
 
@@ -996,7 +996,7 @@ let tests =
                                                      args = [ script; serverPid; "busy"; escapedPid ] |} ] |}
                                     )
 
-                                    use host = start data root [ "serve" ]
+                                    use host = start data root [ "host" ]
                                     let errors = host.StandardError.ReadToEndAsync()
                                     let output = host.StandardOutput.ReadToEndAsync()
                                     let identities = ResizeArray<int * int64>()
@@ -1153,10 +1153,7 @@ let tests =
 
                                         config["tools"] <-
                                             System.Text.Json.Nodes.JsonNode.Parse(
-                                                JsonSerializer.Serialize
-                                                    {| local =
-                                                        {| root = work
-                                                           excluded = ([||]: string array) |} |}
+                                                JsonSerializer.Serialize {| local = {| root = work |} |}
                                             )
 
                                         config["sandbox"] <-
@@ -1297,7 +1294,7 @@ let tests =
                                     let data = Path.Combine(root, "data")
                                     use provider = new Provider()
                                     configure data provider
-                                    use host = start data root [ "serve" ]
+                                    use host = start data root [ "host" ]
                                     let errors = host.StandardError.ReadToEndAsync()
                                     let output = host.StandardOutput.ReadToEndAsync()
                                     let path = data
@@ -1404,7 +1401,7 @@ let tests =
                                     return ()
                                 }
                     }
-                testCaseTask "open refuses an absent host"
+                testCaseTask "list starts the background host, which outlives the command until stop"
                 <| fun () ->
                     task {
                         return!
@@ -1413,7 +1410,37 @@ let tests =
                                 task {
                                     let data = Path.Combine(root, "data")
 
-                                    for arguments in [ [ "open" ] ] do
+                                    try
+                                        let! code, output, errors = command data root [ "list" ]
+                                        Expect.equal code 0 errors
+                                        Expect.equal output "" "a new application directory has no Sessions"
+                                        Expect.isTrue (Fixtures.hasSharedHost data) "the background host keeps running"
+
+                                        let! code, output, errors = command data root [ "list" ]
+                                        Expect.equal code 0 errors
+                                        Expect.equal output "" "a second command attaches to the same host"
+
+                                        let! code, _, errors = command data root [ "stop" ]
+                                        Expect.equal code 0 errors
+
+                                        do!
+                                            waitUntil "background host stops" (fun () ->
+                                                not (Fixtures.hasSharedHost data))
+                                    finally
+                                        if Fixtures.hasSharedHost data then
+                                            command data root [ "stop" ] |> fun work -> work.Wait()
+                                }
+                    }
+                testCaseTask "stop refuses an absent host"
+                <| fun () ->
+                    task {
+                        return!
+                            withDirectory
+                            <| fun root ->
+                                task {
+                                    let data = Path.Combine(root, "data")
+
+                                    for arguments in [ [ "stop" ] ] do
                                         use child = start data root arguments
                                         let errors = child.StandardError.ReadToEndAsync()
                                         let awaited52 = child.StandardInput.Close()

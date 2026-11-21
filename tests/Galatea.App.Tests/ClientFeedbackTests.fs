@@ -15,7 +15,13 @@ let private event notification state =
 
 let private query text state =
     let action =
-        WorkspaceResponseFixtures.query WorkspaceOperation.Search [ "query", JsonFixture.value text ] state
+        ClientAction.QueryHistory(
+            { session = "s"
+              view =
+                HistoryReadView.Conversation
+                    { ConversationQuery.empty with
+                        query = Some text } }
+        )
 
     let state, effects = (ClientTransition.update 120 40) (ClientEvent.Act action) state
 
@@ -27,37 +33,13 @@ let private query text state =
 
     state, id
 
-let private capture id state =
-    let request =
-        WorkspaceResponseFixtures.request
-            id
-            WorkspaceOperation.Capture
-            [ "path", JsonFixture.value "file"
-              "workdir", JsonFixture.value (absolutePath "/project") ]
-
-    act (ClientAction.SendRequest request) state
-
-let private captured id token state =
-    let payload =
-        match state.pending[id].request with
-        | Request.Workspace(_, { action = WorkspaceAction.CaptureText(text, source) }) ->
-            WorkspaceResponseFixtures.captureText
-                token
-                text
-                (CaptureSource.toJson source |> JsonSerializer.SerializeToElement)
-        | Request.Workspace(_, { action = WorkspaceAction.CaptureFile(path, _, _, _) }) ->
-            let path = System.IO.Path.GetFullPath(path, (absolutePath "/project"))
-            WorkspaceResponseFixtures.captureFile token path "content"
-        | _ -> failtest "Expected capture request."
-
-    // An empty token stands for a malformed reply.
-    let payload =
-        if token = "" then
-            JsonSerializer.SerializeToElement {| token = token |}
-        else
-            payload
-
-    event (WorkspaceResponseFixtures.notification WorkspaceOperation.Capture (id) (payload)) state
+let private answered id state =
+    event
+        (HistoryResponseFixtures.notification (
+            id,
+            JsonFixture.objectValue [ "entries", HostJson.serializeToElement ([||]: obj array) ]
+        ))
+        state
 
 let tests =
     testList
@@ -248,209 +230,6 @@ let tests =
                         (retried.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Budget)))
                         "another action retains its failure"
 
-                testCase "history and workspace searches cannot supersede each other"
-                <| fun () ->
-                    let history =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> act (
-                            ClientAction.QueryHistory(
-                                { session = "s"
-                                  view =
-                                    HistoryReadView.Conversation
-                                        { ConversationQuery.empty with
-                                            query = Some "history" } }
-                            )
-                        )
-
-                    let historyId = history.pending |> Map.keys |> Seq.exactlyOne
-                    let pending, workspaceId = query "file" history
-                    Expect.isTrue pending.pending[historyId].current "workspace search cannot supersede history search"
-                    Expect.isTrue pending.pending[workspaceId].current "workspace search is independently current"
-
-                    let failed =
-                        pending
-                        |> event (
-                            Notification.Problem
-                                { id = Some historyId
-                                  session = None
-                                  code = ProblemCode.Refused
-                                  text = "history failed" }
-                        )
-                        |> event (
-                            Notification.Problem
-                                { id = Some workspaceId
-                                  session = None
-                                  code = ProblemCode.Refused
-                                  text = "workspace failed" }
-                        )
-
-                    Expect.equal failed.feedback.conditions.Count 2 "both failures retain distinct semantic owners"
-                    let retried, retryId = query "another file" failed
-
-                    let failedAgain =
-                        retried
-                        |> event (
-                            Notification.Problem
-                                { id = Some retryId
-                                  session = None
-                                  code = ProblemCode.Refused
-                                  text = "workspace failed again" }
-                        )
-
-                    Expect.equal failedAgain.feedback.conditions.Count 2 "a retry replaces only its own failure"
-
-                    Expect.isTrue
-                        (failedAgain.feedback.conditions
-                         |> Map.exists (fun _ condition -> condition.text = "history failed"))
-                        "workspace retry preserves history feedback"
-
-                testCase "parallel directory requests retain independent failures"
-                <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "main"
-
-                    let request id path state =
-                        let request =
-                            WorkspaceResponseFixtures.request
-                                id
-                                WorkspaceOperation.List
-                                [ "path", JsonFixture.value path
-                                  "workdir", JsonFixture.value (absolutePath "/project") ]
-
-                        act (ClientAction.SendRequest request) state
-
-                    let pending = initial |> request "first" "a" |> request "second" "b"
-
-                    let failed =
-                        pending
-                        |> event (
-                            Notification.Problem
-                                { id = Some "first"
-                                  session = None
-                                  code = ProblemCode.Refused
-                                  text = "directory a failed" }
-                        )
-
-                    Expect.isTrue
-                        (failed.feedback.conditions
-                         |> Map.exists (fun _ condition -> condition.text = "directory a failed"))
-                        "another directory cannot supersede this failure"
-
-                testCase "capture validation failure retains its target through progress and resolves on retry"
-                <| fun _ ->
-                    let requested =
-                        ClientState.create (absolutePath "/project") "main" |> capture "capture-first"
-
-                    let elsewhere = requested |> act (ClientAction.NewSession "other")
-                    let failed = elsewhere |> captured "capture-first" ""
-                    let condition = failed.feedback.conditions |> Map.toList |> List.exactlyOne |> snd
-                    Expect.equal condition.target (Some "main") "failure belongs to the requesting Session"
-
-                    Expect.stringContains
-                        condition.text
-                        "$.items.digest is required"
-                        "validation failure remains inspectable"
-
-                    let progressed = failed |> act (ClientAction.Progress "Loading another view")
-                    Expect.equal progressed.notice failed.notice "routine progress cannot erase validation failure"
-
-                    let retried =
-                        progressed |> act (ClientAction.SelectSession "main") |> capture "capture-retry"
-
-                    let resolved = retried |> captured "capture-retry" "retained-token"
-                    Expect.isEmpty resolved.feedback.conditions "successful retry resolves the owning condition"
-                    Expect.hasLength resolved.conversations["main"].references 1 "retry adds the captured reference"
-
-                testCase "obsolete invalid capture response cannot replace a newer validation failure"
-                <| fun _ ->
-                    let requested =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> capture "old"
-                        |> capture "current"
-
-                    let failed = requested |> captured "current" ""
-                    let late = failed |> captured "old" ""
-
-                    Expect.equal
-                        late.feedback.conditions
-                        failed.feedback.conditions
-                        "late response preserves current failure"
-
-                    Expect.equal
-                        late.feedback.sequence
-                        failed.feedback.sequence
-                        "late response creates no new condition"
-
-                testCase "independent captures retain both failures and retry resolves only its source"
-                <| fun _ ->
-                    let captureFile id path state =
-                        let request =
-                            WorkspaceResponseFixtures.request
-                                id
-                                WorkspaceOperation.Capture
-                                [ "workdir", JsonFixture.value (absolutePath "/project")
-                                  "path", JsonFixture.value path
-                                  "expected_version", JsonFixture.value (WorkspaceResponseFixtures.digest "content") ]
-
-                        act (ClientAction.SendRequest request) state
-
-                    let requested =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> captureFile "a" "a.txt"
-                        |> captureFile "b" "b.txt"
-
-                    let failed =
-                        requested
-                        |> event (
-                            Notification.Problem
-                                { id = Some "a"
-                                  session = None
-                                  code = ProblemCode.Refused
-                                  text = "A failed" }
-                        )
-                        |> captured "b" ""
-
-                    Expect.equal failed.feedback.conditions.Count 2 "each source keeps its own failure"
-
-                    let retried =
-                        failed |> captureFile "a-retry" "a.txt" |> captured "a-retry" "token-a"
-
-                    Expect.equal retried.feedback.conditions.Count 1 "retry resolves only A"
-                    Expect.stringContains retried.notice.Value "$.items.digest is required" "B remains unresolved"
-
-                    let captureText id version reversed state =
-                        let fields =
-                            [ "kind", JsonFixture.value "text"
-                              "id", JsonFixture.value "c.txt"
-                              "version", JsonFixture.value version ]
-
-                        let source = JsonFixture.objectValue (if reversed then List.rev fields else fields)
-
-                        let request =
-                            WorkspaceResponseFixtures.request
-                                id
-                                WorkspaceOperation.Capture
-                                [ "text", JsonFixture.value version
-                                  "source", source
-                                  "workdir", JsonFixture.value (absolutePath "/project") ]
-
-                        act (ClientAction.SendRequest request) state
-
-                    let textFailed = retried |> captureText "c" "v1" false |> captured "c" ""
-                    Expect.equal textFailed.feedback.conditions.Count 2 "text source has independent feedback"
-
-                    let textRetried =
-                        textFailed |> captureText "c-retry" "v2" true |> captured "c-retry" "token-c"
-
-                    Expect.equal
-                        textRetried.feedback.conditions.Count
-                        1
-                        "changed text and source version retain retry ownership"
-
-                    Expect.stringContains
-                        textRetried.notice.Value
-                        "$.items.digest is required"
-                        "B remains after C retry"
-
                 testCase "successful rename clears its validation without clearing unrelated feedback"
                 <| fun _ ->
                     let initial =
@@ -540,25 +319,11 @@ let tests =
                     Expect.equal late.notice (Some "beta refused") "old failure cannot replace newer failure"
                     let third, thirdId = query "gamma" late
 
-                    let stillFailed =
-                        event (WorkspaceResponseFixtures.forRequest (firstId) None (JsonFixture.objectValue [])) third
+                    let stillFailed = answered firstId third
 
                     Expect.equal stillFailed.notice (Some "beta refused") "old success cannot resolve newer condition"
 
-                    let resolved =
-                        event
-                            (WorkspaceResponseFixtures.forRequest
-                                (thirdId)
-                                None
-                                (HostJson.serializeToElement
-                                    {| hits = [||]
-                                       continuation = (None: string option)
-                                       complete = true
-                                       skipped_excluded = 0
-                                       skipped_links = 0
-                                       skipped_binary = 0
-                                       skipped_oversized = 0 |}))
-                            stillFailed
+                    let resolved = answered thirdId stillFailed
 
                     Expect.isEmpty resolved.feedback.conditions "successful current retry resolves owned condition"
 

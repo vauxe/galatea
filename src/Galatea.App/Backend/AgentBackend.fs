@@ -195,9 +195,7 @@ type internal AgentService
             agent.Claim session.root
             |> Result.mapError (fun reason ->
                 match ownerOf session with
-                | Some holder ->
-                    $"Host %s{holder} runs this Session; it is read-only here. "
-                    + $"If that host is shared, attach with galatea open %s{holder}."
+                | Some holder -> $"Host %s{holder} runs this Session; it is read-only here until that host stops."
                 | None -> reason)
 
     /// Settles roots whose work a stopped host interrupted, so their state is current before clients read it.
@@ -315,14 +313,7 @@ module internal AgentRequests =
 
             let workdir = session.settings.directory
             let! attached = BackendFiles.read workdir request.attachments
-
-            let! captured =
-                service.Transition(fun presentation ->
-                    match CaptureDrafts.redeem request.captures (Some session.id) workdir presentation.captures with
-                    | Ok(contents, drafts) -> Ok contents, { presentation with captures = drafts }
-                    | Error reason -> Error reason, presentation)
-
-            let! plans = BackendContent.plan (attached @ captured)
+            let! plans = BackendContent.plan attached
             let files = BackendFiles.save (service.Store.SessionDirectory session.id) plans
             let! parts = BackendContent.messageParts request.text files
 
@@ -527,74 +518,6 @@ module internal AgentRequests =
                 return! BackendProjection.inputDraft view record |> Result.map HistoryReply.InputDraft
         }
 
-    let private workspace (service: AgentService) id (request: WorkspaceRequest) cancellation =
-        result {
-            let! session, workdir =
-                match request.target with
-                | WorkspaceTarget.Session value ->
-                    service.Resolve value
-                    |> Result.map (fun session -> Some session.id, session.settings.directory)
-                | WorkspaceTarget.Directory directory ->
-                    result {
-                        do! check (Path.IsPathFullyQualified directory) "Workspace workdir must be absolute."
-                        let! full = HostFilePath.fullPath directory
-                        return None, full
-                    }
-
-            do! check (Directory.Exists workdir) "Workspace directory is unavailable."
-
-            let! authority =
-                HostFileAuthority.tryCreate
-                    (service.Config.localRoot |> Option.defaultValue workdir)
-                    (service.Directory :: service.Config.localExcluded)
-                |> Result.mapError _.Message
-
-            match request.action with
-            | WorkspaceAction.CaptureFile _
-            | WorkspaceAction.CaptureText _ ->
-                let! media, bytes, origin =
-                    ClientWorkspace.readSelection CaptureDrafts.maximumBytes authority workdir request.action
-
-                let name =
-                    match origin with
-                    | CaptureOrigin.File(path, _, _) ->
-                        Path.GetFileName path |> Option.ofObj |> Option.defaultValue path
-                    | CaptureOrigin.Text source -> source.id
-
-                let token = Guid.NewGuid().ToString("N")
-
-                let capture =
-                    { content =
-                        { name = name
-                          media = media
-                          bytes = bytes }
-                      session = session
-                      workdir = workdir }
-
-                service.Transition(fun presentation ->
-                    (),
-                    { presentation with
-                        captures = CaptureDrafts.issue token capture presentation.captures })
-
-                let preview, truncated = ClientWorkspace.capturePreview bytes
-
-                return
-                    Notification.Workspace(
-                        id,
-                        WorkspaceReply.Capture
-                            { token = token
-                              digest = BackendContent.digest bytes
-                              media_type = media
-                              byte_length = bytes.LongLength
-                              preview = preview
-                              preview_truncated = truncated
-                              origin = origin }
-                    )
-            | action ->
-                let! reply = ClientWorkspace.handleFiles authority workdir action cancellation
-                return Notification.Workspace(id, reply)
-        }
-
     let private handleSync (service: AgentService) request (cancellation: CancellationToken) =
         result {
             cancellation.ThrowIfCancellationRequested()
@@ -609,7 +532,6 @@ module internal AgentRequests =
                 return!
                     history service request
                     |> Result.map (fun reply -> Notification.History(id, reply))
-            | Request.Workspace(id, request) -> return! workspace service id request cancellation
             | Request.Settings(id, SettingsRequest.Capabilities query) ->
                 let! session = service.Resolve query.session_id
                 let snapshot, _ = service.Snapshot session
@@ -679,7 +601,40 @@ module internal AgentBackend =
                 idle <- settled
         }
 
-    let private run directory (factory: ServiceFactory) drainAfterClientExit create (cancellation: CancellationToken) =
+    /// Stops the host after `timeout` with no attached client and no running or waiting Session.
+    let private exitWhenIdle
+        (service: AgentService)
+        (transport: ClientTransport)
+        (timeout: TimeSpan)
+        stop
+        (cancellation: CancellationToken)
+        =
+        task {
+            let mutable quietSince = DateTimeOffset.UtcNow
+
+            let period =
+                TimeSpan.FromMilliseconds(min 1000.0 (max 50.0 (timeout.TotalMilliseconds / 4.0)))
+
+            try
+                while not cancellation.IsCancellationRequested do
+                    do! Task.Delay(period, cancellation)
+
+                    if transport.Clients > 0 || service.Host.Busy() then
+                        quietSince <- DateTimeOffset.UtcNow
+                    elif DateTimeOffset.UtcNow - quietSince >= timeout then
+                        stop ()
+            with :? OperationCanceledException ->
+                ()
+        }
+
+    let private run
+        directory
+        (factory: ServiceFactory)
+        drainAfterClientExit
+        (idleExit: TimeSpan option)
+        create
+        (cancellation: CancellationToken)
+        =
         task {
             try
                 AgentDirectory.initialize directory
@@ -729,6 +684,14 @@ module internal AgentBackend =
                               waitForCompletion = AgentRequests.waitForCompletion service
                               snapshots = AgentRequests.snapshots service transport.Mode }
 
+                        use watching = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
+
+                        let watcher =
+                            match idleExit with
+                            | Some timeout ->
+                                exitWhenIdle service transport timeout (fun () -> shutdown.Cancel()) watching.Token
+                            | None -> Task.FromResult()
+
                         let! outcome =
                             task {
                                 try
@@ -736,6 +699,9 @@ module internal AgentBackend =
                                 with :? OperationCanceledException when shutdown.IsCancellationRequested ->
                                     return Ok()
                             }
+
+                        watching.Cancel()
+                        do! watcher
 
                         if drainAfterClientExit && outcome = Ok() then
                             do! drain service shutdown.Token
@@ -751,15 +717,21 @@ module internal AgentBackend =
 
     /// Runs until the client exits, then waits for accepted work.
     let withTransport factory directory create cancellation =
-        run directory factory true create cancellation
+        run directory factory true None create cancellation
 
     /// Runs until the client exits; exiting stops the work.
     let standalone factory directory create cancellation =
-        run directory factory false create cancellation
+        run directory factory false None create cancellation
 
-    /// A shared host over HTTP.
-    let start factory directory ready cancellation =
-        run directory factory false (fun config -> HttpInput.create directory config.maxClients ready) cancellation
+    /// A shared host over HTTP. With `idleExit`, it stops after that long without clients or active Sessions.
+    let start factory directory idleExit ready cancellation =
+        run
+            directory
+            factory
+            false
+            idleExit
+            (fun config -> HttpInput.create directory config.maxClients ready)
+            cancellation
 
     let serve factory directory cancellation =
-        start factory directory ignore cancellation
+        start factory directory None ignore cancellation

@@ -61,7 +61,7 @@ module ClientBottomPane =
 
         let questionPending = ClientState.hasQuestions state && not gateDocked
         let defaultAction = if questionPending then Some FooterAction.Question else None
-        let hasDraft = editor.Length > 0 || not conversation.references.IsEmpty
+        let hasDraft = editor.Length > 0
 
         let sendRestriction =
             if hasDraft && not conversation.shellMode then
@@ -104,17 +104,13 @@ module ClientBottomPane =
             ClientState.composerFocused state
             && state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
             ->
-            if ClientState.hasPendingCapture state.selected state then
-                fit None [ Some "Attaching reference"; hint KeyActionId.PanelDismiss "back" ]
-            elif state.panel |> Option.exists (fun panel -> panel.request.IsSome) then
-                fit None [ Some "Searching references"; hint KeyActionId.PanelDismiss "back" ]
-            elif (ClientComposer.referenceCandidates state).IsEmpty then
+            if (ClientComposer.referenceCandidates state).IsEmpty then
                 fit None [ hint KeyActionId.ComposerSend "Search"; hint KeyActionId.PanelDismiss "back" ]
             else
                 fit
                     None
-                    [ hint KeyActionId.ComposerSend "attach"
-                      Some "Tab attach"
+                    [ hint KeyActionId.ComposerSend "insert"
+                      Some "Tab insert"
                       hint KeyActionId.PanelDismiss "back" ]
         | _ when not conversation.shellMode && not state.connected ->
             fit (Some FooterAction.Reconnect) [ Some "Draft kept locally" ]
@@ -137,7 +133,6 @@ module ClientBottomPane =
         | None, _, _ when not (ClientState.composerFocused state) ->
             let label =
                 match origin.composerControl with
-                | Some ComposerControl.References -> "References"
                 | Some ComposerControl.Sharing ->
                     if conversation.shareShell then
                         "Keep local"
@@ -202,7 +197,7 @@ module ClientBottomPane =
         let headerShown = layout.headerRows > 0
 
         let conversationCovered =
-            TerminalLayout.coversConversation layout (snapshot.panel |> Option.map _.name)
+            TerminalLayout.coversConversation (snapshot.panel |> Option.map _.name)
 
         let mainActivityVisible = reader.Follow && not conversationCovered
 
@@ -279,33 +274,6 @@ module ClientBottomPane =
             |> Ui.key "header.ribbon"
             |> Ui.fixedHeight 1
 
-        let referenceChips =
-            if conversation.references.IsEmpty then
-                []
-            else
-                let sep = "  "
-
-                let chips =
-                    conversation.references
-                    |> List.truncate 4
-                    |> List.map (fun reference ->
-                        let name =
-                            match System.IO.Path.GetFileName reference.label with
-                            | null
-                            | "" -> reference.label
-                            | value -> value
-
-                        "@" + singleLine name)
-                    |> String.concat sep
-
-                let extra =
-                    if conversation.references.Length > 4 then
-                        sprintf " +%d" (conversation.references.Length - 4)
-                    else
-                        ""
-
-                [ Ui.span ("  " + chips + extra) (TerminalTheme.foreground palette.Accent) ]
-
         let rows =
             if conversationCovered then
                 [ if headerShown then
@@ -327,15 +295,6 @@ module ClientBottomPane =
                             |> Ui.bind (TerminalKeys.configureControl)
                             Ui.empty |> Ui.fillWidth ]
                       |> Ui.inRegion FocusRegion.Conversation
-                      |> Ui.fixedHeight 1
-                  if not conversation.references.IsEmpty then
-                      Ui.horizontal
-                          [ button
-                                ComposerControl.References.key
-                                (sprintf "References (%d)" conversation.references.Length)
-                                (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.References))
-                            Ui.spans Ellipsis [ referenceChips ] |> Ui.fillWidth ]
-                      |> Ui.inRegion FocusRegion.Composer
                       |> Ui.fixedHeight 1
                   if conversation.shellMode then
                       let compactShell = columns < 60

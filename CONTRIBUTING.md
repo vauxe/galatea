@@ -25,9 +25,8 @@ With [uv](https://docs.astral.sh/uv/) installed, run this command from the repos
 uv run --no-project --env-file .env -- dotnet run --project src/Galatea.App
 ```
 
-Append `-- open` or `-- serve` for those modes.
-After a credential change, restart the backend.
-A new client cannot change the environment of a running backend.
+The background host keeps the environment of the command that started it.
+After a credential change, run `galatea stop` (`dotnet run --project src/Galatea.App -- stop`); the next launch starts a host with the new environment.
 [Configuration](docs/configuration.md) defines provider settings and workspace model defaults.
 
 ## Propose a change

@@ -15,8 +15,6 @@ module ClientTransition =
                 state, []
         | _ when not (ClientRequests.accepts event state) -> state, []
         | _ ->
-            let event = ClientWorkspaceReads.prepare event state
-
             let gitTarget snapshot =
                 let view = ClientState.conversation snapshot
                 snapshot.selected, view.session, view.workdir
@@ -32,7 +30,7 @@ module ClientTransition =
 
                     refreshed, effects @ gitEffects
 
-            ClientPresentation.present next.presentationUpdates (Some state) (max 1 columns) (max 1 lines) next, effects
+            ClientPresentation.present next.presentationUpdates (Some state) next, effects
 
     /// Frame feedback stores view state only. It runs no transition and has no effects.
     let commitTerminal value (state: ClientSnapshot) =

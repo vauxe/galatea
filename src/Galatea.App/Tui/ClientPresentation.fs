@@ -549,11 +549,8 @@ module ClientPresentation =
         readers, unread
 
     /// Consume the targets reported by conversation owners in this transition.
-    let present targets previous columns lines (state: ClientSnapshot) =
-        let layout = ClientComposer.layout columns lines state
-
-        let hidden =
-            TerminalLayout.coversConversation layout (state.panel |> Option.map _.name)
+    let present targets previous (state: ClientSnapshot) =
+        let hidden = TerminalLayout.coversConversation (state.panel |> Option.map _.name)
 
         let affectedByCalls items =
             match previous with
@@ -628,8 +625,7 @@ module ClientPresentation =
                         readers = readers
                         unreadConversations = unread } }
 
-        (next, targets)
-        ||> Set.fold (fun current target -> TerminalPanelState.presentReader target current)
+        next
 
     /// Actual arranged canvas bounds are a preparation input, never reading state.
     let internal prepareReaderLayouts targets (bounds: string -> Rect option) (state: ClientSnapshot) =

@@ -85,9 +85,11 @@ The shell runs on the host by default. A configured Docker Sandbox is an alterna
 ## Clients
 
 Clients submit messages and controls and present the results. The terminal client and the script interface are client forms.
-Standalone mode runs a host and one client in one foreground process; exiting stops its work.
-Shared mode runs a foreground host that clients attach to over a private loopback endpoint; closing a client leaves the work running.
-Each host publishes a record in the application data directory. Clients list live hosts, attach to a shared one, and show Sessions that another host runs as read-only.
+An interactive launch attaches to the background host of the application data directory and starts it when none runs, as Claude Code does for background sessions.
+That host outlives the terminal, accepts any number of attached clients over a private loopback endpoint, and exits after an idle period with no clients and no active Sessions.
+Leaving a client with running work asks whether to keep the work or stop it. Attached clients see the same conversation; each keeps its own drafts and view.
+A script runs a headless host in its own process; exiting waits for accepted work and then stops it.
+Each host publishes a record in the application data directory. Clients find the shared host there and show Sessions that another host runs as read-only.
 Each client owns its drafts, selection, and scroll position. A disconnected client keeps unsent drafts and cannot claim that input was accepted.
 [Client protocol](docs/client.md) defines the wire messages.
 

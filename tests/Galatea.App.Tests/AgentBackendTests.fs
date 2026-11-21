@@ -317,39 +317,7 @@ let private projectionTests =
               let second, state = Presentation.session context observed state
               Expect.hasLength first 1 "first snapshot"
               Expect.isEmpty second "unchanged"
-              Expect.equal state.revision 2L "revisions still advance"
-
-          testCase "capture drafts stay within their bounds and redeem once"
-          <| fun () ->
-              let content size =
-                  { name = "f"
-                    media = "text/plain"
-                    bytes = Array.zeroCreate size }
-
-              let capture size =
-                  { content = content size
-                    session = None
-                    workdir = "/work" }
-
-              let drafts =
-                  [ 1 .. CaptureDrafts.maximumCount + 5 ]
-                  |> List.fold
-                      (fun drafts index -> CaptureDrafts.issue (string<int> index) (capture 10) drafts)
-                      CaptureDrafts.empty
-
-              Expect.equal drafts.pending.Count CaptureDrafts.maximumCount "count bound"
-              Expect.isFalse (drafts.pending.ContainsKey "1") "the oldest is evicted"
-
-              match CaptureDrafts.redeem [ "200" ] None "/work" drafts with
-              | Ok _ -> failtest "an evicted token cannot be redeemed"
-              | Error _ -> ()
-
-              match CaptureDrafts.redeem [ "100" ] (Some(SessionId "x")) "/work" drafts with
-              | Error reason -> failtest reason
-              | Ok(contents, rest) ->
-                  Expect.hasLength contents 1 "redeemed"
-                  Expect.isError (CaptureDrafts.redeem [ "100" ] None "/work" rest) "only once"
-                  Expect.isError (CaptureDrafts.redeem [ "101" ] None "/elsewhere" rest) "another workspace" ]
+              Expect.equal state.revision 2L "revisions still advance" ]
 
 // End-to-end fixtures: the backend behind the in-process transport.
 
@@ -475,7 +443,6 @@ let private message id selector workdir text =
           target = MessageTarget.Selector(selector, Some workdir, None, None)
           text = text
           attachments = []
-          captures = []
           context_only = false
           capture = None }
 
@@ -485,7 +452,6 @@ let private toSession id session text =
           target = MessageTarget.Session session
           text = text
           attachments = []
-          captures = []
           context_only = false
           capture = None }
 

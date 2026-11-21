@@ -172,7 +172,15 @@ type ProviderScope
         if ProviderKind.isSubscription configuration.kind then
             match subscriptionSource () with
             | Error error -> Task.FromResult(Error error)
-            | Ok source -> LegacyAuth.authorize source cancellation
+            | Ok source ->
+                task {
+                    try
+                        let! headers = source.authorize cancellation
+                        return Ok headers
+                    with ProviderErrors.Failure(error, _) ->
+                        // The credential source refused before any model request was sent.
+                        return Error { error with started = false }
+                }
         else
             let name = configuration.keyEnvironment |> Option.defaultValue ""
 

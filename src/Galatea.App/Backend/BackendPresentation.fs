@@ -18,7 +18,6 @@ type internal Presentation =
         presented: Map<SessionId, SessionSnapshot>
         /// Selectors of root Sessions created through this host.
         selectors: Map<SessionId, string>
-        captures: CaptureDrafts
     }
 
 /// What the shell read about one Session after a change.
@@ -35,8 +34,7 @@ module internal Presentation =
         { revision = 0L
           turns = Map.empty
           presented = Map.empty
-          selectors = Map.empty
-          captures = CaptureDrafts.empty }
+          selectors = Map.empty }
 
     let remember id selector presentation =
         { presentation with

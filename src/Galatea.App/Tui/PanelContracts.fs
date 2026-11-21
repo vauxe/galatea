@@ -68,7 +68,7 @@ module TerminalHelp =
         + " starts or finishes; "
         + configured KeyActionId.ConversationClearSelection
         + " clears. Reading controls: arrows move the reader; PageUp/Down scroll; Ctrl+Home/End move to the ends; Shift+arrows extend selection. In the composer, Up/Down browse inputs from this Session and mode when empty or already browsing, and otherwise move through multiline text.\n\n"
-        + "With an empty message and no running work, press Esc twice to choose a previous prompt. Enter rewinds and restores it for editing; Esc cancels. Fork conversation continues in a new Session. Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ finds files to attach. Pasting never executes commands.\n\n"
+        + "With an empty message and no running work, press Esc twice to choose a previous prompt. Enter rewinds and restores it for editing; Esc cancels. Fork conversation continues in a new Session. Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ completes paths in the working directory. Pasting never executes commands.\n\n"
         + "Key bindings\n"
         + shortcuts
 
@@ -229,33 +229,8 @@ module SessionListPresentation =
                 + binding.workdir
               hasChildren = childCount > 0 })
 
-/// Reconcile accepted reader source changes before constructing the view.
+/// Commits reader states prepared during frame construction.
 module TerminalPanelState =
-    let sourceEntry (reader: ReaderPanelState) =
-        reader.data
-        |> Option.map (fun data ->
-            let identity, text =
-                match data with
-                | WorkspaceReply.Preview page
-                | WorkspaceReply.GitDiff(_, page) ->
-                    JsonSerializer.Serialize(
-                        (reader.source.key, page.path, page.version, page.comparison, page.rangeStart)
-                    ),
-                    defaultArg page.text ""
-                | WorkspaceReply.Capture capture ->
-                    JsonSerializer.Serialize((reader.source.key, capture.token, capture.digest)),
-                    defaultArg capture.preview ""
-
-                | _ -> JsonSerializer.Serialize((reader.source.key, reader.path)), ""
-
-            { id = identity
-              kind = TranscriptKind.Source
-              summary = TranscriptSummary.plain ""
-              text = text
-              complete = true
-              state = ItemState.Complete
-              expanded = true })
-
     let commitPrepared (prepared: Map<ReaderKey, TranscriptState>) (state: ClientSnapshot) =
         { state with
             interaction =
@@ -267,32 +242,6 @@ module TerminalPanelState =
                             | Some current when obj.ReferenceEquals(current, value) -> readers
                             | _ -> readers.Add(key, value)) } }
 
-    let presentReader target (state: ClientSnapshot) =
-        let readerState = ClientPanels.readerPanel target state |> Option.bind _.reader
-
-        match readerState |> Option.bind sourceEntry with
-        | None -> state
-        | Some entry ->
-            let key = ReaderKey.Panel(target, PanelKind.Reader, None)
-
-            let saved = state.interaction.reader key
-
-            let changedSource =
-                saved.Entries
-                |> List.tryHead
-                |> Option.forall (fun previous -> previous.id <> entry.id)
-
-            let next = saved.SetEntries [ entry ]
-            let next = if changedSource then next.Reveal entry.id else next
-
-            if obj.ReferenceEquals(saved, next) && state.interaction.readers.ContainsKey key then
-                state
-            else
-                { state with
-                    interaction =
-                        { state.interaction with
-                            readers = state.interaction.readers.Add(key, next) } }
-
 type private ToolDetailsRenderCache =
     { detailsItem: ClientItem
       detailsCall: CallSnapshot option
@@ -300,70 +249,6 @@ type private ToolDetailsRenderCache =
       detailsRecordsLoaded: bool
       detailsProjection: ToolDetailsProjection
       renderedBody: string }
-
-module ItemCaptureSource =
-    let contextWorkspace (state: ClientSnapshot) =
-        let origin =
-            state.interaction.panelReturn
-            |> Option.filter (fun returning ->
-                returning.owner = state.selected
-                && (state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Item)))
-            |> Option.bind (fun returning -> state.panels.TryFind returning.pageId |> Option.bind _.data)
-            |> Option.bind ClientPanelData.workspaceText
-
-        origin
-        |> Option.orElseWith (fun () ->
-            ClientPanels.readerPanel state.selected state
-            |> Option.bind _.data
-            |> Option.bind ClientPanelData.workspaceText)
-
-    let private workspaceSource includeRange (page: WorkspaceText) : CaptureSource =
-        let comparison = defaultArg (page.comparison |> Option.map _.key) ""
-
-        let baseName, targetName =
-            match page.comparison with
-            | None -> None, None
-            | Some DiffComparison.HeadToIndex -> Some "HEAD", Some "index"
-            | Some DiffComparison.EmptyToWorkingTree -> Some "empty", Some "working tree"
-            | Some _ -> Some "index", Some "working tree"
-
-        { kind =
-            if page.comparison.IsSome then
-                CaptureKind.Diff
-            else
-                CaptureKind.Text
-          id =
-            if comparison = "" then
-                page.path
-            else
-                page.path + ":" + comparison
-          path = Some page.path
-          version = Some page.version
-          baseVersion = baseName
-          target = targetName
-          rangeStart = if includeRange then Some page.rangeStart else None
-          rangeEnd = if includeRange then Some page.rangeEnd else None }
-
-    let fromWorkspace page = workspaceSource true page
-
-    let fromContext (contextId: string) (previewSource: WorkspaceText option) selected (item: ClientItem option) =
-        match previewSource with
-        | Some page when contextId <> "" && page.path = contextId -> workspaceSource (not selected) page
-        | _ ->
-            { kind =
-                if selected || (item |> Option.exists (fun item -> item.kind = ItemKind.Tool)) then
-                    CaptureKind.Text
-                elif item |> Option.exists (fun item -> item.call.IsSome) then
-                    CaptureKind.Log
-                else
-                    CaptureKind.Message
-              id = contextId
-              path = None
-              version = None
-              baseVersion = None
-              target = None
-              rangeStart = None
-              rangeEnd = None }
 
 type internal PanelDetailsCache() =
     let mutable toolDetailsCache: ToolDetailsRenderCache option = None

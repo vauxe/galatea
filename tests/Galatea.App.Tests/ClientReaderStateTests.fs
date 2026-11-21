@@ -282,7 +282,7 @@ let tests =
 
                     let conversation = state.interaction.readers[ReaderKey.Conversation "welcome"]
                     Expect.isSome (conversation.Entry "message") "real conversation retains its message"
-                    let panelKey = ReaderKey.Panel("welcome", PanelKind.Reader, None)
+                    let panelKey = ReaderKey.Panel("welcome", PanelKind.Help, None)
                     let otherKey = ReaderKey.Conversation "welcome:reader"
 
                     let state, _ =
@@ -577,140 +577,6 @@ let tests =
                         "full text preserves chunk order and Unicode"
 
                     Expect.equal (ClientText.materialize accumulated) firstText "older progress is immutable"
-                testCase "source replacement clears selection before drawing and does not resurrect it"
-                <| fun _ ->
-                    let initial = ClientState.create "/project" "draft"
-
-                    let replace text (state: ClientSnapshot) =
-                        let reader: ReaderPanelState =
-                            { source = ReaderSource.File
-                              path = "sample.txt"
-                              data =
-                                Some(
-                                    WorkspaceReply.Preview
-                                        { path = "sample.txt"
-                                          version = text
-                                          text = Some text
-                                          rangeStart = 0L
-                                          rangeEnd = int64 (System.Text.Encoding.UTF8.GetByteCount(text: string))
-                                          totalBytes = int64 (System.Text.Encoding.UTF8.GetByteCount text)
-                                          mediaType = Some "text/plain"
-                                          comparison = None
-                                          lineStart = None }
-                                ) }
-
-                        let panel =
-                            { ClientPanel.create "draft" PanelKind.Reader None with
-                                viewIdentity = 1L
-                                state = PanelState.Reader reader }
-
-                        { state with
-                            viewSequence = 1L
-                            activePanel = Some 1L
-                            panels = state.panels.Add(1L, panel) }
-                        |> ClientPresentationFixture.prepareSources
-
-                    let loaded = replace "before" initial
-
-                    let reader =
-                        loaded.interaction.readers[ReaderKey.Panel("draft", PanelKind.Reader, None)]
-
-                    let selected =
-                        reader
-                            .BeginSelection(
-                                { entryId = reader.Entries.Head.id
-                                  offset = 0 }
-                            )
-                            .ExtendSelection(
-                                { entryId = reader.Entries.Head.id
-                                  offset = 6 }
-                            )
-
-                    let selectedState =
-                        { loaded with
-                            interaction =
-                                { loaded.interaction with
-                                    readers =
-                                        loaded.interaction.readers.Add(
-                                            ReaderKey.Panel("draft", PanelKind.Reader, None),
-                                            selected
-                                        ) } }
-
-                    let changed = replace "after" selectedState
-                    let reverted = replace "before" changed
-                    Expect.equal selected.SelectedText "before" "old snapshot is retained"
-
-                    Expect.isNone
-                        changed.interaction.readers[ReaderKey.Panel("draft", PanelKind.Reader, None)].Selection
-                        "accepted source clears touching selection"
-
-                    Expect.isNone
-                        reverted.interaction.readers[ReaderKey.Panel("draft", PanelKind.Reader, None)].Selection
-                        "restoring text does not restore old selection"
-                testCase "reader identity distinguishes versions and ranges while preserving append selections"
-                <| fun () ->
-                    let reader version start text : ReaderPanelState =
-                        { source = ReaderSource.File
-                          path = "sample.txt"
-                          data =
-                            Some(
-                                WorkspaceReply.Preview
-                                    { path = "sample.txt"
-                                      version = version
-                                      text = Some text
-                                      rangeStart = start
-                                      rangeEnd = start + int64 text.Length
-                                      totalBytes = 100L
-                                      mediaType = Some "text/plain"
-                                      comparison = None
-                                      lineStart = None }
-                            ) }
-
-                    let source = reader "v1" 0L "abc" |> TerminalPanelState.sourceEntry |> Option.get
-
-                    let selected =
-                        TranscriptState()
-                            .SetEntries([ source ])
-                            .BeginSelection({ entryId = source.id; offset = 0 })
-                            .ExtendSelection({ entryId = source.id; offset = 3 })
-
-                    for version, start in [ "v2", 0L; "v1", 10L ] do
-                        let replacement =
-                            reader version start "abc" |> TerminalPanelState.sourceEntry |> Option.get
-
-                        Expect.isNone
-                            (selected.SetEntries([ replacement ]).Selection)
-                            "equal bytes from a different source invalidate selection"
-
-                    let appended =
-                        reader "v1" 0L "abcdef" |> TerminalPanelState.sourceEntry |> Option.get
-
-                    Expect.equal
-                        (selected.SetEntries([ appended ]).SelectedText)
-                        "abc"
-                        "same source append preserves selected bytes"
-
-                    let capture =
-                        { token = "one"
-                          digest = "digest"
-                          media_type = "text/plain"
-                          byte_length = 3L
-                          preview = Some "abc"
-                          preview_truncated = false
-                          origin = CaptureOrigin.File("sample.txt", 0L, 3L) }
-
-                    let captured value =
-                        { reader "v1" 0L "abc" with
-                            source = ReaderSource.Capture
-                            data = Some(WorkspaceReply.Capture value) }
-                        |> TerminalPanelState.sourceEntry
-                        |> Option.get
-
-                    let first = captured capture
-                    let second = captured { capture with token = "two" }
-                    Expect.equal first.text "abc" "capture source can be prepared without union serialization"
-                    Expect.notEqual first.id second.id "different captures have different source identities"
-
                 testCase "generated panel source replacement is committed before reuse"
                 <| fun () ->
                     let mutable current = ClientState.create "/project" "main"
@@ -766,7 +632,6 @@ let tests =
                     let recovered =
                         { target = "main"
                           text = "same text"
-                          references = []
                           editor = Galatea.Terminal.TextEditor()
                           admission = AdmissionState.Unknown }
 
@@ -817,7 +682,6 @@ let tests =
                     Expect.isNone
                         current.interaction.readers[key].Selection
                         "restoring content does not resurrect selection"
-
                 testCase "confirmed explicit copy clears its selection without moving the reader"
                 <| fun _ ->
                     let entry =

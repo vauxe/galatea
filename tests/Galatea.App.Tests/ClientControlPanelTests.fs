@@ -442,71 +442,6 @@ let tests =
 
                     }
 
-                testCaseTask "reader submits the byte offset belonging to the displayed file"
-                <| fun () ->
-                    task {
-                        for file, offset in [ "/report/a.txt", 2L; "/report/b.txt", 5L ] do
-                            let page =
-                                { path = file
-                                  version = "v1"
-                                  text = Some "0123456789"
-                                  rangeStart = 0L
-                                  rangeEnd = 10L
-                                  totalBytes = 10L
-                                  comparison = None
-                                  mediaType = Some "text/plain"
-                                  lineStart = Some 1L }
-
-                            let baseState = initial PanelKind.Reader
-
-                            let state =
-                                { baseState with
-                                    panels =
-                                        baseState.panels
-                                        |> Map.map (fun _ panel ->
-                                            { panel with
-                                                state =
-                                                    PanelState.Reader
-                                                        { source = ReaderSource.File
-                                                          path = file
-                                                          data = Some(WorkspaceReply.Preview page) } }) }
-                                |> ClientEditors.setPanelText "draft" (PanelField.ByteOffset "/report/a.txt") "2"
-                                |> ClientEditors.setPanelText "draft" (PanelField.ByteOffset "/report/b.txt") "5"
-
-                            do!
-                                inspectSized 110 50 state (fun presentation token _ _ snapshot ->
-                                    task {
-                                        return!
-                                            task {
-                                                do! shown presentation token "Go to byte"
-                                                do! click presentation token "reader:button:Go"
-
-                                                let! submitted =
-                                                    Galatea.TestSupport.TestWait.Until(
-                                                        (fun () ->
-                                                            let _, effects = snapshot ()
-
-                                                            effects
-                                                            |> List.exists (function
-                                                                | ClientEffect.Send(Request.Workspace(_,
-                                                                                                      { action = WorkspaceAction.Preview(path,
-                                                                                                                                         PreviewPosition.Offset position,
-                                                                                                                                         _) })) ->
-                                                                    path = file && position = offset
-                                                                | _ -> false)),
-                                                        TimeSpan.FromSeconds 2.
-                                                    )
-
-
-                                                return
-                                                    Expect.isTrue
-                                                        submitted
-                                                        "navigation uses the displayed file and its independent draft offset"
-                                            }
-                                    })
-
-                    }
-
                 testCaseTask "settings and connection setup submit the reviewed draft version"
                 <| fun () ->
                     task {
@@ -686,7 +621,6 @@ let tests =
                         let recovered =
                             { target = "draft"
                               text = "failed message"
-                              references = []
                               editor = TextEditor("failed message")
                               admission = AdmissionState.Refused }
 
@@ -700,8 +634,7 @@ let tests =
                                             Map.ofList
                                                 [ "request-1",
                                                   { recovered = recovered
-                                                    editor = TextEditor("newer message")
-                                                    references = [] } ] }
+                                                    editor = TextEditor("newer message") } ] }
                                 interaction =
                                     { state.interaction with
                                         editors =
@@ -733,7 +666,6 @@ let tests =
                         let recovered =
                             { target = "draft"
                               text = "already accepted"
-                              references = []
                               editor = TextEditor("already accepted")
                               admission = AdmissionState.Accepted }
 

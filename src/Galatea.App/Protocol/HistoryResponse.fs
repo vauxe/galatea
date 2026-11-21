@@ -11,10 +11,7 @@ type HistoryPage =
       entries: HistoryItem list
       cursor: string option }
 
-type InputDraft =
-    { input: string
-      text: string
-      references: CapturedContent list }
+type InputDraft = { input: string; text: string }
 
 [<RequireQualifiedAccess>]
 type HistoryReply =
@@ -25,10 +22,7 @@ type HistoryReply =
 
 /// Shape of the `input_draft` reply. Field names are the JSON member names.
 module HistoryReplyWire =
-    type InputDraft =
-        { input: RecordId
-          text: string
-          references: WorkspaceReplyWire.Capture list }
+    type InputDraft = { input: RecordId; text: string }
 
 module HistoryReply =
     open ReplyChecks
@@ -54,12 +48,6 @@ module HistoryReply =
             let root = JsonObject()
             JsonOut.text root "input" value.input
             JsonOut.text root "text" value.text
-            let references = JsonArray()
-
-            for reference in value.references do
-                references.Add(WorkspaceReply.toJson (WorkspaceReply.Capture reference))
-
-            root["references"] <- references
             root :> JsonNode
         | HistoryReply.Conversation value -> HostJson.serializeToNode value |> nonNull
         | HistoryReply.RecordText value -> HostJson.serializeToNode value |> nonNull
@@ -67,20 +55,12 @@ module HistoryReply =
 
     let views = [ "input_draft"; "conversation"; "record_text"; "content_bytes" ]
 
-    let private capture (path: string) (wire: WorkspaceReplyWire.Capture) =
-        WorkspaceResponse.capture wire |> Result.mapError (StrictJson.under path)
-
     let private inputDraft (wire: HistoryReplyWire.InputDraft) =
-        result {
-            do! check (wire.references.Length <= 128) "$.references has more than 128 items."
-            let! references = traverseAt "$" "references" capture wire.references
-
-            return
-                HistoryReply.InputDraft
-                    { input = wire.input.value
-                      text = wire.text
-                      references = references }
-        }
+        Ok(
+            HistoryReply.InputDraft
+                { input = wire.input.value
+                  text = wire.text }
+        )
 
     let private conversation (page: HistoryPage) =
         result {

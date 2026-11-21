@@ -452,6 +452,42 @@ let tests =
 
                     }
 
+                testCaseTask "a background host exits after its idle period and stays while a client is attached"
+                <| fun () ->
+                    task {
+                        let root =
+                            Path.Combine(Path.GetTempPath(), "galatea-idle-" + Guid.NewGuid().ToString("N"))
+
+                        let directory = Path.Combine(root, "data")
+                        Directory.CreateDirectory root |> ignore
+                        AgentDirectory.initialize directory
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+
+                        try
+                            let server =
+                                AgentBackend.start
+                                    Composition.services
+                                    directory
+                                    (Some(TimeSpan.FromMilliseconds 600.))
+                                    ignore
+                                    stop.Token
+
+                            let! _ = ready directory server
+                            let! attached = HttpClientConnection.Attach(directory, None, stop.Token)
+                            let connection = attached |> Result.defaultWith failtest
+                            do! Task.Delay 1500
+                            Expect.isFalse server.IsCompleted "an attached client keeps the host alive"
+                            do! connection.Close()
+                            let! finished = Task.WhenAny(server, Task.Delay(TimeSpan.FromSeconds 10.))
+                            Expect.isTrue (obj.ReferenceEquals(finished, server)) "the idle host exits"
+                            let! outcome = server
+                            Expect.equal outcome (Ok()) "idle exit is an ordinary shutdown"
+                            Expect.isFalse (Fixtures.hasSharedHost directory) "idle exit removes discovery"
+                        finally
+                            stop.Cancel()
+                            Directory.Delete(root, true)
+                    }
+
                 testCaseTask "Unicode requests within the HTTP byte limit reach the handler intact"
                 <| fun () ->
                     task {
@@ -459,34 +495,24 @@ let tests =
                             withBackend 2 (fun root _ endpoint _ _ ->
                                 task {
                                     use caller = client endpoint endpoint.accessKey
-                                    let text = String.replicate 180_000 "汉"
+                                    // Three UTF-8 bytes per character, just below the message limit.
+                                    let text = String.replicate 21_800 "汉"
 
                                     let raw =
-                                        "{\"kind\":\"workspace\",\"id\":\"unicode\",\"operation\":\"capture\",\"workdir\":"
+                                        "{\"kind\":\"message\",\"id\":\"unicode\",\"session\":\"main\",\"workdir\":"
                                         + JsonSerializer.Serialize root
                                         + ",\"text\":\""
                                         + text
-                                        + "\",\"source\":{\"kind\":\"text\",\"id\":\"selection\"}}"
+                                        + "\"}"
 
                                     Expect.isLessThan
-                                        (Encoding.UTF8.GetByteCount raw)
-                                        ClientLimits.maxObjectUtf8Bytes
-                                        "wire request fits"
+                                        (int64 (Encoding.UTF8.GetByteCount text))
+                                        ClientLimits.maxMessageUtf8Bytes
+                                        "message fits"
 
                                     let! status, response = post caller raw
                                     Expect.equal status HttpStatusCode.OK "request is accepted"
-                                    Expect.equal (kind response) "workspace" "capture reached the handler"
-                                    let captured = response.GetProperty "items"
-
-                                    Expect.equal
-                                        (captured.GetProperty("byte_length").GetInt64())
-                                        (int64 (Encoding.UTF8.GetByteCount text))
-                                        "exact text was retained"
-
-                                    return
-                                        Expect.isFalse
-                                            (System.String.IsNullOrEmpty(captured.GetProperty("token").GetString()))
-                                            "capture token was issued"
+                                    return Expect.equal (kind response) "accepted" "the message reached the handler"
                                 })
 
                     }
@@ -673,7 +699,7 @@ let tests =
                                     use restartStop = new CancellationTokenSource()
 
                                     let restarted =
-                                        AgentBackend.start Composition.services directory ignore restartStop.Token
+                                        AgentBackend.start Composition.services directory None ignore restartStop.Token
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup

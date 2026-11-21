@@ -44,6 +44,8 @@ type internal ClientTransport =
     inherit IDisposable
     abstract Instance: string
     abstract Mode: HostMode
+    /// Clients currently attached; a supervisor counts them to decide that it is idle.
+    abstract Clients: int
     abstract PublicationGate: obj
     abstract Publish: Notification -> unit
     /// The client outcome, or Ok when a shared host stops serving.
@@ -61,7 +63,6 @@ module internal NotificationLine =
         else
             let id =
                 match notification with
-                | Notification.Workspace(id, _)
                 | Notification.Settings(id, _)
                 | Notification.History(id, _)
                 | Notification.Sessions(id, _)

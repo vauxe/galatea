@@ -38,3 +38,18 @@ module internal HostFilePath =
                     parent + Path.DirectorySeparatorChar.ToString()
 
             candidate.StartsWith(prefix, comparison)
+
+    let private isLink (path: string) =
+        try
+            File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint
+        with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> false
+
+    /// Whether `path` or any of its ancestors is a link or other reparse point.
+    let rec internal containsLink (path: string) =
+        isLink path
+        || (match Path.GetDirectoryName path with
+            | null
+            | "" -> false
+            | parent -> containsLink parent)

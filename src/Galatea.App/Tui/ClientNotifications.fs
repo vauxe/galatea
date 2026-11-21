@@ -106,7 +106,6 @@ module internal ClientNotifications =
             && previousQuestion <> (question |> Option.map _.id)
             && next.panel.IsNone
             && not view.shellMode
-            && view.references.IsEmpty
             && (editor |> Option.forall (fun value -> value.Length = 0))
         then
             ClientPanels.openPanel PanelKind.Question (question |> Option.map ClientPanelData.Question) next
@@ -477,14 +476,6 @@ module internal ClientNotifications =
                             ))
                         next
 
-                let next =
-                    change
-                        pending.target
-                        (fun view ->
-                            { view with
-                                references = draft.references @ view.references })
-                        next
-
                 if next.selected = pending.target && next.activePanel = pending.view then
                     { next with
                         activePanel = None
@@ -580,12 +571,6 @@ module internal ClientNotifications =
             let applies =
                 if request.context = RequestContext.Configuration then
                     currentDefaults request initialState
-                elif
-                    (match request.request with
-                     | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) -> true
-                     | _ -> false)
-                then
-                    ClientPanels.pending request.target problemId initialState |> Option.isSome
                 else
                     true
 
@@ -821,89 +806,6 @@ module internal ClientNotifications =
                             notice = None })
                     next,
                 []
-
-    let private receivedWorkspace id (reply: WorkspaceReply) (state: ClientSnapshot) =
-        match state.pending.TryFind id with
-        | None -> state, []
-        | Some pending ->
-            let next =
-                { state with
-                    pending = state.pending.Remove id }
-
-            let panelData = ClientPanelData.Workspace reply
-
-            match reply with
-            | WorkspaceReply.Capture captured ->
-                let next =
-                    ClientPanels.reply pending id (fun panel -> { panel with request = None }) next
-
-                let matchingDraft =
-                    pending.referenceDraft
-                    |> Option.forall (fun (key, version, _, _) ->
-                        state.interaction.editors.TryFind key
-                        |> Option.exists (fun editor -> editor.Version = version))
-
-                if not matchingDraft then
-                    { next with
-                        feedback =
-                            requestFeedback pending id ("Reference selection changed; the newer draft was kept.") next },
-                    []
-                else
-                    let closeReferencePanel =
-                        (state.interaction.referenceOrigin
-                         |> Option.exists (fun (target, _) -> target = pending.target))
-                        && (state.panel
-                            |> Option.exists (fun panel -> panel.name = PanelKind.Reference && panel.request = Some id))
-
-                    let next =
-                        change
-                            pending.target
-                            (fun v ->
-                                { v with
-                                    references = v.references @ [ captured ] })
-                            { next with
-                                feedback =
-                                    if pending.target = next.selected then
-                                        ClientFeedback.progress
-                                            ("Added " + captured.label + " to message.")
-                                            next.feedback
-                                    else
-                                        next.feedback }
-
-                    let next =
-                        match pending.referenceDraft with
-                        | Some(key, _, start, length) ->
-                            updateEditor
-                                key
-                                (fun editor -> ((editor.SetCursor start).SetCursor(start + length, true)).Insert "")
-                                next
-                        | None -> next
-
-                    (if closeReferencePanel then
-                         { next with
-                             activePanel = None
-                             interaction =
-                                 { next.interaction with
-                                     referenceOrigin = None } }
-                     else
-                         next),
-                    []
-            | WorkspaceReply.Preview _
-            | WorkspaceReply.GitDiff _ ->
-                let replied =
-                    ClientPanels.reply
-                        pending
-                        id
-                        (fun panel ->
-                            { ClientPanel.withData (Some panelData) panel with
-                                request = None
-                                notice = None })
-                        next
-
-                { replied with
-                    presentationUpdates = replied.presentationUpdates.Add pending.target },
-                []
-            | _ -> browserReply pending id panelData state next, []
 
     let private receivedHistory id (reply: HistoryReply) (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -1346,7 +1248,6 @@ module internal ClientNotifications =
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
         | Notification.Problem problem -> receivedProblem problem state
         | Notification.Settings(id, settings) -> receivedSettings id settings state
-        | Notification.Workspace(id, reply) -> receivedWorkspace id reply state
         | Notification.History(id, reply) -> receivedHistory id reply state
         | Notification.Sessions(id, data) -> receivedSessions id data state
         | Notification.Capabilities(id, data) -> receivedCapabilities id data state
@@ -1365,13 +1266,6 @@ module internal ClientNotifications =
             && state.interaction.editors.TryFind key
                |> Option.exists (fun editor -> editor.Version = version)
             && panelText PanelField.ReferenceQuery "" state = queryText
-            && not (
-                (pageState state).fileSearch = queryText
-                && (state.panel |> Option.exists (fun panel -> panel.request.IsSome)
-                    || state.panel
-                       |> Option.bind _.searchSource
-                       |> Option.exists (fun (query, _) -> query = queryText))
-            )
         then
             applyAction (ClientAction.SearchReferences target) (searchReferences target) state
         else
@@ -1550,19 +1444,10 @@ module internal ClientNotifications =
                                 else
                                     item) })
 
-            let interrupt (panel: ClientPanel) =
-                if panel.request |> Option.exists (fun id -> not (retained.ContainsKey id)) then
-                    { panel with
-                        request = None
-                        notice = Some "Read interrupted by disconnection. Refresh to retry." }
-                else
-                    panel
-
             let next =
                 { next with
                     conversations = views
                     presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq) }
-                |> ClientPanels.mapReaders interrupt
 
             let next =
                 (next, pendingMessages)
@@ -1619,7 +1504,7 @@ module internal ClientNotifications =
             let origin = MessageOrigin.Shell entry.id
 
             let sent, effects =
-                beginMessage target [] ("shell-" + id) message origin (Some shell) next
+                beginMessage target ("shell-" + id) message origin (Some shell) next
 
             let accepted =
                 sent.pending.ContainsKey("shell-" + id)

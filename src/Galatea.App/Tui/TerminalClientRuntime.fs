@@ -181,8 +181,12 @@ module internal TerminalClientRuntime =
                 with error ->
                     act (ClientAction.Notice("Cannot open link: " + error.Message))
             | Some(ConversationLink.File(path, line)) ->
-                act (ClientState.workspace (WorkspaceAction.Preview(path, PreviewPosition.Line line, 8192)) state)
-            | None -> act (ClientAction.Notice "This link is not a web address or a workspace file location.")
+                act (
+                    ClientAction.Notice(
+                        sprintf "%s:%d · open it in your editor, or reference it with @%s." path line path
+                    )
+                )
+            | None -> act (ClientAction.Notice "This link is not a web address or a file location.")
 
         let revealResult id =
             act (ClientAction.RevealSearchResult id)
@@ -437,6 +441,12 @@ module internal TerminalClientRuntime =
                         ()
                 }
                 |> ignore
+            | ClientEffect.SearchPaths(target, directory, query) ->
+                task {
+                    let paths = LocalPaths.find directory query
+                    do! enqueue cancellation (fun () -> post (ClientEvent.PathsFound(target, query, paths)))
+                }
+                |> ignore
             | ClientEffect.Send request ->
                 match sender with
                 | Some writer when writer.TrySend request -> ()
@@ -525,7 +535,6 @@ module internal TerminalClientRuntime =
                     && state.panel.IsNone
                     && not (ClientState.omniPaletteVisible state)
                     && (ClientState.composerEditor state).Length = 0
-                    && (ClientState.conversation state).references.IsEmpty
                     && not (ClientState.conversation state).shellMode
                     ->
                     value.CloseFullComposer()
@@ -564,7 +573,6 @@ module internal TerminalClientRuntime =
                 let fullDialogOpen =
                     value.FullComposerOpen
                     || editor.Length > 0
-                    || not conv.references.IsEmpty
                     || conv.shellMode
                     || ClientState.hasQuestions state
 
@@ -632,28 +640,14 @@ module internal TerminalClientRuntime =
 
                     avatar
                     |> Option.iter (fun value ->
-                        let coReading =
-                            state.panel
-                            |> Option.exists (fun panel -> TerminalLayout.isRightDrawer panel.name)
-
                         match avatarStage columns lines with
                         | AvatarLayout.FullStage ->
-                            value.Publish(columns, AvatarView.CanvasHeight(columns, lines), state, coReading = false)
+                            value.Publish(columns, AvatarView.CanvasHeight(columns, lines), state)
                         | AvatarLayout.LeftStage stageCols ->
-                            value.Publish(
-                                stageCols,
-                                AvatarView.CanvasHeight(stageCols, lines),
-                                state,
-                                coReading = coReading
-                            )
+                            value.Publish(stageCols, AvatarView.CanvasHeight(stageCols, lines), state)
                         | AvatarLayout.TopCameo stageRows ->
-                            value.Publish(
-                                columns,
-                                AvatarView.CanvasHeight(columns, stageRows),
-                                state,
-                                coReading = false
-                            )
-                        | AvatarLayout.Hidden -> value.Publish(columns, 0, state, coReading = false))
+                            value.Publish(columns, AvatarView.CanvasHeight(columns, stageRows), state)
+                        | AvatarLayout.Hidden -> value.Publish(columns, 0, state))
 
 
         member _.LoadConfiguration() = loadConfiguration ()

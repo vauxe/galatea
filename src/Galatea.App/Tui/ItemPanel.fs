@@ -240,12 +240,10 @@ module internal ItemPanel =
         let contextText = panelState.item.text
         let contextId = panelState.item.itemId
         let contextSelected = panelState.item.fromSelection
-        let previewSource = ItemCaptureSource.contextWorkspace state
 
         let contextCode = panelState.item.codeBlock
 
         let list = renderList frame
-        let workspace = renderWorkspace frame
         let control = renderControl frame
         let closeAction = ClientAction.ClosePanel
 
@@ -261,9 +259,6 @@ module internal ItemPanel =
                               record = Some(RecordId.create callId) }
                           latest
                   | _ -> () ]
-
-        let source =
-            ItemCaptureSource.fromContext contextId previewSource contextSelected retained
 
         if panel.name = PanelKind.Item then
             let copy action () = dispatchMany [ closeAction; action ]
@@ -310,17 +305,23 @@ module internal ItemPanel =
                       if chunked && wholeItem then
                           dispatch (
                               ClientAction.ValidationFailed(
-                                  (ClientOperation.Workspace WorkspaceOperation.Capture),
-                                  "Open Details to load the full text before attaching it."
+                                  ClientOperation.References,
+                                  "Open Details to load the full text before adding it."
                               )
                           )
                       elif selectedText <> "" then
-                          workspace (WorkspaceAction.CaptureText(selectedText, source))
+                          // The excerpt joins the draft as quoted text; nothing is captured separately.
+                          let quoted =
+                              selectedText.Replace("\r\n", "\n").Split('\n')
+                              |> Array.map (fun line -> "> " + line)
+                              |> String.concat "\n"
+
+                          dispatchMany [ closeAction; ClientAction.InsertComposerText(quoted + "\n") ]
                       else
                           dispatch (
                               ClientAction.ValidationFailed(
-                                  (ClientOperation.Workspace WorkspaceOperation.Capture),
-                                  "Select text before adding a reference."
+                                  ClientOperation.References,
+                                  "Select text before adding it."
                               )
                           ))
                   if not contextSelected then
@@ -486,7 +487,7 @@ module internal ItemPanel =
         |> Seq.truncate 16
         |> Seq.toList
 
-    let renderItemLinks (frame: PanelRenderFrame) (links: string list) (selectedText: string) =
+    let renderItemLinks (frame: PanelRenderFrame) (links: string list) =
         let diagnostics = frame.panel.name <> PanelKind.Item
         let rows = frame.rows
         let actions = renderActions frame
@@ -499,27 +500,6 @@ module internal ItemPanel =
                     (links
                      |> List.map (fun url -> url, "Open " + url, fun () -> actions.openLink url)))
                     .FixedHeight(min 3 links.Length)
-            )
-
-        let fileLinks =
-            Regex.Matches(selectedText, @"\[[^\]]+\]\(([^)]+)\)", RegexOptions.None, TimeSpan.FromMilliseconds 50.)
-            |> Seq.cast<Match>
-            |> Seq.map (fun matched -> matched.Groups[1].Value.Trim('<', '>'))
-            |> Seq.filter (fun target ->
-                not (target.Contains("://", StringComparison.Ordinal))
-                && not (target.StartsWith('#'))
-                && not (target.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase)))
-            |> Seq.distinct
-            |> Seq.truncate 16
-            |> Seq.toList
-
-        if diagnostics && not fileLinks.IsEmpty then
-            rows.Add(
-                listNamed
-                    PanelListSlot.Files
-                    (fileLinks
-                     |> List.map (fun target ->
-                         target, "View current file · " + target, fun () -> actions.openLink target))
             )
 
     let view (frame: PanelRenderFrame) =
@@ -624,4 +604,4 @@ module internal ItemPanel =
 
         renderItemParts frame retained toolItem
 
-        renderItemLinks frame links selectedText
+        renderItemLinks frame links

@@ -487,6 +487,34 @@ module internal BackendDiscovery =
 
         new Publication(path, lockPath, held)
 
+    /// Takes the application directory's supervisor lock, or refuses while another supervisor holds it.
+    /// The operating system releases the lock when its holder exits.
+    let claimSupervisor directory =
+        result {
+            let! directory = directoryPath directory
+            let hosts = hostsPath directory
+            do! secureDirectory directory
+            do! secureDirectory hosts
+
+            let options =
+                FileStreamOptions(Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None)
+
+            if not (OperatingSystem.IsWindows()) then
+                options.UnixCreateMode <- fileMode
+
+            let! held =
+                try
+                    Ok(new FileStream(Path.Combine(hosts, "supervisor.lock"), options))
+                with :? IOException ->
+                    Error "A background host is already running for this application directory."
+
+            return held :> IDisposable
+        }
+
+    /// The private log of the background host.
+    let supervisorLog directory =
+        Path.Combine(hostsPath directory, "supervisor.log")
+
     /// Publishes this host's record. The returned publication owns the record and its liveness lock.
     let publish directory (record: HostRecord) =
         result {

@@ -75,8 +75,6 @@ module ClientNavigation =
         | PanelKind.Setup -> Some(PanelControlKey.button name "Config")
         | PanelKind.Tools -> Some(PanelControlKey.button PanelKind.Tools "Tools")
         | PanelKind.Budget -> Some(PanelControlKey.button name "Budget")
-        | PanelKind.Files -> Some(PanelControlKey.button PanelKind.Files "Files")
-        | PanelKind.Changes -> Some(PanelControlKey.button PanelKind.Changes "Changes")
         | _ -> None
 
     /// Apply navigation consequences within the same state commit as the triggering event.
@@ -110,7 +108,7 @@ module ClientNavigation =
                     | Some nextPanel when before.activePanel <> next.activePanel ->
                         ClientEvent.Act(ClientAction.OpenPanel nextPanel.name)
                     | _ -> event
-            | ClientEvent.Act(ClientAction.InspectReference _ | ClientAction.OpenWorkspace | ClientAction.QueryWorkspace _ | ClientAction.SendRequest _) ->
+            | ClientEvent.Act(ClientAction.SendRequest _) ->
                 match next.panel with
                 | Some nextPanel when before.activePanel <> next.activePanel ->
                     ClientEvent.Act(ClientAction.OpenPanel nextPanel.name)
@@ -201,8 +199,6 @@ module ClientNavigation =
             match event with
             | ClientEvent.Act(ClientAction.OpenPanel _)
             | ClientEvent.Act(ClientAction.SwitchPanel _)
-            | ClientEvent.Act ClientAction.OpenWorkspace
-            | ClientEvent.Act(ClientAction.InspectReference _)
             | ClientEvent.Act ClientAction.ShowConversation
             | ClientEvent.Act(ClientAction.SelectSession _)
             | ClientEvent.Act(ClientAction.NewSession _) ->
@@ -272,13 +268,6 @@ module ClientNavigation =
                             | Some name when name <> PanelKind.Reference -> FocusRegion.Panel
                             | _ -> FocusRegion.Composer
                         )
-                    elif
-                        oldPanel = newPanel
-                        && newPanel = Some PanelKind.Reader
-                        && before.panel <> next.panel
-                        && (next.panel |> Option.exists (fun panel -> panel.request.IsSome))
-                    then
-                        next |> region FocusRegion.Panel
                     elif oldPanel <> newPanel then
                         match newPanel with
                         | Some name ->
@@ -367,7 +356,6 @@ module ClientNavigation =
                     panel.name
                     [ PanelKind.Search
                       PanelKind.Reference
-                      PanelKind.Files
                       PanelKind.Setup
                       PanelKind.Budget
                       PanelKind.Rename ])
@@ -420,12 +408,12 @@ module ClientNavigation =
                      |> List.tryFind (fun target ->
                          FocusTarget.inRegion FocusRegion.Panel target
                          && not (PanelControlKey.isBackButton PanelKind.Item target.Key)))
-             | Some PanelKind.References ->
-                 let listKey = PanelControlKey.list PanelKind.References PanelListSlot.Main
-                 targets |> List.tryFind (fun target -> target.Key = listKey)
              | Some PanelKind.Close ->
                  let closeButtonKey = PanelControlKey.button PanelKind.Close "Close Session"
                  targets |> List.tryFind (fun target -> target.Key = closeButtonKey)
+             | Some PanelKind.Leave ->
+                 let keepKey = PanelControlKey.button PanelKind.Leave LeaveChoices.keep
+                 targets |> List.tryFind (fun target -> target.Key = keepKey)
              | Some PanelKind.Help ->
                  let displayKey = PanelControlKey.display PanelKind.Help (Some ReaderSlot.Help)
                  targets |> List.tryFind (fun target -> target.Key = displayKey)
@@ -457,7 +445,7 @@ module ClientNavigation =
                  editorOpt
                  |> Option.orElseWith (fun () ->
                      match state.panel |> Option.map _.name with
-                     | Some panelName when not (TerminalLayout.isFileBrowser panelName) ->
+                     | Some panelName ->
                          activeTabButtonKey panelName
                          |> Option.bind (fun tabKey -> targets |> List.tryFind (fun target -> target.Key = tabKey))
                      | _ -> None)

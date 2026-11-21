@@ -104,6 +104,18 @@ let tests =
                         Expect.isEmpty
                             (Directory.GetFiles(Path.Combine(directory, "hosts")))
                             "records, locks, and staging files are cleaned"))
+                testCase "one supervisor holds the application directory until it releases the lock" (fun () ->
+                    fixture (fun root ->
+                        let directory = Path.Combine(root, "app")
+                        let first = BackendDiscovery.claimSupervisor directory |> ok
+
+                        Expect.isError
+                            (BackendDiscovery.claimSupervisor directory)
+                            "a second supervisor is refused while the first runs"
+
+                        first.Dispose()
+                        use _again = BackendDiscovery.claimSupervisor directory |> ok
+                        Expect.isEmpty (BackendDiscovery.list directory |> ok) "the lock is not a host record"))
                 testCase "a record whose host stopped is removed by readers" (fun () ->
                     fixture (fun root ->
                         let directory = Path.Combine(root, "app")

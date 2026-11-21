@@ -266,67 +266,6 @@ module internal ClientActions =
             effects
         | _ -> state, []
 
-    and private actUpdateDirectory id action (state: ClientSnapshot) =
-        ClientPanels.update
-            id
-            (fun panel ->
-                let tree = panel.tree
-
-                let tree =
-                    match action with
-                    | DirectoryAction.Expand path ->
-                        { tree with
-                            expanded = tree.expanded.Add path
-                            pages = tree.pages.Remove path }
-                    | DirectoryAction.Collapse path ->
-                        { tree with
-                            expanded = tree.expanded.Remove path }
-                    | DirectoryAction.Clear -> { tree with pages = Map.empty }
-                    | DirectoryAction.SetRoot root -> { tree with root = root }
-
-                ClientPanel.withTree tree panel)
-            state,
-        []
-
-    and private actInspectReference token (state: ClientSnapshot) =
-        match
-            (conversation state).references
-            |> List.tryFind (fun reference -> reference.token = token)
-        with
-        | None ->
-            { state with
-                feedback = localFeedback ClientOperation.References "Reference is no longer available." state },
-            []
-        | Some reference ->
-            let id = state.viewSequence + 1L
-
-            let readerPanel =
-                { ClientPanel.create state.selected PanelKind.Reader None with
-                    viewIdentity = id
-                    saveOnClose = true
-                    state =
-                        PanelState.Reader
-                            { source = ReaderSource.Capture
-                              path = reference.label
-                              data = Some(WorkspaceReply.Capture reference) } }
-
-            let model = panelState state
-
-            { state with
-                viewSequence = id
-                activePanel = Some id
-                presentationUpdates = state.presentationUpdates.Add state.selected
-                panels = state.panels.Add(id, readerPanel)
-                panelStates =
-                    state.panelStates.Add(
-                        state.selected,
-                        { model with
-                            browserCache =
-                                { model.browserCache with
-                                    browsers = model.browserCache.browsers.Remove PanelKind.Reader } }
-                    ) },
-            []
-
     and private actRefreshCapabilities queryText (cursor: string option) (state: ClientSnapshot) =
         match (conversation state).session with
         | None ->
@@ -672,18 +611,32 @@ module internal ClientActions =
         else
             dispatchAction ClientAction.StopAgent state
 
-    and private actRemoveReference token (state: ClientSnapshot) =
-        let next =
-            change
-                state.selected
-                (fun v ->
-                    { v with
-                        references = v.references |> List.filter (fun r -> r.token <> token) })
-                state
+    /// Replaces the `@query` being typed with `@path `; the agent reads the file itself.
+    and private actCompleteReference path (state: ClientSnapshot) =
+        match state.interaction.referenceOrigin with
+        | Some(target, start) when target = state.selected ->
+            let key = EditorKey.composer target false
+            let editor = state.interaction.editor key
 
-        { next with
-            feedback = ClientFeedback.progress ("Removed @" + token + ".") next.feedback },
-        []
+            if start < editor.Length && start <= editor.Cursor then
+                let completed =
+                    ((editor.SetCursor start).SetCursor(editor.Cursor, true)).Insert("@" + path + " ")
+
+                let next, effects = dispatchAction (ClientAction.SetEditor(key, completed)) state
+
+                { next with
+                    activePanel =
+                        if next.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
+                            None
+                        else
+                            next.activePanel
+                    interaction =
+                        { next.interaction with
+                            referenceOrigin = None } },
+                effects
+            else
+                state, []
+        | _ -> state, []
 
     and private actCopyLatest (state: ClientSnapshot) =
         let latest =
@@ -727,8 +680,6 @@ module internal ClientActions =
                     state
             | _ -> ClientPanels.openPanel name data state
 
-        let model = pageState next
-
         match next.panel with
         | None -> next, []
         | Some panel ->
@@ -741,29 +692,6 @@ module internal ClientActions =
             | PanelKind.Setup ->
                 let request = SettingsRequest.Get None
                 dispatchAction (ClientAction.QuerySettings request) next
-            | PanelKind.Files ->
-                let action =
-                    if
-                        panel.data
-                        |> Option.exists (function
-                            | ClientPanelData.Workspace(WorkspaceReply.Search _) -> true
-                            | _ -> false)
-                    then
-                        WorkspaceAction.Search(
-                            panel.searchSource
-                            |> Option.map snd
-                            |> Option.defaultValue model.fileSearchDirectory,
-                            panel.searchSource |> Option.map fst |> Option.defaultValue model.fileSearch,
-                            WorkspaceSearchMode.Paths,
-                            None,
-                            50
-                        )
-                    else
-                        let root = if panel.tree.root = "" then "." else panel.tree.root
-                        WorkspaceAction.List(root, None, 128, false)
-
-                sendWorkspace action next
-            | PanelKind.Changes -> sendWorkspace (WorkspaceAction.GitStatus(".", None, 50)) next
             | PanelKind.Rewind -> history true next.selected None None next
             | PanelKind.Tools -> dispatchAction (ClientAction.RefreshCapabilities("", None)) next
             | _ -> next, []
@@ -832,16 +760,6 @@ module internal ClientActions =
                     { state.interaction with
                         backtrackPrimed = true } },
             []
-
-    and private actOpenWorkspace (state: ClientSnapshot) =
-        let hasReader =
-            (panelState state).browserCache.browsers.ContainsKey PanelKind.Reader
-            || (state.panels
-                |> Map.values
-                |> Seq.exists (fun panel -> panel.owner = state.selected && panel.name = PanelKind.Reader))
-
-        let kind = if hasReader then PanelKind.Reader else PanelKind.Files
-        dispatchAction (ClientAction.OpenPanel kind) state
 
     and private actInsertComposerText part (state: ClientSnapshot) =
         let view = conversation state
@@ -1001,7 +919,7 @@ module internal ClientActions =
 
         let retainedWork =
             state.drafts.retainedNewer
-            |> Map.exists (fun _ draft -> draft.editor.Length > 0 || not draft.references.IsEmpty)
+            |> Map.exists (fun _ draft -> draft.editor.Length > 0)
 
         let pendingHistoryChange =
             state.pending
@@ -1024,17 +942,36 @@ module internal ClientActions =
                 dispatchAction (ClientAction.OpenPanel PanelKind.Notice) noticed
 
             opened, noticeEffects @ openEffects
-        elif
-            state.panel.IsNone
-            && (conversation state).references.IsEmpty
-            && not (hasPendingCapture state.selected state)
+        elif state.panel.IsNone then
+            actQuit state
+        else
+            state, []
+
+    /// Quitting a shared host while work runs asks whether to keep that work or stop it first.
+    and private actQuit (state: ClientSnapshot) =
+        if
+            LeaveChoices.running state |> List.isEmpty
+            || state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Leave)
         then
             state, [ ClientEffect.Quit ]
         else
-            let message =
-                "Unsent references remain. Send or remove them before exiting, or use /quit."
+            dispatchAction (ClientAction.OpenPanel PanelKind.Leave) state
 
-            dispatchAction (ClientAction.Notice message) state
+    and private actLeave stop (state: ClientSnapshot) =
+        let stopped, effects =
+            if stop then
+                LeaveChoices.running state
+                |> List.fold
+                    (fun (current, effects) session ->
+                        let next, sent =
+                            dispatchAction (ClientAction.SendControl(ControlRequest.Cancel session.session)) current
+
+                        next, effects @ sent)
+                    (state, [])
+            else
+                state, []
+
+        stopped, effects @ [ ClientEffect.Quit ]
 
     and private actEscape (state: ClientSnapshot) =
         let unprimed =
@@ -1049,7 +986,6 @@ module internal ClientActions =
         let convReader = unprimed.interaction.reader convReaderKey
 
         let activeRegion = unprimed.focusOrigin.region
-        let panelReaderKey = ReaderKey.Panel(unprimed.selected, PanelKind.Reader, None)
 
         if unprimed.interaction.omniPalette.IsSome then
             { unprimed with
@@ -1065,18 +1001,6 @@ module internal ClientActions =
                 interaction =
                     { unprimed.interaction with
                         readers = unprimed.interaction.readers.Add(convReaderKey, convReader.ClearSelection()) } },
-            []
-        elif
-            unprimed.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reader)
-            && (unprimed.interaction.readers.TryFind panelReaderKey
-                |> Option.exists (fun reader -> reader.Selection.IsSome))
-        then
-            let panelReader = unprimed.interaction.readers[panelReaderKey]
-
-            { unprimed with
-                interaction =
-                    { unprimed.interaction with
-                        readers = unprimed.interaction.readers.Add(panelReaderKey, panelReader.ClearSelection()) } },
             []
         else
             match tryDismissInteraction unprimed with
@@ -1166,11 +1090,7 @@ module internal ClientActions =
 
         let text = editor.Text
 
-        if
-            String.IsNullOrWhiteSpace text
-            && view.references.IsEmpty
-            && not (hasPendingCapture state.selected state)
-        then
+        if String.IsNullOrWhiteSpace text then
             state, []
         elif view.shellMode then
             if view.shellRunning.IsSome then
@@ -1186,9 +1106,7 @@ module internal ClientActions =
         else
             let id, next = requestId state
 
-            dispatchAction
-                (ClientAction.SubmitDraft(id, state.selected, key, text, editor.Version, view.references))
-                next
+            dispatchAction (ClientAction.SubmitDraft(id, state.selected, key, text, editor.Version)) next
 
     and private updateAction action (state: ClientSnapshot) =
         match action with
@@ -1268,18 +1186,14 @@ module internal ClientActions =
         | ClientAction.RevealSearchResult id -> actRevealSearchResult id state
         | ClientAction.ReturnToSearch -> actReturnToSearch state
         | ClientAction.InsertComposerText part -> actInsertComposerText part state
-        | ClientAction.UpdateDirectory(id, action) -> actUpdateDirectory id action state
         | ClientAction.UpdatePanel(owner, action) -> ClientPanelUpdate.update owner action state, []
         | ClientAction.FromPage _ -> invalidOp "ClientTransition must validate page actions before reduction."
         | ClientAction.ClosePanel -> actClosePanel state
         | ClientAction.RestorePanel saved -> actRestorePanel saved state
-        | ClientAction.OpenWorkspace -> actOpenWorkspace state
-        | ClientAction.InspectReference token -> actInspectReference token state
         | ClientAction.ShowConversation -> actShowConversation state
-        | ClientAction.SendMessage(id, text) ->
-            beginMessage state.selected (conversation state).references id text MessageOrigin.Composer None state
-        | ClientAction.SubmitDraft(id, target, editorKey, text, editorVersion, references) ->
-            submitDraft id target editorKey text editorVersion references state
+        | ClientAction.SendMessage(id, text) -> beginMessage state.selected id text MessageOrigin.Composer None state
+        | ClientAction.SubmitDraft(id, target, editorKey, text, editorVersion) ->
+            submitDraft id target editorKey text editorVersion state
         | ClientAction.RetryPending id -> retryPending id state
         | ClientAction.RestoreRecovered id -> restoreRecovered id state
         | ClientAction.ReturnNewerDraft id -> returnNewerDraft id state
@@ -1287,7 +1201,6 @@ module internal ClientActions =
         | ClientAction.RefreshCapabilities(queryText, cursor) -> actRefreshCapabilities queryText cursor state
         | ClientAction.QuerySessions query -> actQuerySessions query state
         | ClientAction.ApplyDefaults -> actApplyDefaults state
-        | ClientAction.QueryWorkspace request -> queryWorkspace request state
         | ClientAction.QuerySettings request -> querySettings request state
         | ClientAction.QueryHistory request -> queryHistoryRequest request state
         | ClientAction.QueryConfiguration -> queryConfiguration state
@@ -1310,7 +1223,7 @@ module internal ClientActions =
         | ClientAction.CompactContext -> actSessionControl ControlRequest.Compact state
         | ClientAction.CyclePermissionMode -> actCyclePermissionMode state
         | ClientAction.StopAgent -> actStopAgent state
-        | ClientAction.RemoveReference token -> actRemoveReference token state
+        | ClientAction.CompleteReference path -> actCompleteReference path state
         | ClientAction.CopySelection key ->
             match state.interaction.readers.TryFind key with
             | Some reader when reader.SelectedText <> "" ->
@@ -1336,7 +1249,8 @@ module internal ClientActions =
         | ClientAction.AppendToComposer(target, text) -> actAppendToComposer target text state
         | ClientAction.JumpToLatest -> actJumpToLatest state
         | ClientAction.FocusRegion _ -> state, []
-        | ClientAction.Quit -> state, [ ClientEffect.Quit ]
+        | ClientAction.Quit -> actQuit state
+        | ClientAction.Leave stop -> actLeave stop state
         | ClientAction.QuitAgent -> state, [ ClientEffect.QuitAgent ]
 
     let private updateCore event (state: ClientSnapshot) =
@@ -1345,6 +1259,7 @@ module internal ClientActions =
         | ClientEvent.Received notification -> updateNotification notification state
         | ClientEvent.ReferenceSearchDue(target, key, version, queryText) ->
             onReferenceSearchDue target key version queryText state
+        | ClientEvent.PathsFound(target, query, paths) -> pathsFound target query paths state
         | ClientEvent.ClipboardStarted(operation, target, selection) ->
             onClipboardStarted operation target selection state
         | ClientEvent.ClipboardFinished(operation, target, result) -> onClipboardFinished operation target result state
@@ -1363,14 +1278,6 @@ module internal ClientActions =
 
     /// Apply a validated event. ClientTransition owns validation, navigation, and presentation.
     let internal reduce event state =
-        let panel =
-            panelState state
-            |> ConversationPanelState.ensureWorkspace (state.selected, state.conversations[state.selected].workdir)
-
-        let state =
-            { state with
-                panelStates = state.panelStates.Add(state.selected, panel) }
-
         let next, effects = apply event state
         let next = invalidateWorkspace state next
 

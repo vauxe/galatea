@@ -319,9 +319,13 @@ let private unitTests =
                                         ChatGptAuth.createSourceWith
                                             (fun _ _ _ ->
                                                 Task.FromResult(
-                                                    ChatGptAuth.Rejected
-                                                        { ProviderFault.create ProviderFaultKind.Authentication with
-                                                            code = Some "invalid_grant" }
+                                                    ChatGptAuth.Rejected(
+                                                        { kind = Galatea.Agent.ProviderErrorKind.Authentication
+                                                          message = "refused"
+                                                          started = false
+                                                          retryAfter = None },
+                                                        Some "invalid_grant"
+                                                    )
                                                 ))
                                             path
                                         |> Option.get
@@ -353,7 +357,11 @@ let private unitTests =
                                             (fun _ _ _ ->
                                                 Task.FromResult(
                                                     ChatGptAuth.Rejected(
-                                                        ProviderFault.create ProviderFaultKind.Unavailable
+                                                        { kind = Galatea.Agent.ProviderErrorKind.Unavailable
+                                                          message = "unavailable"
+                                                          started = false
+                                                          retryAfter = None },
+                                                        None
                                                     )
                                                 ))
                                             path
@@ -363,16 +371,13 @@ let private unitTests =
                                         let! awaited6 = source.authorize CancellationToken.None |> run
                                         awaited6 |> ignore
                                         failtest "Expected temporary refresh failure"
-                                    with ProviderErrors.Failure(error, execution, _) ->
+                                    with ProviderErrors.Failure(error, _) ->
                                         Expect.equal
                                             error.kind
-                                            ProviderFaultKind.Unavailable
+                                            Galatea.Agent.ProviderErrorKind.Unavailable
                                             "temporary errors do not become authentication failures"
 
-                                        Expect.equal
-                                            execution
-                                            ExecutionEvidence.NotStarted
-                                            "inference was not submitted"
+                                        Expect.isFalse error.started "inference was not submitted"
 
                                     Expect.equal (ChatGptCredentials.read path) (Some saved) "credentials retained"
 
@@ -457,13 +462,13 @@ let private unitTests =
                                             let! awaited = source.authorize CancellationToken.None |> run
                                             awaited |> ignore
                                             failtest "Expected refresh transport failure"
-                                        with ProviderErrors.Failure(error, execution, _) ->
-                                            Expect.equal error.kind ProviderFaultKind.Transport "transport failure"
-
+                                        with ProviderErrors.Failure(error, _) ->
                                             Expect.equal
-                                                execution
-                                                ExecutionEvidence.NotStarted
-                                                "inference not submitted"
+                                                error.kind
+                                                Galatea.Agent.ProviderErrorKind.Unavailable
+                                                "transport failure"
+
+                                            Expect.isFalse error.started "inference not submitted"
 
                                         Expect.isFalse (File.Exists(path + ".refreshing")) "no uncertain grant"
 
@@ -480,7 +485,7 @@ let private unitTests =
                         cancelled.Cancel()
 
                         match! grant [ "grant_type", "refresh_token"; "refresh_token", "secret" ] cancelled.Token with
-                        | NotSent(ProviderErrors.Failure(_, ExecutionEvidence.NotStarted, _)) -> ()
+                        | NotSent(ProviderErrors.Failure(error, _)) when not error.started -> ()
                         | other -> failtestf "Expected an unsent grant, got %A" other
                     }
                 testCaseTask "running source cannot silently adopt a different account"

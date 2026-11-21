@@ -274,6 +274,7 @@ module internal HttpInput =
         interface ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Shared
+            member _.Clients = lock admissionGate (fun () -> streams)
             member _.PublicationGate = publicationGate
 
             // The gate orders snapshots and events; encoding happens once, before it.

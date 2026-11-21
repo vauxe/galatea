@@ -73,16 +73,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | PanelState.Rename -> RenamePanel.view frame
         | PanelState.Sessions _ -> SessionsPanel.view frame
         | PanelState.Search _ -> HistorySearchPanel.view frame
-        | PanelState.References -> ReferencesPanel.view frame
-        | PanelState.Reader { source = ReaderSource.Capture } -> ReaderPanel.view frame
-        | PanelState.Files _
-        | PanelState.Changes _
-        | PanelState.Reader _ -> WorkspacePanel.view frame
         | PanelState.Model _ -> ModelPanel.view frame
         | PanelState.Settings _ -> SettingsPanel.view frame
         | PanelState.Setup _ -> SetupPanel.view frame
         | PanelState.Rewind _ -> RewindPanel.view frame
         | PanelState.Close -> ClosePanel.view frame
+        | PanelState.Leave -> LeavePanel.view frame
         | PanelState.Call -> CallPanel.view frame
         | PanelState.Budget -> BudgetPanel.view frame
         | PanelState.Tools -> ToolsPanel.view frame
@@ -96,8 +92,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 | PanelKind.Setup
                 | PanelKind.Tools
                 | PanelKind.Budget -> [| PanelKind.Status; PanelKind.Settings; PanelKind.Tools; PanelKind.Budget |]
-                | PanelKind.Files
-                | PanelKind.Changes -> [| PanelKind.Files; PanelKind.Changes |]
                 | _ -> [||]
 
             if deck.Length > 1 then

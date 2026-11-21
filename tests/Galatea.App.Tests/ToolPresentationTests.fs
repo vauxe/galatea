@@ -67,48 +67,6 @@ let tests =
                     Expect.isFalse
                         (shown.Contains("sha256:abc", StringComparison.Ordinal))
                         "digest remains in diagnostics"
-                testCase "displayed capture keeps real identity without claiming raw tool provenance"
-                <| fun _ ->
-                    let displayed =
-                        ItemCaptureSource.fromContext "call:record-1" None true None
-                        |> CaptureSource.toJson
-                        |> JsonSerializer.SerializeToElement
-
-                    Expect.equal
-                        (ClientJson.text "kind" displayed)
-                        "text"
-                        "displayed excerpt is identified as supplied text"
-
-                    Expect.equal (ClientJson.text "id" displayed) "call:record-1" "record identity is preserved"
-
-                    let rawCall =
-                        ItemCaptureSource.fromContext
-                            "opaque-record-1"
-                            None
-                            false
-                            (Some
-                                { ClientConversations.item
-                                      "opaque-record-1"
-                                      ItemKind.Observation
-                                      ""
-                                      ""
-                                      ClientItemSource.Local
-                                      ItemState.Complete with
-                                    call = Some "call-id" })
-                        |> CaptureSource.toJson
-                        |> JsonSerializer.SerializeToElement
-
-                    Expect.equal (ClientJson.text "kind" rawCall) "log" "whole raw Call retains log provenance"
-
-                    let rawMessage =
-                        ItemCaptureSource.fromContext "input:record-2" None false None
-                        |> CaptureSource.toJson
-                        |> JsonSerializer.SerializeToElement
-
-                    Expect.equal
-                        (ClientJson.text "kind" rawMessage)
-                        "message"
-                        "whole message retains message provenance"
                 testCase "objects read as labelled lines with literal multi-line strings and nested JSON"
                 <| fun _ ->
                     let shown =

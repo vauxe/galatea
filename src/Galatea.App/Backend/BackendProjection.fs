@@ -891,7 +891,6 @@ module internal BackendProjection =
                         |> List.choose (function
                             | Part.Text value -> Some value
                             | _ -> None)
-                        |> String.concat "\n"
-                      references = [] }
+                        |> String.concat "\n" }
             | _ -> None)
         |> ofOption "The input is not on the active conversation path."

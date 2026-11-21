@@ -19,6 +19,18 @@ let private requests effects =
             Some request
         | _ -> None)
 
+let private historyQuery =
+    ClientAction.QueryHistory(
+        { session = "s"
+          view = HistoryReadView.Conversation ConversationQuery.empty }
+    )
+
+let private historyReply id =
+    HistoryResponseFixtures.notification (
+        id,
+        JsonFixture.objectValue [ "entries", HostJson.serializeToElement ([||]: obj array) ]
+    )
+
 let tests =
     testList
         "client request allocation"
@@ -28,18 +40,14 @@ let tests =
                 <| fun () ->
                     let initial = ClientState.create (TestPaths.absolutePath "/project") "draft"
 
-                    let waiting, effects =
-                        apply (WorkspaceResponseFixtures.query WorkspaceOperation.List [] initial) initial
+                    let waiting, effects = apply historyQuery initial
 
                     let id = requests effects |> List.exactlyOne |> Request.id
-
-                    let data =
-                        JsonFixture.objectValue [ "items", System.Text.Json.JsonSerializer.SerializeToElement [||] ]
 
                     for notification in
                         [ Notification.Capabilities(id, QueryResponseFixtures.capabilities "s")
                           Notification.Accepted(id, "unexpected-session", "unexpected-input", 1L)
-                          WorkspaceResponseFixtures.forRequest ("another-id") None (data) ] do
+                          historyReply "another-id" ] do
                         for columns, lines in [ 100, 30; 40, 12 ] do
                             let after, effects =
                                 ClientTransition.update columns lines (ClientEvent.Received notification) waiting
@@ -50,9 +58,7 @@ let tests =
                             Expect.isEmpty effects "no effects follow a mismatched response"
 
                     let completed, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(WorkspaceResponseFixtures.forRequest (id) None (data)))
-                            waiting
+                        (ClientTransition.update 120 40) (ClientEvent.Received(historyReply id)) waiting
 
                     Expect.isFalse (completed.pending.ContainsKey id) "matching response completes the request"
 
@@ -68,7 +74,6 @@ let tests =
                             waiting
 
                     Expect.isFalse (failed.pending.ContainsKey id) "matching problem completes the request"
-
                 testCase "replaying a transition emits identical request IDs and bodies"
                 <| fun _ ->
                     let state = ClientState.create (TestPaths.absolutePath "/project") "draft"
@@ -90,10 +95,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create (TestPaths.absolutePath "/project") "first"
 
-                    let action = WorkspaceResponseFixtures.query WorkspaceOperation.List [] initial
-
-                    let first, a = apply action initial
-                    let second, b = apply action first
+                    let first, a = apply historyQuery initial
+                    let second, b = apply historyQuery first
                     let firstId = requests a |> List.exactlyOne |> Request.id
                     let secondId = requests b |> List.exactlyOne |> Request.id
                     Expect.notEqual firstId secondId "each send gets a new identity"

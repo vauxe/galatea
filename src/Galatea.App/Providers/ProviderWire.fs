@@ -531,105 +531,6 @@ module internal Digest =
 
 /// Error classification from native error objects, HTTP status, and response headers.
 module internal Failures =
-    let private grantCodes =
-        set
-            [ "invalid_grant"
-              "invalid_refresh_token"
-              "token_expired"
-              "refresh_token_expired"
-              "refresh_token_invalidated"
-              "refresh_token_reused" ]
-
-    let private quotaCodes =
-        set
-            [ "subscription_sharing_usage_limit_exceeded"
-              "credit_balance_exhausted"
-              "organization_spend_limit_exceeded"
-              "project_spend_limit_exceeded"
-              "organization_usage_limit_exceeded"
-              "insufficient_quota" ]
-
-    let private permissionCodes =
-        set
-            [ "subscription_sharing_user_not_eligible"
-              "subscription_sharing_route_not_supported"
-              "chatpass_v2_scope_not_authorized"
-              "chatpass_v2_invalid_authorization_context" ]
-
-    let private unavailableKinds =
-        set
-            [ "overloaded_error"
-              "api_error"
-              "server_error"
-              "timeout_error"
-              "service_unavailable_error" ]
-
-    let private unavailableCodes =
-        set
-            [ "server_error"
-              "server_is_overloaded"
-              "subscription_sharing_usage_unavailable"
-              "subscription_sharing_user_unavailable"
-              "temporarily_unavailable" ]
-
-    let private anyOf (values: Set<string>) = Option.exists values.Contains
-
-    /// Quota exhaustion is not retried: waiting does not restore credit.
-    let classify (status: int option) (code: string option) (kind: string option) (message: string) =
-        if
-            code = Some "context_length_exceeded"
-            || (kind = Some "invalid_request_error"
-                && (message.Equals("prompt is too long", StringComparison.OrdinalIgnoreCase)
-                    || message.StartsWith("prompt is too long:", StringComparison.OrdinalIgnoreCase)))
-            || status = Some 413
-            || kind = Some "request_too_large"
-        then
-            ProviderErrorKind.ContextLimit
-        elif
-            anyOf quotaCodes code
-            || kind = Some "insufficient_quota"
-            || kind = Some "billing_error"
-        then
-            ProviderErrorKind.Other
-        elif
-            status = Some 401
-            || status = Some 403
-            || kind = Some "authentication_error"
-            || kind = Some "permission_error"
-            || code = Some "subscription_sharing_invalid_user"
-            || anyOf grantCodes code
-            || anyOf permissionCodes code
-        then
-            ProviderErrorKind.Authentication
-        elif
-            code = Some "subscription_sharing_unsupported_capability"
-            || code = Some "invalid_client"
-            || code = Some "invalid_scope"
-        then
-            ProviderErrorKind.InvalidRequest
-        elif
-            status = Some 429
-            || kind = Some "rate_limit_error"
-            || code = Some "rate_limit_exceeded"
-            || code = Some "slow_down"
-        then
-            ProviderErrorKind.RateLimit
-        elif
-            Option.exists (fun s -> s = 408 || s = 425 || s >= 500) status
-            || anyOf unavailableKinds kind
-            || anyOf unavailableCodes code
-        then
-            ProviderErrorKind.Unavailable
-        elif
-            Option.exists (fun s -> s >= 400 && s < 500) status
-            || kind = Some "invalid_request_error"
-            || kind = Some "not_found_error"
-            || kind = Some "conflict_error"
-        then
-            ProviderErrorKind.InvalidRequest
-        else
-            ProviderErrorKind.Other
-
     let responseStatus root =
         Json.count "status" root
         |> Option.orElseWith (fun () -> Json.count "status_code" root)
@@ -648,33 +549,6 @@ module internal Failures =
                 Some root
             else
                 None)
-
-    let private bounded limit (value: string) =
-        if value.Length <= limit then
-            value
-        else
-            let n =
-                if Char.IsHighSurrogate value[limit - 1] then
-                    limit - 1
-                else
-                    limit
-
-            value.Substring(0, n) + "…"
-
-    let describe status code kind requestId (retryAfter: TimeSpan option) (message: string) =
-        [ requestId |> Option.map (fun id -> "request_id=" + bounded 100 id)
-          status |> Option.map (fun value -> $"provider HTTP %d{value}:")
-          code |> Option.map (fun value -> "code=" + bounded 128 value)
-          kind |> Option.map (fun value -> "type=" + bounded 128 value)
-          retryAfter
-          |> Option.map (fun delay -> $"Suggested retry delay: %g{delay.TotalSeconds} seconds.")
-          if code = Some "subscription_sharing_usage_limit_exceeded" then
-              Some "Manage usage: https://chatgpt.com/settings/usage."
-          else
-              None
-          Some(bounded 300 message) ]
-        |> List.choose id
-        |> String.concat " "
 
     /// The failure an error document describes, if it carries an error object.
     let ofDocument status (requestIdHeader: string option) retryAfter (root: JsonElement) =
@@ -708,8 +582,8 @@ module internal Failures =
                     else
                         retryAfter
 
-                { kind = classify status code kind detail
-                  message = describe status code kind requestId retryAfter detail
+                { kind = ProviderErrors.classify status code kind detail
+                  message = ProviderErrors.describe status code kind requestId retryAfter detail
                   retryAfter = retryAfter })
 
     /// An error carried by a stream event or a complete response.
@@ -744,8 +618,8 @@ module internal Failures =
     /// The failure for an unsuccessful HTTP status and its bounded body.
     let status (status: int) (requestId: string option) (retryAfter: TimeSpan option) (details: string) =
         let fallback () =
-            { kind = classify (Some status) None None ""
-              message = describe (Some status) None None requestId retryAfter details
+            { kind = ProviderErrors.classify (Some status) None None ""
+              message = ProviderErrors.describe (Some status) None None requestId retryAfter details
               retryAfter = retryAfter }
 
         match Json.parse details with

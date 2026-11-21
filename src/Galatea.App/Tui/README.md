@@ -26,8 +26,7 @@ App supplies typed operations to Tui and owns script serialization.
 ## Interface operations
 
 App owns the host and its shutdown; Tui owns input and display.
-Standalone mode connects them through injected in-process operations.
-Shared mode connects clients through App's local transport adapter.
+The terminal client attaches to a shared host through App's local transport adapter; tests and headless hosts use injected in-process operations.
 Both adapters expose the same submission, control, query, and event operations.
 
 Client form does not define a separate protocol or execution layer.
@@ -53,7 +52,7 @@ Live updates merge during these reads, while drafts and older-history navigation
 The interface displays synchronization progress and failed history reads.
 A changed `path_position` invalidates cached conversation records and pending history reads.
 The client reloads the selected prefix while preserving local drafts.
-An accepted local prompt-edit request separately restores its prepared text and attachment references into its originating composer.
+An accepted local prompt-edit request separately restores its prepared text into its originating composer.
 Other clients preserve their own drafts.
 Preparation and restoration use pending-request contexts, without a separate queue or history-version browser.
 
@@ -61,8 +60,8 @@ Preparation and restoration use pending-request contexts, without a separate que
 Request identities and stream identities prevent duplicate or stale rendering.
 Rendering and navigation never create model requests.
 
-Closing an attached client releases its view and connection.
-Exiting standalone mode or selecting Quit agent shuts down the host and all owned execution.
+Closing an attached client releases its view and connection. Quit with running Sessions first opens the Leave prompt, whose choices keep the work or cancel each running Session before leaving.
+Exiting a standalone client or selecting Quit agent shuts down the host and all owned execution.
 The client shows its mode and the scope of each action.
 [Application lifetime](../../../docs/configuration.md#commands) defines these rules.
 
@@ -105,14 +104,14 @@ Composer edits, input-history navigation, and submission use the same transition
 Submission allocates identities from state and clears a draft only after local acceptance.
 Reference searches return delay effects. Their result events carry the editor identity, revision, query, and originating conversation.
 `TextEditor` revisions are unique across all editors, so an editor that replaces another never matches a revision captured from the one it replaced.
-Reference captures use the same revision check before they splice into the composer.
-The transition rejects stale delay events before sending a search.
+The transition rejects stale delay events before it emits `SearchPaths`, which lists the conversation's working directory locally (`LocalPaths`).
+Found paths apply only while the picker still shows their query; choosing one inserts `@path ` text in place of the typed query.
 
 | state | owner |
 |---|---|
 | execution facts: work, outcomes, authority, budgets | The host owns these facts. Clients hold display copies. |
 | selected Session, active view, picker, pending requests, user processes | Each client owns its local state. |
-| drafts, references, editor cursor/selection/undo, filters, pages, details, focus, reading anchors | The originating conversation or control owns these values in the client snapshot. |
+| drafts, editor cursor/selection/undo, filters, pages, details, focus, reading anchors | The originating conversation or control owns these values in the client snapshot. |
 
 Editors and readers expose immutable values from the client snapshot.
 Each form field owns one editor containing its text, cursor, selection, and undo history.
@@ -167,7 +166,7 @@ List selections use page and slot identities, independent of terminal widget key
 Composer controls have explicit identities for focus-dependent behavior.
 Terminal keys encode these identities only where the client connects to the terminal framework.
 
-Session filters, capture kinds, diff comparisons, file-search kinds, and provider kinds use explicit cases.
+Session filters and provider kinds use explicit cases.
 Configuration text and protocol strings convert to these cases at their boundaries.
 
 Setup and default settings use the same field editors within their originating conversation.
@@ -175,8 +174,8 @@ Configuration drafts record edited field names and the reviewed version; submiss
 Cursor movement alone does not stage a configuration edit.
 Refreshing settings replaces untouched field text and preserves edited fields, including their cursor and undo history.
 
-Conversation state, file reading, and active panels stay independent.
-Opening an overlay or drawer over a file preserves the inspected file state, and the client derives surface layout from terminal size.
+Conversation state, retained-item reading, and active panels stay independent.
+The client derives surface layout from terminal size.
 
 One interface can manage multiple Sessions with separate drafts and reading positions.
 Switching views preserves ongoing execution.
@@ -210,7 +209,7 @@ Session's interaction state.
 Conversation rules own source identity and history merging. Request rules own correlation, supersession, and feedback ownership.
 
 History search and record details derive their identity from the request, without separate purpose tags.
-Pending requests retain only additional client context, including message origin, capture editor position, and settings destination.
+Pending requests retain only additional client context, including message origin and settings destination.
 
 Unconfirmed answers come from pending requests, independently of the current Session question and active panel.
 Closing a panel or resolving the shared question cannot retire an unconfirmed request.
@@ -283,82 +282,47 @@ Edits made while saving remain available for review, including when another conv
 
 The default draft owns its selected field. Session settings retain a separate selection, unaffected by default-save receipts or discard actions.
 
-Workspace requests use `WorkspaceRequest` and operation-specific `WorkspaceAction` values through App and pending client state.
 Client actions construct typed requests directly, and the transition allocates their request identities.
 Request construction does not round-trip through JSON.
 Protocol encoders compose fresh JSON nodes and serialize the complete message at the transport boundary.
-Capture-source validation separately measures encoded bytes to enforce its size limit.
-Response matching reads typed paths, positions, limits, cursors, and capture provenance from the pending request.
-It does not decode those arguments again from JSON.
-History reads also derive their source, field, digest, and range from the pending protocol request.
+History reads derive their source, field, digest, and range from the pending protocol request.
 Content reads retain only their display target separately, so late responses can verify the current item and part.
 Successful history responses pass concrete slice types to readers.
-Reply matching compares the reply operation with the pending request case.
+Reply matching compares the reply kind with the pending request case.
 
-Workspace replies use `WorkspaceReply` from App through client validation and panel state.
-Preview and diff readers project text from that same reply, preserving its operation and repository identity.
-Response validation returns explicit refusals before changing reader state.
-Directory trees, search hits, Git entries, and captured references retain typed records.
-Views read those records directly; they do not reinterpret response JSON.
-Drafts and recovered submissions keep `CapturedContent` directly; its origin determines the display label.
-File captures retain observed ranges and digests; supplied text retains unverified provenance.
-Capture actions carry typed `CaptureSource` values from selection through submission.
-The client and backend validate these values before sending requests or retaining content.
-
-Workspace previews and diffs use `WorkspaceText` after protocol and request validation.
-Each panel or reader owns its typed content; the shared browser model has no preview or diff copy.
-Validation precedes state changes and saved-panel navigation updates.
-Diff continuations append only to their matching owner's snapshot.
-
-Reader actions and context actions share capture-source construction.
 Each pending read has a typed purpose that owns its display item, source identity, and requested byte offset.
-Result handling uses those captured values.
 Callers pass the purpose directly. Request supersession and feedback ownership compare typed operation keys.
-History search and workspace search have distinct keys, even when their displayed names match.
 The captured operation supports result matching and explicit retry.
 
 Pending requests also own supersession within each operation and source.
-Session metadata, capability queries, draft defaults, directory reads, and request feedback use that ownership instead of separate request tables.
-Directory reads use their captured conversation, page identity, and normalized path to determine supersession.
-Different pages retain independent reads. Closing a page releases its directory reads; covered pages retain theirs.
+Session metadata, capability queries, draft defaults, and request feedback use that ownership instead of separate request tables.
 Superseded receipts still retire their requests.
 They cannot replace current query results or feedback.
 
-Disconnection retires pending workspace reads and clears the matching reader request identities across conversations.
-Readers retain loaded content and show an interruption notice. Explicit refresh starts a new read after reconnection.
-
 Feedback stores unresolved conditions. Each condition retains a separate occurrence identity for dismissal and repeated reports.
 Capability loading and recovered-message admission use explicit states.
-Workspace ownership uses the conversation and directory as a pair, without concatenating them.
 Metadata views derive failures from those conditions; an accepted Session snapshot resolves the corresponding failure.
 Panel responses update their originating state when the matching pending request retires.
 Request identity prevents duplicate application.
 
 The saved request cursor determines whether a list response replaces or extends its accumulated rows.
 Lists do not store a separate pending pagination mode.
-Directory, Session, and Git browsers retain accumulated entries with their cursor and source metadata in one accepted page value.
+Session browsers retain accumulated entries with their cursor and source metadata in one accepted page value.
 Accepted response handlers update browser state directly; no later pass interprets the same reply again.
 Covered panels receive results through the same response path as visible panels.
 Return navigation restores the saved view without applying its last response again.
 
 Panels share one navigation stack (`PanelReturn`), with each frame retaining its Session, page identity, and focus.
 The stack contains no response data, and navigation does not process replies.
-Opening or closing panels and the file reader preserves `panelOrigin` focus for dismissal back to the originating surface.
+Opening or closing panels preserves `panelOrigin` focus for dismissal back to the originating surface.
 The client releases page data when no active panel, navigation frame, or search return retains that page.
 When a pending request retires, its page stops showing that request as loading.
-Saved panels use the same response ownership and directory-request reconciliation as visible panels.
 
-Directory requests record their owning page identity until completion or dismissal.
-After navigation, the client retires directory requests whose panels have no current or saved view.
-This rule covers every exit path and preserves requests from covered panels.
-Refreshing the same panel and directory retires its superseded request.
+Changing a working directory clears that conversation's path candidates, including saved pickers.
 
-Changing a working directory retires that conversation's workspace requests and clears its workspace views, including saved panels.
-Changing back does not restore retired requests.
-
-The host validates workspace paths, limits, ranges, and capture provenance; App decodes reply fields before the client consumes them.
-The client checks only what depends on its own state: the reply operation matches the pending request,
-and a continuation extends the page, cursor, and version that the owning panel still holds.
+The host validates request arguments; App decodes reply fields before the client consumes them.
+The client checks only what depends on its own state: the reply kind matches the pending request,
+and a continuation extends the page and cursor that the owning panel still holds.
 Invalid responses finish with an error and preserve accepted data.
 
 Transitions record failures and progress explicitly. Displayed notices are derived from that feedback.
@@ -367,9 +331,8 @@ Command output display and copying share one range-selection rule. Malformed coo
 
 Response validation failures retain the request identity and originating Session until a successful retry resolves them.
 Feedback owners use typed operation and source keys. Internal routing does not serialize or hash these keys.
-Directory paths, capture sources, and content fields own separate feedback, so independent failures remain visible.
+Content fields own separate feedback, so independent failures remain visible.
 Repeated requests for the same source share retry ownership; superseded responses cannot clear newer failures.
-Preview versions and captured text do not change that ownership.
 
 Local validation belongs to its action. Retrying that action replaces its validation without clearing unrelated conditions.
 Uncorrelated diagnostics retain their Session or global scope; they do not populate an idle panel's request error.
@@ -445,9 +408,9 @@ Process input in bounded slices. Yield to the frame scheduler between slices.
 Keep pending input ahead of later events. Frames must not depend on an empty
 event queue.
 
-Submission captures the conversation, draft revision, text, and references.
+Submission captures the conversation, draft revision, and text.
 Local acceptance moves them into pending state and clears that editor revision.
-Local refusal preserves the draft and references. For later rejection or unknown
+Local refusal preserves the draft. For later rejection or unknown
 admission, follow the [draft recovery principles](../../../docs/terminal-client.md#interaction-principles).
 An effect uses its captured target, regardless of the Session visible when the
 effect runs.
@@ -461,7 +424,7 @@ a receipt or rejection does.
 Accepted messages awaiting model output do not occupy admission slots.
 Moving a deferred request consumes no extra slot. Explicitly retrying an
 unconfirmed identity also consumes no extra slot. At capacity, preserve the
-editor and references.
+editor.
 
 Apply backpressure to incoming data while keeping input and shutdown responsive.
 Combine only adjacent deltas with the same Session, model request, stream generation, and output
@@ -476,7 +439,7 @@ Host events update their source Session even when another Session is visible.
 A cancellation request does not prove that an external action stopped.
 Application shutdown rejects new effects, invalidates runs, and cancels owned work.
 App coordinates process cleanup, storage flush, and terminal restoration within a bounded interval.
-Standalone TUI exit shuts down its host.
+A standalone client's exit shuts down its host.
 Attached clients disconnect without host shutdown.
 After restart, display stored state; interrupted work shows its settled outcome.
 
@@ -514,7 +477,6 @@ Keep retained source identity, offsets, selection, and scrolling independent of 
 Appending text must preserve valid selections, including a trailing grapheme that changes when more text arrives.
 Replacement must validate source lifetimes and must not restore an invalidated selection.
 
-Workspace readers identify their path, version, comparison, and range start. Captured previews identify their capture token and digest.
 Each displayed content part has a separate reader. Frame preparation saves reconciled reader state before drawing, including selection invalidation.
 Cache eviction cannot change these behaviors.
 
@@ -709,14 +671,10 @@ multiplexer.
 
 ## Source map
 
-`ClientWorkspaceReads` validates workspace replies against their pending requests before state and navigation updates.
 Pagination comes from each saved request. Response handlers update accumulated entries and their cursor together; navigation restores existing state.
-Directory reads use pending requests and page identities, without a second request index.
-Panels and readers retain typed workspace text through rendering and capture actions.
 Open page results live in one table; navigation and pending requests retain page identities.
-Each page owns its directory tree and continuation cursors.
 Closed browser snapshots transfer to new page identities when reopened; they receive no late responses.
-Request supersession and feedback use typed operation keys. History and workspace searches have independent owners.
+Request supersession and feedback use typed operation keys.
 Field editors own text and editing history. Configuration drafts identify edited fields and their reviewed version.
 
 | files | responsibility |
@@ -741,15 +699,15 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [Transcript.fs](Transcript.fs), [ToolPresentation.fs](ToolPresentation.fs) | Track source-based selection and reading positions while excluding compacted seam decoration from copy text. Present tool results. |
 | [ConversationView.fs](ConversationView.fs), [TerminalPanels.fs](TerminalPanels.fs) | Compose the conversation (including zero-state Braille oscilloscope, rewind timeline scrubbing, and user/subagent markers) and dispatch panel variants to their views. |
 | [PanelContracts.fs](PanelContracts.fs), [PanelControls.fs](PanelControls.fs) | Define frame inputs, navigation-safe controls, source readers, and the owned tool-details cache. |
-| [SessionsPanel.fs](SessionsPanel.fs), [WorkspacePanel.fs](WorkspacePanel.fs), [HistorySearchPanel.fs](HistorySearchPanel.fs), [ReferencePanel.fs](ReferencePanel.fs), [ReaderPanel.fs](ReaderPanel.fs) | Present independent browsers and readers under their page identities. |
-| [QuestionPanel.fs](QuestionPanel.fs), [RewindPanel.fs](RewindPanel.fs), [RenamePanel.fs](RenamePanel.fs), [ClosePanel.fs](ClosePanel.fs), [ItemPanel.fs](ItemPanel.fs), [SettingsPanel.fs](SettingsPanel.fs), [ModelPanel.fs](ModelPanel.fs), [SetupPanel.fs](SetupPanel.fs) | Present inline docked gates (`Question` with bare-digit-guarded user-mode approval interlock, in-place `Rewind` with turn-scoped fork, `Rename`, `Close`), retained-item readers, and configuration state without owning editor storage. |
+| [SessionsPanel.fs](SessionsPanel.fs), [HistorySearchPanel.fs](HistorySearchPanel.fs), [ReferencePanel.fs](ReferencePanel.fs), [LocalPaths.fs](LocalPaths.fs) | Present independent browsers under their page identities. List local path candidates for `@` completion. |
+| [QuestionPanel.fs](QuestionPanel.fs), [RewindPanel.fs](RewindPanel.fs), [RenamePanel.fs](RenamePanel.fs), [ClosePanel.fs](ClosePanel.fs), [LeavePanel.fs](LeavePanel.fs), [ItemPanel.fs](ItemPanel.fs), [SettingsPanel.fs](SettingsPanel.fs), [ModelPanel.fs](ModelPanel.fs), [SetupPanel.fs](SetupPanel.fs) | Present inline docked gates (`Question` with bare-digit-guarded user-mode approval interlock, in-place `Rewind` with turn-scoped fork, `Rename`, `Close`, `Leave`), retained-item readers, and configuration state without owning editor storage. |
 | [BudgetPanel.fs](BudgetPanel.fs), [ToolsPanel.fs](ToolsPanel.fs), [CallPanel.fs](CallPanel.fs) | Present Session controls and structured execution facts. [StatusPanel.fs](StatusPanel.fs) and [NoticePanel.fs](NoticePanel.fs) present Session status and unresolved notices alongside the other focused panel modules. |
-| [CommandAvailability.fs](CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [ConversationLinks.fs](ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret external and workspace links. |
-| [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define zero-modal responsive screen geometry (`AvatarLayout`: proportional `LeftStage`, `TopCameo`, `FullStage`, and `>= 132`-column co-reading stage across `Split`/`Cinema`/`Full` `AvatarStageMode`; `PanelSurface`: `DockedGate`, `BottomSheet`, `RightDrawer`, `ReferencePopup`), native-background semantic foreground palettes (`SecondaryAccent`, Phosphor Teal `Selection`, ANSI 16 fallback when `OSC 11` is absent), and fluent element configuration. |
+| [CommandAvailability.fs](CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [ConversationLinks.fs](ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret web and file-location links. |
+| [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define zero-modal responsive screen geometry (`AvatarLayout`: proportional `LeftStage`, `TopCameo`, `FullStage`, across `Split`/`Cinema`/`Full` `AvatarStageMode`; `PanelSurface`: `DockedGate`, `BottomSheet`, `ReferencePopup`), native-background semantic foreground palettes (`SecondaryAccent`, Phosphor Teal `Selection`, ANSI 16 fallback when `OSC 11` is absent), and fluent element configuration. |
 | [ClientPreferences.fs](ClientPreferences.fs), [ClientClipboard.fs](ClientClipboard.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Read client startup preferences (`avatar` configuration in `tui.json`, ignoring legacy display keys) and run clipboard helpers. Define the fixed key bindings and normalize terminal key aliases. |
 | [OscilloscopeView.fs](OscilloscopeView.fs), [AvatarView.fs](AvatarView.fs) | Render the pure-CPU `2×4` Braille oscilloscope/formant fallback and optional GPU character stage (`RenderStage`), share session-state choreography (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`) and co-reading gaze, handle direct mouse camera/stage gestures and `/` or `Ctrl+P` stage commands without custom global shortcuts, and retain conversation operation after renderer failure. |
 | [TerminalClientRuntime.fs](TerminalClientRuntime.fs) | Own the current snapshot, connection, active-only 100 ms pulse timer, and running effects. Commit events and coordinate resource shutdown. |
-| [TerminalClientView.fs](TerminalClientView.fs) | Prepare each frame's composer, inline `/` slash command menu and `Ctrl+P` omni-palette (`Session:`/`Model:` targets and live preview), inline docked gates, centered `74`-column `BottomSheet` menus, right workspace drawer/sheet, wide-screen Live Rack and subagent strip, and borderless avatar stage from its snapshot. |
+| [TerminalClientView.fs](TerminalClientView.fs) | Prepare each frame's composer, inline `/` slash command menu and `Ctrl+P` omni-palette (`Session:`/`Model:` targets and live preview), inline docked gates, centered `74`-column `BottomSheet` menus, wide-screen Live Rack and subagent strip, and borderless avatar stage from its snapshot. |
 | [TerminalClient.fs](TerminalClient.fs) | Assemble the terminal client's resource lifetimes and run it. |
 
 ```text

@@ -30,12 +30,7 @@ module internal NoticePanel =
             if recovered.target = state.selected then
                 rows.Add(display (ReaderSlot.Recovered id) "Recovered message" recovered.text)
 
-                rows.Add(
-                    text (sprintf "Delivery: %s · References: %d" recovered.admission.label recovered.references.Length)
-                )
-
-                for reference in recovered.references do
-                    rows.Add(text ("Attached: " + reference.label))
+                rows.Add(text (sprintf "Delivery: %s" recovered.admission.label))
 
                 rows.Add(
                     buttons

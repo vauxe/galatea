@@ -172,9 +172,16 @@ module internal ChatGptLogin =
                       "resource", resource ]
                     exchangeDeadline.Token
             with
-            | Rejected error ->
+            | Rejected(error, code) ->
                 return
-                    raise (ProviderErrors.Failure(error, ExecutionEvidence.NotStarted, "ChatGPT sign-in was rejected."))
+                    raise (
+                        ProviderErrors.Failure(
+                            { error with
+                                started = false
+                                message = "ChatGPT sign-in was rejected. " + error.message },
+                            code
+                        )
+                    )
             | NotSent failure -> return raise failure
             | Granted root ->
                 let credentials = tokens DateTimeOffset.UtcNow None root

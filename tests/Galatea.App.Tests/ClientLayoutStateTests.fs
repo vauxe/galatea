@@ -15,15 +15,10 @@ let private sentId effects =
         | ClientEffect.Send request -> Some(Request.id request)
         | _ -> None)
 
-let private workspace operation path state =
-    WorkspaceResponseFixtures.query operation [ "path", JsonFixture.value path ] state
-
 let private reply kind id data state =
     let notification =
         if kind = "settings" then
             Notification.Settings(id, SettingsFixtures.snapshot data)
-        elif kind = "workspace" then
-            WorkspaceResponseFixtures.forRequest id (state.pending.TryFind id |> Option.map _.request) data
         else
             (if kind = "history" then
                  HistoryResponseFixtures.notification (id, data)
@@ -91,147 +86,12 @@ let private withSession sessionState runningCalls blockedCalls =
                     session = Some session.session }
             ) }
 
-let private readerFor target (state: ClientSnapshot) =
-    state.panel
-    |> Option.filter (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
-    |> Option.orElseWith (fun () ->
-        state.panels
-        |> Map.values
-        |> Seq.tryFind (fun panel -> panel.owner = target && panel.name = PanelKind.Reader))
-    |> Option.orElseWith (fun () ->
-        state.panelStates.TryFind target
-        |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader))
-
 let tests =
     testList
         "client layout state"
         [ testList
               "unit"
-              [ testCase "picker dismissal preserves a reader and ignores its late reply"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "first"
-
-                    let requested, effects =
-                        act (workspace WorkspaceOperation.Preview "src/One.fs" initial) initial
-
-                    let firstId = sentId effects
-
-                    Expect.equal requested.panel.Value.name PanelKind.Reader "preview opens unified Reader panel"
-                    Expect.equal requested.panel.Value.reader.Value.path "src/One.fs" "path retained"
-
-                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) requested
-                    let dismissed, _ = act ClientAction.ClosePanel picker
-
-                    let data = previewData "src/One.fs" "module One"
-
-                    let received = reply "workspace" firstId data dismissed
-
-                    Expect.equal received.panel.Value.name PanelKind.Reader "closing overlay returns to reader"
-
-                    Expect.equal
-                        (received.panel.Value.data
-                         |> Option.bind ClientPanelData.workspaceText
-                         |> Option.bind _.text)
-                        (Some "module One")
-                        "reply updates retained reader"
-
-                    let closed, _ = act ClientAction.ClosePanel received
-                    Expect.isNone closed.panel "reader closes back to conversation"
-                    let restored, _ = act ClientAction.OpenWorkspace closed
-                    Expect.equal restored.panel.Value.name PanelKind.Reader "Workspace restores last reader"
-                testCase "responses stay with the originating Session and request"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "first"
-
-                    let first, firstEffects =
-                        act (workspace WorkspaceOperation.Preview "src/One.fs" initial) initial
-
-                    let firstId = sentId firstEffects
-                    let second, _ = act (ClientAction.NewSession "second") first
-
-                    let second, secondEffects =
-                        act (workspace WorkspaceOperation.Preview "src/Two.fs" second) second
-
-                    let secondId = sentId secondEffects
-
-                    let stale = reply "workspace" firstId (previewData "src/One.fs" "one") second
-
-                    Expect.equal stale.selected "second" "late response does not switch Session"
-
-                    Expect.equal stale.panel.Value.reader.Value.path "src/Two.fs" "second reader retained"
-
-                    Expect.isNone stale.panel.Value.data "second reader unchanged"
-
-                    let secondReply = reply "workspace" secondId (previewData "src/Two.fs" "two") stale
-
-                    let returned, _ = act (ClientAction.SelectSession "first") secondReply
-
-                    Expect.equal
-                        ((readerFor "first" returned).Value.data
-                         |> Option.bind ClientPanelData.workspaceText
-                         |> Option.bind _.text)
-                        (Some "one")
-                        "first reader retained per Session"
-                testCase "an old picker reply cannot overwrite a newly opened picker"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, oldEffects = act (ClientAction.OpenPanel PanelKind.Files) initial
-                    let oldId = sentId oldEffects
-                    let dismissed, _ = act ClientAction.ClosePanel opened
-                    let reopened, newEffects = act (ClientAction.OpenPanel PanelKind.Files) dismissed
-                    let newId = sentId newEffects
-                    let late = reply "workspace" oldId (json {| path = "stale" |}) reopened
-
-                    Expect.equal late.panel.Value.request (Some newId) "new request remains pending"
-                    Expect.isNone late.panel.Value.data "old result does not replace new picker"
-                testCase "an obsolete reader failure does not cover the current reader"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "first"
-
-                    let first, firstEffects =
-                        act (workspace WorkspaceOperation.Preview "src/One.fs" initial) initial
-
-                    let second, secondEffects =
-                        act (workspace WorkspaceOperation.Preview "src/Two.fs" first) first
-
-                    let failed, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Problem
-                                    { id = Some(sentId firstEffects)
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = "old file is gone" }
-                            ))
-                            second
-
-                    Expect.isNone failed.notice "obsolete error does not replace current notice"
-
-                    Expect.equal failed.panel.Value.request (Some(sentId secondEffects)) "current file stays pending"
-                testCase "attachment preview stays in its reference picker"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Reference) initial
-
-                    let preview, effects =
-                        act (workspace WorkspaceOperation.Preview "src/One.fs" opened) opened
-
-                    let id = sentId effects
-
-                    Expect.equal preview.panel.Value.name PanelKind.Reference "attachment picker remains open"
-                    Expect.equal preview.panel.Value.request (Some id) "picker owns request"
-
-                    Expect.isNone (readerFor "first" preview) "attachment preview is not the Workspace reader"
-
-                    let received = reply "workspace" id (previewData "src/One.fs" "module One") preview
-
-                    Expect.equal
-                        (received.panel.Value.data
-                         |> Option.bind ClientPanelData.workspaceText
-                         |> Option.bind _.text)
-                        (Some "module One")
-                        "picker owns reply"
-                testCase "settings survives a picker and does not steal the view on response"
+              [ testCase "settings survives a picker and does not steal the view on response"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
                     let settings, effects = act (ClientAction.OpenPanel PanelKind.Settings) initial
@@ -325,68 +185,13 @@ let tests =
                          |> Option.map _.version)
                         (Some "new")
                         "saved data survives failure"
-                testCase "capture completion updates its originating Session without changing selection"
-                <| fun _ ->
-                    let initial = ClientState.create (absolutePath "/project") "first"
-
-                    let request =
-                        WorkspaceResponseFixtures.query
-                            WorkspaceOperation.Capture
-                            [ "path", JsonFixture.value "src/One.fs" ]
-                            initial
-
-                    let first, effects = act request initial
-                    let second, _ = act (ClientAction.NewSession "second") first
-
-                    let received =
-                        reply
-                            "workspace"
-                            (sentId effects)
-                            (WorkspaceResponseFixtures.captureFile
-                                "ref-1"
-                                (absolutePath "/project/src/One.fs")
-                                "source excerpt")
-                            second
-
-                    Expect.equal received.selected "second" "capture does not switch Session"
-                    Expect.isEmpty (ClientState.conversation received).references "second draft is untouched"
-                    Expect.equal received.conversations["first"].references.Length 1 "first draft receives reference"
-
-                    let firstAgain, _ = act (ClientAction.SelectSession "first") received
-                    let inspected, effects = act (ClientAction.InspectReference "ref-1") firstAgain
-                    Expect.isEmpty effects "inspection uses the retained capture"
-                    Expect.equal inspected.panel.Value.name PanelKind.Reader "inspection opens the reader"
-
-                    Expect.equal
-                        inspected.panel.Value.reader.Value.source
-                        ReaderSource.Capture
-                        "reference reader is selected"
-
-                    Expect.equal
-                        (inspected.panel.Value.data
-                         |> Option.bind ClientPanelData.workspace
-                         |> Option.bind (function
-                             | WorkspaceReply.Capture capture -> capture.preview
-                             | _ -> None))
-                        (Some "source excerpt")
-                        "captured preview is retained"
-                testCase "reader drawer appears at both cell thresholds"
-                <| fun _ ->
-                    let beside = TerminalLayout.calculate 108 16 1 false false false false
-                    let tooShort = TerminalLayout.calculate 108 15 1 false false false false
-                    let tooNarrow = TerminalLayout.calculate 107 24 1 false false false false
-
-                    Expect.equal beside.drawerColumns (Some 47) "108 columns and ten content rows open the right drawer"
-
-                    Expect.isNone tooShort.drawerColumns "wide screen still needs ten content rows"
-                    Expect.isNone tooNarrow.drawerColumns "narrow screen uses modal reader instead of right drawer"
                 testCase "composer keeps work area readable as rows disappear"
                 <| fun _ ->
-                    let ordinary = TerminalLayout.calculate 80 30 6 false false false false
-                    let contextual = TerminalLayout.calculate 80 30 6 true false false false
-                    let shortIdle = TerminalLayout.calculate 40 12 1 false false false false
-                    let short = TerminalLayout.calculate 80 12 6 true true true false
-                    let compact = TerminalLayout.calculate 80 7 6 false false false false
+                    let ordinary = TerminalLayout.calculate 30 6 false false false
+                    let contextual = TerminalLayout.calculate 30 6 true false false
+                    let shortIdle = TerminalLayout.calculate 12 1 false false false
+                    let short = TerminalLayout.calculate 12 6 true true false
+                    let compact = TerminalLayout.calculate 7 6 false false false
 
                     Expect.equal ordinary.composerRows 6 "ordinary editor stops at six rows"
                     Expect.equal ordinary.composerGapRows 1 "ordinary input has one row of padding on each side"
@@ -398,7 +203,7 @@ let tests =
                     Expect.equal short.supportingRows 1 "12-row context keeps the footer row"
                     Expect.equal ordinary.bottomPaddingRows 1 "ordinary footer leaves one blank outer row"
                     Expect.equal shortIdle.bottomPaddingRows 1 "12-row footer keeps the outer blank row"
-                    Expect.isTrue (short.workRows >= 4) "attachments and notice leave four work rows"
+                    Expect.isTrue (short.workRows >= 4) "shell mode and notice leave four work rows"
                     Expect.equal compact.supportingRows 0 "compact layout omits routine hints"
                     Expect.equal compact.bottomPaddingRows 0 "compact layout reclaims outer padding"
                     Expect.isTrue (compact.workRows >= 4) "compact editor leaves four work rows"

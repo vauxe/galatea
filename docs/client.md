@@ -44,13 +44,13 @@ Every request receives one answer: its result or a correlated `problem`. An unex
 | `sessions` | List Sessions, filtered and paged. | `sessions` |
 | `rename` | Change a Session's display title. | `renamed` |
 | `history` | Read conversation pages, record text, content bytes, or an input draft. | `history` |
-| `workspace` | Browse, search, preview, inspect Git, create a directory, or capture a file. | `workspace` |
 | `settings` | Read or edit saved defaults, or inspect capabilities. | `settings` |
 | `quit_agent` | Stop the host and all its Sessions. | `quitting` |
 
 ### Messages
 
-A message has `text`, optional `attachments` (paths) and `captures` (capture tokens), and a target.
+A message has `text`, optional `attachments` (local file paths the host copies into the Session, such as images), and a target.
+File references stay in the text as `@path`; the agent reads them with its own tools and permissions.
 A new root Session needs `session` (a selector) and an absolute existing `workdir`, with optional `model` and `reasoning_effort` overrides; an existing Session keeps its settings.
 `context_only` messages carry a local shell `capture` and add context without waking the model.
 The host commits the message before confirming it. Redelivery with the same `id` and payload returns the original receipt; the same `id` with another payload is refused.
@@ -78,7 +78,7 @@ A refusal leaves the client's draft intact. Acceptance does not prove that the m
 {"kind":"control","id":"fork-1","control":"fork","session":"main","selector":"alternative","before_input":"entry_..."}
 ```
 
-The `input_draft` history view returns a user input's text and re-captured attachments, so a client can restore the draft after a rewind is accepted.
+The `input_draft` history view returns a user input's text, so a client can restore the draft after a rewind is accepted.
 Requests that need the Session to run in this host are refused for a Session another host runs.
 
 ### Permission prompts and questions
@@ -96,7 +96,7 @@ An `answer` request has `session_id`, `question_id`, and `text`; `Approve once` 
 
 | kind | meaning |
 |---|---|
-| `host` | Host instance, launch mode (`standalone` or `shared`), and `protocol_version` 7. Sent first; clients reject other versions. |
+| `host` | Host instance, launch mode (`standalone` for a headless script host, `shared` for a host that clients attach to), and `protocol_version` 8. Sent first; clients reject other versions. |
 | `session` | A Session snapshot (below). |
 | `call` | A model, compaction, or tool call changed state. |
 | `delta` | Provisional text or visible reasoning for a turn. |
@@ -105,7 +105,7 @@ An `answer` request has `session_id`, `question_id`, and `text`; `Approve once` 
 | `accepted` | Input or a control committed: `session`, `input` (the history entry), and `sequence`. |
 | `problem` | A correlated refusal or failure, or an uncorrelated host problem, with a stable `code` (below). |
 | `quitting` | Shutdown was requested; cleanup can still be running. |
-| `sessions`, `renamed`, `history`, `workspace`, `settings` | Query results. |
+| `sessions`, `renamed`, `history`, `settings` | Query results. |
 
 Every `problem` carries `code`; clients branch on it and show `text` to people.
 
@@ -144,7 +144,7 @@ List replies reject duplicate Session IDs and parent cycles before updating clie
 Tool calls and tool items carry `summary`: `action` (a short verb phrase) and optional `subject`, `outcome`, and `detail`.
 The host derives it from the tool's arguments and result; clients show it as text and never parse it.
 
-## History and workspace
+## History
 
 `history` requires `session_id` and a `view`: `conversation`, `record_text`, `content_bytes`, or `input_draft`; each view accepts only its own members. History reads never start model execution.
 A conversation query takes an exclusive `after` and an inclusive `through` position; its cursor binds both and the query. The reply repeats the snapshot positions, and a mismatch fails the read.
@@ -152,10 +152,7 @@ A history item's `record` locates stored data and its `id` identifies a displaye
 Saved results are read by record and part, in bounded byte ranges; clients combine bytes before decoding characters that cross a range boundary. Partial previews never count as complete text.
 Compaction summaries have item kind `summary`.
 
-`workspace` operations act in the selected Session's working directory or an absolute draft directory, within `tools.local.root` and its exclusions. They grant no file access to the agent.
-Preview selects a line or byte offset, never both; capture selects a file range or supplied text, never both.
-A capture stores the observed bytes in the Session and returns a token bound to that Session and directory; the message that uses the token does not reread the path.
-Replies carry their `operation`, which must match the pending request. Reading several files is not an atomic snapshot.
+The protocol has no file-browsing operations. A client runs on the same machine as its host and completes `@path` references by listing the working directory itself.
 
 ## Settings
 

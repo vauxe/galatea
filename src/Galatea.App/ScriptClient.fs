@@ -39,7 +39,6 @@ module internal ScriptClient =
                   target = MessageTarget.Selector(selector, directory, None, None)
                   text = line
                   attachments = []
-                  captures = []
                   context_only = false
                   capture = None }
 

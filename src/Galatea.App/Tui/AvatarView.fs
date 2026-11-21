@@ -57,7 +57,6 @@ type internal AvatarView
     let mutable help = false
     let mutable reported = false
     let mutable lastChoreography: ChoreographyState option = None
-    let mutable lastCoReading = false
     let fpsWindow = Stopwatch.StartNew()
     let mutable lastSequence = 0L
     let mutable renderFps, renderMs = 0, 0.
@@ -180,8 +179,7 @@ type internal AvatarView
 
         publish ()
 
-    member _.Publish(width, height, snapshot: ClientSnapshot, ?coReading: bool) =
-        let isCoReading = defaultArg coReading false
+    member _.Publish(width, height, snapshot: ClientSnapshot) =
         let items = (ClientState.conversation snapshot).items
 
         if
@@ -200,9 +198,8 @@ type internal AvatarView
             OscilloscopeView.choreographyWithStreaming (Some assistantStreaming) snapshot
 
         let choreographed =
-            if lastChoreography <> Some choreographyState || isCoReading <> lastCoReading then
+            if lastChoreography <> Some choreographyState then
                 lastChoreography <- Some choreographyState
-                lastCoReading <- isCoReading
 
                 let expr, baseGaze, actionOpt =
                     match choreographyState with
@@ -213,13 +210,7 @@ type internal AvatarView
                     | ChoreographyState.Thinking -> Expression.Shy, Vector2(-0.15f, 0.12f), None
                     | ChoreographyState.Idle -> Expression.Neutral, Vector2.Zero, None
 
-                let adjustedGaze =
-                    if isCoReading then
-                        Vector2(Math.Clamp(baseGaze.X + 0.30f, -1.f, 1.f), baseGaze.Y)
-                    else
-                        baseGaze
-
-                Some(expr, adjustedGaze, actionOpt)
+                Some(expr, baseGaze, actionOpt)
             else
                 None
 

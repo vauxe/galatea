@@ -27,7 +27,6 @@ type ClientOperation =
     | Recovery
     | Notice
     | Settings of SettingsOperation
-    | Workspace of WorkspaceOperation
 
     static member ofHistory(request: HistoryRead) =
         match request.view with
@@ -47,7 +46,6 @@ type ClientOperation =
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
-        | Request.Workspace(_, request) -> ClientOperation.Workspace(WorkspaceAction.operation request.action)
         | Request.QuitAgent _ -> ClientOperation.QuitAgent
 
 [<RequireQualifiedAccess>]
@@ -57,9 +55,6 @@ type RequestSource =
     | SettingsPanel of PanelKind
     | RecordText of record: RecordId * entry: string option * field: RecordField
     | Content of digest: string
-    | Directory of path: string
-    | TextCapture of CaptureSource
-    | FileCapture of path: string * offset: int64 * maximum: int option
 
 [<RequireQualifiedAccess>]
 type FeedbackOwner =

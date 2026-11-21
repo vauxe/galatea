@@ -14,8 +14,6 @@ let private run argv =
               AvatarTests.tests
               AvatarWorkerTests.tests
               SessionListPanelTests.tests
-              ClientWorkspaceTests.tests
-              ClientWorkspaceReadTests.tests
               ClientSettingsTests.tests
               ClientPreferencesTests.tests
               TerminalInputTests.tests
@@ -62,7 +60,6 @@ let private run argv =
               HostConfigurationTests.tests
               AgentDirectoryTests.tests
               ProjectConfigurationTests.tests
-              HostFileTests.tests
               ChatGptAuthTests.tests
               ProviderAdapterTests.tests
               ImagePreparationTests.tests

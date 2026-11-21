@@ -403,7 +403,6 @@ module internal PanelControls =
         let height = frame.height
         let invoke callback value = renderInvoke frame callback value
         let changePage = renderChangePage frame
-        let fileBrowser = TerminalLayout.isFileBrowser panel.name
 
         let listHeight =
             match panel.name with
@@ -442,7 +441,6 @@ module internal PanelControls =
                           PanelKind.Model
                           PanelKind.Setup
                           PanelKind.Tools
-                          PanelKind.References
                           PanelKind.Status ]
                 then
                     displayItems |> List.map menuRowValueColumn
@@ -475,10 +473,7 @@ module internal PanelControls =
                             bindings.TryFind(KeyPress.Of original)
                             |> Option.iter (fun action -> TerminalKeys.bindPress bindings (KeyPress.Of alias) action))
 
-            if fileBrowser then
-                widget.FillHeight()
-            else
-                widget.FixedHeight(rows)
+            widget.FixedHeight(rows)
 
     let renderList (frame: PanelRenderFrame) values =
         let listNamed = renderListNamed frame
@@ -495,31 +490,6 @@ module internal PanelControls =
 
         if state.selected = actions.target then
             dispatch (action state)
-
-    let renderWorkspace (frame: PanelRenderFrame) action =
-        let query = renderQuery frame
-
-        query (ClientState.workspace action)
-
-    let renderLoadDiff (frame: PanelRenderFrame) file offset =
-        let panel = frame.panel
-        let workspace = renderWorkspace frame
-
-        let existing =
-            if offset = 0L then
-                None
-            else
-                (renderLivePage frame ()).data |> Option.bind ClientPanelData.workspaceText
-
-        let staged =
-            existing
-            |> Option.bind _.comparison
-            |> Option.map ((=) DiffComparison.HeadToIndex)
-            |> Option.defaultValue panel.view.staged
-
-        let version = existing |> Option.map _.version
-
-        workspace (WorkspaceAction.GitDiff(file, staged, offset, 65536, version))
 
     let renderControl (frame: PanelRenderFrame) create =
         let current = frame.actions.current
@@ -586,30 +556,7 @@ module internal PanelControls =
         renderDispatch frame ClientAction.ClosePanel
 
     let renderRefresh (frame: PanelRenderFrame) () =
-        let panel = frame.panel
-        let dispatch = renderDispatch frame
-        let actions = renderActions frame
-        let directoryRoot = panel.tree.root
-
-        let path = ClientEditors.pageText panel PanelField.Path "." frame.state
-        let showIgnored = panel.view.showIgnored
-        let workspace = renderWorkspace frame
-        let workspaceReply = panel.data |> Option.bind ClientPanelData.workspace
-
-        let searchPage =
-            workspaceReply
-            |> Option.bind (function
-                | WorkspaceReply.Search page -> Some page
-                | _ -> None)
-
-        match panel.name with
-        | PanelKind.Files when searchPage.IsSome -> dispatch (ClientAction.SearchReferences actions.target)
-        | PanelKind.Files ->
-            let root = if directoryRoot = "" then path else directoryRoot
-
-            workspace (WorkspaceAction.List(root, None, 128, showIgnored))
-        | PanelKind.Changes -> workspace (WorkspaceAction.GitStatus(".", None, 50))
-        | _ -> dispatch (ClientAction.OpenPanel panel.name)
+        renderDispatch frame (ClientAction.OpenPanel frame.panel.name)
 
     let renderDisplay (frame: PanelRenderFrame) (slot: ReaderSlot) title content =
         let savedReader =
@@ -627,31 +574,18 @@ module internal PanelControls =
         let panelState = ClientState.panelState state
 
         let contextId = panelState.item.itemId
-        let reading = panel.name = PanelKind.Reader
-        let slotOpt = if reading then None else Some slot
+        let slotOpt = Some slot
         let displayKey = PanelControlKey.display panel.name slotOpt
         let key = ReaderKey.Panel(state.selected, panel.name, slotOpt)
 
         let entry =
-            if reading then
-                panel.reader
-                |> Option.bind TerminalPanelState.sourceEntry
-                |> Option.defaultWith (fun () ->
-                    { id = JsonSerializer.Serialize((contextId, title))
-                      kind = TranscriptKind.Source
-                      summary = TranscriptSummary.plain ""
-                      text = content
-                      complete = true
-                      state = ItemState.Complete
-                      expanded = true })
-            else
-                { id = JsonSerializer.Serialize((contextId, title))
-                  kind = TranscriptKind.Message
-                  summary = TranscriptSummary.plain (safeDisplay title)
-                  text = content
-                  complete = true
-                  state = ItemState.Complete
-                  expanded = true }
+            { id = JsonSerializer.Serialize((contextId, title))
+              kind = TranscriptKind.Message
+              summary = TranscriptSummary.plain (safeDisplay title)
+              text = content
+              complete = true
+              state = ItemState.Complete
+              expanded = true }
 
         let reader () =
             let saved = savedReader key |> Option.defaultWith (fun () -> TranscriptState())
@@ -688,30 +622,26 @@ module internal PanelControls =
                 TerminalKeys.bindAction bindings KeyActionId.PanelDismiss (fun () ->
                     renderDispatch frame ClientAction.Escape)
 
-                if not reading then
-                    for keyPress, delta in [ Key.Up, -1; Key.Down, 1 ] do
-                        bindings.Bind(
-                            KeyPress.Of keyPress,
-                            fun () ->
-                                let before = (reader ()).Layout(bindings.Bounds.Width, bindings.Bounds.Height)
-                                let after = before.MoveCursor(delta, false)
+                for keyPress, delta in [ Key.Up, -1; Key.Down, 1 ] do
+                    bindings.Bind(
+                        KeyPress.Of keyPress,
+                        fun () ->
+                            let before = (reader ()).Layout(bindings.Bounds.Width, bindings.Bounds.Height)
+                            let after = before.MoveCursor(delta, false)
 
-                                if before.Bookmark() = after.Bookmark() then
-                                    bindings.Focus.FocusVertical delta
-                                else
-                                    replaceReader key after
-                        )
+                            if before.Bookmark() = after.Bookmark() then
+                                bindings.Focus.FocusVertical delta
+                            else
+                                replaceReader key after
+                    )
 
                 if (reader ()).Selection.IsSome then
                     TerminalKeys.bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
                         replaceReader key ((reader ()).ClearSelection())))
         |> fun widget ->
-            if reading then
-                widget.FillHeight()
-            else
-                let available = max 1 (defaultArg height 18 - 4)
-                let layout = (reader ()).Layout(width, available)
-                widget.FixedHeight(max 1 (min available layout.Rows.Length))
+            let available = max 1 (defaultArg height 18 - 4)
+            let layout = (reader ()).Layout(width, available)
+            widget.FixedHeight(max 1 (min available layout.Rows.Length))
 
     let renderMissingMetadata (frame: PanelRenderFrame) =
         let state = frame.state
@@ -748,13 +678,9 @@ module internal PanelControls =
     let renderHeading (frame: PanelRenderFrame) =
         let state = frame.state
         let panel = frame.panel
-        let unread = frame.unread
         let rows = frame.rows
         let palette = frame.palette
-        let fileBrowser = TerminalLayout.isFileBrowser panel.name
-        let view = ClientState.conversation state
         let button = renderButton frame
-        let reading = panel.name = PanelKind.Reader
         let close = renderClose frame
 
         let activeCondition =
@@ -783,41 +709,7 @@ module internal PanelControls =
                           Ui.span ("✓ " + safeDisplay msg) (TerminalTheme.foreground palette.Accent) ]
                 | _ -> loadingSpans
 
-        if reading then
-            let reader = panel.reader |> Option.defaultValue ReaderPanelState.Empty
-
-            let prefix =
-                if reader.source = ReaderSource.Capture then
-                    "captured snapshot · "
-                else
-                    "file snapshot · "
-
-            let loading =
-                if panel.notice.IsNone && panel.request.IsSome then
-                    [ TerminalTheme.secondary palette " · Loading…" ]
-                else
-                    []
-
-            let statusSpans = feedbackSpans loading
-
-            rows.Add(
-                Ui.horizontal
-                    [ (Ui.spans
-                          Ellipsis
-                          [ TerminalTheme.strong palette (safeDisplay (prefix + reader.path)) :: statusSpans ])
-                          .FillWidth()
-                      button
-                          (if defaultArg unread false then
-                               "Back · new output"
-                           else
-                               "Back")
-                          close
-                      |> Ui.skipVertical ]
-                |> Ui.fixedHeight 1
-            )
-
-            panel.notice |> Option.iter (text >> rows.Add)
-        elif panel.name = PanelKind.Reference then
+        if panel.name = PanelKind.Reference then
             ()
         else
             let title =
@@ -826,6 +718,7 @@ module internal PanelControls =
                 | PanelKind.Setup -> "Provider setup"
                 | PanelKind.Notice -> "Alerts"
                 | PanelKind.Close -> "Close session"
+                | PanelKind.Leave -> "Leave"
                 | PanelKind.Item -> "Message actions"
                 | PanelKind.Call -> "Tool call"
                 | PanelKind.Rewind -> "Rewind prompt"
@@ -852,38 +745,20 @@ module internal PanelControls =
                     (TerminalTheme.foreground palette.Accent
                      |> Style.withAttributes TextAttributes.Bold)
 
-            if fileBrowser then
-                rows.Add(
-                    Ui.horizontal
-                        [ (Ui.spans
-                              Ellipsis
-                              [ [ emblem
-                                  TerminalTheme.strong palette (safeDisplay title)
-                                  TerminalTheme.secondary palette (safeDisplay (" · " + view.workdir)) ]
-                                @ statusSpans ])
-                              .FillWidth()
-                          button "Back" close |> Ui.skipVertical ]
-                    |> Ui.fixedHeight 1
-                )
-            else
-                rows.Add(
-                    Ui.horizontal
-                        [ (Ui.spans
-                              Ellipsis
-                              [ (emblem :: TerminalTheme.strong palette (safeDisplay title) :: statusSpans) ])
-                              .FillWidth()
-                          button "Back" close |> Ui.skipVertical ]
-                    |> Ui.fixedHeight 1
-                )
+            rows.Add(
+                Ui.horizontal
+                    [ (Ui.spans Ellipsis [ (emblem :: TerminalTheme.strong palette (safeDisplay title) :: statusSpans) ])
+                          .FillWidth()
+                      button "Back" close |> Ui.skipVertical ]
+                |> Ui.fixedHeight 1
+            )
 
-                rows.Add(
-                    Ui.spans
-                        Clip
-                        [ [ Ui.span
-                                (String.replicate (max 1 frame.width) "─")
-                                (TerminalTheme.foreground palette.Hairline) ] ]
-                    |> Ui.fixedHeight 1
-                )
+            rows.Add(
+                Ui.spans
+                    Clip
+                    [ [ Ui.span (String.replicate (max 1 frame.width) "─") (TerminalTheme.foreground palette.Hairline) ] ]
+                |> Ui.fixedHeight 1
+            )
 
             panel.notice
             |> Option.iter (fun n ->
@@ -1106,29 +981,6 @@ module internal PanelControls =
               (fun () ->
                   if panel.name <> PanelKind.Budget then
                       dispatch (ClientAction.SwitchPanel PanelKind.Budget)) ]
-
-    let renderWorkspaceDeck (frame: PanelRenderFrame) (onResetFiles: unit -> unit) =
-        let panel = frame.panel
-        let dispatch = renderDispatch frame
-        let changePage = renderChangePage frame
-
-        renderTabDeck
-            frame
-            [ "Files",
-              "Files",
-              panel.name = PanelKind.Files,
-              (fun () ->
-                  if panel.name = PanelKind.Files then
-                      onResetFiles ()
-                  else
-                      dispatch (ClientAction.SwitchPanel PanelKind.Files))
-              "Changes",
-              "Changes",
-              panel.name = PanelKind.Changes,
-              (fun () ->
-                  if panel.name <> PanelKind.Changes then
-                      changePage (PanelAction.SetWorkspaceOptions false)
-                      dispatch (ClientAction.SwitchPanel PanelKind.Changes)) ]
 
     let renderMenuHint (frame: PanelRenderFrame) (hint: string) =
         Ui.spans Ellipsis [ [ Ui.span (safeDisplay hint) (TerminalTheme.foreground frame.palette.Muted) ] ]

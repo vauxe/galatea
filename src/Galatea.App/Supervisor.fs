@@ -1,0 +1,116 @@
+namespace Galatea.App
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Runtime.InteropServices
+open System.Threading
+open System.Threading.Tasks
+
+/// The background host of an application data directory. An interactive launch starts it when no shared host is
+/// running; it outlives the terminal and exits after a period without clients or active Sessions.
+module internal Supervisor =
+    /// How long a background host waits without clients or running or waiting Sessions before it exits.
+    let idleExit = TimeSpan.FromMinutes 5.
+
+    let private startupLimit = TimeSpan.FromSeconds 60.
+
+    module private Native =
+        [<DllImport("libc", SetLastError = true)>]
+        extern int setsid()
+
+    let private sharedHost directory =
+        BackendDiscovery.list directory
+        |> Result.map (
+            List.tryPick (function
+                | HostRecord.Shared endpoint -> Some endpoint
+                | HostRecord.Standalone _ -> None)
+        )
+
+    /// Leaves the launching terminal: a new Unix session receives no hangup when the terminal closes, and
+    /// diagnostics go to the private log instead of the closed standard streams.
+    let detach directory =
+        if not (OperatingSystem.IsWindows()) then
+            Native.setsid () |> ignore
+
+        let log =
+            new StreamWriter(
+                new FileStream(
+                    BackendDiscovery.supervisorLog directory,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.Read
+                ),
+                AutoFlush = true
+            )
+
+        Console.SetOut log
+        Console.SetError log
+
+    let private launch () =
+        let executable =
+            Environment.ProcessPath |> Option.ofObj |> Option.defaultValue "dotnet"
+
+        let info =
+            ProcessStartInfo(executable, UseShellExecute = false, CreateNoWindow = true)
+
+        // A framework-dependent run names the application assembly; an apphost is the application itself.
+        if String.Equals(Path.GetFileNameWithoutExtension executable, "dotnet", StringComparison.OrdinalIgnoreCase) then
+            info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
+
+        info.ArgumentList.Add "host"
+        info.ArgumentList.Add "--background"
+        info.RedirectStandardInput <- true
+        info.RedirectStandardOutput <- true
+        info.RedirectStandardError <- true
+        let child = Process.Start info |> Option.ofObj |> Option.get
+        child.StandardInput.Close()
+        child
+
+    let private logTail directory =
+        try
+            File.ReadAllLines(BackendDiscovery.supervisorLog directory)
+            |> Array.filter (String.IsNullOrWhiteSpace >> not)
+            |> Array.tryLast
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException -> None
+
+    /// The running shared host's endpoint, starting the background host when none runs.
+    let ensure directory (cancellation: CancellationToken) =
+        task {
+            match sharedHost directory with
+            | Error detail -> return Error detail
+            | Ok(Some endpoint) -> return Ok endpoint
+            | Ok None ->
+                use child = launch ()
+                let deadline = DateTimeOffset.UtcNow + startupLimit
+                let mutable outcome = None
+
+                while outcome.IsNone do
+                    cancellation.ThrowIfCancellationRequested()
+
+                    match sharedHost directory with
+                    | Error detail -> outcome <- Some(Error detail)
+                    | Ok(Some endpoint) -> outcome <- Some(Ok endpoint)
+                    | Ok None when child.HasExited ->
+                        // Another launch can win the supervisor lock; its record appears shortly.
+                        do! Task.Delay(200, cancellation)
+
+                        match sharedHost directory with
+                        | Ok(Some endpoint) -> outcome <- Some(Ok endpoint)
+                        | _ ->
+                            let detail =
+                                logTail directory
+                                |> Option.defaultValue $"it exited with code %d{child.ExitCode}"
+
+                            outcome <- Some(Error("The background host did not start: " + detail))
+                    | Ok None when DateTimeOffset.UtcNow > deadline ->
+                        outcome <- Some(Error "The background host did not start within 60 seconds.")
+                    | Ok None -> do! Task.Delay(100, cancellation)
+
+                return outcome.Value
+        }
+
+    /// The running shared host's endpoint, if any.
+    let running directory = sharedHost directory

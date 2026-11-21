@@ -30,8 +30,6 @@ module internal ClientDrafts =
                 |> Option.bind _.editor
                 |> Option.defaultValue (TextEditor(message.text), -1L)
 
-            let references = submitted |> Option.map _.references |> Option.defaultValue []
-
             let markRecovered state =
                 { state with
                     drafts =
@@ -46,8 +44,7 @@ module internal ClientDrafts =
             let current = state.interaction.editors.TryFind key
 
             let canRestore =
-                (state.conversations.TryFind target
-                 |> Option.exists (fun view -> view.references.IsEmpty))
+                state.conversations.ContainsKey target
                 && (current
                     |> Option.exists (fun value ->
                         value.Version = clearedVersion && value.Text = "" && clearedVersion >= 0L))
@@ -56,14 +53,6 @@ module internal ClientDrafts =
                 let interaction =
                     { state.interaction with
                         editors = state.interaction.editors.Add(key, editor) }
-
-                let state =
-                    change
-                        target
-                        (fun view ->
-                            { view with
-                                references = references @ view.references })
-                        state
 
                 { state with interaction = interaction } |> markRecovered
             else
@@ -75,7 +64,6 @@ module internal ClientDrafts =
                                     message.id,
                                     { target = target
                                       text = message.text
-                                      references = references
                                       editor = editor
                                       admission = admission }
                                 ) } }
@@ -104,7 +92,6 @@ module internal ClientDrafts =
 
     let beginMessage
         (target: string)
-        (references: CapturedContent list)
         (id: string)
         (text: string)
         (origin: MessageOrigin)
@@ -122,15 +109,7 @@ module internal ClientDrafts =
             { state with
                 feedback = localFeedback ClientOperation.Message reason state },
             []
-        | Some _, None when not contextOnly && hasPendingCapture target state ->
-            { state with
-                feedback =
-                    localFeedback
-                        ClientOperation.Message
-                        ("Reference capture is still in progress. The draft has been kept; send after capture finishes.")
-                        state },
-            []
-        | Some _, None when String.IsNullOrWhiteSpace text && (contextOnly || references.IsEmpty) -> state, []
+        | Some _, None when String.IsNullOrWhiteSpace text -> state, []
         | Some _, None when
             int64 text.Length > ClientLimits.maxMessageUtf8Bytes
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
@@ -145,7 +124,7 @@ module internal ClientDrafts =
                                  ClientLimits.maxMessageUtf8Bytes
                          else
                              sprintf
-                                 "Message exceeds the %d-byte UTF-8 limit. Shorten it or add a file reference; the draft and references were kept."
+                                 "Message exceeds the %d-byte UTF-8 limit. Shorten it or reference a file with @path; the draft was kept."
                                  ClientLimits.maxMessageUtf8Bytes)
                         state },
             []
@@ -192,7 +171,6 @@ module internal ClientDrafts =
                         )
                   text = text
                   attachments = []
-                  captures = if contextOnly then [] else references |> List.map _.token
                   context_only = contextOnly
                   capture = capture }
 
@@ -226,20 +204,6 @@ module internal ClientDrafts =
             if contextOnly then
                 next, effects
             else
-                let captured = references |> List.map _.token |> Set.ofList
-
-                let next =
-                    if references.IsEmpty then
-                        next
-                    else
-                        change
-                            target
-                            (fun view ->
-                                { view with
-                                    references =
-                                        view.references |> List.filter (fun r -> not (captured.Contains r.token)) })
-                            next
-
                 // A new submission deliberately supersedes recovered delivery failures in
                 // that draft. Unresolved operations in other drafts remain owned there.
                 let feedback =
@@ -264,8 +228,7 @@ module internal ClientDrafts =
                             submitted =
                                 next.drafts.submitted.Add(
                                     id,
-                                    { references = references
-                                      editor = None
+                                    { editor = None
                                       recoveryPresented = false }
                                 ) } },
                 effects
@@ -301,9 +264,8 @@ module internal ClientDrafts =
 
         next
 
-    let submitDraft id target editorKey text editorVersion references (state: ClientSnapshot) =
-        let next, effects =
-            beginMessage target references id text MessageOrigin.Composer None state
+    let submitDraft id target editorKey text editorVersion (state: ClientSnapshot) =
+        let next, effects = beginMessage target id text MessageOrigin.Composer None state
 
         let accepted =
             next.pending.ContainsKey id
@@ -396,19 +358,10 @@ module internal ClientDrafts =
                             ("Return the retained newer draft before restoring another message.")
                             state },
                 []
-            | Some view ->
+            | Some _ ->
                 let newer =
                     { recovered = recovered
-                      editor = state.interaction.editor key
-                      references = view.references }
-
-                let state =
-                    change
-                        recovered.target
-                        (fun view ->
-                            { view with
-                                references = recovered.references })
-                        state
+                      editor = state.interaction.editor key }
 
                 { state with
                     interaction =
@@ -439,22 +392,15 @@ module internal ClientDrafts =
                     feedback =
                         localFeedback ClientOperation.Recovery "The originating conversation is unavailable." state },
                 []
-            | Some view ->
+            | Some _ ->
                 let current = state.interaction.editor key
 
                 let recovered =
                     { retained.recovered with
                         text = current.Text
-                        editor = current
-                        references = view.references }
+                        editor = current }
 
-                let next =
-                    change
-                        retained.recovered.target
-                        (fun value ->
-                            { value with
-                                references = retained.references })
-                        state
+                let next = state
 
                 { next with
                     interaction =

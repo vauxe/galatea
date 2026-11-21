@@ -9,23 +9,12 @@ open Galatea.Protocol
 let private directory =
     Path.GetFullPath(Path.Combine(Path.GetTempPath(), "project"))
 
-let private source =
-    { kind = CaptureKind.Diff
-      id = "diff-1"
-      version = Some "v1"
-      path = Some "src/a.fs"
-      baseVersion = Some "base"
-      target = Some "target"
-      rangeStart = Some 2L
-      rangeEnd = Some 9L }
-
 let private message target extra : Request =
     Request.Message(
         { id = "m"
           target = target
           text = "hello"
           attachments = [ "a.txt" ]
-          captures = [ "token" ]
           context_only = false
           capture = None }
         |> extra
@@ -48,12 +37,6 @@ let private binding model effort workdir tools : Request =
               permission_mode = None }
         )
     )
-
-let private workspace target action : Request =
-    Request.Workspace("w", { target = target; action = action })
-
-let private session = WorkspaceTarget.Session "s"
-let private root = WorkspaceTarget.Directory directory
 
 let private conversation: ConversationQuery =
     { query = Some "needle"
@@ -149,18 +132,7 @@ let private requests: (string * Request) list =
                 query = "tool"
                 cursor = Some "c"
                 page_size = 10 }
-      )
-      "workspace list", workspace session (WorkspaceAction.List(".", Some "c", 20, true))
-      "workspace search",
-      workspace root (WorkspaceAction.Search("src", "needle", WorkspaceSearchMode.Text, Some "k", 9))
-      "workspace preview line", workspace session (WorkspaceAction.Preview("a", PreviewPosition.Line 4, 100))
-      "workspace preview offset", workspace session (WorkspaceAction.Preview("a", PreviewPosition.Offset 4L, 100))
-      "workspace status", workspace root (WorkspaceAction.GitStatus(".", Some "c", 10))
-      "workspace diff", workspace root (WorkspaceAction.GitDiff("a", true, 5L, 200, Some "v"))
-      "workspace mkdir", workspace session (WorkspaceAction.Mkdir "new")
-      "workspace capture file", workspace session (WorkspaceAction.CaptureFile("a", 3L, Some 50, Some "v"))
-      "workspace capture file bare", workspace session (WorkspaceAction.CaptureFile("a", 0L, None, None))
-      "workspace capture text", workspace root (WorkspaceAction.CaptureText("body", source)) ]
+      ) ]
 
 let private problem raw =
     match Protocol.decode 65_536 raw with
@@ -202,11 +174,6 @@ let tests =
                   """{"kind":"history","id":"h","view":"content_bytes","session_id":"s"}"""
 
               refuses
-                  (Some "w")
-                  "$.source is required"
-                  """{"kind":"workspace","id":"w","operation":"capture","session_id":"s","text":"x"}"""
-
-              refuses
                   (Some "s")
                   "$.expected_version is required"
                   """{"kind":"settings","id":"s","operation":"set_defaults","values":{"model":"m"}}"""
@@ -220,11 +187,6 @@ let tests =
                   (Some "c")
                   "$.objective is not a known field"
                   """{"kind":"control","id":"c","control":"cancel","session":"s","objective":"x"}"""
-
-              refuses
-                  (Some "w")
-                  "$.cursor is not a known field"
-                  """{"kind":"workspace","id":"w","operation":"mkdir","session_id":"s","cursor":"x"}"""
 
               refuses
                   (Some "s")
@@ -253,11 +215,6 @@ let tests =
                   (Some "m")
                   "$.workdir cannot be null"
                   """{"kind":"message","id":"m","session":"main","text":"x","workdir":null}"""
-
-              refuses
-                  (Some "w")
-                  "$.cursor cannot be null"
-                  """{"kind":"workspace","id":"w","operation":"list","session_id":"s","cursor":null}"""
 
               refuses
                   (Some "h")
@@ -308,7 +265,7 @@ let tests =
 
               refuses
                   (Some "x")
-                  "$.kind must be one of: answer, quit_agent, message, sessions, control, workspace, settings, history, rename"
+                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename"
                   """{"kind":"nope","id":"x"}"""
 
               refuses
@@ -340,11 +297,6 @@ let tests =
                   (Some "h")
                   "$.page_size is outside its supported range."
                   """{"kind":"history","id":"h","view":"conversation","session_id":"s","page_size":33}"""
-
-              refuses
-                  (Some "w")
-                  "$ requires exactly one Session identity or absolute workdir."
-                  """{"kind":"workspace","id":"w","operation":"mkdir","path":"a"}"""
 
           testCase "line limits and invalid text refuse before decoding"
           <| fun () ->

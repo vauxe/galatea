@@ -16,8 +16,6 @@ type CommandCompletion private (query: string option, selected: int, matches: Co
         match name with
         | "Settings" -> [ "config"; "defaults" ]
         | "Warnings" -> [ "alerts"; "notices" ]
-        | "Changes" -> [ "diff"; "git" ]
-        | "Files" -> [ "tree" ]
         | "Tools" -> [ "access"; "permissions"; "mcp" ]
         | "Quit" -> [ "exit" ]
         | _ -> []
