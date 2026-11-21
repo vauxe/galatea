@@ -357,7 +357,6 @@ type Conversation =
       items: Map<string, ClientItem>
       includedInputs: Set<string>
       displayOrder: string list
-      toolDetails: Map<string, ClientItem list>
       cursor: string option
       historyLoaded: bool
       historyThrough: int64 option

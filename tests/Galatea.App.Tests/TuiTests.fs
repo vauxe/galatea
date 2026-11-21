@@ -95,7 +95,7 @@ let private call state _observation sequence =
       arguments = None
       result = None
       summary = None
-      approval = None
+      awaitingApproval = false
       problem = None }
 
 let private act action state =

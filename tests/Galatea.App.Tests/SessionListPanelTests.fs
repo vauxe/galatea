@@ -461,7 +461,7 @@ let tests =
                           arguments = None
                           result = None
                           summary = None
-                          approval = None
+                          awaitingApproval = false
                           problem = None }
 
                     let live =

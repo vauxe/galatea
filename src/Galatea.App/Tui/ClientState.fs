@@ -273,9 +273,7 @@ module internal ClientState =
     /// Admission belongs to the request, even after the shared question resolves or its panel closes.
     let userApprovalCall questionId (state: ClientSnapshot) =
         state.calls.TryFind questionId
-        |> Option.filter (fun call ->
-            call.approval
-            |> Option.exists (fun approval -> approval.reviewer = "user" && approval.status = "awaiting_user"))
+        |> Option.filter (fun call -> call.awaitingApproval)
 
     let pendingAnswers (state: ClientSnapshot) =
         state.pending

@@ -104,7 +104,7 @@ let tests =
         "client history state"
         [ testList
               "unit"
-              [ testCase "request contents keep search and details independent of transcript synchronization"
+              [ testCase "a search keeps the transcript read independent and does not complete it"
                 <| fun _ ->
                     let loading, effects =
                         seeded "main" "session" |> apply (ClientAction.LoadHistory(None, None))
@@ -129,38 +129,10 @@ let tests =
                             "search"
                             { ConversationQuery.empty with
                                 query = Some "needle" }
-                        |> send
-                            "detail"
-                            { ConversationQuery.empty with
-                                record = Some(RecordId.create "a/turn") }
 
-                    Expect.isTrue pending.pending[historyId].current "inspection preserves the transcript request"
-                    Expect.isTrue pending.pending["search"].current "details do not supersede search"
+                    Expect.isTrue pending.pending[historyId].current "a search preserves the transcript request"
 
-                    let detailed =
-                        receive
-                            (HistoryResponseFixtures.notification (
-                                "detail",
-                                HostJson.serializeToElement
-                                    {| entries =
-                                        [| {| id = "call:a/turn"
-                                              kind = "tool"
-                                              text = "detail"
-                                              sequence = 1L |} |] |}
-                            ))
-                            pending
-
-                    Expect.equal
-                        detailed.conversations["main"].toolDetails["a/turn"].Head.text
-                        "detail"
-                        "raw requests populate their detail destination"
-
-                    Expect.equal
-                        detailed.conversations["main"].historyRequest
-                        loading.conversations["main"].historyRequest
-                        "details leave synchronization pending"
-
-                    let searched, _ = answer "search" detailed
+                    let searched, _ = answer "search" pending
 
                     Expect.equal
                         searched.conversations["main"].historyRequest

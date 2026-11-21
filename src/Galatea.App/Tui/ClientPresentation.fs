@@ -83,11 +83,11 @@ module ClientPresentation =
         |> Option.bind _.summary
         |> Option.orElse item.summary
 
-    let private toolApproval (calls: Map<string, CallSnapshot>) (item: ClientItem) =
-        item.call
-        |> Option.bind calls.TryFind
-        |> Option.bind _.approval
-        |> Option.orElseWith (fun () -> item.metadata |> Option.bind _.approval)
+    /// Whether a tool call waits for the user's permission answer, from its live Call or its item.
+    let private awaitingApproval (calls: Map<string, CallSnapshot>) (item: ClientItem) =
+        match item.call |> Option.bind calls.TryFind with
+        | Some call -> call.awaitingApproval
+        | None -> item.metadata |> Option.exists _.awaiting_approval
 
     let private toolText calls (item: ClientItem) (itemText: string) problem =
         let resultItem =
@@ -148,17 +148,10 @@ module ClientPresentation =
         let request = callSummary calls item |> Option.bind _.detail |> Option.toList
 
         let approval =
-            toolApproval calls item
-            |> Option.map (fun approval ->
-                TranscriptPresentation.approvalLabel approval
-                + " ("
-                + approval.reviewer
-                + ")"
-                + (if approval.rationale = "" then
-                       ""
-                   else
-                       "\n" + ToolPresentation.literal approval.rationale))
-            |> Option.toList
+            if awaitingApproval calls item then
+                [ TranscriptPresentation.awaitingApproval ]
+            else
+                []
 
         (request @ approval @ failure @ result)
         |> List.filter (String.IsNullOrEmpty >> not)
@@ -189,7 +182,7 @@ module ClientPresentation =
                     | Some tool -> TranscriptPresentation.toolSummary tool (callSummary calls item) item.state
                     | None -> TranscriptPresentation.label item.label item.state
 
-            TranscriptPresentation.withApproval (toolApproval calls item) label
+            TranscriptPresentation.withApproval (awaitingApproval calls item) label
         elif kind = TranscriptKind.Compacted then
             match tryParseCompactionSummary item.text with
             | Some seamLabel -> TranscriptSummary.plain seamLabel
@@ -459,7 +452,6 @@ module ClientPresentation =
                     |> Option.exists (fun prior ->
                         obj.ReferenceEquals(prior.items, conversation.items)
                         && obj.ReferenceEquals(prior.displayOrder, conversation.displayOrder)
-                        && obj.ReferenceEquals(prior.toolDetails, conversation.toolDetails)
                         && prior.expanded = conversation.expanded
                         && prior.reveal = conversation.reveal)))
 
@@ -524,15 +516,13 @@ module ClientPresentation =
             | _ -> false
 
         let sourceChanged target (conversation: Conversation) =
-            let hasSource =
-                not conversation.items.IsEmpty || not conversation.toolDetails.IsEmpty
+            let hasSource = not conversation.items.IsEmpty
 
             match previous |> Option.bind (fun old -> old.conversations.TryFind target) with
             | None -> hasSource
             | Some prior ->
                 not (obj.ReferenceEquals(prior.items, conversation.items))
                 || not (obj.ReferenceEquals(prior.displayOrder, conversation.displayOrder))
-                || not (obj.ReferenceEquals(prior.toolDetails, conversation.toolDetails))
                 || affectedByCalls conversation.items
 
         let unread =

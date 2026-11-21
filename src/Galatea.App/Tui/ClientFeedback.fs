@@ -14,7 +14,6 @@ type ClientOperation =
     | Configuration
     | SessionMetadata
     | Search
-    | Detail
     | QuitAgent
     | RecordText
     | ContentBytes
@@ -33,7 +32,6 @@ type ClientOperation =
         | HistoryReadView.InputDraft _ -> ClientOperation.Control
         | HistoryReadView.RecordText _ -> ClientOperation.RecordText
         | HistoryReadView.ContentBytes _ -> ClientOperation.ContentBytes
-        | HistoryReadView.Conversation query when query.record.IsSome -> ClientOperation.Detail
         | HistoryReadView.Conversation query when query.query.IsSome -> ClientOperation.Search
         | HistoryReadView.Conversation _ -> ClientOperation.History
 

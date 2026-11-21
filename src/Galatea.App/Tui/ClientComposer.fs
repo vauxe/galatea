@@ -9,7 +9,7 @@ module ClientComposer =
     let jumpVisible state =
         let conversation = ClientState.conversation state
 
-        (not conversation.items.IsEmpty || not conversation.toolDetails.IsEmpty)
+        not conversation.items.IsEmpty
         && (state.interaction.readers.TryFind(ReaderKey.Conversation state.selected)
             |> Option.exists (fun reader -> not reader.Follow))
 

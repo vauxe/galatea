@@ -157,24 +157,21 @@ type CallTargetView =
         | _ -> false
 
 
-/// A call's permission status; it does not describe process completion. Derived calls wait for the user.
-type ApprovalSnapshot =
-    { reviewer: string
-      status: string
-      rationale: string }
-
 /// The facts a client needs about a displayed item.
 type ItemMetadata =
-    { starts_turn: bool option
-      included_inputs: string list option
-      approval: ApprovalSnapshot option
-      shell: ShellCapture option }
+    {
+        starts_turn: bool option
+        included_inputs: string list option
+        /// The call waits for the user's permission answer.
+        awaiting_approval: bool
+        shell: ShellCapture option
+    }
 
 module ItemMetadata =
     let empty =
         { starts_turn = None
           included_inputs = None
-          approval = None
+          awaiting_approval = false
           shell = None }
 
 /// A neutral retained conversation item.
@@ -202,14 +199,17 @@ type HistoryItem =
 
 /// A model step or tool call as the client tracks it, derived from tasks and streamed steps.
 type CallSnapshot =
-    { session: string
-      call: string
-      target: CallTargetView
-      state: CallRunState
-      sequence: int64
+    {
+        session: string
+        call: string
+        target: CallTargetView
+        state: CallRunState
+        sequence: int64
 
-      arguments: string option
-      result: string option
-      problem: string option
-      summary: ToolSummary option
-      approval: ApprovalSnapshot option }
+        arguments: string option
+        result: string option
+        problem: string option
+        summary: ToolSummary option
+        /// The task waits for the user's permission answer; this says nothing about whether it ran.
+        awaitingApproval: bool
+    }

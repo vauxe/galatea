@@ -155,31 +155,16 @@ module TranscriptPresentation =
 
             singleLine.Substring(0, cut).TrimEnd() + "…"
 
-    /// Approval status keys as the protocol sends them.
-    let approvalLabel (approval: ApprovalSnapshot) =
-        match approval.status with
-        | "reviewing" -> "Reviewing"
-        | "awaiting_user" -> "Awaiting approval"
-        | "approved" -> "Approved"
-        | "denied" -> "Approval denied"
-        | "failed" -> "Review failed"
-        | "cancelled" -> "Review cancelled"
-        | other -> other
+    let awaitingApproval = "Awaiting approval"
 
-    let private approvalOpen (approval: ApprovalSnapshot) =
-        approval.status = "reviewing" || approval.status = "awaiting_user"
-
-    let withApproval (approval: ApprovalSnapshot option) (summary: TranscriptSummary) =
-        match approval with
-        | None -> summary
-        | Some approval ->
-            let parts =
-                if approvalOpen approval then
-                    summary.parts |> List.filter (fun (role, _) -> role <> StatusPart)
-                else
-                    summary.parts
-
-            { parts = (StatusPart, approvalLabel approval) :: parts }
+    /// A call waiting for the user's permission answer shows that in place of its run state.
+    let withApproval (awaiting: bool) (summary: TranscriptSummary) =
+        if awaiting then
+            { parts =
+                (StatusPart, awaitingApproval)
+                :: (summary.parts |> List.filter (fun (role, _) -> role <> StatusPart)) }
+        else
+            summary
 
     /// The header of a tool Call: the host's summary, or the tool name when the host sent none.
     let toolSummary (tool: string) (summary: ToolSummary option) state =

@@ -61,7 +61,6 @@ module internal ClientNotifications =
                     { view with
                         items = local
                         displayOrder = view.displayOrder |> List.filter local.ContainsKey
-                        toolDetails = Map.empty
                         includedInputs = Set.empty
                         cursor = None
                         historyLoaded = false
@@ -119,16 +118,6 @@ module internal ClientNotifications =
                 { state with
                     calls = state.calls.Add(call.call, call) }
 
-            let next =
-                if state.calls.TryFind call.call = Some call then
-                    next
-                else
-                    change
-                        target
-                        (fun view ->
-                            { view with
-                                toolDetails = view.toolDetails.Remove call.call })
-                        next
 
             let next =
                 if call.state = CallRunState.Settled && call.problem.IsSome then
@@ -980,25 +969,6 @@ module internal ClientNotifications =
                             next
                     else
                         next, []
-                | ClientOperation.Detail, _ ->
-                    let next =
-                        ClientPanels.reply pending id (fun panel -> { panel with request = None }) next
-
-                    let groups = data.entries |> List.map ofHistoryItem |> List.groupBy _.call
-
-                    change
-                        pending.target
-                        (fun view ->
-                            let details =
-                                (view.toolDetails, groups)
-                                ||> List.fold (fun details (callId, records) ->
-                                    match callId with
-                                    | Some call -> details.Add(call, records)
-                                    | None -> details)
-
-                            { view with toolDetails = details })
-                        next,
-                    []
                 | _ ->
                     ClientPanels.reply
                         pending

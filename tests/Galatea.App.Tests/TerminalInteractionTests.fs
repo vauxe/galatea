@@ -2023,22 +2023,7 @@ let tests =
                                 do! presentation.TabToRegion("conversation", cancellation.Token)
                                 presentation.Push("\r")
 
-                                let! toolDetail =
-                                    expectRequest reader writer presentation cancellation.Token "tool detail" (function
-                                        | HistoryRequest(_, body) when ClientJson.text "record" body = "a1/tool-call" ->
-                                            true
-                                        | _ -> false)
-
-
-                                do!
-                                    sendQuery
-                                        writer
-                                        "history"
-                                        (Request.id toolDetail)
-                                        """{"entries":[]}"""
-                                        cancellation.Token
-
-
+                                // Expanding a call shows its stored outcome; it needs no further read.
                                 do! presentation.WaitFor("No output is available yet.", cancellation.Token)
 
 

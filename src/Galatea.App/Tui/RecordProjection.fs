@@ -39,11 +39,6 @@ module RecordProjection =
         | OutcomeKind.Cancelled -> ItemState.Interrupted
         | OutcomeKind.Unknown -> ItemState.Unknown
 
-    let private awaitingUser =
-        { reviewer = "user"
-          status = "awaiting_user"
-          rationale = "" }
-
     let private summary name (subject: string option) (outcome: OutcomeRecord option) =
         { action = name
           subject = subject
@@ -184,7 +179,7 @@ module RecordProjection =
                 if state = ItemState.Blocked then
                     Some
                         { ItemMetadata.empty with
-                            approval = Some awaitingUser }
+                            awaiting_approval = true }
                 else
                     None
             availability = availability (entry.call.arguments_complete && (outcome |> Option.forall _.complete)) }
@@ -317,11 +312,7 @@ module RecordProjection =
           result = result
           problem = problem
           summary = Some task.summary
-          approval =
-            if task.state = TaskRunState.Waiting then
-                Some awaitingUser
-            else
-                None }
+          awaitingApproval = task.state = TaskRunState.Waiting }
 
     /// The model request of a streaming turn.
     let modelCall session turn sequence (state: CallRunState) (problem: string option) : CallSnapshot =
@@ -334,4 +325,4 @@ module RecordProjection =
           result = None
           problem = problem
           summary = None
-          approval = None }
+          awaitingApproval = false }

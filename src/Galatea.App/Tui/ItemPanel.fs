@@ -219,7 +219,6 @@ module internal ItemPanel =
         wholeItem
         toolItem
         =
-        let current = frame.actions.current
 
         let state = frame.state
         let panel = frame.panel
@@ -239,17 +238,7 @@ module internal ItemPanel =
         let closeAction = ClientAction.ClosePanel
 
         let openDiagnostics () =
-            let latest = current ()
-
-            dispatchMany
-                [ ClientAction.OpenPanel PanelKind.Diagnostics
-                  match retained |> Option.bind _.call with
-                  | Some callId when not ((ClientState.conversation latest).toolDetails.ContainsKey callId) ->
-                      ClientState.queryHistory
-                          { ConversationQuery.empty with
-                              record = Some(RecordId.create callId) }
-                          latest
-                  | _ -> () ]
+            dispatchMany [ ClientAction.OpenPanel PanelKind.Diagnostics ]
 
         if panel.name = PanelKind.Item then
             let copy action () = dispatchMany [ closeAction; action ]
@@ -534,13 +523,8 @@ module internal ItemPanel =
         let toolDetails =
             retained
             |> Option.filter (fun item -> item.kind = ItemKind.Tool)
-            |> Option.map (fun item ->
-                let records =
-                    item.call |> Option.bind view.toolDetails.TryFind |> Option.defaultValue []
-
-                let recordsLoaded = item.call |> Option.exists view.toolDetails.ContainsKey
-
-                item, records, recordsLoaded)
+            // A call's diagnostics are its own record: the arguments and result the host stored.
+            |> Option.map (fun item -> item, [ item ], true)
 
         if diagnostics && toolDetails.IsNone then
             frame.details.Clear()

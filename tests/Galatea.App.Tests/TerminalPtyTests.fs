@@ -1390,13 +1390,7 @@ let private runKeyboardWorkflow () =
             settle ()
             write "\r"
 
-            let! toolDetail =
-                expectRequest "tool detail" (fun request ->
-                    text "kind" request = "history" && text "record" request = "a1/tool-call")
-
-
-            do! respond "history" (text "id" toolDetail) """{"messages":[],"tasks":[]}"""
-
+            // Expanding a call shows its stored outcome; it needs no further read.
             until (fun () -> screen.Contains "No output is available yet.") "ordinary tool outcome"
             Expect.isFalse (screen.Contains "inspection argument marker") "ordinary expansion omits argument detail"
             write "\t"

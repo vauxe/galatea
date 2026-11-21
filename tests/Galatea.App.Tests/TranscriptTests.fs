@@ -639,27 +639,21 @@ let tests =
 
                     Expect.equal (length SubjectPart) 72 "the subject is excerpted to 72 characters"
                     Expect.equal (length OutcomePart) 100 "the outcome is excerpted to 100 characters"
-                testCase "host command headers use structured approval states at narrow widths"
+                testCase "a call waiting for approval says so in place of its run state at narrow widths"
                 <| fun _ ->
                     let summary = hostSummary "Run on host" (Some "pwd") None
 
-                    for status, badge in
-                        [ "reviewing", "Reviewing"
-                          "awaiting_user", "Awaiting approval"
-                          "approved", "Approved"
-                          "denied", "Approval denied"
-                          "failed", "Review failed"
-                          "cancelled", "Review cancelled" ] do
+                    for awaiting, badge in [ true, "Awaiting approval"; false, "Run on host" ] do
                         let summary =
                             TranscriptPresentation.toolSummary "shell" summary Galatea.Tui.ItemState.Running
-                            |> TranscriptPresentation.withApproval (
-                                Some
-                                    { reviewer = "model"
-                                      status = status
-                                      rationale = "reason" }
-                            )
+                            |> TranscriptPresentation.withApproval awaiting
 
-                        Expect.equal (List.head summary.parts) (StatusPart, badge) "review leads"
+                        if awaiting then
+                            Expect.equal (List.head summary.parts) (StatusPart, badge) "the wait leads"
+                        else
+                            Expect.isFalse
+                                (summary.parts |> List.exists (fun (_, text) -> text = "Awaiting approval"))
+                                "a call that does not wait says nothing about approval"
 
                         for width in [ 40; 80; 120 ] do
                             let item =

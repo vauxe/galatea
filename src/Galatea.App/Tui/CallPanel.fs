@@ -20,9 +20,10 @@ module internal CallPanel =
         let call = state.calls.TryFind selectedCall
 
         let retained =
-            view.toolDetails.TryFind selectedCall
-            |> Option.defaultValue []
-            |> List.sortByDescending (fun record -> record.recordPosition |> Option.defaultValue 0L)
+            view.items
+            |> Map.toList
+            |> List.map snd
+            |> List.filter (fun item -> item.call = Some selectedCall)
 
         let blockedBySession =
             ClientState.selectedSession state
@@ -48,9 +49,8 @@ module internal CallPanel =
 
         let approvalLabel =
             call
-            |> Option.bind _.approval
-            |> Option.map (fun approval ->
-                TranscriptPresentation.approvalLabel approval + " (" + approval.reviewer + ")")
+            |> Option.filter _.awaitingApproval
+            |> Option.map (fun _ -> TranscriptPresentation.awaitingApproval)
 
         rows.Add(
             renderKvGrid

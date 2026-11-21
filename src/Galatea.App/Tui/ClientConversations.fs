@@ -15,7 +15,6 @@ module internal ClientConversations =
           items = Map.empty
           includedInputs = Set.empty
           displayOrder = []
-          toolDetails = Map.empty
           cursor = None
           historyLoaded = false
           historyThrough = None
@@ -49,21 +48,11 @@ module internal ClientConversations =
                 conversations = state.conversations.Add(target, changed)
                 presentationUpdates = state.presentationUpdates.Add target }
 
-    let tryItem id (view: Conversation) =
-        view.items.TryFind id
-        |> Option.orElseWith (fun () ->
-            view.toolDetails
-            |> Map.toSeq
-            |> Seq.collect snd
-            |> Seq.tryFind (fun item -> item.id = id))
+    let tryItem id (view: Conversation) = view.items.TryFind id
 
     let mapItem id changeItem (view: Conversation) =
         { view with
-            items = view.items |> Map.change id (Option.map changeItem)
-            toolDetails =
-                view.toolDetails
-                |> Map.map (fun _ records ->
-                    records |> List.map (fun item -> if item.id = id then changeItem item else item)) }
+            items = view.items |> Map.change id (Option.map changeItem) }
 
     let keyFor session state =
         state.conversations

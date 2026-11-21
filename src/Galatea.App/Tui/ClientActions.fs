@@ -416,11 +416,6 @@ module internal ClientActions =
         let view = conversation next
 
         match view.items.TryFind id with
-        | Some({ call = Some callId } as value) when view.expanded.Contains id && value.kind = ItemKind.Tool ->
-            readHistory
-                { ConversationQuery.empty with
-                    record = Some(RecordId.create callId) }
-                next
         | Some value when
             view.expanded.Contains id
             && value.availability = Some ContentAvailability.Chunked
@@ -727,23 +722,7 @@ module internal ClientActions =
             { state with
                 panelStates = state.panelStates.Add(state.selected, model) }
 
-        let opened, effects = dispatchAction (ClientAction.OpenPanel PanelKind.Call) next
-
-        if
-            opened.calls.ContainsKey callId
-            || (conversation opened).toolDetails.ContainsKey callId
-        then
-            opened, effects
-        elif (conversation opened).session.IsSome then
-            let loading, emitted =
-                readHistory
-                    { ConversationQuery.empty with
-                        record = Some(RecordId.create callId) }
-                    opened
-
-            loading, effects @ emitted
-        else
-            opened, effects
+        dispatchAction (ClientAction.OpenPanel PanelKind.Call) next
 
     and private actBacktrackEscape (state: ClientSnapshot) =
         if not (canBacktrack state) || state.panel.IsSome then

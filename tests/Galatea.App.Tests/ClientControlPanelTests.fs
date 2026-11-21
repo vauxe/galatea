@@ -44,7 +44,7 @@ let private call state =
 
       arguments = None
       result = None
-      approval = None
+      awaitingApproval = false
       summary = None
       problem = Some "Requires operator result" }
 
