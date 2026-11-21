@@ -50,8 +50,7 @@ module OscilloscopeView =
                 | None -> false)
 
         let isWorking =
-            sessionOpt
-            |> Option.exists (fun s -> s.state = SessionRunState.Running || s.running_calls > 0)
+            sessionOpt |> Option.exists (fun s -> s.state = SessionRunState.Running)
 
         if hasQuestion then ChoreographyState.Question
         elif assistantStreaming then ChoreographyState.Streaming

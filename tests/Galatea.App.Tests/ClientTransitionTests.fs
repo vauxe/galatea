@@ -37,17 +37,11 @@ let private session =
           tools = []
           permission_mode = SessionPermissionMode.Default }
       question = None
-      budget_owner = "s"
+      root = "s"
+      head = None
       budget_limit = None
-      balance = None
       instance = "fixture"
-      revision = 0L
-      history_position = 0L
-      path_position = 0L
-      active_calls = []
       tokens_charged = 0L
-      blocked_calls = []
-      running_calls = 0
       owner_host = None
       context =
         { estimated_tokens = None
@@ -95,50 +89,32 @@ let tests =
         "client transitions"
         [ testList
               "unit"
-              [ testCase
-                    "rewind snapshots replace history and ignore an older in-flight page without changing the draft"
+              [ testCase "a head that moves back reloads history, ignores an older in-flight page, and keeps the draft"
                 <| fun () ->
                     let step event state =
                         ClientTransition.update 120 40 event state
+
+                    let at head =
+                        ClientEvent.Received(Notification.Session { session with head = Some head })
 
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
                         |> withEditor (EditorKey.Message "main") (TextEditor("unsent draft"))
 
-                    let loading, effects =
-                        step
-                            (ClientEvent.Received(Notification.Session { session with history_position = 10L }))
-                            initial
-
+                    let loading, effects = step (at "10") initial
                     let first, _ = historyRequest effects
                     let loaded, _ = historyPage first 10L None [ 5L; 10L ] loading
 
-                    let pending, effects =
-                        step
-                            (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        revision = 1L
-                                        history_position = 15L }
-                            ))
-                            loaded
+                    // A head the client has not read starts a read after the newest record it holds.
+                    let pending, effects = step (at "15") loaded
+                    let stale, query = historyRequest effects
+                    Expect.equal query.after (Some 10L) "an unread head reads after the newest record"
 
-                    let stale, _ = historyRequest effects
-
-                    let rewound, effects =
-                        step
-                            (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        revision = 2L
-                                        history_position = 20L
-                                        path_position = 19L }
-                            ))
-                            pending
-
+                    // The head moving back to a record the client holds is a rewind.
+                    let rewound, effects = step (at "5") pending
                     let fresh, query = historyRequest effects
-                    Expect.isNone query.after "new selection reloads from a fresh boundary"
-                    Expect.isEmpty (ClientState.conversation rewound).items "old selected records disappear"
+                    Expect.isNone query.after "a rewind reloads the conversation from its head"
+                    Expect.isEmpty (ClientState.conversation rewound).items "old records disappear"
 
                     Expect.equal
                         rewound.interaction.editors[EditorKey.Message "main"].Text
@@ -155,11 +131,11 @@ let tests =
 
                     Expect.isTrue
                         ((ClientState.conversation restored).items.ContainsKey "input:5")
-                        "selected prefix is loaded"
+                        "the kept prefix is loaded"
 
                     Expect.isFalse
                         ((ClientState.conversation restored).items.ContainsKey "input:10")
-                        "removed suffix stays absent"
+                        "the removed suffix stays absent"
                 testCase "double Escape previews history and editing cancels the prime"
                 <| fun () ->
                     let initial, _ =
@@ -202,7 +178,12 @@ let tests =
 
                     let busy =
                         { initial with
-                            sessions = initial.sessions.Add(session.session, { session with running_calls = 1 }) }
+                            sessions =
+                                initial.sessions.Add(
+                                    session.session,
+                                    { session with
+                                        state = SessionRunState.Running }
+                                ) }
 
                     Expect.isFalse (ClientState.canBacktrack busy) "execution owns cancellation"
                     Expect.isFalse (ClientState.canBacktrack typed) "draft is not overwritten"
@@ -402,7 +383,6 @@ let tests =
                         |> receive (
                             Notification.Session
                                 { session with
-                                    revision = 2L
                                     state = SessionRunState.Idle }
                         )
 
@@ -564,76 +544,6 @@ let tests =
 
                         Expect.isSome (CommandAvailability.messageReason rejected) "the hint shares the admission rule"
 
-                testCase "Session queries and events share version ordering across reconnect"
-                <| fun _ ->
-                    let receive snapshot state =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Session snapshot)) state
-                        |> fst
-
-                    let old =
-                        { session with
-                            revision = 7L
-                            state = SessionRunState.Running }
-
-                    let initial = ClientState.create (absolutePath "/project") "main" |> receive old
-
-                    let offline, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "lost") initial
-
-                    let reconnect, requests =
-                        (ClientTransition.update 120 40) ClientEvent.Reconnected offline
-
-                    let id =
-                        requests
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Sessions(id, query)) when query.session_id = Some "s" ->
-                                Expect.isTrue query.include_ended "reconnect includes Sessions ended during the gap"
-                                Some id
-                            | _ -> None)
-
-                    let ended =
-                        { old with
-                            revision = 9L
-                            state = SessionRunState.Closed }
-
-                    let answer = HostJson.serializeToElement {| entries = [| ended |] |}
-
-                    let refreshed, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, answer)))
-                            reconnect
-
-                    let afterOldEvent = receive old refreshed
-
-                    Expect.equal
-                        afterOldEvent.sessions["s"].state
-                        SessionRunState.Closed
-                        "late live state cannot overwrite a newer query"
-
-                    let stillOld, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "restart") afterOldEvent
-
-                    let replacement, _ =
-                        (ClientTransition.update 120 40) ClientEvent.Reconnected stillOld
-
-                    let restarted =
-                        { old with
-                            instance = "replacement"
-                            revision = 1L
-                            state = SessionRunState.Idle }
-
-                    let current = receive restarted replacement |> receive ended
-
-                    Expect.equal
-                        current.sessions["s"].instance
-                        "replacement"
-                        "old instance cannot overwrite new connection state"
-
-                    Expect.equal
-                        current.sessions["s"].state
-                        SessionRunState.Idle
-                        "revision restarts within a new instance"
-
                 testCase "a newer metadata response survives an older intervening live snapshot"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
@@ -655,7 +565,6 @@ let tests =
 
                     let live =
                         { session with
-                            revision = 2L
                             state = SessionRunState.Running }
 
                     let withLive, _ =
@@ -663,7 +572,6 @@ let tests =
 
                     let newest =
                         { live with
-                            revision = 3L
                             state = SessionRunState.Closed }
 
                     let response = HostJson.serializeToElement {| entries = [| newest |] |}
@@ -782,239 +690,6 @@ let tests =
                         Expect.isError
                             (Protocol.decode 4096 ("{\"kind\":\"sessions\",\"id\":\"invalid\"," + fields + "}"))
                             "malformed stable fields fail at the protocol boundary"
-
-                testCase "shared history repair fills every page and coalesces newer snapshots without changing drafts"
-                <| fun () ->
-                    let initial =
-                        ClientState.create (absolutePath "/project") "main"
-                        |> withEditor (EditorKey.Message "main") (TextEditor("unsent draft"))
-
-                    let first, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session { session with history_position = 10L }))
-                            initial
-
-                    let id, query = historyRequest effects
-                    Expect.equal query.through (Some 10L) "first read uses its Session cutoff"
-                    let loaded, _ = historyPage id 10L (Some "older") [ 10L ] first
-                    Expect.equal (ClientState.conversation loaded).historyThrough (Some 10L) "initial window accepted"
-
-                    let repairing, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        revision = 1L
-                                        history_position = 50L }
-                            ))
-                            loaded
-
-                    let id, query = historyRequest effects
-
-                    Expect.equal
-                        (query.after, query.through)
-                        (Some 10L, Some 50L)
-                        "repair reads only the missing interval"
-
-                    let newer, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Session
-                                    { session with
-                                        revision = 2L
-                                        history_position = 55L }
-                            ))
-                            repairing
-
-                    Expect.isEmpty effects "newer snapshot does not create a concurrent history read"
-
-                    let live, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 1L "live result"))
-                            newer
-
-                    let partial, effects =
-                        historyPage id 50L (Some "gap-page") (List.rev [ 19L .. 50L ]) live
-
-                    Expect.equal
-                        (ClientState.conversation partial).historyThrough
-                        (Some 10L)
-                        "partial repair cannot claim coverage"
-
-                    Expect.stringContains
-                        (ClientChrome.details partial)
-                        "History: syncing to the received Session snapshot."
-                        "partial history remains visibly incomplete"
-
-                    let id, query = historyRequest effects
-
-                    Expect.equal
-                        (query.after, query.through, query.cursor)
-                        (Some 10L, Some 50L, Some "gap-page")
-                        "continuation keeps its original interval"
-
-                    let repaired, effects = historyPage id 50L None (List.rev [ 11L .. 18L ]) partial
-
-                    Expect.equal
-                        (ClientState.conversation repaired).historyThrough
-                        (Some 50L)
-                        "all gap pages are accepted"
-
-                    for position in 10L .. 50L do
-                        Expect.isTrue
-                            ((ClientState.conversation repaired).items.ContainsKey("input:" + string position))
-                            "no missing history item"
-
-                    Expect.equal
-                        (ClientState.conversation repaired).cursor
-                        (Some "older")
-                        "repair does not replace the older-history cursor"
-
-                    Expect.equal
-                        (ClientState.conversation repaired).items["stream:turn"].text
-                        "live result"
-                        "live result survives backfill"
-
-                    Expect.equal
-                        repaired.interaction.editors[(EditorKey.Message "main")].Text
-                        "unsent draft"
-                        "shared history does not edit local input"
-
-                    let id, query = historyRequest effects
-
-                    Expect.equal
-                        (query.after, query.through)
-                        (Some 50L, Some 55L)
-                        "coalesced update begins after completed repair"
-
-                    let current, effects = historyPage id 55L None (List.rev [ 51L .. 55L ]) repaired
-                    Expect.equal (ClientState.conversation current).historyThrough (Some 55L) "latest snapshot reached"
-                    Expect.isEmpty effects "caught-up view stops querying"
-
-                    Expect.isFalse
-                        ((ClientChrome.details current).Contains("History:"))
-                        "caught-up view clears its sync indicator"
-                testCase "Session snapshots restore active tools and reject stale notifications after completion"
-                <| fun () ->
-                    let active: CallSnapshot =
-                        { session = "s"
-                          call = "tool"
-                          target = (CallTargetView.Tool "read_file")
-                          state = CallRunState.Running
-                          sequence = 5L
-
-                          arguments = Some "{}"
-                          result = None
-                          approval = None
-                          summary = None
-                          problem = None }
-
-                    let running =
-                        { session with
-                            history_position = 5L
-                            active_calls = [ active ]
-                            running_calls = 1 }
-
-                    let restored, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session running))
-                            (ClientState.create (absolutePath "/project") "main")
-
-                    Expect.equal restored.calls["tool"] active "reconnect restores current tool details"
-                    let firstId, _ = historyRequest effects
-
-                    let finished =
-                        { running with
-                            revision = 2L
-                            history_position = 9L
-                            active_calls = []
-                            running_calls = 0 }
-
-                    let ended, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Session finished)) restored
-
-                    Expect.isFalse (ended.calls.ContainsKey "tool") "fresh snapshot removes stale running state"
-
-                    let caughtUp, effects = historyPage firstId 5L None [] ended
-                    let id, query = historyRequest effects
-
-                    Expect.equal
-                        (query.after, query.through)
-                        (Some 5L, Some 9L)
-                        "completion is recovered from retained history"
-
-                    let completed =
-                        { historyItem 9L with
-                            id = "call:a/tool"
-                            kind = ItemKind.Tool
-                            call = Some "tool"
-                            state = Some ItemState.Settled
-                            text = Some "saved result" }
-
-                    let data =
-                        HostJson.serializeToElement
-                            {| snapshot = 9L
-                               cursor = (None: string option)
-                               entries = [ completed ] |}
-
-                    let settled, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, data)))
-                            caughtUp
-
-                    Expect.equal
-                        (ClientState.conversation settled).items["call:a/tool"].text
-                        "saved result"
-                        "retained result replaces stale tool display"
-
-                testCase "history repair rejects a response from the wrong snapshot"
-                <| fun () ->
-                    let initial, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session { session with history_position = 10L }))
-                            (ClientState.create (absolutePath "/project") "main")
-
-                    let id, _ = historyRequest effects
-                    let rejected, effects = historyPage id 11L None [ 11L ] initial
-
-                    Expect.isNone
-                        (ClientState.conversation rejected).historyThrough
-                        "mismatched reply cannot advance coverage"
-
-                    Expect.isEmpty (ClientState.conversation rejected).items "mismatched content is not accepted"
-                    Expect.isSome rejected.notice "failure is visible"
-
-                    Expect.stringContains
-                        (ClientChrome.details rejected)
-                        "History: incomplete; reload history to retry."
-                        "failure leaves a visible history gap"
-
-                    Expect.isEmpty effects "a bad response does not create a retry loop"
-                testCase "Session codec requires a valid history boundary"
-                <| fun () ->
-                    let encoded =
-                        Protocol.encode (Notification.Session { session with history_position = 42L })
-
-                    Expect.equal
-                        (ClientProtocol.decode 4096 encoded)
-                        (Ok(Notification.Session { session with history_position = 42L }))
-                        "boundary crosses the wire"
-
-                    for field in
-                        [ ""
-                          "\"history_position\":-1,"
-                          "\"history_position\":1.5,"
-                          "\"history_position\":null," ] do
-                        let node =
-                            System.Text.Json.Nodes.JsonNode.Parse encoded |> Option.ofObj |> Option.get
-
-                        node.AsObject().Remove "history_position" |> ignore
-                        let raw = node.ToJsonString()
-                        let malformed = "{" + field + raw.Substring 1
-
-                        Expect.isError
-                            (ClientProtocol.decode 4096 malformed)
-                            "missing or invalid cutoff cannot become zero"
 
                 testCase "retained History DTOs preserve options parts and typed metadata"
                 <| fun _ ->
@@ -1200,8 +875,7 @@ let tests =
                 <| fun _ ->
                     let running =
                         { session with
-                            state = SessionRunState.Running
-                            running_calls = 1 }
+                            state = SessionRunState.Running }
 
                     let initial = ClientState.create (absolutePath "/project") "main"
 
@@ -1814,72 +1488,6 @@ let tests =
                         Expect.isSome rejected.notice "metadata failure is visible"
                         Expect.isEmpty effects "invalid metadata cannot start history repair"
 
-                testCase "empty or late archived metadata cannot invent or replace a live binding"
-                <| fun _ ->
-                    let selected, effects =
-                        ClientState.create (absolutePath "/client-cwd") "draft"
-                        |> apply (ClientAction.SelectSession "archived")
-
-                    let requestId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
-                            | _ -> None)
-
-                    let empty = HostJson.serializeToElement {| entries = Array.empty<obj> |}
-
-                    let unavailable, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", requestId, empty)))
-                            selected
-
-                    Expect.isNone (ClientState.selectedSession unavailable) "empty exact lookup stays unavailable"
-                    Expect.equal (ClientState.conversation unavailable).workdir "" "no cwd fallback"
-                    Expect.isSome (ClientState.metadataFailure "archived" unavailable) "failure supports retry"
-
-                    let retrying, effects =
-                        apply ClientAction.RefreshSelectedSessionMetadata unavailable
-
-                    let retryId =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
-                            | _ -> None)
-
-                    let live =
-                        { session with
-                            session = "archived"
-                            selector = "archived"
-                            revision = 2L
-                            binding =
-                                { session.binding with
-                                    workdir = (absolutePath "/live-work") } }
-
-                    let updated, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Session live)) retrying
-
-                    Expect.isNone (ClientState.metadataFailure "archived" updated) "live metadata resolves the failure"
-                    Expect.isNone updated.notice "the resolved metadata failure disappears from notices too"
-
-                    let stale =
-                        { live with
-                            revision = 1L
-                            binding =
-                                { live.binding with
-                                    workdir = (absolutePath "/old-work") } }
-
-                    let response = HostJson.serializeToElement {| entries = [| stale |] |}
-
-                    let afterLate, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", retryId, response)))
-                            updated
-
-                    Expect.equal
-                        (ClientState.selectedSession afterLate).Value.binding.workdir
-                        (absolutePath "/live-work")
-                        "late lookup cannot replace live metadata"
-
                 testCase "visiting a child source routes by identity and Back returns to the originating Session"
                 <| fun _ ->
                     let initial, _ =
@@ -1892,7 +1500,8 @@ let tests =
                             session = "child"
                             selector = "child"
                             parent = Some "s"
-                            budget_owner = "s" }
+                            root = "s"
+                            head = None }
 
                     let initial, _ =
                         (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Session child)) initial

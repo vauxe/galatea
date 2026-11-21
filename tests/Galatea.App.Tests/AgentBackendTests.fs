@@ -301,7 +301,6 @@ let private projectionTests =
                   BackendProjection.snapshot
                       context
                       None
-                      1L
                       SessionState.Idle
                       None
                       { view with
@@ -387,10 +386,9 @@ let private projectionTests =
                     owner = None }
 
               let first, state = Presentation.session context observed Presentation.empty
-              let second, state = Presentation.session context observed state
+              let second, _ = Presentation.session context observed state
               Expect.hasLength first 1 "first snapshot"
-              Expect.isEmpty second "unchanged"
-              Expect.equal state.revision 2L "revisions still advance" ]
+              Expect.isEmpty second "unchanged" ]
 
 // End-to-end fixtures: the backend behind the in-process transport.
 
@@ -496,17 +494,17 @@ type private Client(connection: IClientConnection) =
             return! this.WaitFor((fun n -> if Response.matches request n then Some n else None), "response")
         }
 
-    /// Waits for an idle snapshot of a Session that has reached a history position.
+    /// Waits for an idle snapshot of a Session after it stored a message at `position` or later.
     member this.Idle(session: string, position: int64) =
         this.WaitFor(
-            (function
-            | Notification.Session s when
-                s.session = session
-                && s.state = SessionRunState.Idle
-                && s.history_position >= position
-                ->
-                Some s
-            | _ -> None),
+            (fun _ ->
+                this.Received
+                |> List.skipWhile (function
+                    | Notification.Message message -> not (message.session = session && message.sequence >= position)
+                    | _ -> position > 0L)
+                |> List.tryPick (function
+                    | Notification.Session s when s.session = session && s.state = SessionRunState.Idle -> Some s
+                    | _ -> None)),
             "Session became idle"
         )
 
@@ -680,13 +678,16 @@ let private e2eTests =
                       Expect.equal question.options [ "Deny"; "Approve once"; "Always allow" ] "approval choices"
                       Expect.stringContains question.text "Always allow adds: run(make)" "the rule is named"
 
-                      let call = waiting.active_calls |> List.find (fun call -> call.call = question.id)
-                      Expect.equal call.state CallRunState.Blocked "the call is blocked"
+                      let! blocked =
+                          client.WaitFor(
+                              (function
+                              | Notification.Task task when task.session = session && task.state = TaskRunState.Waiting ->
+                                  Some task
+                              | _ -> None),
+                              "the waiting task"
+                          )
 
-                      Expect.equal
-                          (call.approval |> Option.map _.status)
-                          (Some "awaiting_user")
-                          "the existing approval UI applies"
+                      Expect.equal blocked.name "run" "the waiting task is the call that needs approval"
 
                       let! answered = client.Ask(Request.Answer("a1", session, question.id, "Approve once"))
                       acceptedOf answered |> ignore
@@ -886,7 +887,7 @@ let private e2eTests =
                       Expect.equal (problemOf refused) "The Session is closed." "a closed Session refuses input"
                   })
 
-          testCaseTask "rewinding before an input abandons it and moves the path position"
+          testCaseTask "rewinding before an input abandons it and moves the head back"
           <| fun () ->
               let model = FakeModel()
               model.Reply("first answer", [])
@@ -905,16 +906,18 @@ let private e2eTests =
 
                       let! after =
                           client.WaitFor(
-                              (function
-                              | Notification.Session s when
-                                  s.session = session && s.path_position > before.path_position
-                                  ->
-                                  Some s
-                              | _ -> None),
-                              "the path position moves"
+                              (fun _ ->
+                                  // The newest snapshot of the Session, which follows the idle one read before.
+                                  client.Received
+                                  |> List.choose (function
+                                      | Notification.Session s when s.session = session -> Some s
+                                      | _ -> None)
+                                  |> List.tryLast
+                                  |> Option.filter (fun s -> s.head <> before.head)),
+                              "the head moves"
                           )
 
-                      Expect.isGreaterThan after.path_position 0L "abandoned messages are behind the path"
+                      Expect.isSome after.head "the head moves back to an earlier message"
                       let! entries = historyOf client "h1" session
 
                       Expect.equal

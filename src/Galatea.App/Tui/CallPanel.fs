@@ -26,7 +26,7 @@ module internal CallPanel =
 
         let blockedBySession =
             ClientState.selectedSession state
-            |> Option.exists (fun selected -> List.contains selectedCall selected.blocked_calls)
+            |> Option.exists (fun selected -> List.contains selectedCall (ClientState.blockedCalls selected state))
 
         let blocked =
             match call with

@@ -883,106 +883,6 @@
       "required": [],
       "additionalProperties": false
     },
-    "SnapshotWire.Call": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        },
-        "call": {
-          "type": "string"
-        },
-        "target": {
-          "type": "string"
-        },
-        "target_kind": {
-          "type": "string"
-        },
-        "state": {
-          "type": "string",
-          "enum": [
-            "admitted",
-            "running",
-            "settled",
-            "blocked"
-          ]
-        },
-        "sequence": {
-          "type": "integer"
-        },
-        "arguments": {
-          "type": "string"
-        },
-        "result": {
-          "type": "string"
-        },
-        "problem": {
-          "type": "string"
-        },
-        "summary": {
-          "type": "object",
-          "properties": {
-            "action": {
-              "type": "string"
-            },
-            "subject": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "outcome": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "detail": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "action",
-            "subject",
-            "outcome",
-            "detail"
-          ]
-        },
-        "approval": {
-          "type": "object",
-          "properties": {
-            "reviewer": {
-              "type": "string"
-            },
-            "status": {
-              "type": "string"
-            },
-            "rationale": {
-              "type": "string"
-            }
-          },
-          "required": [
-            "reviewer",
-            "status",
-            "rationale"
-          ]
-        }
-      },
-      "required": [
-        "session",
-        "call",
-        "target",
-        "state",
-        "sequence"
-      ],
-      "additionalProperties": false
-    },
     "SnapshotWire.Snapshot": {
       "type": "object",
       "properties": {
@@ -991,9 +891,6 @@
         },
         "instance": {
           "type": "string"
-        },
-        "revision": {
-          "type": "integer"
         },
         "session": {
           "type": "string"
@@ -1008,6 +905,12 @@
           "type": "string"
         },
         "parent": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "head": {
           "type": "string"
         },
         "state": {
@@ -1081,161 +984,10 @@
             "permission_mode"
           ]
         },
-        "budget_owner": {
-          "type": "string"
-        },
         "budget_limit": {
           "type": "integer"
         },
-        "balance": {
-          "type": "integer"
-        },
-        "history_position": {
-          "type": "integer"
-        },
-        "path_position": {
-          "type": "integer"
-        },
-        "active_calls": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "session": {
-                "type": "string"
-              },
-              "call": {
-                "type": "string"
-              },
-              "target": {
-                "type": "string"
-              },
-              "target_kind": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "state": {
-                "type": "string",
-                "enum": [
-                  "admitted",
-                  "running",
-                  "settled",
-                  "blocked"
-                ]
-              },
-              "sequence": {
-                "type": "integer"
-              },
-              "arguments": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "result": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "problem": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "summary": {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "properties": {
-                  "action": {
-                    "type": "string"
-                  },
-                  "subject": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "outcome": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "detail": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "action",
-                  "subject",
-                  "outcome",
-                  "detail"
-                ]
-              },
-              "approval": {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "properties": {
-                  "reviewer": {
-                    "type": "string"
-                  },
-                  "status": {
-                    "type": "string"
-                  },
-                  "rationale": {
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "reviewer",
-                  "status",
-                  "rationale"
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "session",
-              "call",
-              "target",
-              "target_kind",
-              "state",
-              "sequence",
-              "arguments",
-              "result",
-              "problem",
-              "summary",
-              "approval"
-            ]
-          }
-        },
         "tokens_charged": {
-          "type": "integer"
-        },
-        "blocked_calls": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "running_calls": {
           "type": "integer"
         },
         "owner_host": {
@@ -1271,19 +1023,13 @@
       },
       "required": [
         "instance",
-        "revision",
         "session",
         "selector",
         "preview",
+        "root",
         "state",
         "binding",
-        "budget_owner",
-        "history_position",
-        "path_position",
-        "active_calls",
         "tokens_charged",
-        "blocked_calls",
-        "running_calls",
         "context"
       ],
       "additionalProperties": false

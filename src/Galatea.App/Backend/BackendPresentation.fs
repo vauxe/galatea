@@ -11,7 +11,6 @@ open ResultWorkflow
 /// the results of the pure transitions below; durable facts stay in the store.
 type internal Presentation =
     {
-        revision: int64
         /// The message each Session's streaming model step follows, from its first delta until its turn is stored.
         steps: Map<SessionId, MessageId option>
         /// The last snapshot published for each Session, so unchanged snapshots are skipped.
@@ -31,8 +30,7 @@ type internal Observed =
 
 module internal Presentation =
     let empty =
-        { revision = 0L
-          steps = Map.empty
+        { steps = Map.empty
           presented = Map.empty
           selectors = Map.empty }
 
@@ -60,28 +58,24 @@ module internal Presentation =
         | Event.PermissionRequested _
         | Event.SessionChanged _ -> true
 
-    /// A new revision of a Session snapshot.
+    /// The current snapshot of an observed Session.
     let stamp context (observed: Observed) presentation =
-        let revision = presentation.revision + 1L
         let id = observed.view.session.id
 
         BackendProjection.snapshot
             context
             (presentation.selectors.TryFind id)
-            revision
             observed.state
             observed.owner
-            observed.view,
-        { presentation with
-            revision = revision }
+            observed.view
 
     /// A snapshot notification when the Session changed since the last one published.
     let session context (observed: Observed) presentation =
-        let snapshot, presentation = stamp context observed presentation
+        let snapshot = stamp context observed presentation
         let id = observed.view.session.id
 
         match presentation.presented.TryFind id with
-        | Some prior when { prior with revision = 0L } = { snapshot with revision = 0L } -> [], presentation
+        | Some prior when prior = snapshot -> [], presentation
         | _ ->
             [ Notification.Session snapshot ],
             { presentation with

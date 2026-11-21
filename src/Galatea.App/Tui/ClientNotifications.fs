@@ -31,7 +31,6 @@ module internal ClientNotifications =
                         historyThrough =
                             if v.session = Some snapshot.session then
                                 v.historyThrough
-                                |> Option.filter (fun position -> position <= snapshot.history_position)
                             else
                                 None
                         historyRequest =
@@ -83,9 +82,7 @@ module internal ClientNotifications =
         { next with pending = pending }
 
     let private canClearAttention (snapshot: SessionSnapshot) =
-        snapshot.question.IsNone
-        && snapshot.blocked_calls.IsEmpty
-        && snapshot.state <> SessionRunState.Waiting
+        snapshot.question.IsNone && snapshot.state <> SessionRunState.Waiting
 
     let private showNewQuestion key (snapshot: SessionSnapshot) (state: ClientSnapshot) (next: ClientSnapshot) =
         let previousQuestion =
@@ -159,25 +156,10 @@ module internal ClientNotifications =
 
             next, []
 
-    let private receivedCall (call: CallSnapshot) (state: ClientSnapshot) =
-        if
-            state.sessions.TryFind call.session
-            |> Option.exists (fun snapshot ->
-                call.sequence < snapshot.path_position
-                || snapshot.history_position > 0L
-                   && call.sequence <= snapshot.history_position
-                   && not (snapshot.active_calls |> List.exists (fun active -> active.call = call.call)))
-        then
-            state, []
-        else
-            applyCall call state
-
     let private applySession (snapshot: SessionSnapshot) (state: ClientSnapshot) =
         let previousOpt = state.sessions.TryFind snapshot.session
 
-        let pathChanged =
-            previousOpt
-            |> Option.exists (fun previous -> previous.path_position <> snapshot.path_position)
+        let pathChanged = headRewound snapshot state
 
         let bindingChanged =
             previousOpt
@@ -255,18 +237,16 @@ module internal ClientNotifications =
             else
                 next.capabilities
 
+        // A Session with nothing running or waiting has no live Calls, even if their settling events were missed.
         let next =
-            { next with
-                calls =
-                    next.calls
-                    |> Map.filter (fun _ call -> call.session <> snapshot.session || call.state = CallRunState.Settled) }
-
-        let next, callEffects =
-            ((next, []), snapshot.active_calls)
-            ||> List.fold (fun (current, effects) call ->
-                let updated, more = receivedCall call current
-
-                updated, effects @ more)
+            if snapshot.state = SessionRunState.Idle || snapshot.state = SessionRunState.Closed then
+                { next with
+                    calls =
+                        next.calls
+                        |> Map.filter (fun _ call ->
+                            call.session <> snapshot.session || call.state = CallRunState.Settled) }
+            else
+                next
 
         let next, effects =
             { next with
@@ -287,17 +267,28 @@ module internal ClientNotifications =
                                 pending)
                     else
                         next.pending }
-            |> synchronizeHistory false key
+            |> fun current ->
+                // A head this client has not read means it has not loaded the conversation or missed records, as
+                // after reconnecting.
+                let view = current.conversations[key]
 
-        showNewQuestion key snapshot state next, callEffects @ effects
+                let wasLoaded =
+                    state.conversations.TryFind key
+                    |> Option.exists (fun previous -> previous.historyLoaded)
+
+                if
+                    (pathChanged || missingHead snapshot current)
+                    && (key = current.selected || view.historyLoaded || wasLoaded)
+                    && view.historyRequest.IsNone
+                then
+                    history false key None None current
+                else
+                    current, []
+
+        showNewQuestion key snapshot state next, effects
 
     let private receivedSession (snapshot: SessionSnapshot) (state: ClientSnapshot) =
-        if
-            state.sessionInstance |> Option.exists ((<>) snapshot.instance)
-            || (state.sessions.TryFind snapshot.session
-                |> Option.exists (fun previous ->
-                    previous.instance = snapshot.instance && previous.revision > snapshot.revision))
-        then
+        if state.sessionInstance |> Option.exists ((<>) snapshot.instance) then
             state, []
         else
             applySession snapshot state
@@ -955,8 +946,6 @@ module internal ClientNotifications =
                             next.conversations[pending.target].reveal
                             { query with cursor = freshCursor }
                             next
-                    elif snapshot.IsSome then
-                        synchronizeHistory false pending.target next
                     else
                         next, []
                 | ClientOperation.Detail, _ ->
@@ -1100,16 +1089,7 @@ module internal ClientNotifications =
     let private receivedDelta session turn reasoning text (state: ClientSnapshot) =
         let current = state.calls.TryFind turn
 
-        let replaced =
-            state.sessions.TryFind session
-            |> Option.exists (fun snapshot ->
-                snapshot.path_position > 0L
-                && (current |> Option.forall (fun call -> call.sequence < snapshot.path_position)))
-
-        if
-            replaced
-            || (current |> Option.exists (fun c -> c.state <> CallRunState.Running))
-        then
+        if current |> Option.exists (fun c -> c.state <> CallRunState.Running) then
             state, []
         else
             let target = keyFor session state
@@ -1144,19 +1124,12 @@ module internal ClientNotifications =
             else
                 add target entry state, []
 
-    /// The position a model step's Call sorts at: after every record the client or host has seen.
+    /// The position a model step's Call sorts at: after every record the client has read.
     let private stepPosition session (state: ClientSnapshot) =
-        let read =
-            state.records.TryFind session
-            |> Option.map SessionRecords.position
-            |> Option.defaultValue 0L
-
-        let hosted =
-            state.sessions.TryFind session
-            |> Option.map _.history_position
-            |> Option.defaultValue 0L
-
-        1L + max read hosted
+        1L
+        + (state.records.TryFind session
+           |> Option.map SessionRecords.position
+           |> Option.defaultValue 0L)
 
     /// Ends the streaming model step of a Session, marking unfinished text interrupted when it carries a problem.
     let private settleStep session (problem: string option) (state: ClientSnapshot) =

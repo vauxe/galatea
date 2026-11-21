@@ -317,7 +317,7 @@ module internal SettingsPanel =
                           (fun () -> openSessionInline SettingField.Tools rawSessionTools),
                           ignore
 
-                  let isRootBudget = s.budget_owner = s.session && s.state <> SessionRunState.Closed
+                  let isRootBudget = s.root = s.session && s.state <> SessionRunState.Closed
 
                   let budgetVal =
                       s.budget_limit |> Option.map string<int64> |> Option.defaultValue "No limit"
@@ -332,12 +332,9 @@ module internal SettingsPanel =
                                       s.budget_limit |> Option.map string<int64> |> Option.defaultValue ""
 
                                   change (PanelAction.SelectSessionBudget initBudget)
-                              elif not (String.IsNullOrEmpty s.budget_owner) then
+                              else
                                   dispatch (
-                                      ClientAction.VisitSession(
-                                          s.budget_owner,
-                                          ClientAction.OpenPanel PanelKind.Settings
-                                      )
+                                      ClientAction.VisitSession(s.root, ClientAction.OpenPanel PanelKind.Settings)
                                   )),
                           ignore
               | None -> ()

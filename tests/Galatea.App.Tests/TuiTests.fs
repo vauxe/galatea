@@ -75,17 +75,11 @@ let private session =
           tools = []
           permission_mode = SessionPermissionMode.Default }
       question = None
-      budget_owner = "s"
+      root = "s"
+      head = None
       budget_limit = Some 100L
-      balance = Some 100L
       instance = "fixture"
-      revision = 0L
-      history_position = 0L
-      path_position = 0L
-      active_calls = []
       tokens_charged = 3L
-      blocked_calls = []
-      running_calls = 1
       owner_host = None
       context =
         { estimated_tokens = Some 20L
@@ -426,8 +420,7 @@ let tests =
                 <| fun _ ->
                     let running =
                         { session with
-                            state = SessionRunState.Running
-                            running_calls = 1 }
+                            state = SessionRunState.Running }
 
                     let bound, _ =
                         (ClientTransition.update 120 40)
@@ -463,9 +456,9 @@ let tests =
                         "accepted content remains visible"
 
                     Expect.equal
-                        accepted.sessions["s"].running_calls
-                        1
-                        "accepting a message does not interrupt the active Call"
+                        accepted.sessions["s"].state
+                        SessionRunState.Running
+                        "accepting a message does not interrupt the active work"
                 testCase "one shell action owns a noninteractive effect and shares capture completeness once"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"

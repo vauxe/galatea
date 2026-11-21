@@ -750,31 +750,22 @@ module internal BackendProjection =
     let snapshot
         context
         (selector: string option)
-        revision
         (state: SessionState)
         (owner: string option)
         (view: SessionView)
         : SessionSnapshot =
         let session = view.session
-        let (SessionId root) = session.root
 
-        let active =
-            view.tasks
-            |> List.filter (fun task ->
-                match task.state with
-                | TaskState.Done _ -> false
-                | _ -> true)
-
-        let waiting = active |> List.filter (fun task -> task.state = TaskState.Waiting)
-        let spent = Usage.spent session.spent
+        let waiting = view.tasks |> List.filter (fun task -> task.state = TaskState.Waiting)
 
         { instance = context.instance
-          revision = revision
           session = sessionText session.id
           selector = selector |> Option.defaultValue (sessionText session.id)
           title = session.title
           preview = preview view
           parent = session.parent |> Option.map sessionText
+          root = sessionText session.root
+          head = session.head |> Option.map messageText
           state = runState state
           question = waiting |> List.tryHead |> Option.map (question context view)
           binding =
@@ -783,18 +774,8 @@ module internal BackendProjection =
               workdir = session.settings.directory
               tools = Set.toList session.settings.tools
               permission_mode = PermissionModes.ofCore session.settings.mode }
-          budget_owner = root
           budget_limit = session.budget
-          balance = session.budget |> Option.map (fun budget -> max 0L (budget - spent))
-          history_position = view.historyPosition
-          path_position = view.pathPosition
-          active_calls = active |> List.map (call context view)
-          tokens_charged = spent
-          blocked_calls = waiting |> List.map (call context view >> _.call)
-          running_calls =
-            active
-            |> List.filter (fun task -> task.state = TaskState.Running)
-            |> List.length
+          tokens_charged = Usage.spent session.spent
           owner_host = owner
           context =
             { estimated_tokens = Some(estimate view)

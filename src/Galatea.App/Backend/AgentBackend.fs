@@ -170,11 +170,11 @@ type internal AgentService
 
     member _.PublishSession id = publishSession id
 
-    /// A freshly stamped snapshot of a Session with the facts it was built from.
+    /// A current snapshot of a Session with the facts it was built from.
     member _.Snapshot(session: Session) =
         lock gate (fun () ->
             let observed = observe session
-            transition (Presentation.stamp context observed), observed)
+            Presentation.stamp context observed presentation, observed)
 
     member _.Transition(change: Presentation -> 'Result * Presentation) = transition change
 

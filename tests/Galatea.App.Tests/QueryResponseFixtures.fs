@@ -6,7 +6,6 @@ open Galatea.Protocol
 
 let snapshot session : SessionSnapshot =
     { instance = "fixture"
-      revision = 0L
       session = session
       selector = session
       title = None
@@ -20,15 +19,10 @@ let snapshot session : SessionSnapshot =
           tools = []
           permission_mode = SessionPermissionMode.Default }
       question = None
-      budget_owner = session
+      root = session
+      head = None
       budget_limit = None
-      balance = None
-      history_position = 0L
-      path_position = 0L
-      active_calls = []
       tokens_charged = 0L
-      blocked_calls = []
-      running_calls = 0
       owner_host = None
       context =
         { estimated_tokens = None

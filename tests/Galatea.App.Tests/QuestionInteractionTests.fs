@@ -25,7 +25,6 @@ let private question =
 let private snapshot question =
     { QueryResponseFixtures.snapshot "session" with
         selector = "main"
-        revision = 1L
         question = question }
 
 let private update event state =
@@ -183,7 +182,7 @@ let tests =
                 testCase "resolved or foreign questions cannot redirect an answer"
                 <| fun () ->
                     let state = initial ()
-                    let changed, _ = receive { snapshot None with revision = 2L } state
+                    let changed, _ = receive (snapshot None) state
 
                     let _, effects =
                         act (ClientAction.AnswerQuestion("session", question.id, "Full")) changed
@@ -232,11 +231,7 @@ let tests =
                             let connected, automatic = update ClientEvent.Reconnected closed
                             Expect.isEmpty (answers automatic) "reconnect never resubmits"
 
-                            let synced, _ =
-                                receive
-                                    { snapshot nextQuestion with
-                                        revision = 2L }
-                                    connected
+                            let synced, _ = receive (snapshot nextQuestion) connected
 
                             let other, _ = act (ClientAction.SelectSession "other") synced
 

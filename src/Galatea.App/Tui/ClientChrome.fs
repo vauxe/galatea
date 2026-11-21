@@ -111,7 +111,7 @@ module ClientChrome =
         |> Option.filter (fun snapshot ->
             state.connected
             && state.sessionInstance = Some snapshot.instance
-            && snapshot.history_position > defaultArg view.historyThrough 0L)
+            && ClientState.missingHead snapshot state)
         |> Option.map (fun _ ->
             if view.historyRequest.IsSome then
                 false, "Syncing", "History: syncing to the received Session snapshot."
@@ -189,7 +189,7 @@ module ClientChrome =
                 Some(call.call, name + extra)
             | [] ->
                 match selected state with
-                | Some session when session.state = SessionRunState.Running || session.running_calls > 0 ->
+                | Some session when session.state = SessionRunState.Running ->
                     Some("session:" + session.session, "Working")
                 | _ -> None
 
@@ -283,25 +283,20 @@ module ClientChrome =
                else
                    "Last known usage and budget")
 
-              "Budget owner: "
-              + (if String.IsNullOrEmpty session.budget_owner then
-                     "Unavailable"
-                 else
-                     singleLine session.budget_owner)
+              "Budget owner: " + singleLine session.root
 
               "Charged tokens (including reservations): "
               + string<int64> session.tokens_charged
 
               "Total token budget: "
-              + (if String.IsNullOrEmpty session.budget_owner then
-                     "Unavailable"
-                 else
-                     session.budget_limit
-                     |> Option.map string<int64>
-                     |> Option.defaultValue "Not configured")
+              + (state.sessions.TryFind session.root
+                 |> Option.defaultValue session
+                 |> _.budget_limit
+                 |> Option.map string<int64>
+                 |> Option.defaultValue "Not configured")
 
               "Remaining tokens: "
-              + (session.balance
+              + (ClientState.balance session state
                  |> Option.map string<int64>
                  |> Option.defaultValue "No configured limit")
 
@@ -310,8 +305,8 @@ module ClientChrome =
 
               ""
               "Calls and access"
-              "Running Calls: " + string<int> session.running_calls
-              "Blocked Calls: " + values session.blocked_calls
+              "Running Calls: " + string<int> (ClientState.runningCalls session state)
+              "Blocked Calls: " + values (ClientState.blockedCalls session state)
               "Selected tools: " + values session.binding.tools
               "Selected tools do not establish which declarations a model request received."
           | None when conversation.session.IsSome ->
@@ -450,8 +445,7 @@ module ClientChrome =
                 Some(StatusRole.Attention, if columns < 40 then "Offline" else "Disconnected")
             else
                 match session with
-                | Some value when value.state = SessionRunState.Waiting || not value.blocked_calls.IsEmpty ->
-                    Some(StatusRole.Attention, "Waiting for you")
+                | Some value when value.state = SessionRunState.Waiting -> Some(StatusRole.Attention, "Waiting for you")
                 | Some value when value.state = SessionRunState.Closed -> Some(StatusRole.Secondary, "Closed")
                 | Some value when value.owner_host.IsSome ->
                     Some(StatusRole.Secondary, if columns < 60 then "Read-only" else "Runs in another host")

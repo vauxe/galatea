@@ -654,7 +654,6 @@ let private run () =
                         Notification.Session
                             { snapshot with
                                 instance = "00112233445566778899aabbccddeeff"
-                                revision = 1L
                                 selector = selected
                                 title = Some "Fix login"
                                 state = SessionRunState.Running
@@ -662,7 +661,6 @@ let private run () =
                                     { snapshot.binding with
                                         model = "fake"
                                         workdir = repository }
-                                running_calls = 1
                                 owner_host = None
                                 context =
                                     { estimated_tokens = Some 10L
@@ -1254,17 +1252,11 @@ let private runKeyboardWorkflow () =
                       tools = []
                       permission_mode = SessionPermissionMode.Default }
                   question = None
-                  budget_owner = "workflow-session"
+                  root = "workflow-session"
+                  head = None
                   budget_limit = None
-                  balance = None
                   instance = "00112233445566778899aabbccddeeff"
-                  revision = 0L
-                  history_position = 0L
-                  path_position = 0L
-                  active_calls = []
                   tokens_charged = 0L
-                  blocked_calls = []
-                  running_calls = 0
                   owner_host = None
                   context =
                     { estimated_tokens = None
@@ -1325,12 +1317,11 @@ let private runKeyboardWorkflow () =
                     { entries =
                         [ { snapshot =
                               { snapshot with
-                                  title = Some "Root analysis"
-                                  revision = 1L }
+                                  title = Some "Root analysis" }
                             activity = "Idle"
                             priority = 2L
                             last_activity = 2L }
-                          { snapshot = { child with revision = 1L }
+                          { snapshot = child
                             activity = "Idle"
                             priority = 2L
                             last_activity = 3L } ]

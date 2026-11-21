@@ -19,17 +19,11 @@ let private session id title =
           tools = []
           permission_mode = SessionPermissionMode.Default }
       question = None
-      budget_owner = id
+      root = id
+      head = None
       budget_limit = None
-      balance = None
       instance = "fixture"
-      revision = 0L
-      history_position = 0L
-      path_position = 0L
-      active_calls = []
       tokens_charged = 4L
-      blocked_calls = []
-      running_calls = 1
       owner_host = None
       context =
         { estimated_tokens = None
@@ -206,7 +200,6 @@ let tests =
                             binding =
                                 { original.sessions["abcd-one"].binding with
                                     reasoning_effort = Some "high" }
-                            balance = Some 100L
                             context =
                                 { estimated_tokens = Some 620L
                                   window_tokens = 1000L } }
@@ -292,15 +285,13 @@ let tests =
 
                     let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
-                    for stateName, blockedCalls, connected, label, color in
+                    for stateName, _blockedCalls, connected, label, color in
                         [ "waiting", [], true, "Waiting for you", palette.Attention
-                          "running", [ "call-one" ], true, "Waiting for you", palette.Attention
                           "closed", [], true, "Closed", palette.Muted
                           "idle", [], false, "Disconnected", palette.Attention ] do
                         let snapshot =
                             { original.sessions["abcd-one"] with
                                 state = (WireCases.tryFind<SessionRunState> stateName |> Option.get)
-                                blocked_calls = blockedCalls
                                 context =
                                     { estimated_tokens = Some 960L
                                       window_tokens = 1000L } }
@@ -362,30 +353,6 @@ let tests =
                     Expect.stringContains details "Directory: Unavailable" "does not claim client directory"
                     Expect.stringContains details "Execution: Unavailable" "unknown is not idle"
                     Expect.isFalse (details.Contains "Local draft") "missing metadata is not a local draft"
-                testCase "missing budget metadata remains unavailable"
-                <| fun _ ->
-                    let original = state ()
-
-                    let missing =
-                        { original.sessions["abcd-one"] with
-                            budget_owner = Unchecked.defaultof<string>
-                            balance = Some 0L
-                            history_position = 0L
-                            path_position = 0L
-                            active_calls = []
-                            tokens_charged = 500L }
-
-                    let current =
-                        { original with
-                            sessions = original.sessions.Add("abcd-one", missing) }
-
-                    let details = ClientChrome.details current
-                    Expect.stringContains details "Budget owner: Unavailable" "missing metadata is explicit"
-
-                    Expect.stringContains
-                        details
-                        "Total token budget: Unavailable"
-                        "charges and remaining balance never fabricate a total"
                 testCase "directory abbreviation preserves the final component"
                 <| fun _ ->
                     Expect.equal (ClientChrome.directory 16 "/very/long/parent/project") "…/project" "basename survives"
@@ -515,8 +482,7 @@ let tests =
                                 current.sessions.Add(
                                     "abcd-one",
                                     { current.sessions["abcd-one"] with
-                                        state = SessionRunState.Idle
-                                        running_calls = 0 }
+                                        state = SessionRunState.Idle }
                                 ) }
 
                     Expect.isFalse
@@ -687,7 +653,6 @@ let tests =
                                     "abcd-one",
                                     { initial.sessions["abcd-one"] with
                                         state = SessionRunState.Idle
-                                        running_calls = 0
                                         owner_host = Some "0123abcd" }
                                 ) }
 

@@ -157,6 +157,49 @@ module internal ClientState =
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
 
+    /// The tool Calls of a Session that are still running, from its tasks.
+    let runningCalls (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        state.calls
+        |> Map.toList
+        |> List.filter (fun (_, call) ->
+            call.session = snapshot.session
+            && call.state = CallRunState.Running
+            && not call.target.isModel)
+        |> List.length
+
+    /// The Calls of a Session that wait for a permission answer.
+    let blockedCalls (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        state.calls
+        |> Map.toList
+        |> List.filter (fun (_, call) -> call.session = snapshot.session && call.state = CallRunState.Blocked)
+        |> List.map fst
+
+    /// The tokens left in the budget that a Session charges: its root's limit less the root's spend.
+    let balance (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        let root = state.sessions.TryFind snapshot.root |> Option.defaultValue snapshot
+
+        root.budget_limit
+        |> Option.map (fun limit -> max 0L (limit - root.tokens_charged))
+
+    /// Whether the host's head for a Session is a message this client has not read.
+    let missingHead (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        snapshot.head
+        |> Option.exists (fun head ->
+            state.records.TryFind snapshot.session
+            |> Option.forall (fun records -> not (records.messages.ContainsKey head)))
+
+    /// Whether the head moved back to a message this client holds, abandoning newer messages: a rewind.
+    let headRewound (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        match snapshot.head, state.records.TryFind snapshot.session with
+        | Some head, Some records ->
+            match records.messages.TryFind head with
+            | Some current ->
+                records.messages
+                |> Map.exists (fun _ message -> not message.queued && message.sequence > current.sequence)
+            | None -> false
+        | None, Some records -> records.messages |> Map.exists (fun _ message -> not message.queued)
+        | _ -> false
+
     let pendingRewind (state: ClientSnapshot) =
         state.pending
         |> Map.toSeq
@@ -200,8 +243,7 @@ module internal ClientState =
         && not (hasPendingCancel state.selected state)
         && selectedSession state
            |> Option.exists (fun session ->
-               session.running_calls = 0
-               && session.state <> SessionRunState.Running
+               session.state <> SessionRunState.Running
                && session.state <> SessionRunState.Closed)
 
     let composerKey (state: ClientSnapshot) =
@@ -224,16 +266,13 @@ module internal ClientState =
         else
             hasPendingCancel state.selected state
             || selectedSession state
-               |> Option.exists (fun session -> session.running_calls > 0)
+               |> Option.exists (fun session -> session.state = SessionRunState.Running)
 
     let omniPaletteVisible (state: ClientSnapshot) = state.interaction.omniPalette.IsSome
 
     /// Admission belongs to the request, even after the shared question resolves or its panel closes.
     let userApprovalCall questionId (state: ClientSnapshot) =
         state.calls.TryFind questionId
-        |> Option.orElseWith (fun () ->
-            selectedSession state
-            |> Option.bind (fun selected -> selected.active_calls |> List.tryFind (fun call -> call.call = questionId)))
         |> Option.filter (fun call ->
             call.approval
             |> Option.exists (fun approval -> approval.reviewer = "user" && approval.status = "awaiting_user"))
@@ -428,13 +467,6 @@ module internal ClientState =
             else
                 sendBackground target None RequestContext.Default request next
 
-    let private historyBoundary target state =
-        state.conversations[target].session
-        |> Option.bind state.sessions.TryFind
-        |> Option.filter (fun snapshot ->
-            state.sessionInstance = Some snapshot.instance && snapshot.history_position > 0L)
-        |> Option.map _.history_position
-
     /// The latest position this conversation has read, from history or from live records.
     let private knownThrough target (state: ClientSnapshot) =
         let view = state.conversations[target]
@@ -447,15 +479,18 @@ module internal ClientState =
             |> Option.filter (fun position -> position > 0L)
         )
 
+    /// Reads the records after the latest one the conversation holds, paging until it is current. A conversation
+    /// that holds the host's head is current already.
+    let private behind target (state: ClientSnapshot) =
+        state.conversations[target].session
+        |> Option.bind state.sessions.TryFind
+        |> Option.exists (fun snapshot -> missingHead snapshot state)
+
     let synchronizeHistory initiatedByUser target state =
         let view = state.conversations[target]
-        let known = knownThrough target state
 
-        match historyBoundary target state with
-        | Some boundary when
-            (target = state.selected || view.historyLoaded)
-            && boundary > defaultArg known 0L
-            ->
+        match knownThrough target state with
+        | Some known when behind target state && (target = state.selected || view.historyLoaded) ->
             requestHistory
                 initiatedByUser
                 target
@@ -464,20 +499,21 @@ module internal ClientState =
                   around = None
                   record = None
                   cursor = None
-                  after = known |> Option.filter (fun position -> position <= boundary)
-                  through = Some boundary
+                  after = Some known
+                  through = None
                   pageSize = 32 }
                 state
         | _ -> state, []
 
     let history initiatedByUser target (cursor: string option) (around: HistoryTarget option) state =
-        if
-            cursor.IsNone
-            && around.IsNone
-            && (knownThrough target state).IsSome
-            && (historyBoundary target state).IsSome
-        then
+        let current = cursor.IsNone && around.IsNone
+
+        if current && (knownThrough target state).IsSome && behind target state then
             synchronizeHistory initiatedByUser target state
+        elif current && state.conversations[target].historyLoaded && not initiatedByUser then
+            // A loaded conversation that holds the host's head is current; live records keep it so. An explicit
+            // reload still reads the newest page.
+            state, []
         else
             requestHistory
                 initiatedByUser
@@ -488,11 +524,7 @@ module internal ClientState =
                   record = None
                   cursor = cursor
                   after = None
-                  through =
-                    if cursor.IsNone && around.IsNone then
-                        historyBoundary target state
-                    else
-                        None
+                  through = None
                   pageSize = 32 }
                 state
 

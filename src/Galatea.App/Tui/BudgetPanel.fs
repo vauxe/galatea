@@ -34,7 +34,7 @@ module internal BudgetPanel =
             rows.Add(renderSectionHeader frame "Token Allocation")
             rows.Add(mutedNote frame "No Session budget exists for this local draft.")
         | Some selected ->
-            let owner = selected.budget_owner
+            let owner = selected.root
             let isRoot = owner = selected.session
             let metadataKnown = not (String.IsNullOrEmpty owner)
 
@@ -48,7 +48,7 @@ module internal BudgetPanel =
 
             let balance =
                 if metadataKnown then
-                    selected.balance
+                    ClientState.balance selected state
                     |> Option.map string<int64>
                     |> Option.defaultValue "No configured budget"
                 else

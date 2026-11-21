@@ -61,7 +61,7 @@ let private settings =
     SettingsFixtures.json
         """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{}}"""
 
-let private sessionNotice id selector title state runningCalls =
+let private sessionNotice id selector title state _runningCalls =
     Notification.Session
         { session = id
           selector = selector
@@ -76,17 +76,11 @@ let private sessionNotice id selector title state runningCalls =
               tools = []
               permission_mode = SessionPermissionMode.Default }
           question = None
-          budget_owner = id
+          root = id
+          head = None
           budget_limit = None
-          balance = None
           instance = "fixture"
-          revision = 0L
-          history_position = 0L
-          path_position = 0L
-          active_calls = []
           tokens_charged = 0L
-          blocked_calls = []
-          running_calls = runningCalls
           owner_host = None
           context =
             { estimated_tokens = None
@@ -1075,22 +1069,6 @@ let tests =
                         do!
                             withClient (fun presentation reader writer _ _ cancellation ->
                                 task {
-                                    let approvalCall: CallSnapshot =
-                                        { session = "sess-gate"
-                                          call = "call-approve"
-                                          target = CallTargetView.Tool "shell"
-                                          state = CallRunState.Blocked
-                                          sequence = 1L
-                                          arguments = None
-                                          result = None
-                                          problem = None
-                                          summary = None
-                                          approval =
-                                            Some
-                                                { reviewer = "user"
-                                                  status = "awaiting_user"
-                                                  rationale = "Outside sandbox" } }
-
                                     let baseSession =
                                         { session = "sess-gate"
                                           selector = "main"
@@ -1106,24 +1084,47 @@ let tests =
                                               permission_mode = SessionPermissionMode.Default }
                                           question =
                                             Some
-                                                { id = "call-approve"
+                                                { id = "a1/call-approve"
                                                   text = "Execute external command?"
                                                   options = [ "Deny"; "Approve once" ] }
-                                          budget_owner = "sess-gate"
+                                          root = "sess-gate"
+                                          head = None
                                           budget_limit = None
-                                          balance = None
                                           instance = "fixture"
-                                          revision = 1L
-                                          history_position = 0L
-                                          path_position = 0L
-                                          active_calls = [ approvalCall ]
                                           tokens_charged = 0L
-                                          blocked_calls = [ "call-approve" ]
-                                          running_calls = 0
                                           owner_host = None
                                           context =
                                             { estimated_tokens = None
                                               window_tokens = 10000L } }
+
+                                    // The waiting task of the model's call is the approval the question asks for.
+                                    do!
+                                        send
+                                            writer
+                                            (Notification.Message(
+                                                HistoryResponseFixtures.assistant
+                                                    "sess-gate"
+                                                    "a1"
+                                                    None
+                                                    1L
+                                                    ""
+                                                    [ HistoryResponseFixtures.call "call-approve" "shell" "{}" ]
+                                            ))
+                                            cancellation
+
+                                    do!
+                                        send
+                                            writer
+                                            (Notification.Task(
+                                                HistoryResponseFixtures.task
+                                                    "sess-gate"
+                                                    "t1"
+                                                    "call-approve"
+                                                    "shell"
+                                                    TaskRunState.Waiting
+                                                    None
+                                            ))
+                                            cancellation
 
                                     do! send writer (Notification.Session baseSession) cancellation
                                     do! presentation.WaitFor("Approval required", cancellation) |> waitUnit
@@ -1143,7 +1144,7 @@ let tests =
                                     let! approvedReq = nextUserRequest reader writer cancellation
 
                                     match approvedReq with
-                                    | Request.Answer(reqId, "sess-gate", "call-approve", "Approve once") ->
+                                    | Request.Answer(reqId, "sess-gate", "a1/call-approve", "Approve once") ->
                                         do!
                                             send
                                                 writer
@@ -1154,9 +1155,6 @@ let tests =
                                     // Ordinary structured question supports Down + Enter choice without Alt chords.
                                     let ordinarySession =
                                         { baseSession with
-                                            revision = 2L
-                                            active_calls = []
-                                            blocked_calls = []
                                             question =
                                                 Some
                                                     { id = "q-ordinary"
@@ -1222,17 +1220,11 @@ let tests =
                                               tools = []
                                               permission_mode = SessionPermissionMode.Default }
                                           question = None
-                                          budget_owner = "sess-root"
+                                          root = "sess-root"
+                                          head = None
                                           budget_limit = None
-                                          balance = None
                                           instance = "fixture"
-                                          revision = 1L
-                                          history_position = 0L
-                                          path_position = 0L
-                                          active_calls = []
                                           tokens_charged = 0L
-                                          blocked_calls = []
-                                          running_calls = 1
                                           owner_host = None
                                           context =
                                             { estimated_tokens = Some 5000L
@@ -1327,7 +1319,6 @@ let tests =
                                             writer
                                             (Notification.Session
                                                 { rootSession with
-                                                    revision = rootSession.revision + 1L
                                                     binding =
                                                         { rootSession.binding with
                                                             reasoning_effort = None } })
@@ -1406,17 +1397,11 @@ let tests =
                                               tools = []
                                               permission_mode = SessionPermissionMode.Default }
                                           question = None
-                                          budget_owner = "sess-rewind"
+                                          root = "sess-rewind"
+                                          head = Some "rec-2"
                                           budget_limit = None
-                                          balance = None
                                           instance = "fixture"
-                                          revision = 1L
-                                          history_position = 2L
-                                          path_position = 2L
-                                          active_calls = []
                                           tokens_charged = 0L
-                                          blocked_calls = []
-                                          running_calls = 0
                                           owner_host = None
                                           context =
                                             { estimated_tokens = None

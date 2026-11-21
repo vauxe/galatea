@@ -92,7 +92,9 @@ module internal StatusPanel =
                     match s.budget_limit with
                     | Some limit ->
                         let left =
-                            s.balance |> Option.map string<int64> |> Option.defaultValue "Unavailable"
+                            ClientState.balance s state
+                            |> Option.map string<int64>
+                            |> Option.defaultValue "Unavailable"
 
                         sprintf "%d / %d (%s left)" s.tokens_charged limit left
                     | None -> sprintf "%d charged · no limit" s.tokens_charged
@@ -103,10 +105,14 @@ module internal StatusPanel =
                         [ yield "Model", s.binding.model + " · " + effortVal
                           yield "Context window", contextVal
                           yield "Tokens", tokensVal
-                          if not (String.IsNullOrEmpty s.budget_owner) && s.budget_owner <> s.session then
-                              yield "Budget owner", s.budget_owner
-                          if s.running_calls > 0 then
-                              yield "Running calls", string<int> s.running_calls
+                          if s.root <> s.session then
+                              yield "Budget owner", s.root
+
+                          let running = ClientState.runningCalls s state
+
+                          if running > 0 then
+                              yield "Running calls", string<int> running
+
                           if not s.binding.tools.IsEmpty then
                               yield "Allowed tools", String.concat ", " s.binding.tools ]
                 )
@@ -118,7 +124,10 @@ module internal StatusPanel =
                           "Reasoning effort", (conversation.effort |> Option.defaultValue "default") ]
                 )
 
-        let blocked = sessionOpt |> Option.map _.blocked_calls |> Option.defaultValue []
+        let blocked =
+            sessionOpt
+            |> Option.map (fun snapshot -> ClientState.blockedCalls snapshot state)
+            |> Option.defaultValue []
 
         if not blocked.IsEmpty then
             rows.Add(renderSectionHeader frame "Blocked Calls")

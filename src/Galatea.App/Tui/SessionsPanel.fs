@@ -171,7 +171,7 @@ module internal SessionsPanel =
 
         let blocked =
             snapshot
-            |> Option.bind (fun selected -> selected.blocked_calls |> List.tryHead)
+            |> Option.bind (fun selected -> ClientState.blockedCalls selected state |> List.tryHead)
             |> Option.orElseWith (fun () ->
                 state.calls
                 |> Map.toSeq

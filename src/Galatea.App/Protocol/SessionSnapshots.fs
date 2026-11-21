@@ -32,50 +32,29 @@ type QuestionSnapshot =
 
 /// Shapes of the Session snapshot objects. Field names are the JSON member names.
 module SnapshotWire =
-    /// The `kind` member appears only on a Call notification.
-    type Call =
-        { kind: string option
-          session: string
-          call: string
-          target: string
-          target_kind: string option
-          state: CallRunState
-          sequence: int64
-          arguments: string option
-          result: string option
-          problem: string option
-          summary: ToolSummary option
-          approval: ApprovalSnapshot option }
-
     /// `kind` appears only on a Session notification; the last three members appear only on a list entry.
     type Snapshot =
         { kind: string option
           instance: string
-          revision: int64
           session: string
           selector: string
           title: string option
           preview: string
           parent: string option
+          root: string
+          head: string option
           state: SessionRunState
           question: QuestionSnapshot option
           binding: BindingSnapshot
-          budget_owner: string
           budget_limit: int64 option
-          balance: int64 option
-          history_position: int64
-          path_position: int64
-          active_calls: Call list
           tokens_charged: int64
-          blocked_calls: string list
-          running_calls: int
           owner_host: string option
           context: ContextSnapshot
           activity: string option
           priority: int64 option
           last_activity: int64 option }
 
-[<JsonConverter(typeof<CallSnapshotConverter>)>]
+/// A model step or tool call as the client tracks it, derived from tasks and streamed steps.
 type CallSnapshot =
     { session: string
       call: string
@@ -89,100 +68,24 @@ type CallSnapshot =
       summary: ToolSummary option
       approval: ApprovalSnapshot option }
 
-and CallSnapshotConverter() =
-    inherit JsonConverter<CallSnapshot>()
-
-    override _.Read(reader: byref<Utf8JsonReader>, _, _options) =
-        use document = JsonDocument.ParseValue(&reader)
-
-        let decoded =
-            ReplyChecks.wire<SnapshotWire.Call> "$" document.RootElement
-            |> Result.bind (fun wire ->
-                check wire.kind.IsNone "$.kind is not a known field"
-                |> Result.bind (fun () -> CallSnapshotDecoder.decode "$" wire))
-
-        match decoded with
-        | Ok snapshot -> snapshot
-        | Error message -> raise (JsonException message)
-
-    override _.Write(writer, value, _options) =
-        let kind =
-            match value.target with
-            | CallTargetView.Model -> Some "model"
-            | CallTargetView.Compaction -> Some "compaction"
-            | CallTargetView.Tool _ -> Some "tool"
-
-        JsonSerializer.Serialize(
-            writer,
-            {| session = value.session
-               call = value.call
-               target = value.target.name
-               target_kind = kind
-               state = value.state
-               sequence = value.sequence
-               arguments = value.arguments
-               result = value.result
-               problem = value.problem
-               summary = value.summary
-               approval = value.approval |},
-            HostJson.options
-        )
-
-/// Maps a Call wire object to its snapshot. Error paths start at `path`.
-and CallSnapshotDecoder private () =
-    static member private target (path: string) (wire: SnapshotWire.Call) =
-        result {
-            match wire.target_kind with
-            | Some "model" when wire.target = "model" -> return CallTargetView.Model
-            | Some "compaction" when wire.target = "compact" -> return CallTargetView.Compaction
-            | Some "tool" -> return CallTargetView.Tool wire.target
-            | None -> return! Error(ReplyChecks.at path "target_kind" + " is required")
-            | Some _ -> return! Error(ReplyChecks.at path "target_kind" + " is not a valid Call target category.")
-        }
-
-    static member private approval (path: string) (wire: SnapshotWire.Call) =
-        wire.approval
-        |> traverseOption (ApprovalSnapshot.validate (ReplyChecks.at path "approval"))
-
-    static member internal decode (path: string) (wire: SnapshotWire.Call) : Result<CallSnapshot, string> =
-        result {
-            let! target = CallSnapshotDecoder.target path wire
-            let! approval = CallSnapshotDecoder.approval path wire
-
-            return
-                { session = wire.session
-                  call = wire.call
-                  target = target
-                  state = wire.state
-                  sequence = wire.sequence
-                  arguments = wire.arguments
-                  result = wire.result
-                  problem = wire.problem
-                  summary = wire.summary
-                  approval = approval }
-        }
-
+/// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
+/// Budgets belong to the root Session; a child charges its root.
 type SessionSnapshot =
     {
         instance: string
-        revision: int64
         session: string
         selector: string
         title: string option
         preview: string
         parent: string option
+        root: string
+        /// The newest message on the active path; a rewind moves it to an earlier message.
+        head: string option
         state: SessionRunState
         question: QuestionSnapshot option
         binding: BindingSnapshot
-        budget_owner: string
         budget_limit: int64 option
-        balance: int64 option
-        history_position: int64
-        path_position: int64
-        active_calls: CallSnapshot list
         tokens_charged: int64
-        blocked_calls: string list
-        running_calls: int
         /// Another live host that runs this Session; this host can only read it.
         owner_host: string option
         context: ContextSnapshot
@@ -205,70 +108,32 @@ module SessionSnapshot =
             (path + " is invalid.")
         |> Result.map (fun () -> question)
 
-    let private activeCall (snapshot: string) (position: int64) (path: string) (wire: SnapshotWire.Call) =
-        result {
-            do! check wire.kind.IsNone (at path "kind" + " is not a known field")
-            let! call = CallSnapshotDecoder.decode path wire
-            do! check (not (String.IsNullOrWhiteSpace call.call)) (at path "call" + " must not be empty.")
-            do! check (call.session = snapshot) (at path "session" + " must match the Session.")
-
-            do!
-                check
-                    (call.sequence >= 0L && call.sequence <= position)
-                    (at path "sequence" + " is outside the history position.")
-
-            do!
-                check
-                    (List.contains call.state [ CallRunState.Admitted; CallRunState.Running; CallRunState.Blocked ])
-                    (at path "state" + " is not an active Call state.")
-
-            return call
-        }
-
     /// Builds a snapshot from its wire object. Error paths start at `path`.
     let internal fromWire (path: string) (wire: SnapshotWire.Snapshot) : Result<SessionSnapshot, string> =
         result {
-            let! _ = nonnegative path "history_position" wire.history_position
-            let! _ = nonnegative path "path_position" wire.path_position
-            let! _ = nonnegative path "revision" wire.revision
             let! _ = nonnegative path "tokens_charged" wire.tokens_charged
-            let! _ = nonnegative path "running_calls" (int64 wire.running_calls)
-            do! check (wire.path_position <= wire.history_position) "$.path_position cannot exceed $.history_position."
             let! _ = nonBlank path "session" wire.session
+            let! _ = nonBlank path "root" wire.root
             let! _ = nonBlank path "instance" wire.instance
             let! _ = wire.owner_host |> traverseOption (nonBlank path "owner_host")
             let! question = wire.question |> traverseOption (question (at path "question"))
             let! _ = nonBlank (at path "binding") "workdir" wire.binding.workdir
             let! _ = nonnegative (at path "context") "window_tokens" wire.context.window_tokens
 
-            let! calls =
-                traverseAt path "active_calls" (activeCall wire.session wire.history_position) wire.active_calls
-
-            do!
-                check
-                    ((calls |> List.map _.call |> Set.ofList).Count = calls.Length)
-                    (at path "active_calls" + " repeats a Call.")
-
             return
                 { instance = wire.instance
-                  revision = wire.revision
                   session = wire.session
                   selector = wire.selector
                   title = wire.title
                   preview = wire.preview
                   parent = wire.parent
+                  root = wire.root
+                  head = wire.head
                   state = wire.state
                   question = question
                   binding = wire.binding
-                  budget_owner = wire.budget_owner
                   budget_limit = wire.budget_limit
-                  balance = wire.balance
-                  history_position = wire.history_position
-                  path_position = wire.path_position
-                  active_calls = calls
                   tokens_charged = wire.tokens_charged
-                  blocked_calls = wire.blocked_calls
-                  running_calls = wire.running_calls
                   owner_host = wire.owner_host
                   context = wire.context }
         }

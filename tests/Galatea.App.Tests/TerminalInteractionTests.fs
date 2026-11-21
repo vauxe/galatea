@@ -584,17 +584,11 @@ let tests =
                                                       tools = []
                                                       permission_mode = SessionPermissionMode.Default }
                                                   question = None
-                                                  budget_owner = "session-id"
+                                                  root = "session-id"
+                                                  head = Some "2"
                                                   budget_limit = None
-                                                  balance = None
                                                   instance = "fixture"
-                                                  revision = 0L
-                                                  history_position = 2L
-                                                  path_position = 0L
-                                                  active_calls = []
                                                   tokens_charged = 0L
-                                                  blocked_calls = []
-                                                  running_calls = 0
                                                   owner_host = None
                                                   context =
                                                     { estimated_tokens = None
@@ -645,9 +639,7 @@ let tests =
                                                 notify (
                                                     Notification.Session
                                                         { session with
-                                                            revision = 1L
-                                                            state = SessionRunState.Running
-                                                            running_calls = 1 }
+                                                            state = SessionRunState.Running }
                                                 )
 
                                             do! wait "Interrupt"
@@ -700,7 +692,6 @@ let tests =
                                                 notify (
                                                     Notification.Session
                                                         { session with
-                                                            revision = 2L
                                                             state = SessionRunState.Idle }
                                                 )
 
@@ -764,14 +755,7 @@ let tests =
                                                      | _ -> false)
 
 
-                                            do!
-                                                notify (
-                                                    Notification.Session
-                                                        { session with
-                                                            history_position = 3L
-                                                            path_position = 3L
-                                                            revision = 3L }
-                                                )
+                                            do! notify (Notification.Session { session with head = None })
 
 
                                             let! refresh =
@@ -874,11 +858,7 @@ let tests =
                                                 notify (
                                                     Notification.Session
                                                         { session with
-                                                            revision = 4L
-                                                            history_position = 3L
-                                                            path_position = 3L
-                                                            state = SessionRunState.Running
-                                                            running_calls = 1 }
+                                                            state = SessionRunState.Running }
                                                 )
 
 
@@ -1783,17 +1763,11 @@ let tests =
                                           tools = []
                                           permission_mode = SessionPermissionMode.Default }
                                       question = None
-                                      budget_owner = "session-id"
+                                      root = "session-id"
+                                      head = None
                                       budget_limit = None
-                                      balance = None
                                       instance = "fixture"
-                                      revision = 0L
-                                      history_position = 0L
-                                      path_position = 0L
-                                      active_calls = []
                                       tokens_charged = 0L
-                                      blocked_calls = []
-                                      running_calls = 0
                                       owner_host = None
                                       context =
                                         { estimated_tokens = None

@@ -25,17 +25,11 @@ let private session id parent =
           tools = [ "file.read" ]
           permission_mode = SessionPermissionMode.Default }
       question = None
-      budget_owner = "root"
+      root = "root"
+      head = None
       budget_limit = Some 1000L
-      balance = Some 400L
       instance = "fixture"
-      revision = 0L
-      history_position = 0L
-      path_position = 0L
-      active_calls = []
       tokens_charged = 600L
-      blocked_calls = []
-      running_calls = 0
       owner_host = None
       context =
         { estimated_tokens = Some 123L
@@ -782,39 +776,6 @@ let tests =
                                                 { state with
                                                     calls = Map.ofList [ "approval-call", call CallRunState.Settled ] }
 
-                                            return! absent presentation token "Mark failed"
-                                        }
-                                })
-
-                    }
-
-                testCaseTask "Call source remains actionable when only the Session blocker ID is cached"
-                <| fun () ->
-                    task {
-                        let state = initial PanelKind.Call
-                        let selected = state.sessions["root"]
-
-                        let state =
-                            { state with
-                                sessions =
-                                    state.sessions.Add(
-                                        "root",
-                                        { selected with
-                                            blocked_calls = [ "approval-call" ] }
-                                    )
-                                panelStates =
-                                    Map.ofList
-                                        [ "draft",
-                                          { ConversationPanelState.empty with
-                                              selectedCall = "approval-call" } ] }
-
-                        do!
-                            inspect state (fun presentation token _ _ _ ->
-                                task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "blocked (Session snapshot)"
-                                            do! absent presentation token "Resolution evidence"
                                             return! absent presentation token "Mark failed"
                                         }
                                 })

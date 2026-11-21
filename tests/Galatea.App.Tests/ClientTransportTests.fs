@@ -363,64 +363,6 @@ let tests =
                             "wire still uses strings"
 
                         Expect.equal (CapabilityPage.decode json |> ok) page "response values survive decoding"
-                testCase "Call categories roundtrip without interpreting tool names"
-                <| fun () ->
-                    for target in
-                        [ CallTargetView.Model
-                          CallTargetView.Compaction
-                          CallTargetView.Tool "model"
-                          CallTargetView.Tool "compact"
-                          CallTargetView.Tool "reply" ] do
-                        let call: CallSnapshot =
-                            { session = "main"
-                              call = "call"
-                              target = target
-                              state = CallRunState.Running
-                              sequence = 1L
-                              arguments = None
-                              result = None
-                              summary = None
-                              approval = None
-                              problem = None }
-
-                        let json = HostJson.serializeToElement call
-
-                        Expect.equal
-                            (json.GetProperty("target").GetString())
-                            target.name
-                            "legacy target remains a string"
-
-                        Expect.equal
-                            (JsonSerializer.Deserialize<CallSnapshot>(json) |> nonNull)
-                            call
-                            "direct notification payload roundtrips"
-
-                        let snapshot =
-                            { QueryResponseFixtures.snapshot "main" with
-                                history_position = 1L
-                                path_position = 0L
-                                active_calls = [ call ] }
-
-                        Expect.equal
-                            (SessionSnapshot.decode (HostJson.serializeToElement snapshot) |> ok)
-                            snapshot
-                            "nested snapshot uses the same contract"
-
-                    Expect.throwsT<JsonException>
-                        (fun () ->
-                            JsonSerializer.Deserialize<CallSnapshot>(
-                                """{"session":"main","call":"call","target":"model","state":"running","sequence":1}"""
-                            )
-                            |> ignore)
-                        "a missing category is rejected"
-
-                    Expect.throwsT<JsonException>
-                        (fun () ->
-                            JsonSerializer.Deserialize<CallSnapshot>(
-                                """{"session":"main","call":"call","target":"shell","target_kind":"model","state":"running","sequence":1}"""
-                            )
-                            |> ignore)
-                        "inconsistent category is rejected"
                 testCase "history part selectors round trip and reject invalid fields"
                 <| fun () ->
                     for field in
@@ -822,8 +764,7 @@ let tests =
                         [ "sessions", page [ entry; entry ]
                           "sessions", page [ cycle ]
                           "sessions", page [ { entry with priority = -1L } ]
-                          "sessions", payload.Replace("\"history_position\":0,", "")
-                          "sessions", payload.Replace("\"blocked_calls\":[]", "\"blocked_calls\":null")
+                          "sessions", payload.Replace("\"root\":\"s\",", "")
                           "sessions", payload.Replace("\"window_tokens\":1000", "\"window_tokens\":null")
                           "sessions", "{\"entries\":null}"
                           "settings", "{\"entries\":[]}"

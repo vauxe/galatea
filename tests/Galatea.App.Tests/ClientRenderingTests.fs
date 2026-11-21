@@ -16,7 +16,7 @@ let private rowText width (row: TranscriptRow) =
     |> Seq.map (fun (_, cell) -> cell.text)
     |> String.concat ""
 
-let private makeSession state tokensCharged budgetLimit balance estimatedTokens windowTokens : SessionSnapshot =
+let private makeSession state tokensCharged budgetLimit _balance estimatedTokens windowTokens : SessionSnapshot =
     { session = "sess-01"
       selector = "sess-01"
       title = Some "Alpha task"
@@ -30,17 +30,11 @@ let private makeSession state tokensCharged budgetLimit balance estimatedTokens 
           tools = []
           permission_mode = SessionPermissionMode.Default }
       question = None
-      budget_owner = "sess-01"
+      root = "sess-01"
+      head = None
       budget_limit = budgetLimit
-      balance = balance
       instance = "inst-1"
-      revision = 1L
-      history_position = 0L
-      path_position = 0L
-      active_calls = []
       tokens_charged = tokensCharged
-      blocked_calls = []
-      running_calls = if state = SessionRunState.Running then 1 else 0
       owner_host = None
       context =
         { estimated_tokens = estimatedTokens
@@ -272,10 +266,11 @@ let tests =
                         "Working"
                         "horizon shows live pulse when main activity is hidden"
 
+                    // The host's head is a message this client has not read and no read is pending.
                     let historyGap =
                         makeState
                             { makeSession SessionRunState.Idle 0L None None (Some 100L) 1000L with
-                                history_position = 5L }
+                                head = Some "unread" }
                             []
                             []
 

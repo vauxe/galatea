@@ -605,10 +605,6 @@ let tests =
                                         endpoint.instance
                                         "events share the query version namespace"
 
-                                    Expect.isGreaterThan
-                                        (snapshot.GetProperty("revision").GetInt64())
-                                        (initial.GetProperty("revision").GetInt64())
-                                        "later observations have later revisions"
 
                                     let! _, settings =
                                         post second """{"kind":"settings","id":"settings","operation":"get"}"""

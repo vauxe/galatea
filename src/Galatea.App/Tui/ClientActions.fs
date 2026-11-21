@@ -692,7 +692,7 @@ module internal ClientActions =
             | PanelKind.Setup ->
                 let request = SettingsRequest.Get None
                 dispatchAction (ClientAction.QuerySettings request) next
-            | PanelKind.Rewind -> history true next.selected None None next
+            | PanelKind.Rewind -> history false next.selected None None next
             | PanelKind.Tools -> dispatchAction (ClientAction.RefreshCapabilities("", None)) next
             | _ -> next, []
 

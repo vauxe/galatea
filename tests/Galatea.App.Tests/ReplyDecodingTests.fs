@@ -11,27 +11,6 @@ open Galatea.Protocol
 let private hex (text: string) =
     SHA256.HashData(Encoding.UTF8.GetBytes text) |> Convert.ToHexStringLower
 
-let private call target state sequence : CallSnapshot =
-    { session = "s"
-      call = "c-" + string sequence
-      target = target
-      state = state
-      sequence = sequence
-      arguments = Some "{}"
-      result = None
-      problem = Some "failed"
-      summary =
-        Some
-            { action = "Run"
-              subject = Some "ls"
-              outcome = Some "exit 1"
-              detail = Some "Reviewed command" }
-      approval =
-        Some
-            { reviewer = "user"
-              status = "awaiting_user"
-              rationale = "needs review" } }
-
 let private snapshot: SessionSnapshot =
     { QueryResponseFixtures.snapshot "s" with
         title = Some "Title"
@@ -42,15 +21,6 @@ let private snapshot: SessionSnapshot =
                   text = "Which?"
                   options = [ "a"; "b" ] }
         budget_limit = Some 100L
-        balance = Some 40L
-        history_position = 9L
-        path_position = 8L
-        active_calls =
-            [ call CallTargetView.Model CallRunState.Running 3L
-              call (CallTargetView.Tool "shell") CallRunState.Blocked 4L
-              call (CallTargetView.Tool "legacy") CallRunState.Admitted 5L ]
-        blocked_calls = [ "c-4" ]
-        running_calls = 1
         owner_host = None
         context =
             { estimated_tokens = Some 12L
@@ -152,17 +122,14 @@ let private sessions: SessionPage =
         [ { snapshot =
               { snapshot with
                   session = "p"
-                  parent = None
-                  active_calls = []
-                  blocked_calls = [] }
+                  parent = None }
             activity = "Idle"
             priority = 1L
             last_activity = 5L }
           { snapshot =
               { snapshot with
                   session = "child"
-                  parent = Some "p"
-                  active_calls = [] }
+                  parent = Some "p" }
             activity = "Working"
             priority = 2L
             last_activity = 6L } ]
@@ -447,32 +414,6 @@ let tests =
                       (Error("$.task." + name + " is required"))
                       (name + " required")
 
-          testCase "a Session snapshot's active Calls reject null and accept absent optional members"
-          <| fun () ->
-              let optional = [ "arguments"; "result"; "problem"; "summary"; "approval" ]
-
-              Expect.equal
-                  (decode (
-                      mutate (Notification.Session snapshot) (fun root ->
-                          (((root["active_calls"] |> nonNull).AsArray()[0]) |> nonNull)["arguments"] <- null)
-                  ))
-                  (Error "$.active_calls[0].arguments cannot be null")
-                  "nested Call null"
-
-              let nestedAbsent =
-                  mutate (Notification.Session snapshot) (fun root ->
-                      for entry in (root["active_calls"] |> nonNull).AsArray() do
-                          for name in optional do
-                              (entry |> nonNull).AsObject().Remove name |> ignore
-
-                      root.Remove "question" |> ignore)
-
-              match decode nestedAbsent with
-              | Ok(Notification.Session value) ->
-                  Expect.isNone value.question "absent question"
-                  Expect.all value.active_calls (fun call -> call.approval.IsNone) "calls without optional members"
-              | other -> failtestf "%A" other
-
           testCase "a tool summary decodes absent members and rejects null, unknown, and missing members"
           <| fun () ->
               let original = Notification.Task task
@@ -668,20 +609,15 @@ let tests =
                   Expect.equal (decode (mutate (Notification.Session snapshot) change)) (Error expected) expected
 
               check
-                  (fun root -> root["path_position"] <- JsonValue.Create 10)
-                  "$.path_position cannot exceed $.history_position."
-
-              check
-                  (fun root -> root["history_position"] <- JsonValue.Create -1)
-                  "$.history_position must be a nonnegative integer."
+                  (fun root -> root["tokens_charged"] <- JsonValue.Create -1)
+                  "$.tokens_charged must be a nonnegative integer."
 
               check (fun root -> root["instance"] <- JsonValue.Create " ") "$.instance must not be empty."
+              check (fun root -> root["root"] <- JsonValue.Create " ") "$.root must not be empty."
 
               check
-                  (fun root ->
-                      ((root["active_calls"] |> nonNull).AsArray()[0] |> nonNull)["session"] <-
-                          JsonValue.Create "other")
-                  "$.active_calls[0].session must match the Session."
+                  (fun root -> root["history_position"] <- JsonValue.Create 1)
+                  "$.history_position is not a known field"
 
               check
                   (fun root -> (child root "question")["options"] <- JsonSerializer.SerializeToNode [ "x"; "x" ])
