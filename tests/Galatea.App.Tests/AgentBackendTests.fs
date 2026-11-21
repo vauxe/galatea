@@ -9,6 +9,7 @@ open Expecto
 open FsCheck
 open FsCheck.FSharp
 open Galatea.Protocol
+open Galatea.Tui
 open Galatea.Agent
 open Galatea.TestSupport
 
@@ -112,7 +113,7 @@ let private records (view: SessionView) =
 let private projectionTests =
     testList
         "agent backend projection/unit"
-        [ testCase "the client projection of records matches the host projection of storage"
+        [ testCase "the client derives items and Calls from the host's records of storage"
           <| fun () ->
               let call id name =
                   { id = id
@@ -159,17 +160,42 @@ let private projectionTests =
                       tasks = [ task "t2" "c2" (TaskState.Done(Outcome.Failed "broke")) ] }
 
               let messages, tasks = records view
+              let items = Galatea.Tui.RecordProjection.items messages tasks
 
               Expect.equal
-                  (Galatea.Tui.RecordProjection.items messages tasks)
-                  (BackendProjection.items context view)
-                  "items"
+                  (items |> List.map (fun item -> item.kind, item.id))
+                  [ ItemKind.User, "input:m0"
+                    ItemKind.Context, "input:m1"
+                    ItemKind.Message, "input:m2"
+                    ItemKind.Reasoning, "stream:m2:reasoning"
+                    ItemKind.Assistant, "stream:m2"
+                    ItemKind.Tool, "call:m3/c1"
+                    ItemKind.Tool, "call:m3/c2"
+                    ItemKind.Tool, "call:m3/c3"
+                    ItemKind.Summary, "stream:m7"
+                    ItemKind.Notice, "input:m9"
+                    ItemKind.Assistant, "stream:m9" ]
+                  "one item per visible fact; results and task notifications fold into their call"
 
-              for task in view.tasks do
-                  Expect.equal
-                      (Galatea.Tui.RecordProjection.call messages (BackendProjection.taskRecord context view.files task))
-                      (BackendProjection.call context view task)
-                      "calls"
+              let state id =
+                  items |> List.find (fun item -> item.id = id) |> _.state
+
+              Expect.equal (state "call:m3/c1") (Some ItemState.Returned) "a finished result"
+              Expect.equal (state "call:m3/c2") (Some ItemState.Failed) "a started task's outcome"
+              Expect.equal (state "call:m3/c3") (Some ItemState.Refused) "a denied call"
+
+              let call =
+                  Galatea.Tui.RecordProjection.call
+                      messages
+                      (BackendProjection.taskRecord context view.files view.tasks.Head)
+
+              Expect.equal call.call "m3/c2" "a task's Call is keyed by the turn that issued it"
+              Expect.equal call.state CallRunState.Settled "a done task settles its Call"
+
+              Expect.equal
+                  (BackendProjection.questionId view view.tasks.Head)
+                  call.call
+                  "permission prompts name the same key"
 
           testCase "history paging covers the active chain's messages exactly once in order"
           <| fun () ->
@@ -260,7 +286,8 @@ let private projectionTests =
                         MessageBody.Summary "short"
                         MessageBody.Notice "Interrupted." ]
 
-              let items = BackendProjection.items context view
+              let messages, tasks = records view
+              let items = Galatea.Tui.RecordProjection.items messages tasks
 
               Expect.equal
                   (items |> List.map (fun item -> item.kind, item.id))
@@ -278,7 +305,7 @@ let private projectionTests =
 
               Expect.stringStarts
                   (items[3].text |> Option.defaultValue "")
-                  BackendProjection.compactionPrefix
+                  Galatea.Tui.RecordProjection.compactionPrefix
                   "summaries carry the compaction prefix"
 
           testCase "a bind changes the permission mode and the snapshot reports it"

@@ -17,17 +17,18 @@ Drafts, selection, and reading position stay local to each client.
 
 ## Synchronization
 
+The protocol carries the agent core's records: Session snapshots, stored messages, and tasks. Clients derive what they display from them.
 On connection the host sends `host` metadata, then a `session` snapshot for every Session.
-Snapshot notifications and Session queries share one validation.
-Each snapshot carries `history_position` (the latest committed message position) and `path_position` (changes when rewind or fork replaces the active path).
-A client reads history through the snapshot's position. Entry identities and positions keep duplicate or older content from replacing newer content.
-When `path_position` changes, the client invalidates pending history reads, reloads the conversation, keeps local drafts, and drops provisional output.
+Snapshot notifications and Session queries share one validation. Snapshots are applied in arrival order.
+
+Every stored message arrives as a `message` notification and every task change as a `task` notification, so a connected client holds the conversation as it grows.
+Messages are immutable and identified by ID; a message's `sequence` orders it in the store.
+A snapshot's `head` names the newest message on the active path. When the head is a message the client has not read, the client reads history after the newest message it holds, paging until it reaches the head; this repairs a reconnect or a missed notification.
+When the head moves back to a message the client holds, the path was rewound: the client reloads the conversation, keeps local drafts, and drops provisional output.
 
 Live notifications go to every connected client; receipts and query results go only to the requester.
-Deltas are provisional and can be lost on disconnection; the stored reply replaces them without duplication.
-On reconnect or a detected gap, the client refreshes snapshots and reads the missing history. A slow client is disconnected rather than blocking work.
-`active_calls` restores running calls whose records are not yet readable. An older notification cannot restore a call absent from a newer snapshot.
-Call snapshots carry the string `target` and `target_kind` (`model`, `compaction`, or `tool`); clients never infer the kind from the name.
+A `delta` is provisional text of the model step that follows message `after`; the stored assistant message replaces it without duplication, and deltas can be lost on disconnection.
+A slow client is disconnected rather than blocking work.
 
 A Session that another live host runs carries `owner_host`. Its snapshot is current when read; this host does not stream the other host's changes.
 
@@ -96,12 +97,11 @@ An `answer` request has `session_id`, `question_id`, and `text`; `Approve once` 
 
 | kind | meaning |
 |---|---|
-| `host` | Host instance, launch mode (`standalone` for a headless script host, `shared` for a host that clients attach to), and `protocol_version` 8. Sent first; clients reject other versions. |
+| `host` | Host instance, launch mode (`standalone` for a headless script host, `shared` for a host that clients attach to), and `protocol_version` 9. Sent first; clients reject other versions. |
 | `session` | A Session snapshot (below). |
-| `call` | A model, compaction, or tool call changed state. |
-| `delta` | Provisional text or visible reasoning for a turn. |
-| `reply` | Completed assistant text was recorded. |
-| `control` | A control or harness notice was recorded. |
+| `message` | A stored message in `message` (below): input, an assistant turn, a tool result, a compaction summary, or a notice. |
+| `task` | A task changed state; the task is in `task` (below). |
+| `delta` | Provisional text or visible reasoning of the step that follows message `after`. |
 | `accepted` | Input or a control committed: `session`, `input` (the history entry), and `sequence`. |
 | `problem` | A correlated refusal or failure, or an uncorrelated host problem, with a stable `code` (below). |
 | `quitting` | Shutdown was requested; cleanup can still be running. |
@@ -131,26 +131,38 @@ Requests accept `null` only where documented: settings edits and `bind` `reasoni
 | `state` | `idle`, `running`, `waiting` (a permission prompt is open), or `closed`. |
 | `binding` | Model, reasoning effort, working directory, selected tools, and `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, or `bypass`). |
 | `question` | The open permission prompt, when any. |
-| `budget_owner`, `budget_limit`, `balance`, `tokens_charged` | The root that owns the budget, the limit, the remaining tokens, and recorded spend. A root's spend includes its children. |
-| `active_calls`, `blocked_calls`, `running_calls` | Running and waiting calls. |
-| `history_position`, `path_position` | Synchronization positions. |
+| `root`, `budget_limit`, `tokens_charged` | The root Session, which owns the budget, the budget, and recorded spend. A root's spend includes its children; a child's remaining budget is its root's limit less its root's spend. |
+| `head` | The newest message on the active path, absent before the first message. |
 | `context` | Estimated input tokens and the context window. |
 | `owner_host` | Another live host that runs this Session; absent when this host runs it or nobody does. |
-| `instance`, `revision` | The publishing host and a per-host revision for ordering snapshots. |
+| `instance` | The publishing host. |
 
 Session list entries add `activity` text, a `priority` (0 needs attention, 1 runs, 2 rests), and `last_activity`.
 List replies reject duplicate Session IDs and parent cycles before updating client state.
 
-Tool calls and tool items carry `summary`: `action` (a short verb phrase) and optional `subject`, `outcome`, and `detail`.
-The host derives it from the tool's arguments and result; clients show it as text and never parse it.
+### Messages and tasks
+
+| member | meaning |
+|---|---|
+| `id`, `session`, `parent`, `sequence`, `at_ms` | Identity, Session, the previous message on its path, store order, and time. |
+| `queued` | Input accepted during a step; it joins the path at the step's end. |
+| `kind` | `input`, `assistant`, `result`, `summary`, or `notice`. Members that do not apply to the kind are absent. |
+| `source` | Who produced input: `user`, `agent:<session>`, `task:<task>`, or `harness:<name>`. |
+| `parts`, `part_count` | Text, saved-output references, and media, up to 32 parts. |
+| `reasoning`, `tool_calls`, `model` | An assistant turn's visible reasoning, its tool calls (`id`, `name`, `arguments`, and the `subject` its tool names), and its model. |
+| `call_id`, `outcome`, `task` | A result's call, and either its finished outcome (`kind`: `returned`, `failed`, `denied`, `cancelled`, or `unknown`; `text`; `parts`) or the task it started. |
+| `text` | A summary's or notice's text. |
+| `complete` | False when a text member was cut at the record limit; `record_text` reads the full text. |
+
+A task has `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pending`, `waiting` for a permission answer, `running`, or `done` with an `outcome`), `output` (its output file in the Session directory), start and finish times, and `summary`.
+A summary has `action` (a short verb phrase) and optional `subject`, `outcome`, and `detail`. The host derives it from the tool's arguments and result; clients show it as text and never parse it.
+A permission prompt's `question.id` names the call it gates: the issuing assistant message ID and the call ID joined by `/`.
 
 ## History
 
 `history` requires `session_id` and a `view`: `conversation`, `record_text`, `content_bytes`, or `input_draft`; each view accepts only its own members. History reads never start model execution.
-A conversation query takes an exclusive `after` and an inclusive `through` position; its cursor binds both and the query. The reply repeats the snapshot positions, and a mismatch fails the read.
-A history item's `record` locates stored data and its `id` identifies a displayed entry. Tool items carry an optional `tool` name; clients never select tool-specific parsing from it.
-Saved results are read by record and part, in bounded byte ranges; clients combine bytes before decoding characters that cross a range boundary. Partial previews never count as complete text.
-Compaction summaries have item kind `summary`.
+A conversation reply carries messages of the active path, oldest first, and the tasks they refer to. A query takes an exclusive `after` and an optional inclusive `through` store position; its cursor continues toward older messages and binds the position it was read at. A search matches message text and keeps the turn that issued a matching result; a record filter selects one message, or a turn and the results of one call.
+`record_text` reads one field by record: a message ID, or a call key (message ID and call ID joined by `/`) for a call's arguments or result. Saved outputs and media are read by file in bounded byte ranges; clients combine bytes before decoding characters that cross a range boundary. Partial text never counts as complete.
 
 The protocol has no file-browsing operations. A client runs on the same machine as its host and completes `@path` references by listing the working directory itself.
 

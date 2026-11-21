@@ -125,7 +125,7 @@ let tests =
                 testCase "result parts show text readably and keep attachments in order"
                 <| fun _ ->
                     let value =
-                        { item "result" ItemKind.Observation 1L ItemState.Returned "" with
+                        { item "result" ItemKind.Tool 1L ItemState.Returned "" with
                             parts =
                                 [ { kind = ContentPartKind.Text
                                     text = Some """{"status":"ok","exit_code":0}"""
@@ -159,14 +159,13 @@ let tests =
                         { item "call:call-1" ItemKind.Tool 1L ItemState.Failed "" with
                             arguments = Some "{\"command\":\"git status\"}" }
 
-                    let latest =
-                        item "observation:2" ItemKind.Observation 3L ItemState.Failed "latest failure"
+                    let latest = item "observation:2" ItemKind.Tool 3L ItemState.Failed "latest failure"
 
                     let diagnostic =
                         item "diagnostic:1" ItemKind.Notice 2L ItemState.Failed "worker exited"
 
                     let previous =
-                        item "observation:1" ItemKind.Observation 1L ItemState.Returned "earlier result"
+                        item "observation:1" ItemKind.Tool 1L ItemState.Returned "earlier result"
 
                     let projection =
                         ToolPresentation.detailProjection call [ latest; diagnostic; previous ]
@@ -205,7 +204,7 @@ let tests =
                     contains "Command state: `exited`" loaded "call result is readable"
                     contains "Exit code: 0" loaded "numbers read without quotes"
 
-                    let waiting = item "observation:1" ItemKind.Observation 2L ItemState.Waiting ""
+                    let waiting = item "observation:1" ItemKind.Tool 2L ItemState.Waiting ""
                     let pending = ToolPresentation.detailProjection call [ waiting ]
                     let pendingText = ToolPresentation.detailText call pending true None None
                     contains "outcome remains unresolved" pendingText "new progress is visible"

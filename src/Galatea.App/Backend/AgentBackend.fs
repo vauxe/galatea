@@ -484,8 +484,8 @@ module internal AgentRequests =
                     BackendProjection.page service.Context view query
                     |> Result.map HistoryReply.Conversation
             | HistoryReadView.RecordText(record, entry, field, range) ->
-                let! entryId = BackendProjection.entryOf service.Context view record entry
-                let! source = BackendProjection.fieldText service.Context view record entry field
+                let! entryId = BackendProjection.entryOf view record entry
+                let! source = BackendProjection.fieldText view record entry field
 
                 let! full =
                     match source with

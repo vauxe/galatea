@@ -237,11 +237,7 @@ module ToolPresentation =
                 else
                     record.state
 
-            let heading =
-                if record.kind = ItemKind.Observation then
-                    "CallObservation"
-                else
-                    "Diagnostic · " + record.kind.key
+            let heading = "Diagnostic · " + record.kind.key
 
             sections.Add(
                 "## "
@@ -260,13 +256,7 @@ module ToolPresentation =
                 record.fullText.TryFind RecordField.Text |> Option.defaultValue record.text
 
             if retained <> "" && record.arguments <> Some retained then
-                sections.Add(
-                    "Retained output:\n\n"
-                    + (if record.kind = ItemKind.Observation then
-                           readable retained
-                       else
-                           literal retained)
-                )
+                sections.Add("Retained output:\n\n" + literal retained)
             elif state = ItemState.Failed || state = ItemState.Blocked then
                 sections.Add("The record failed without retained output.")
             elif

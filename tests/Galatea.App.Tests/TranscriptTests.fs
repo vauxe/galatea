@@ -8,7 +8,7 @@ let private entry id text =
       kind = Message
       summary = TranscriptSummary.plain ""
       text = text
-      state = Galatea.Protocol.ItemState.Complete
+      state = Galatea.Tui.ItemState.Complete
       complete = true
       expanded = true }
 
@@ -38,7 +38,7 @@ let tests =
                         TranscriptPresentation.toolSummary
                             "shell"
                             (hostSummary "Run" (Some "printf 'a · b'") (Some "failed · retry later"))
-                            Galatea.Protocol.ItemState.Failed
+                            Galatea.Tui.ItemState.Failed
 
                     Expect.equal
                         summary.parts
@@ -52,7 +52,7 @@ let tests =
                         { entry "tool" "output" with
                             kind = Tool
                             summary = summary
-                            state = Galatea.Protocol.ItemState.Failed }
+                            state = Galatea.Tui.ItemState.Failed }
 
                     let view = state 120 4 [ item ]
 
@@ -553,51 +553,49 @@ let tests =
                     for value in states do
                         let policy =
                             TranscriptPresentation.statePolicy (
-                                (Galatea.Protocol.WireCases.tryFind<Galatea.Protocol.ItemState> value
-                                 |> Option.get)
+                                (Galatea.Protocol.WireCases.tryFind<Galatea.Tui.ItemState> value |> Option.get)
                             )
 
                         Expect.equal policy.badge (Some value) (value + " stays visible")
                         Expect.isTrue policy.needsAttention (value + " needs attention")
 
                     Expect.equal
-                        (TranscriptPresentation.label "open · access denied" Galatea.Protocol.ItemState.Refused).text
+                        (TranscriptPresentation.label "open · access denied" Galatea.Tui.ItemState.Refused).text
                         "open · access denied · refused"
                         "refused state is shown beside tool detail"
 
                     Expect.equal
-                        (TranscriptPresentation.label "open · outcome unclear" Galatea.Protocol.ItemState.Indeterminate)
-                            .text
+                        (TranscriptPresentation.label "open · outcome unclear" Galatea.Tui.ItemState.Indeterminate).text
                         "open · outcome unclear · indeterminate"
                         "indeterminate state is shown beside tool detail"
 
                 testCase "local delivery labels do not duplicate their status"
                 <| fun _ ->
                     Expect.equal
-                        (TranscriptPresentation.label "You · sending" Galatea.Protocol.ItemState.Sending).text
+                        (TranscriptPresentation.label "You · sending" Galatea.Tui.ItemState.Sending).text
                         "You · sending"
                         "one sending indicator"
 
                     Expect.equal
-                        (TranscriptPresentation.label "User shell · sharing" Galatea.Protocol.ItemState.Sharing).text
+                        (TranscriptPresentation.label "User shell · sharing" Galatea.Tui.ItemState.Sharing).text
                         "User shell · sharing"
                         "one sharing indicator"
 
                     Expect.isTrue
-                        (TranscriptPresentation.statePolicy Galatea.Protocol.ItemState.Sending).active
+                        (TranscriptPresentation.statePolicy Galatea.Tui.ItemState.Sending).active
                         "admission remains provisional"
 
                     Expect.isTrue
-                        (TranscriptPresentation.statePolicy Galatea.Protocol.ItemState.Streaming).active
+                        (TranscriptPresentation.statePolicy Galatea.Tui.ItemState.Streaming).active
                         "streaming remains active"
 
                     Expect.equal
-                        (TranscriptPresentation.label "Reasoning" Galatea.Protocol.ItemState.Streaming).text
+                        (TranscriptPresentation.label "Reasoning" Galatea.Tui.ItemState.Streaming).text
                         "Reasoning"
                         "growing output needs no streaming badge"
 
                     Expect.isNone
-                        (TranscriptPresentation.summaryBadge Galatea.Protocol.ItemState.Streaming)
+                        (TranscriptPresentation.summaryBadge Galatea.Tui.ItemState.Streaming)
                         "tool summaries also omit the internal streaming status"
                 testCase "tool headers render the host summary or fall back to the tool name"
                 <| fun _ ->
@@ -605,7 +603,7 @@ let tests =
                         (TranscriptPresentation.toolSummary
                             "open"
                             (hostSummary "Read" (Some "src/Auth.fs") None)
-                            Galatea.Protocol.ItemState.Returned)
+                            Galatea.Tui.ItemState.Returned)
                             .text
                         "Read · src/Auth.fs"
                         "action and subject only"
@@ -614,7 +612,7 @@ let tests =
                         (TranscriptPresentation.toolSummary
                             "shell"
                             (hostSummary "Run" (Some "make test") (Some "exit 1"))
-                            Galatea.Protocol.ItemState.Failed)
+                            Galatea.Tui.ItemState.Failed)
                             .parts
                         [ StatusPart, "failed"
                           ActionPart, "Run"
@@ -623,7 +621,7 @@ let tests =
                         "parts keep their semantic roles"
 
                     Expect.equal
-                        (TranscriptPresentation.toolSummary "mcp__lookup" None Galatea.Protocol.ItemState.Returned).text
+                        (TranscriptPresentation.toolSummary "mcp__lookup" None Galatea.Tui.ItemState.Returned).text
                         "mcp__lookup"
                         "without a summary the tool name is the action"
 
@@ -633,7 +631,7 @@ let tests =
                         (TranscriptPresentation.toolSummary
                             "shell"
                             (hostSummary "Run" (Some long) (Some long))
-                            Galatea.Protocol.ItemState.Returned)
+                            Galatea.Tui.ItemState.Returned)
                             .parts
 
                     let length role =
@@ -653,7 +651,7 @@ let tests =
                           "failed", "Review failed"
                           "cancelled", "Review cancelled" ] do
                         let summary =
-                            TranscriptPresentation.toolSummary "shell" summary Galatea.Protocol.ItemState.Running
+                            TranscriptPresentation.toolSummary "shell" summary Galatea.Tui.ItemState.Running
                             |> TranscriptPresentation.withApproval (
                                 Some
                                     { reviewer = "model"
@@ -668,7 +666,7 @@ let tests =
                                 { entry "host" "Review details" with
                                     kind = Tool
                                     summary = summary
-                                    state = Galatea.Protocol.ItemState.Running
+                                    state = Galatea.Tui.ItemState.Running
                                     expanded = false }
 
                             let view = state width 4 [ item ]
@@ -679,19 +677,19 @@ let tests =
                         TranscriptPresentation.toolSummary
                             "open"
                             (hostSummary "Read" (Some "secret.txt") (Some "outside permitted scope"))
-                            Galatea.Protocol.ItemState.Refused
+                            Galatea.Tui.ItemState.Refused
 
                     let waiting =
                         TranscriptPresentation.toolSummary
                             "shell"
                             (hostSummary "Run" (Some "dotnet test") (Some "approval required"))
-                            Galatea.Protocol.ItemState.Waiting
+                            Galatea.Tui.ItemState.Waiting
 
                     let unknown =
                         TranscriptPresentation.toolSummary
                             "shell"
                             (hostSummary "Run" None (Some "first line\nsecond line"))
-                            Galatea.Protocol.ItemState.Unknown
+                            Galatea.Tui.ItemState.Unknown
 
                     Expect.equal
                         failed.text
@@ -709,7 +707,7 @@ let tests =
                         { entry "tool" "full retained output" with
                             kind = Tool
                             summary = failed
-                            state = Galatea.Protocol.ItemState.Refused
+                            state = Galatea.Tui.ItemState.Refused
                             expanded = false }
 
                     let view = state 100 2 [ item ]
@@ -731,7 +729,7 @@ let tests =
                                 TranscriptPresentation.toolSummary
                                     "open"
                                     (hostSummary "Read" (Some path) (problem |> Option.orElse result))
-                                    ((Galatea.Protocol.WireCases.tryFind<Galatea.Protocol.ItemState> toolState
+                                    ((Galatea.Protocol.WireCases.tryFind<Galatea.Tui.ItemState> toolState
                                       |> Option.get))
 
                             let item =
@@ -739,7 +737,7 @@ let tests =
                                     kind = Tool
                                     summary = label
                                     state =
-                                        (Galatea.Protocol.WireCases.tryFind<Galatea.Protocol.ItemState> toolState
+                                        (Galatea.Protocol.WireCases.tryFind<Galatea.Tui.ItemState> toolState
                                          |> Option.get)
                                     expanded = false }
 
@@ -1815,7 +1813,7 @@ let tests =
                             { entry "detail" (lines 4) with
                                 kind = kind
                                 summary = TranscriptSummary.plain label
-                                state = Galatea.Protocol.ItemState.Streaming
+                                state = Galatea.Tui.ItemState.Streaming
                                 complete = false
                                 expanded = false }
 
@@ -1855,7 +1853,7 @@ let tests =
                                 25
                                 [ { active with
                                       text = lines 21
-                                      state = Galatea.Protocol.ItemState.Complete
+                                      state = Galatea.Tui.ItemState.Complete
                                       complete = true } ]
 
                         Expect.equal folded.Rows.Length 1 "completed unexpanded entry folds to one summary row"
@@ -1867,7 +1865,7 @@ let tests =
                                 25
                                 [ { active with
                                       text = lines 21
-                                      state = Galatea.Protocol.ItemState.Complete
+                                      state = Galatea.Tui.ItemState.Complete
                                       complete = true
                                       expanded = true } ]
 
@@ -1992,13 +1990,13 @@ let tests =
                                 "Read"
                                 (Some "src/sandboxed/workspaces/security/private/A.fs")
                                 (Some "outside permitted scope"))
-                            Galatea.Protocol.ItemState.Refused
+                            Galatea.Tui.ItemState.Refused
 
                     let item =
                         { entry "tool" "retained private result" with
                             kind = Tool
                             summary = label
-                            state = Galatea.Protocol.ItemState.Refused
+                            state = Galatea.Tui.ItemState.Refused
                             expanded = false }
 
                     let narrow = state 40 4 [ item ]
@@ -2031,7 +2029,7 @@ let tests =
                         { entry "reason" (lines "reason") with
                             kind = Reasoning
                             summary = TranscriptSummary.plain "Reasoning"
-                            state = Galatea.Protocol.ItemState.Streaming
+                            state = Galatea.Tui.ItemState.Streaming
                             complete = false
                             expanded = false }
 
@@ -2039,7 +2037,7 @@ let tests =
                         { entry "tool" (lines "result") with
                             kind = Tool
                             summary = TranscriptSummary.plain "Read source"
-                            state = Galatea.Protocol.ItemState.Streaming
+                            state = Galatea.Tui.ItemState.Streaming
                             complete = false
                             expanded = false }
 
@@ -2152,7 +2150,7 @@ let tests =
                         { shell with
                             text = [ 1..8 ] |> List.map (fun _ -> "abcdefgh") |> String.concat "\n"
                             complete = false
-                            state = Galatea.Protocol.ItemState.Running }
+                            state = Galatea.Tui.ItemState.Running }
 
                     let narrow = state 6 12 [ running ]
                     let previewRows = narrow.Rows |> Array.filter (fun row -> row.style <> DetailHeader)

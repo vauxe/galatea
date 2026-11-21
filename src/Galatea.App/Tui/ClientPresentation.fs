@@ -76,26 +76,6 @@ module ClientPresentation =
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
-    let private toolRecords
-        (calls: Map<string, Galatea.Protocol.CallSnapshot>)
-        (conversation: Conversation)
-        (item: ClientItem)
-        =
-        let currentPosition =
-            [ item.recordPosition
-              item.call |> Option.bind calls.TryFind |> Option.map _.sequence ]
-            |> List.choose id
-            |> List.fold max 0L
-
-        item.call
-        |> Option.bind conversation.toolDetails.TryFind
-        |> Option.filter (
-            List.exists (fun record ->
-                record.recordPosition
-                |> Option.exists (fun position -> position >= currentPosition))
-        )
-        |> Option.defaultValue []
-
     /// The host's summary of a Call: the live Call snapshot when there is one, otherwise the retained item.
     let private callSummary (calls: Map<string, CallSnapshot>) (item: ClientItem) =
         item.call
@@ -109,36 +89,23 @@ module ClientPresentation =
         |> Option.bind _.approval
         |> Option.orElseWith (fun () -> item.metadata |> Option.bind _.approval)
 
-    let private toolText calls conversation item itemText problem =
-        let projection =
-            ToolPresentation.detailProjection item (toolRecords calls conversation item)
-
-        let latestObservation =
-            projection.records
-            |> List.filter (fun record -> record.kind = ItemKind.Observation)
-            |> List.tryLast
-
+    let private toolText calls (item: ClientItem) (itemText: string) problem =
         let resultItem =
-            latestObservation
-            |> Option.orElseWith (fun () ->
-                if itemText <> "" && item.arguments <> Some itemText then
-                    Some item
-                else
-                    None)
+            if itemText <> "" && item.arguments <> Some itemText then
+                Some item
+            else
+                None
 
         let resultState =
-            latestObservation
-            |> Option.map _.state
-            |> Option.orElseWith (fun () ->
-                if
-                    item.state = ItemState.None
-                    || item.state = ItemState.Complete
-                    || item.state = ItemState.Returned
-                    || item.state = ItemState.Settled
-                then
-                    None
-                else
-                    Some item.state)
+            if
+                item.state = ItemState.None
+                || item.state = ItemState.Complete
+                || item.state = ItemState.Returned
+                || item.state = ItemState.Settled
+            then
+                None
+            else
+                Some item.state
 
         let result =
             let noOutput =
@@ -212,11 +179,7 @@ module ClientPresentation =
         else
             None
 
-    let private projectLabel
-        (calls: Map<string, Galatea.Protocol.CallSnapshot>)
-        (item: ClientItem)
-        (kind: TranscriptKind)
-        =
+    let private projectLabel (calls: Map<string, CallSnapshot>) (item: ClientItem) (kind: TranscriptKind) =
         if kind = TranscriptKind.Tool then
             let label =
                 match item.call |> Option.bind calls.TryFind with
@@ -270,11 +233,7 @@ module ClientPresentation =
 
                   if not outcomes.IsEmpty then
                       yield OutcomePart, String.concat " · " outcomes ] }
-        elif
-            item.kind = ItemKind.User
-            || item.kind = ItemKind.Assistant
-            || item.kind = ItemKind.Reply
-        then
+        elif item.kind = ItemKind.User || item.kind = ItemKind.Assistant then
             TranscriptSummary.plain ""
         else
             TranscriptPresentation.label item.label item.state
@@ -288,15 +247,10 @@ module ClientPresentation =
         | ItemKind.Reasoning -> TranscriptKind.Reasoning
         | ItemKind.Notice -> TranscriptKind.Notice
         | ItemKind.User -> TranscriptKind.UserMessage
-        | ItemKind.Assistant
-        | ItemKind.Reply -> TranscriptKind.AssistantMessage
+        | ItemKind.Assistant -> TranscriptKind.AssistantMessage
         | _ -> TranscriptKind.Message
 
-    let private projectEntry
-        (calls: Map<string, Galatea.Protocol.CallSnapshot>)
-        (conversation: Conversation)
-        (item: ClientItem)
-        =
+    let private projectEntry (calls: Map<string, CallSnapshot>) (conversation: Conversation) (item: ClientItem) =
         let itemText = item.text
 
         let kind = projectKind item
@@ -313,7 +267,7 @@ module ClientPresentation =
           text =
             let body =
                 if kind = TranscriptKind.Tool then
-                    toolText calls conversation item itemText problem
+                    toolText calls item itemText problem
                 elif kind = TranscriptKind.Shell then
                     shellOutput item
                 elif not item.parts.IsEmpty then
@@ -386,9 +340,7 @@ module ClientPresentation =
             let length =
                 match conversation.items.TryFind source.entryId with
                 | Some item when
-                    (item.kind = ItemKind.User
-                     || item.kind = ItemKind.Assistant
-                     || item.kind = ItemKind.Reply)
+                    (item.kind = ItemKind.User || item.kind = ItemKind.Assistant)
                     && item.parts.IsEmpty
                     && item.fullText.IsEmpty
                     && item.availability <> Some ContentAvailability.Provisional

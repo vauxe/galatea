@@ -11,7 +11,7 @@ An interactive launch, `attach`, and `list` find or start the background host th
 A redirected launch runs `AgentBackend.standalone` with [InProcessTransport](InProcessTransport.fs) and `ScriptClient` for plain text or JSONL.
 
 `AgentBackend` loads configuration, builds services through [Composition](Backend/Composition.fs) (provider adapter and tool set), opens the store, publishes the host record, settles orphaned roots, and serves client requests.
-`AgentService` owns the core `Host` for one transport and the client presentation state; [BackendProjection](Backend/BackendProjection.fs) and [BackendPresentation](Backend/BackendPresentation.fs) turn stored messages and tasks into protocol values as pure functions.
+`AgentService` owns the core `Host` for one transport; [BackendProjection](Backend/BackendProjection.fs) and [BackendPresentation](Backend/BackendPresentation.fs) map stored Sessions, messages, and tasks to protocol records as pure functions, and the terminal client derives its display from those records.
 Startup failure or exit closes MCP mounts and other acquired resources within the shared cleanup wait.
 
 ## Source map

@@ -283,7 +283,7 @@ module internal Answers =
                 view.tasks
                 |> List.tryFind (fun task ->
                     task.state = TaskState.Waiting
-                    && (BackendProjection.call context view task).call = question)
+                    && BackendProjection.questionId view task = question)
                 |> ofOption "This question is no longer awaiting an answer."
 
             if task.name = "ask_user" then

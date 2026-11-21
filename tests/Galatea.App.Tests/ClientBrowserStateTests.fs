@@ -174,11 +174,27 @@ let tests =
 
                 testCase "search results without provenance remain visible without inventing a jump target"
                 <| fun () ->
-                    use wire =
-                        JsonDocument.Parse
-                            """{"id":"stream:display","session":"s","sequence":0,"recorded_at_ms":0,"kind":"assistant","label":"Found text","text":"preview","parts":[],"part_count":0,"availability":"exact"}"""
+                    let result: HistoryItem =
+                        { id = "stream:display"
+                          record = None
+                          session = "s"
+                          sequence = 0L
+                          recorded_at_ms = 0L
+                          kind = ItemKind.Assistant
+                          label = "Found text"
+                          tool = None
+                          text = Some "preview"
+                          state = None
+                          call = None
+                          turn = None
+                          source = None
+                          parts = []
+                          part_count = 0
+                          arguments = None
+                          summary = None
+                          metadata = None
+                          availability = ContentAvailability.Exact }
 
-                    let result = (HistoryItem.decode wire.RootElement |> Result.defaultWith failwith)
                     let initial = ClientState.create (absolutePath "/project") "main"
                     let opened = ClientPanels.openPanel PanelKind.Search None initial
 

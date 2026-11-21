@@ -194,19 +194,6 @@ module internal BackendProjection =
         | Outcome.Cancelled -> "Cancelled before it started."
         | Outcome.Unknown text -> "Result unknown: " + text
 
-    let private outcomeState =
-        function
-        | Outcome.Returned _ -> ItemState.Returned
-        | Outcome.Failed _ -> ItemState.Failed
-        | Outcome.Denied _ -> ItemState.Refused
-        | Outcome.Cancelled -> ItemState.Interrupted
-        | Outcome.Unknown _ -> ItemState.Unknown
-
-    let private awaitingUser =
-        { reviewer = "user"
-          status = "awaiting_user"
-          rationale = "" }
-
     let private summary (context: ProjectionContext) name arguments (outcome: Outcome option) =
         { action = name
           subject =
@@ -218,270 +205,6 @@ module internal BackendProjection =
                 let line = (outcomeText value).ReplaceLineEndings " "
                 fst (capped 512L line))
           detail = None }
-
-    /// How a call stands: settled with an outcome, or still a task in a live state.
-    [<RequireQualifiedAccess>]
-    type private CallStatus =
-        | Settled of Outcome
-        | Live of TaskState
-
-    let private callStatus (task: TaskRecord option) (reply: TaskReply option) =
-        match reply, task with
-        | Some(TaskReply.Finished outcome), _ -> CallStatus.Settled outcome
-        | _, Some { state = TaskState.Done outcome } -> CallStatus.Settled outcome
-        | _, Some task -> CallStatus.Live task.state
-        | _, None -> CallStatus.Live TaskState.Pending
-
-    /// One tool call on the chain with the messages and task that settle it.
-    type private ChainCall =
-        { assistant: StoredMessage
-          call: ToolCall
-          reply: (StoredMessage * TaskReply) option
-          task: TaskRecord option
-          notification: StoredMessage option }
-
-    let private chainCalls (view: SessionView) =
-        let chain = Array.ofList view.chain
-
-        let tasksById = view.tasks |> List.map (fun task -> task.id, task) |> Map.ofList
-
-        [ for index in 0 .. chain.Length - 1 do
-              match chain[index].message.body with
-              | MessageBody.Assistant turn ->
-                  // Replies follow their turn before the next assistant turn.
-                  let following =
-                      chain
-                      |> Array.skip (index + 1)
-                      |> Array.takeWhile (fun stored ->
-                          match stored.message.body with
-                          | MessageBody.Assistant _ -> false
-                          | _ -> true)
-
-                  for call in turn.calls do
-                      let reply =
-                          following
-                          |> Array.tryPick (fun stored ->
-                              match stored.message.body with
-                              | MessageBody.Result(callId, reply) when callId = call.id -> Some(stored, reply)
-                              | _ -> None)
-
-                      let task =
-                          match reply with
-                          | Some(_, TaskReply.Started(id, _)) -> Map.tryFind id tasksById
-                          | Some(_, TaskReply.Finished _) -> None
-                          | None ->
-                              // Still deciding: the newest task created for this call.
-                              view.tasks |> List.tryFindBack (fun task -> task.callId = call.id)
-
-                      let notification =
-                          task
-                          |> Option.bind (fun task ->
-                              chain
-                              |> Array.skip (index + 1)
-                              |> Array.tryFind (fun stored ->
-                                  match stored.message.body with
-                                  | MessageBody.Input(Source.Task id, _) -> id = task.id
-                                  | _ -> false))
-
-                      yield
-                          { assistant = chain[index]
-                            call = call
-                            reply = reply
-                            task = task
-                            notification = notification }
-              | _ -> () ]
-
-    let private baseItem session (stored: StoredMessage) id kind label (text: string option) =
-        let text, truncated =
-            match text with
-            | Some value ->
-                let prefix, cut = capped itemTextBytes value
-                Some prefix, cut
-            | None -> None, false
-
-        { id = id
-          record = Some(RecordId.create (messageText stored.message.id))
-          session = sessionText session
-          sequence = stored.sequence
-          recorded_at_ms = stored.message.at.ToUnixTimeMilliseconds()
-          kind = kind
-          label = label
-          tool = None
-          text = text
-          state = None
-          call = None
-          turn = None
-          source = None
-          parts = []
-          part_count = 0
-          arguments = None
-          summary = None
-          metadata = None
-          availability =
-            if truncated then
-                ContentAvailability.Chunked
-            else
-                ContentAvailability.Exact }
-
-    let private withParts (view: SessionView) parts (item: HistoryItem) =
-        let projected =
-            parts |> List.truncate maximumParts |> List.map (historyPart view.files)
-
-        let shortened =
-            projected
-            |> List.exists (fun part -> part.kind = ContentPartKind.Text && part.text.IsSome)
-            && (parts
-                |> List.exists (function
-                    | Part.Text text -> int64 (Encoding.UTF8.GetByteCount text) > partTextBytes
-                    | _ -> false))
-
-        { item with
-            parts = projected
-            part_count = parts.Length
-            availability =
-                if shortened || parts.Length > maximumParts then
-                    ContentAvailability.Chunked
-                else
-                    item.availability }
-
-    let private toolItem context (view: SessionView) (entry: ChainCall) =
-        let session = view.session.id
-        let key = callKey entry.assistant.message.id entry.call.id
-        let status = callStatus entry.task (entry.reply |> Option.map snd)
-
-        let sequence =
-            [ Some entry.assistant.sequence
-              entry.reply |> Option.map (fst >> _.sequence)
-              entry.notification |> Option.map _.sequence ]
-            |> List.choose id
-            |> List.max
-
-        let state, text, outcome =
-            match status with
-            | CallStatus.Settled outcome -> outcomeState outcome, Some(outcomeText outcome), Some outcome
-            | CallStatus.Live TaskState.Waiting -> ItemState.Blocked, None, None
-            | CallStatus.Live TaskState.Running -> ItemState.Running, None, None
-            | CallStatus.Live _ -> ItemState.Admitted, None, None
-
-        let arguments, argumentsCut = capped argumentBytes entry.call.arguments
-
-        let item =
-            baseItem session entry.assistant ("call:" + key) ItemKind.Tool entry.call.name text
-
-        { item with
-            record = Some(RecordId.create key)
-            sequence = sequence
-            tool = Some entry.call.name
-            state = Some state
-            call = Some key
-            turn = Some(turnOf entry.assistant.message)
-            arguments = Some arguments
-            summary = Some(summary context entry.call.name entry.call.arguments outcome)
-            metadata =
-                if state = ItemState.Blocked then
-                    Some
-                        { ItemMetadata.empty with
-                            approval = Some awaitingUser }
-                else
-                    None
-            availability =
-                if argumentsCut then
-                    ContentAvailability.Chunked
-                else
-                    item.availability }
-
-    /// Every client item of the active chain, oldest first. Results and task notifications fold into
-    /// the item of the call they settle.
-    let items context (view: SessionView) =
-        let session = view.session.id
-        let calls = chainCalls view
-
-        let callsByAssistant =
-            calls |> List.groupBy (fun entry -> entry.assistant.message.id) |> Map.ofList
-
-        [ for stored in view.chain do
-              let message = stored.message
-              let inputId = "input:" + messageText message.id
-
-              match message.body with
-              | MessageBody.Input(Source.User, parts) ->
-                  yield
-                      { baseItem session stored inputId ItemKind.User "You" (Some(textOf parts)) with
-                          source = Some "user"
-                          state = Some ItemState.Included
-                          metadata =
-                              Some
-                                  { ItemMetadata.empty with
-                                      starts_turn = Some true } }
-                      |> withParts view parts
-              | MessageBody.Input(Source.Agent(SessionId agent), parts) ->
-                  yield
-                      { baseItem session stored inputId ItemKind.Message "Agent message" (Some(textOf parts)) with
-                          source = Some("agent:" + agent) }
-                      |> withParts view parts
-              | MessageBody.Input(Source.Task _, _) -> ()
-              | MessageBody.Input(Source.Harness name, parts) ->
-                  yield
-                      { baseItem session stored inputId ItemKind.Context name (Some(textOf parts)) with
-                          source = Some("harness:" + name)
-                          metadata =
-                              if name = "user-shell" then
-                                  Some
-                                      { ItemMetadata.empty with
-                                          shell =
-                                              Some
-                                                  { ShellCapture.empty with
-                                                      captured = Some true } }
-                              else
-                                  None }
-                      |> withParts view parts
-              | MessageBody.Assistant turn ->
-                  let turnId = turnOf message
-
-                  match turn.reasoning with
-                  | Some reasoning when not (String.IsNullOrWhiteSpace reasoning) ->
-                      yield
-                          { baseItem
-                                session
-                                stored
-                                ("stream:" + turnId + ":reasoning")
-                                ItemKind.Reasoning
-                                "Reasoning"
-                                (Some reasoning) with
-                              state = Some ItemState.Complete
-                              call = Some turnId
-                              turn = Some turnId }
-                  | _ -> ()
-
-                  let text = textOf turn.parts
-
-                  if not (String.IsNullOrEmpty text) then
-                      yield
-                          { baseItem session stored ("stream:" + turnId) ItemKind.Assistant "Assistant" (Some text) with
-                              state = Some ItemState.Complete
-                              call = Some turnId
-                              turn = Some turnId }
-                          |> withParts view turn.parts
-
-                  for entry in callsByAssistant |> Map.tryFind message.id |> Option.defaultValue [] do
-                      yield toolItem context view entry
-              | MessageBody.Result _ -> ()
-              | MessageBody.Summary text ->
-                  yield
-                      { baseItem
-                            session
-                            stored
-                            ("stream:" + turnOf message)
-                            ItemKind.Summary
-                            "Summary"
-                            (Some(compactionPrefix + string<int64> stored.sequence + ".\n\n" + text)) with
-                          source = Some "harness:compaction"
-                          state = Some ItemState.Complete }
-              | MessageBody.Notice text ->
-                  yield
-                      { baseItem session stored inputId ItemKind.Notice "Notice" (Some text) with
-                          source = Some "harness:notice"
-                          state = Some ItemState.Complete } ]
 
     let private outcomeRecord (files: Map<FileRef, int64>) (outcome: Outcome) : OutcomeRecord =
         let kind, parts =
@@ -626,13 +349,6 @@ module internal BackendProjection =
           finished_at_ms = task.finishedAt |> Option.map _.ToUnixTimeMilliseconds()
           summary = summary context task.name task.arguments outcome }
 
-    let private callState =
-        function
-        | TaskState.Pending -> CallRunState.Admitted
-        | TaskState.Waiting -> CallRunState.Blocked
-        | TaskState.Running -> CallRunState.Running
-        | TaskState.Done _ -> CallRunState.Settled
-
     /// The chain assistant turn that issued a task's call, newest first.
     let private issuingTurn (view: SessionView) (task: TaskRecord) =
         view.chain
@@ -641,59 +357,18 @@ module internal BackendProjection =
             | MessageBody.Assistant turn -> turn.calls |> List.exists (fun call -> call.id = task.callId)
             | _ -> false)
 
-    let call context (view: SessionView) (task: TaskRecord) : CallSnapshot =
-        let issuing = issuingTurn view task
-
-        let key =
-            issuing
-            |> Option.map (fun stored -> callKey stored.message.id task.callId)
-            |> Option.defaultValue ("task/" + taskText task.id)
-
-        let result, problem, outcome =
-            match task.state with
-            | TaskState.Done(Outcome.Returned _ as outcome) ->
-                Some(fst (capped partTextBytes (outcomeText outcome))), None, Some outcome
-            | TaskState.Done outcome -> None, Some(fst (capped partTextBytes (outcomeText outcome))), Some outcome
-            | _ -> None, None, None
-
-        { session = sessionText task.session
-          call = key
-          target = CallTargetView.Tool task.name
-          state = callState task.state
-          sequence =
-            issuing
-            |> Option.map _.sequence
-            |> Option.defaultValue view.historyPosition
-            |> min view.historyPosition
-          arguments = Some(fst (capped argumentBytes task.arguments))
-          result = result
-          problem = problem
-          summary = Some(summary context task.name task.arguments outcome)
-          approval =
-            if task.state = TaskState.Waiting then
-                Some awaitingUser
-            else
-                None }
-
-    /// The model request of a streaming turn, as the terminal client tracks it.
-    let modelCall session turn sequence (state: CallRunState) (problem: string option) : CallSnapshot =
-        { session = sessionText session
-          call = turn
-          target = CallTargetView.Model
-          state = state
-          sequence = sequence
-          arguments = None
-          result = None
-          problem = problem
-          summary = None
-          approval = None }
+    /// The identity a permission prompt names: the call's key, as the client derives it from records.
+    let questionId (view: SessionView) (task: TaskRecord) =
+        issuingTurn view task
+        |> Option.map (fun stored -> callKey stored.message.id task.callId)
+        |> Option.defaultValue ("task/" + taskText task.id)
 
     let private question context (view: SessionView) (task: TaskRecord) : QuestionSnapshot =
-        let snapshot = call context view task
+        let id = questionId view task
 
         match Loop.askUser task.arguments with
         | Ok(text, options) when task.name = "ask_user" ->
-            { id = snapshot.call
+            { id = id
               text = text
               options = options }
         | _ ->
@@ -701,7 +376,7 @@ module internal BackendProjection =
 
             let rules = context.suggest view.session task.name task.arguments
 
-            { id = snapshot.call
+            { id = id
               text =
                 "Authorize "
                 + task.name
@@ -964,45 +639,58 @@ module internal BackendProjection =
             return built
         }
 
-    let private uncappedItem context (view: SessionView) (entry: string option) (record: RecordId) =
-        items context view
-        |> List.tryFind (fun item ->
-            match entry with
-            | Some id -> item.id = id
-            | None -> item.record = Some record)
+    /// The stored message a record names, and the call within it when the record is a call key.
+    let private locate (view: SessionView) (record: RecordId) =
+        let messageId, callId =
+            match record.value.Split('/', 2) with
+            | [| assistant; call |] -> assistant, Some call
+            | _ -> record.value, None
 
-    /// The full text behind one item field, before any display cap.
-    let fieldText context (view: SessionView) (record: RecordId) (entry: string option) (field: RecordField) =
+        view.chain
+        |> List.tryFind (fun stored -> messageText stored.message.id = messageId)
+        |> Option.map (fun stored -> stored, callId)
+        |> ofOption "Conversation record is unavailable."
+
+    /// The outcome of a call on the chain, from its result or from the task the result started.
+    let private callOutcome (view: SessionView) (assistant: StoredMessage) (callId: string) =
+        view.chain
+        |> List.skipWhile (fun stored -> stored.message.id <> assistant.message.id)
+        |> List.tryPick (fun stored ->
+            match stored.message.body with
+            | MessageBody.Result(reply, TaskReply.Finished outcome) when reply = callId -> Some outcome
+            | MessageBody.Result(reply, TaskReply.Started(task, _)) when reply = callId ->
+                view.tasks
+                |> List.tryPick (fun record ->
+                    match record.state with
+                    | TaskState.Done outcome when record.id = task -> Some outcome
+                    | _ -> None)
+            | _ -> None)
+
+    /// The full text behind one display field, before any record cap. `entry` names the displayed item, which
+    /// tells a turn's reasoning from its text.
+    let fieldText (view: SessionView) (record: RecordId) (entry: string option) (field: RecordField) =
         result {
-            let! item =
-                uncappedItem context view entry record
-                |> ofOption "Conversation record is unavailable."
+            let! stored, callId = locate view record
 
-            let message =
-                view.chain
-                |> List.tryFind (fun stored -> Some(RecordId.create (messageText stored.message.id)) = item.record)
-
-            let call =
-                chainCalls view
-                |> List.tryFind (fun entry -> "call:" + callKey entry.assistant.message.id entry.call.id = item.id)
-
-            match field, call, message with
-            | RecordField.Arguments, Some entry, _ -> return FieldText.Inline entry.call.arguments
-            | RecordField.Text, Some entry, _ ->
-                match callStatus entry.task (entry.reply |> Option.map snd) with
-                | CallStatus.Settled outcome -> return FieldText.Inline(outcomeText outcome)
-                | CallStatus.Live _ -> return! Error "This call has no result yet."
-            | RecordField.Text, None, Some stored ->
-                match stored.message.body with
-                | MessageBody.Assistant turn when item.kind = ItemKind.Reasoning ->
-                    return FieldText.Inline(defaultArg turn.reasoning "")
-                | MessageBody.Assistant turn -> return FieldText.Inline(textOf turn.parts)
-                | MessageBody.Input(_, parts) -> return FieldText.Inline(textOf parts)
-                | MessageBody.Summary text ->
-                    return FieldText.Inline(compactionPrefix + string<int64> stored.sequence + ".\n\n" + text)
-                | MessageBody.Notice text -> return FieldText.Inline text
-                | MessageBody.Result _ -> return! Error "This field has no retained text."
-            | RecordField.Part index, None, Some stored ->
+            match field, callId, stored.message.body with
+            | RecordField.Arguments, Some callId, MessageBody.Assistant turn ->
+                match turn.calls |> List.tryFind (fun call -> call.id = callId) with
+                | Some call -> return FieldText.Inline call.arguments
+                | None -> return! Error "Conversation record is unavailable."
+            | RecordField.Text, Some callId, MessageBody.Assistant _ ->
+                match callOutcome view stored callId with
+                | Some outcome -> return FieldText.Inline(outcomeText outcome)
+                | None -> return! Error "This call has no result yet."
+            | RecordField.Text, None, MessageBody.Assistant turn when
+                entry |> Option.exists _.EndsWith(":reasoning", StringComparison.Ordinal)
+                ->
+                return FieldText.Inline(defaultArg turn.reasoning "")
+            | RecordField.Text, None, MessageBody.Assistant turn -> return FieldText.Inline(textOf turn.parts)
+            | RecordField.Text, None, MessageBody.Input(_, parts) -> return FieldText.Inline(textOf parts)
+            | RecordField.Text, None, MessageBody.Summary text ->
+                return FieldText.Inline(compactionPrefix + string<int64> stored.sequence + ".\n\n" + text)
+            | RecordField.Text, None, MessageBody.Notice text -> return FieldText.Inline text
+            | RecordField.Part index, None, _ ->
                 match messageParts stored.message |> List.tryItem index with
                 | Some(Part.Text text) -> return FieldText.Inline text
                 | Some(Part.Saved(reference, _)) -> return FieldText.Stored reference
@@ -1011,11 +699,18 @@ module internal BackendProjection =
             | _ -> return! Error "This field has no retained text."
         }
 
-    /// The entry identity a record read answers with.
-    let entryOf context (view: SessionView) (record: RecordId) (entry: string option) =
-        uncappedItem context view entry record
-        |> Option.map _.id
-        |> ofOption "Conversation record is unavailable."
+    /// The display entry a record read answers with: the one the client named, or the record's own item.
+    let entryOf (view: SessionView) (record: RecordId) (entry: string option) =
+        match entry with
+        | Some entry -> Ok entry
+        | None ->
+            locate view record
+            |> Result.map (fun (stored, callId) ->
+                match callId, stored.message.body with
+                | Some _, _ -> "call:" + record.value
+                | None, MessageBody.Assistant _
+                | None, MessageBody.Summary _ -> "stream:" + turnOf stored.message
+                | None, _ -> "input:" + record.value)
 
     /// A UTF-8 byte range of text that starts and ends on character boundaries.
     let slice entry field (text: string) (offset: int64) (maximum: int) : Result<RecordTextSlice, string> =

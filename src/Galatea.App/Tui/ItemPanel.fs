@@ -146,12 +146,7 @@ module internal ItemPanel =
         if diagnostics && toolDetails.IsNone then
             let sourceTitle =
                 match retained with
-                | Some item when
-                    item.kind = ItemKind.User
-                    || item.kind = ItemKind.Assistant
-                    || item.kind = ItemKind.Reply
-                    ->
-                    "Retained Markdown"
+                | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant -> "Retained Markdown"
                 | Some item when ClientItem.isShell item -> "Literal output"
                 | Some item when item.kind = ItemKind.Tool -> "Tool output"
                 | _ -> "Retained source"
@@ -162,11 +157,7 @@ module internal ItemPanel =
                       | Some item when ClientItem.isShell item ->
                           button "Copy output" (fun () ->
                               dispatch (ClientAction.CopyItem(item.id, CopyContent.ShellOutput)))
-                      | Some item when
-                          item.kind = ItemKind.User
-                          || item.kind = ItemKind.Assistant
-                          || item.kind = ItemKind.Reply
-                          ->
+                      | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant ->
                           button "Copy retained Markdown" (fun () ->
                               dispatch (ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Text)))
                       | Some item ->
@@ -533,17 +524,7 @@ module internal ItemPanel =
 
         let sourceItem =
             retained
-            |> Option.map (fun item ->
-                if item.kind = ItemKind.Tool then
-                    item.call
-                    |> Option.bind view.toolDetails.TryFind
-                    |> Option.defaultValue []
-                    |> List.filter (fun record -> record.kind = ItemKind.Observation)
-                    |> List.sortByDescending (fun record -> record.recordPosition |> Option.defaultValue 0L)
-                    |> List.tryHead
-                    |> Option.defaultValue item
-                else
-                    item)
+            |> Option.map (fun item -> if item.kind = ItemKind.Tool then item else item)
 
         let sourceText =
             sourceItem

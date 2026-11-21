@@ -43,15 +43,13 @@ Clients -> App operations -> host
 host events -> subscriptions -> each client's view state
 ```
 
-Connected views receive committed updates and available stream deltas.
-History queries repair missing committed entries after reconnect.
-
-Each conversation retains its last completed history boundary and one pending history read.
-Snapshot positions trigger bounded reads; all missing pages complete before the boundary advances.
+Connected views receive every stored message and task change, and available stream deltas.
+The client keeps the messages and tasks it has read for each Session (`SessionRecords`) and derives display items and Calls from them with `RecordProjection`; live records add rows in arrival order, and history pages merge by record position.
+History queries repair missing records after reconnect: a Session head the client has not read starts a read after the newest record it holds, and every missing page completes before its history boundary advances.
 Live updates merge during these reads, while drafts and older-history navigation remain local.
 The interface displays synchronization progress and failed history reads.
-A changed `path_position` invalidates cached conversation records and pending history reads.
-The client reloads the selected prefix while preserving local drafts.
+A head that moves back to a record the client holds is a rewind: it invalidates the Session's records and pending history reads.
+The client reloads the kept prefix while preserving local drafts.
 An accepted local prompt-edit request separately restores its prepared text into its originating composer.
 Other clients preserve their own drafts.
 Preparation and restoration use pending-request contexts, without a separate queue or history-version browser.
@@ -680,6 +678,7 @@ Field editors own text and editing history. Configuration drafts identify edited
 | files | responsibility |
 |---|---|
 | [ClientTransition.fs](ClientTransition.fs) | Combine event handling, navigation, Git refresh decisions, and presentation updates in one pure transition. |
+| [ClientItems.fs](ClientItems.fs), [RecordProjection.fs](RecordProjection.fs) | Define the display items and Calls the client derives, and derive them from stored messages and tasks. |
 | [ClientIdentity.fs](ClientIdentity.fs) | Define page kinds, setting fields, panel/omni control focus keys, and local states. Keep display labels separate from their identity. |
 | [ClientModel.fs](ClientModel.fs) | Define the client snapshot, actions, effects, and local value rules. Share exact output selection between display and copy. |
 | [ClientEditors.fs](ClientEditors.fs) | Own the shared editor store, typed field scopes, panel actions, saved-default confirmation, and page-editor lifetime. |

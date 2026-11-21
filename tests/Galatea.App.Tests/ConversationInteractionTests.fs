@@ -17,9 +17,9 @@ let private entry id kind label text complete =
       text = text
       state =
         if complete then
-            Galatea.Protocol.ItemState.Complete
+            Galatea.Tui.ItemState.Complete
         else
-            Galatea.Protocol.ItemState.Streaming
+            Galatea.Tui.ItemState.Streaming
       complete = complete
       expanded = true }
 
@@ -220,12 +220,12 @@ let tests =
 
                         let reviewing =
                             { entry "review" Tool "" "Checking the host command." false with
-                                state = Galatea.Protocol.ItemState.Running
+                                state = Galatea.Tui.ItemState.Running
                                 summary =
                                     TranscriptPresentation.toolSummary
                                         "shell"
                                         (Some summary)
-                                        Galatea.Protocol.ItemState.Running
+                                        Galatea.Tui.ItemState.Running
                                     |> TranscriptPresentation.withApproval (
                                         Some
                                             { reviewer = "model"
@@ -236,12 +236,12 @@ let tests =
                         let approved =
                             { reviewing with
                                 complete = true
-                                state = Galatea.Protocol.ItemState.Returned
+                                state = Galatea.Tui.ItemState.Returned
                                 summary =
                                     TranscriptPresentation.toolSummary
                                         "shell"
                                         (Some summary)
-                                        Galatea.Protocol.ItemState.Returned
+                                        Galatea.Tui.ItemState.Returned
                                     |> TranscriptPresentation.withApproval (
                                         Some
                                             { reviewer = "model"
@@ -273,14 +273,14 @@ let tests =
                                             let denied =
                                                 { reviewing with
                                                     complete = true
-                                                    state = Galatea.Protocol.ItemState.Failed
+                                                    state = Galatea.Tui.ItemState.Failed
                                                     summary =
                                                         TranscriptPresentation.toolSummary
                                                             "shell"
                                                             (Some
                                                                 { summary with
                                                                     outcome = Some "Host review denied: outside scope" })
-                                                            Galatea.Protocol.ItemState.Failed
+                                                            Galatea.Tui.ItemState.Failed
                                                         |> TranscriptPresentation.withApproval (
                                                             Some
                                                                 { reviewer = "model"
@@ -804,13 +804,13 @@ let tests =
                         let reason = entry "reason" Reasoning "Thinking" "**quiet**" true
 
                         let tool =
-                            toolEntry "tool" "Read" "src/A.fs" "1 result" Galatea.Protocol.ItemState.Complete "result"
+                            toolEntry "tool" "Read" "src/A.fs" "1 result" Galatea.Tui.ItemState.Complete "result"
 
                         let refused =
-                            toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Protocol.ItemState.Refused "denied"
+                            toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Tui.ItemState.Refused "denied"
 
                         let waiting =
-                            toolEntry "waiting" "Run" "test" "approval" Galatea.Protocol.ItemState.Waiting "pending"
+                            toolEntry "waiting" "Run" "test" "approval" Galatea.Tui.ItemState.Waiting "pending"
 
                         do!
                             withConversationActionsWithPalette
@@ -824,7 +824,7 @@ let tests =
                                   refused
                                   waiting
                                   { entry "notice" Notice "" "# **Failure notice**" true with
-                                      state = Galatea.Protocol.ItemState.Failed } ]
+                                      state = Galatea.Tui.ItemState.Failed } ]
                                 "approval"
                                 false
                                 ignore
@@ -915,13 +915,13 @@ let tests =
                         let reason = entry "reason" Reasoning "Thinking" "check" true
 
                         let tool =
-                            toolEntry "tool" "Read" "src/A.fs" "1 result" Galatea.Protocol.ItemState.Complete "result"
+                            toolEntry "tool" "Read" "src/A.fs" "1 result" Galatea.Tui.ItemState.Complete "result"
 
                         let refused =
-                            toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Protocol.ItemState.Refused "denied"
+                            toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Tui.ItemState.Refused "denied"
 
                         let waiting =
-                            toolEntry "waiting" "Run" "test" "approval" Galatea.Protocol.ItemState.Waiting "pending"
+                            toolEntry "waiting" "Run" "test" "approval" Galatea.Tui.ItemState.Waiting "pending"
 
                         let answer = entry "answer" AssistantMessage "" "Done" true
 

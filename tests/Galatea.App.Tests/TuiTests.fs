@@ -165,9 +165,10 @@ let tests =
                         let items = updated.conversations["main"].items
                         Expect.isTrue (items.ContainsKey "call:a1/c1") ("a tool named " + name + " has a row")
 
-                        Expect.isFalse
-                            (items |> Map.exists (fun _ item -> item.kind = ItemKind.Model))
-                            "the model step has no row"
+                        Expect.equal
+                            (items |> Map.filter (fun _ item -> item.kind = ItemKind.Tool) |> Map.count)
+                            1
+                            "the model step has no tool row"
                 testCase "rename uses the selected Session ID and preserves Unicode title"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "random-selector"

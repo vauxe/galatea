@@ -200,29 +200,6 @@ type ToolSummary =
       outcome: string option
       detail: string option }
 
-/// Review status belongs to the command; it does not describe process completion.
-type ApprovalSnapshot =
-    { reviewer: string
-      status: string
-      rationale: string }
-
-module ApprovalSnapshot =
-    let reviewerKeys = [ "model"; "user" ]
-
-    let statusKeys =
-        [ "reviewing"; "awaiting_user"; "approved"; "denied"; "failed"; "cancelled" ]
-
-    let validate (path: string) (approval: ApprovalSnapshot) =
-        let at = ReplyChecks.at path
-
-        result {
-            do! check (List.contains approval.reviewer reviewerKeys) (at "reviewer" + " is not a known reviewer.")
-
-            do! check (List.contains approval.status statusKeys) (at "status" + " is not a known review status.")
-
-            return approval
-        }
-
 /// A user shell command run by a client, with its captured outcome.
 /// `output_offset` and `output_length` locate the command output in the sourced message text.
 type ShellCapture =
@@ -255,59 +232,6 @@ module ShellCapture =
           problem = None
           output_offset = None
           output_length = None }
-
-/// The facts a client needs about a retained item. The host writes only the members that apply to it.
-type ItemMetadata =
-    { starts_turn: bool option
-      included_inputs: string list option
-      approval: ApprovalSnapshot option
-      shell: ShellCapture option }
-
-module ItemMetadata =
-    let empty =
-        { starts_turn = None
-          included_inputs = None
-          approval = None
-          shell = None }
-
-/// A neutral retained conversation item.
-type HistoryItem =
-    { id: string
-      record: RecordId option
-      session: string
-      sequence: int64
-      recorded_at_ms: int64
-      kind: ItemKind
-      label: string
-      tool: string option
-      text: string option
-      state: ItemState option
-      call: string option
-      turn: string option
-
-      source: string option
-      parts: HistoryPart list
-      part_count: int
-      arguments: string option
-      summary: ToolSummary option
-      metadata: ItemMetadata option
-      availability: ContentAvailability }
-
-module HistoryItem =
-    open ReplyChecks
-
-    /// Validates a decoded item. Error paths start at `path`.
-    let internal validate (path: string) (item: HistoryItem) =
-        item.metadata
-        |> Option.bind _.approval
-        |> traverseOption (ApprovalSnapshot.validate (at (at path "metadata") "approval"))
-        |> Result.map (fun _ -> item)
-
-    /// Decodes one item. Error paths start at `path`.
-    let decodeAt (path: string) (element: JsonElement) =
-        wire<HistoryItem> path element |> Result.bind (validate path)
-
-    let decode (element: JsonElement) = decodeAt "$" element
 
 /// Byte ranges and history queries are decoded before client or backend state handling.
 type HistoryRange = { offset: int64; maximumBytes: int }

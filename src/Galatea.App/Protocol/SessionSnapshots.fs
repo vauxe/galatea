@@ -54,20 +54,6 @@ module SnapshotWire =
           priority: int64 option
           last_activity: int64 option }
 
-/// A model step or tool call as the client tracks it, derived from tasks and streamed steps.
-type CallSnapshot =
-    { session: string
-      call: string
-      target: CallTargetView
-      state: CallRunState
-      sequence: int64
-
-      arguments: string option
-      result: string option
-      problem: string option
-      summary: ToolSummary option
-      approval: ApprovalSnapshot option }
-
 /// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
 /// Budgets belong to the root Session; a child charges its root.
 type SessionSnapshot =

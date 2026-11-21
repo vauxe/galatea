@@ -4,42 +4,6 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
 
-/// A complete wire item whose optional members are absent; `extra` adds members such as `,"record":"r"`.
-let itemText (id: string) (extra: string) =
-    "{\"id\":\""
-    + id
-    + "\",\"session\":\"s\",\"sequence\":0,\"recorded_at_ms\":0,\"kind\":\"assistant\",\"label\":\"\",\"parts\":[],\"part_count\":0,\"availability\":\"exact\""
-    + extra
-    + "}"
-
-/// The host writes `session`, `sequence`, `recorded_at_ms`, `kind`, `label`, `parts`, `part_count`, and
-/// `availability` on every item; compact fixtures leave them out.
-let private withItemMembers (data: JsonElement) =
-    let node = (JsonNode.Parse(data.GetRawText()) |> nonNull).AsObject()
-
-    for item in (nonNull node["entries"]).AsArray() do
-        let item = (nonNull item).AsObject()
-
-        let count =
-            match item["parts"] with
-            | :? JsonArray as parts -> parts.Count
-            | _ -> 0
-
-        let defaults =
-            (JsonNode.Parse(
-                "{\"session\":\"\",\"sequence\":0,\"recorded_at_ms\":0,\"kind\":\"assistant\",\"label\":\"\",\"parts\":[],\"part_count\":"
-                + string count
-                + ",\"availability\":\"exact\"}"
-             )
-             |> nonNull)
-                .AsObject()
-
-        for field in defaults do
-            if not (item.ContainsKey field.Key) then
-                item[field.Key] <- (nonNull field.Value).DeepClone()
-
-    JsonSerializer.SerializeToElement node
-
 // Record builders: the host sends stored messages and tasks; the client derives display items from them.
 
 let message session id parent sequence kind : MessageSnapshot =

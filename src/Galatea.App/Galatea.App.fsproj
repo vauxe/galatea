@@ -76,6 +76,7 @@
     <Compile Include="Tui/ClientClipboard.fs" />
     <Compile Include="Tui/TerminalKeys.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
+    <Compile Include="Tui/ClientItems.fs" />
     <Compile Include="Tui/ClientIdentity.fs" />
     <Compile Include="Tui/RecordProjection.fs" />
     <Compile Include="Tui/ElementExtensions.fs" />

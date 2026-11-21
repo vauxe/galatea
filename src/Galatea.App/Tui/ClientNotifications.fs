@@ -750,22 +750,9 @@ module internal ClientNotifications =
                 state.records
                 |> Map.change session (fun current -> Some(update (defaultArg current SessionRecords.empty))) }
 
-    /// Items that derive from history and replace provisional rows; model and result rows stay internal.
-    let private displayable (entry: HistoryItem) =
-        not (
-            List.contains
-                entry.kind
-                [ ItemKind.Model
-                  ItemKind.Reply
-                  ItemKind.Observation
-                  ItemKind.Control
-                  ItemKind.ToolResult
-                  ItemKind.Input ]
-        )
-
     /// Merges display items into a conversation. Existing rows keep their place and longer retained text.
     let private mergeEntries target (entries: HistoryItem list) (state: ClientSnapshot) =
-        let entries = entries |> List.filter displayable |> List.map ofHistoryItem
+        let entries = entries |> List.map ofHistoryItem
 
         change
             target
@@ -789,7 +776,6 @@ module internal ClientNotifications =
             let target = keyFor session state
 
             SessionRecords.items records
-            |> List.filter displayable
             |> List.fold
                 (fun current entry ->
                     let entry = ofHistoryItem entry
