@@ -1535,7 +1535,7 @@ let tests =
                              | _ -> false))
                         "local command uses the archived Session directory"
 
-                testCase "metadata queries reject snapshots without synchronization boundaries"
+                testCase "metadata queries reject snapshots without their required members"
                 <| fun () ->
                     let selected, effects =
                         ClientState.create (absolutePath "/project") "draft"
@@ -1547,13 +1547,37 @@ let tests =
                             | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
                             | _ -> None)
 
-                    for missing in [ "history_position"; "active_calls" ] do
+                    let entryWithout (missing: string option) =
                         let entry =
-                            System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize session)
+                            System.Text.Json.Nodes.JsonNode.Parse(HostJson.serialize session)
                             |> Option.ofObj
                             |> Option.get
+                            |> _.AsObject()
 
-                        entry.AsObject().Remove missing |> ignore
+                        entry["activity"] <- System.Text.Json.Nodes.JsonValue.Create "idle"
+                        entry["priority"] <- System.Text.Json.Nodes.JsonValue.Create 2L
+                        entry["last_activity"] <- System.Text.Json.Nodes.JsonValue.Create 0L
+                        missing |> Option.iter (entry.Remove >> ignore)
+                        entry
+
+                    let accepted, _ =
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Received(
+                                QueryResponseFixtures.notification (
+                                    "sessions",
+                                    id,
+                                    JsonFixture.objectValue
+                                        [ "entries", HostJson.serializeToElement [| entryWithout None |] ]
+                                )
+                            ))
+                            selected
+
+                    Expect.isSome
+                        (ClientState.selectedSession accepted)
+                        ("a complete snapshot is accepted: " + string accepted.notice)
+
+                    for missing in [ "root"; "context" ] do
+                        let entry = entryWithout (Some missing)
 
                         let response =
                             JsonFixture.objectValue [ "entries", HostJson.serializeToElement [| entry |] ]
