@@ -12,8 +12,8 @@ open ResultWorkflow
 type internal Presentation =
     {
         revision: int64
-        /// The streaming turn of each Session's current model request.
-        turns: Map<SessionId, string>
+        /// The message each Session's streaming model step follows, from its first delta until its turn is stored.
+        steps: Map<SessionId, MessageId option>
         /// The last snapshot published for each Session, so unchanged snapshots are skipped.
         presented: Map<SessionId, SessionSnapshot>
         /// Selectors of root Sessions created through this host.
@@ -32,7 +32,7 @@ type internal Observed =
 module internal Presentation =
     let empty =
         { revision = 0L
-          turns = Map.empty
+          steps = Map.empty
           presented = Map.empty
           selectors = Map.empty }
 
@@ -50,10 +50,10 @@ module internal Presentation =
         | Event.TaskChanged task
         | Event.PermissionRequested task -> task.session
 
-    /// Whether presenting an event needs current Session facts. A delta needs them only to open its turn.
+    /// Whether presenting an event needs current Session facts. A delta needs them only to open its step.
     let observes event presentation =
         match event with
-        | Event.Delta(id, _, _) -> not (presentation.turns.ContainsKey id)
+        | Event.Delta(id, _, _) -> not (presentation.steps.ContainsKey id)
         | Event.Retry _ -> false
         | Event.MessageAppended _
         | Event.TaskChanged _
@@ -87,110 +87,71 @@ module internal Presentation =
             { presentation with
                 presented = presentation.presented.Add(id, snapshot) }
 
-    /// A model request's Call sorts after every record the client has read, so the client applies it
-    /// rather than treating it as already reflected in history, including after a rewind.
-    let private modelPosition (observed: Observed option) =
-        1L + (observed |> Option.map _.view.historyPosition |> Option.defaultValue 0L)
-
-    let private settle id (problem: string option) (observed: Observed option) presentation =
-        match presentation.turns.TryFind id with
-        | None -> [], presentation
-        | Some turn ->
-            let position = modelPosition observed
-
-            [ Notification.Call(BackendProjection.modelCall id turn position CallRunState.Settled problem) ],
-            { presentation with
-                turns = presentation.turns.Remove id }
-
-    /// The committed reply of an assistant turn, under the turn identity its deltas used,
-    /// so clients replace the streamed text with the saved text.
-    let private reply (observed: Observed option) (message: Message) presentation =
-        match message.body with
-        | MessageBody.Assistant turn when Loop.textOf turn.parts <> "" ->
-            let turnId =
-                presentation.turns.TryFind message.session
-                |> Option.defaultWith (fun () -> BackendProjection.turnAfter message.session message.parent)
-
-            let sequence =
-                observed
-                |> Option.bind (fun observed ->
-                    observed.view.chain
-                    |> List.tryFind (fun stored -> stored.message.id = message.id)
-                    |> Option.map _.sequence)
-                |> Option.defaultValue (modelPosition observed)
-
-            [ Notification.Reply(
-                  BackendProjection.sessionText message.session,
-                  sprintf "%s:reply:%010d" turnId 0,
-                  sequence,
-                  Loop.textOf turn.parts,
-                  Some turnId
-              ) ]
-        | _ -> []
-
     let private snapshotOf context (observed: Observed option) presentation =
         match observed with
         | Some observed -> session context observed presentation
         | None -> [], presentation
 
+    let private close id presentation =
+        { presentation with
+            steps = presentation.steps.Remove id }
+
+    /// The stored form of an appended message, with its sequence from the observed log.
+    let private stored (observed: Observed option) (message: Message) =
+        observed
+        |> Option.bind (fun observed ->
+            observed.view.chain
+            |> List.tryFind (fun stored -> stored.message.id = message.id))
+        |> Option.defaultValue
+            { sequence = observed |> Option.map _.view.historyPosition |> Option.defaultValue 0L
+              queued = false
+              message = message }
+
+    let private files (observed: Observed option) =
+        observed |> Option.map _.view.files |> Option.defaultValue Map.empty
+
     /// The notifications for one core event, given the Session facts the shell observed after it.
     let event context (event: Event) (observed: Observed option) presentation =
         match event with
         | Event.Delta(id, reasoning, text) ->
-            let opening, turn, presentation =
-                match presentation.turns.TryFind id with
-                | Some turn -> [], turn, presentation
+            let after, presentation =
+                match presentation.steps.TryFind id with
+                | Some after -> after, presentation
                 | None ->
-                    let turn =
-                        BackendProjection.turnAfter id (observed |> Option.bind _.view.session.head)
+                    let after = observed |> Option.bind _.view.session.head
 
-                    let position = modelPosition observed
-
-                    [ Notification.Call(BackendProjection.modelCall id turn position CallRunState.Running None) ],
-                    turn,
+                    after,
                     { presentation with
-                        turns = presentation.turns.Add(id, turn) }
+                        steps = presentation.steps.Add(id, after) }
 
-            opening
-            @ [ Notification.Delta(BackendProjection.sessionText id, turn, reasoning, text) ],
+            [ Notification.Delta(
+                  BackendProjection.sessionText id,
+                  after |> Option.map BackendProjection.messageText,
+                  reasoning,
+                  text
+              ) ],
             presentation
         | Event.MessageAppended message ->
-            let replied = reply observed message presentation
+            let record =
+                Notification.Message(BackendProjection.messageRecord context (files observed) (stored observed message))
 
-            let settled, presentation =
+            let presentation =
                 match message.body with
                 | MessageBody.Assistant _
-                | MessageBody.Summary _ -> settle message.session None observed presentation
-                | MessageBody.Notice text -> settle message.session (Some text) observed presentation
+                | MessageBody.Summary _
+                | MessageBody.Notice _ -> close message.session presentation
                 | MessageBody.Input _
-                | MessageBody.Result _ -> [], presentation
-
-            let control =
-                match message.body, observed with
-                | MessageBody.Notice text, Some observed ->
-                    let sequence =
-                        observed.view.chain
-                        |> List.tryFind (fun stored -> stored.message.id = message.id)
-                        |> Option.map _.sequence
-                        |> Option.defaultValue observed.view.historyPosition
-
-                    [ Notification.Control(
-                          BackendProjection.sessionText message.session,
-                          BackendProjection.messageText message.id,
-                          sequence,
-                          text
-                      ) ]
-                | _ -> []
+                | MessageBody.Result _ -> presentation
 
             let snapshot, presentation = snapshotOf context observed presentation
-            replied @ settled @ control @ snapshot, presentation
+            record :: snapshot, presentation
         | Event.TaskChanged task
         | Event.PermissionRequested task ->
-            match observed with
-            | Some observed ->
-                let snapshot, presentation = session context observed presentation
-                Notification.Call(BackendProjection.call context observed.view task) :: snapshot, presentation
-            | None -> [], presentation
+            let snapshot, presentation = snapshotOf context observed presentation
+
+            Notification.Task(BackendProjection.taskRecord context (files observed) task)
+            :: snapshot,
+            presentation
         | Event.Retry(id, attempt, delay, reason) ->
             [ Notification.Problem
                   { id = None
@@ -205,9 +166,8 @@ module internal Presentation =
                       + reason } ],
             presentation
         | Event.SessionChanged id ->
-            let settled, presentation = settle id (Some "Stopped.") observed presentation
-            let snapshot, presentation = snapshotOf context observed presentation
-            settled @ snapshot, presentation
+            let snapshot, presentation = snapshotOf context observed (close id presentation)
+            snapshot, presentation
 
 /// How a selector names a root Session.
 module internal Selectors =

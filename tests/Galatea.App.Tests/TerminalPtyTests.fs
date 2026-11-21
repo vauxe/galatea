@@ -571,7 +571,7 @@ let private run () =
                                 emit (
                                     "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
                                     + JsonSerializer.Serialize(requireText request "id")
-                                    + ",\"items\":{\"entries\":[]}}"
+                                    + ",\"items\":{\"messages\":[],\"tasks\":[]}}"
                                 )
 
                             return! nextWorkRequest ()
@@ -671,16 +671,12 @@ let private run () =
                 )
 
 
-            do!
-                emit
-                    "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"target_kind\":\"model\",\"state\":\"running\",\"sequence\":2}"
-
             let draft = "中文草稿\nsecond line"
             write ("\u001b[200~" + draft + "\u001b[201~")
 
             do!
                 emit (
-                    "{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn\",\"content_kind\":\"text\",\"text\":"
+                    "{\"kind\":\"delta\",\"session\":\"s\",\"after\":\"turn\",\"content_kind\":\"text\",\"text\":"
                     + JsonSerializer.Serialize(
                         String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible"
                     )
@@ -741,57 +737,7 @@ let private run () =
                  |> Array.exists (fun request -> requireText request "kind" = "message"))
                 "pasted newline did not submit a message"
 
-            do!
-                emit
-                    "{\"kind\":\"reply\",\"session\":\"s\",\"call\":\"reply\",\"sequence\":3,\"text\":\"committed-answer\",\"turn\":\"turn\"}"
-
-
-            let completionRead =
-                let rec completionRead () =
-                    task {
-                        let request = nextRequest ()
-
-                        if
-                            (requireText request "kind" = "history"
-                             && Galatea.Tui.ClientJson.text "view" request = "record_text")
-                        then
-                            return request
-                        else
-                            Expect.equal
-                                (requireText request "kind")
-                                "history"
-                                "only history reads precede confirmation"
-
-                            do!
-                                emit (
-                                    "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
-                                    + JsonSerializer.Serialize(requireText request "id")
-                                    + ",\"items\":{\"entries\":[]}}"
-                                )
-
-                            return! completionRead ()
-                    }
-
-                completionRead
-
-            let! confirmation = completionRead ()
-            let exact = "committed-answer"
-
-            let response =
-                HostJson.serialize
-                    {| kind = "history"
-                       view = "record_text"
-                       id = requireText confirmation "id"
-                       items =
-                        {| entry = Galatea.Tui.ClientJson.text "entry" confirmation
-                           field = "text"
-                           range_start = 0
-                           range_end = Encoding.UTF8.GetByteCount exact
-                           total_bytes = Encoding.UTF8.GetByteCount exact
-                           complete = true
-                           text = exact |} |}
-
-            do! emit response
+            do! emit (Protocol.encode (HistoryResponseFixtures.reply "s" "turn" 3L "committed-answer"))
             until (fun () -> screen.Contains "committed-answer") "committed reply"
             let mutable resized = WindowSize(18us, 40us)
             screen.Resize(40, 18)
@@ -863,7 +809,7 @@ let private run () =
 
                 do!
                     emit (
-                        $"{{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn2\",\"content_kind\":\"text\",\"text\":\"background-{index}\"}}"
+                        $"{{\"kind\":\"delta\",\"session\":\"s\",\"after\":\"turn2\",\"content_kind\":\"text\",\"text\":\"background-{index}\"}}"
                     )
 
                 pump false
@@ -1211,7 +1157,7 @@ let private runKeyboardWorkflow () =
                                 do! respond "settings" (text "id" request) settings
                                 return! expectRequest description matches
                             | "history" ->
-                                do! respond "history" (text "id" request) """{"entries":[]}"""
+                                do! respond "history" (text "id" request) """{"messages":[],"tasks":[]}"""
                                 return! expectRequest description matches
                             | "sessions" when sessionsResponse <> "" ->
                                 do! respond "sessions" (text "id" request) sessionsResponse
@@ -1326,7 +1272,7 @@ let private runKeyboardWorkflow () =
 
             do! send (Notification.Session snapshot)
 
-            do! send (Notification.Reply("workflow-session", "reply-call", 2L, "reply selection marker", None))
+            do! send (HistoryResponseFixtures.reply "workflow-session" "reply-call" 2L "reply selection marker")
 
             until (fun () -> screen.Contains "reply selection marker") "visible reply"
             write "\u0010search\r"
@@ -1343,9 +1289,9 @@ let private runKeyboardWorkflow () =
                 respond
                     "history"
                     (text "id" history)
-                    """{"entries":[{"id":"call:reply-call","label":"Agent","text":"reply selection marker"}]}"""
+                    """{"entries":[{"id":"stream:reply-call","text":"reply selection marker"}]}"""
 
-            until (fun () -> screen.Contains "Agent · reply selection marker") "visible search hit"
+            until (fun () -> screen.Contains "Assistant · reply selection marker") "visible search hit"
             Expect.isTrue (screen.Contains "Find in conversation") "search picker is visible before dismissal"
             write "\u001b"
 
@@ -1356,20 +1302,7 @@ let private runKeyboardWorkflow () =
 
             write "\u0010copy\r"
 
-            let! copyRead =
-                expectRequest "copy retained reply" (fun request ->
-                    text "kind" request = "history" && text "view" request = "record_text")
-
-            Expect.equal (text "session_id" copyRead) "workflow-session" "copy reads current reply"
-            Expect.equal (text "field" copyRead) "text" "copy requests exact reply bytes"
-
-            do!
-                respond
-                    "history"
-                    (text "id" copyRead)
-                    """{"entry":"call:reply-call","field":"text","range_start":0,"range_end":22,"total_bytes":22,"complete":true,"text":"reply selection marker"}"""
-
-
+            // The stored reply is exact, so copying needs no further read.
             until
                 (fun () -> File.Exists clipboard && File.ReadAllText clipboard = "reply selection marker")
                 "fake clipboard captured complete reply"
@@ -1432,23 +1365,35 @@ let private runKeyboardWorkflow () =
                 expectRequest "child history" (fun request ->
                     text "kind" request = "history" && text "session_id" request = "child-id")
 
-            do! respond "history" (text "id" childHistory) """{"entries":[]}"""
+            do! respond "history" (text "id" childHistory) """{"messages":[],"tasks":[]}"""
             settle ()
 
-            let call =
-                { session = "child-id"
-                  call = "tool-call"
-                  target = (CallTargetView.Tool "demo.inspect")
-                  state = CallRunState.Running
-                  sequence = 4L
+            do!
+                send (
+                    Notification.Message(
+                        HistoryResponseFixtures.assistant
+                            "child-id"
+                            "a1"
+                            None
+                            4L
+                            ""
+                            [ HistoryResponseFixtures.call "tool-call" "demo.inspect" "inspection argument marker" ]
+                    )
+                )
 
-                  arguments = Some "inspection argument marker"
-                  result = None
-                  summary = None
-                  approval = None
-                  problem = None }
+            do!
+                send (
+                    Notification.Task(
+                        HistoryResponseFixtures.task
+                            "child-id"
+                            "t1"
+                            "tool-call"
+                            "demo.inspect"
+                            TaskRunState.Running
+                            None
+                    )
+                )
 
-            do! send (Notification.Call call)
             until (fun () -> screen.Contains "demo.inspect") "visible child tool"
             write "\u001b[Z"
             settle ()
@@ -1456,14 +1401,10 @@ let private runKeyboardWorkflow () =
 
             let! toolDetail =
                 expectRequest "tool detail" (fun request ->
-                    text "kind" request = "history" && text "record" request = "tool-call")
+                    text "kind" request = "history" && text "record" request = "a1/tool-call")
 
 
-            do!
-                respond
-                    "history"
-                    (text "id" toolDetail)
-                    """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}]}"""
+            do! respond "history" (text "id" toolDetail) """{"messages":[],"tasks":[]}"""
 
             until (fun () -> screen.Contains "No output is available yet.") "ordinary tool outcome"
             Expect.isFalse (screen.Contains "inspection argument marker") "ordinary expansion omits argument detail"

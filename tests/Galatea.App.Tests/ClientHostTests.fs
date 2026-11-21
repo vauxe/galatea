@@ -118,7 +118,7 @@ let tests =
                                     task {
                                         peer.ReleaseWrites()
 
-                                        do! peer.Notify(Notification.Delta("main", "turn", false, "alpha beta"))
+                                        do! peer.Notify(Notification.Delta("main", Some "turn", false, "alpha beta"))
 
                                         do! terminal.WaitFor("alpha beta", lifetime.Token)
                                         let x, y = findText ()

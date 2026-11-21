@@ -935,13 +935,11 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.Reply(
-                                                "previous-session",
-                                                "previous-call",
-                                                1L,
-                                                "Earlier answer",
-                                                None
-                                            ))
+                                            (HistoryResponseFixtures.reply
+                                                "previous-session"
+                                                "previous-call"
+                                                1L
+                                                "Earlier answer")
                                             cancellation
 
                                     do! presentation.WaitFor("Earlier answer", cancellation) |> waitUnit
@@ -1127,7 +1125,6 @@ let tests =
                                             { estimated_tokens = None
                                               window_tokens = 10000L } }
 
-                                    do! send writer (Notification.Call approvalCall) cancellation
                                     do! send writer (Notification.Session baseSession) cancellation
                                     do! presentation.WaitFor("Approval required", cancellation) |> waitUnit
                                     presentation.Push("\u001b")
@@ -1425,62 +1422,32 @@ let tests =
                                             { estimated_tokens = None
                                               window_tokens = 10000L } }
 
-                                    let historyPage: HistoryPage =
-                                        { snapshot = Some 2L
-                                          entries =
-                                            [ { id = "out-1"
-                                                record = Some(RecordId.create "rec-2")
-                                                session = "sess-rewind"
-                                                sequence = 2L
-                                                recorded_at_ms = 2L
-                                                kind = ItemKind.Assistant
-                                                label = "Assistant"
-                                                tool = None
-                                                text = Some "first answer"
-                                                state = Some ItemState.Complete
-                                                call = None
-                                                turn = None
-                                                source = Some "assistant"
-                                                parts = []
-                                                part_count = 0
-                                                arguments = None
-                                                summary = None
-                                                metadata = None
-                                                availability = ContentAvailability.Exact }
-                                              { id = "in-1"
-                                                record = Some(RecordId.create "rec-1")
-                                                session = "sess-rewind"
-                                                sequence = 1L
-                                                recorded_at_ms = 1L
-                                                kind = ItemKind.User
-                                                label = "You"
-                                                tool = None
-                                                text = Some "first prompt"
-                                                state = Some ItemState.Complete
-                                                call = None
-                                                turn = None
-                                                source = Some "user"
-                                                parts = []
-                                                part_count = 0
-                                                arguments = None
-                                                summary = None
-                                                metadata =
-                                                  Some
-                                                      { ItemMetadata.empty with
-                                                          starts_turn = Some true }
-                                                availability = ContentAvailability.Exact } ]
-                                          cursor = None }
+                                    let historyPage =
+                                        HistoryReply.Conversation
+                                            { snapshot = Some 2L
+                                              messages =
+                                                [ HistoryResponseFixtures.user
+                                                      "sess-rewind"
+                                                      "rec-1"
+                                                      None
+                                                      1L
+                                                      "first prompt"
+                                                  HistoryResponseFixtures.assistant
+                                                      "sess-rewind"
+                                                      "rec-2"
+                                                      (Some "rec-1")
+                                                      2L
+                                                      "first answer"
+                                                      [] ]
+                                              tasks = []
+                                              cursor = None }
 
                                     do! send writer (Notification.Session session) cancellation
                                     let! histReq = read reader cancellation
 
                                     match histReq with
                                     | HistoryRequest(id, _) ->
-                                        do!
-                                            send
-                                                writer
-                                                (Notification.History(id, HistoryReply.Conversation historyPage))
-                                                cancellation
+                                        do! send writer (Notification.History(id, historyPage)) cancellation
                                     | other -> failtestf "Expected initial history read, got %A" other
 
                                     do! presentation.WaitFor("first answer", cancellation) |> waitUnit

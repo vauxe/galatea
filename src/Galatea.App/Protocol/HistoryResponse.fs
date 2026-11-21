@@ -5,10 +5,12 @@ open System.Text.Json.Nodes
 open Galatea.App.ResultWorkflow
 open Galatea.Json
 
-/// A detached conversation page retains the storage snapshot used for pagination.
-type HistoryPage =
+/// A page of the active conversation: its messages oldest first and the tasks they refer to. The page retains
+/// the storage position it was read at; the cursor continues toward older messages.
+type ConversationPage =
     { snapshot: int64 option
-      entries: HistoryItem list
+      messages: MessageSnapshot list
+      tasks: TaskSnapshot list
       cursor: string option }
 
 type InputDraft = { input: string; text: string }
@@ -16,7 +18,7 @@ type InputDraft = { input: string; text: string }
 [<RequireQualifiedAccess>]
 type HistoryReply =
     | InputDraft of InputDraft
-    | Conversation of HistoryPage
+    | Conversation of ConversationPage
     | RecordText of RecordTextSlice
     | ContentBytes of ContentSlice
 
@@ -62,14 +64,15 @@ module HistoryReply =
                   text = wire.text }
         )
 
-    let private conversation (page: HistoryPage) =
+    let private conversation (page: ConversationPage) =
         result {
             do!
                 check
                     (page.snapshot |> Option.forall (fun value -> value >= 0L))
                     "$.snapshot must be a nonnegative integer."
 
-            let! _ = traverseAt "$" "entries" HistoryItem.validate page.entries
+            let! _ = traverseAt "$" "messages" ConversationRecords.validateMessage page.messages
+            let! _ = traverseAt "$" "tasks" ConversationRecords.validateTask page.tasks
             return HistoryReply.Conversation page
         }
 
@@ -77,7 +80,7 @@ module HistoryReply =
     let decode (view: string) (root: JsonElement) : Result<HistoryReply, string> =
         match view with
         | "input_draft" -> wire<HistoryReplyWire.InputDraft> "$" root |> Result.bind inputDraft
-        | "conversation" -> wire<HistoryPage> "$" root |> Result.bind conversation
+        | "conversation" -> wire<ConversationPage> "$" root |> Result.bind conversation
         | "record_text" -> RecordTextSlice.tryDecode root |> Result.map HistoryReply.RecordText
         | "content_bytes" -> ContentSlice.tryDecode root |> Result.map HistoryReply.ContentBytes
         | _ -> Error "$ is not a reply for a known history view."

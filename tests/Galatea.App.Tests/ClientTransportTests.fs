@@ -31,7 +31,11 @@ let private temporary action =
             Directory.Delete(root, true)
     }
 
-let private kind (item: JsonElement) = item.GetProperty("kind").GetString()
+/// A stored model turn reads as `reply`, the event these tests wait for.
+let private kind (item: JsonElement) =
+    match ClientJson.assistantReply item with
+    | Some _ -> "reply"
+    | None -> item.GetProperty("kind").GetString() |> nonNull
 
 let private requestId (item: JsonElement) =
     match item.TryGetProperty "id" with
@@ -319,24 +323,14 @@ let tests =
 
                         use page =
                             JsonDocument.Parse(
-                                "{\"entries\":["
-                                + HistoryResponseFixtures.itemText
-                                    "display"
-                                    (",\"record\":" + JsonSerializer.Serialize value)
-                                + "]}"
+                                "{\"messages\":["
+                                + HostJson.serialize (HistoryResponseFixtures.user "main" value None 1L "text")
+                                + "],\"tasks\":[]}"
                             )
 
                         Expect.isError
                             (HistoryReply.decode "conversation" page.RootElement)
                             "invalid source cannot enter client state"
-
-                    use page =
-                        JsonDocument.Parse("{\"entries\":[" + HistoryResponseFixtures.itemText "display" "" + "]}")
-
-                    match HistoryReply.decode "conversation" page.RootElement |> ok with
-                    | HistoryReply.Conversation page ->
-                        Expect.isNone page.entries.Head.record "missing provenance stays unavailable"
-                    | _ -> failtest "expected conversation page"
 
                 testCase "capability kinds and activation states retain their wire values"
                 <| fun () ->
@@ -1485,7 +1479,13 @@ let tests =
                                                             saw "accepted" items && saw "reply" items)
 
                                                     let reply = events |> List.find (fun item -> kind item = "reply")
-                                                    let expected = "stream:" + reply.GetProperty("turn").GetString()
+
+                                                    let expected =
+                                                        "stream:"
+                                                        + reply
+                                                            .GetProperty("message")
+                                                            .GetProperty("parent")
+                                                            .GetString()
 
                                                     do!
                                                         send
@@ -1509,34 +1509,32 @@ let tests =
                                                         |> List.find (fun item ->
                                                             kind item = "history" && requestId item = Some "history")
                                                         |> fun item ->
-                                                            item
-                                                                .GetProperty("items")
-                                                                .GetProperty("entries")
-                                                                .EnumerateArray()
-                                                            |> Seq.toList
+                                                            match
+                                                                ClientProtocol.decode 16_777_216 (item.GetRawText())
+                                                            with
+                                                            | Ok(Notification.History(_,
+                                                                                      HistoryReply.Conversation page)) ->
+                                                                Galatea.Tui.RecordProjection.items
+                                                                    page.messages
+                                                                    page.tasks
+                                                            | other ->
+                                                                failtestf "expected a conversation page, got %A" other
 
                                                     Expect.isTrue
                                                         (history
-                                                         |> List.exists (fun item ->
-                                                             match item.TryGetProperty "kind" with
-                                                             | true, value -> value.GetString() = "context"
-                                                             | _ ->
-                                                                 failtestf
-                                                                     "history entry lacks kind: %s"
-                                                                     (item.GetRawText())))
+                                                         |> List.exists (fun item -> item.kind = ItemKind.Context))
                                                         "captured shell output is retained as context"
 
                                                     Expect.isTrue
-                                                        (history
-                                                         |> List.exists (fun item ->
-                                                             item.GetProperty("id").GetString() = expected))
+                                                        (history |> List.exists (fun item -> item.id = expected))
                                                         "assistant entry has the same ID as its live stream"
 
-                                                    let user = history |> List.find (fun item -> kind item = "user")
+                                                    let user =
+                                                        history |> List.find (fun item -> item.kind = ItemKind.User)
 
                                                     return
                                                         Expect.equal
-                                                            (user.GetProperty("label").GetString())
+                                                            user.label
                                                             "You"
                                                             "local history matches live user labels"
                                                 })
@@ -1679,7 +1677,7 @@ let tests =
 
                                                         let payload = reply.GetProperty "items"
 
-                                                        for item in payload.GetProperty("entries").EnumerateArray() do
+                                                        for item in payload.GetProperty("messages").EnumerateArray() do
                                                             let entryId =
                                                                 item.GetProperty("id").GetString()
                                                                 |> Option.ofObj
@@ -1687,7 +1685,7 @@ let tests =
 
                                                             Expect.isTrue
                                                                 (seen.Add entryId)
-                                                                "cursor does not duplicate an item"
+                                                                "cursor does not duplicate a message"
 
                                                         cursor <-
                                                             match payload.TryGetProperty "cursor" with
@@ -1731,9 +1729,9 @@ let tests =
                                                         |> fun item -> item.GetProperty "items"
 
                                                     Expect.isTrue
-                                                        (ClientJson.array "entries" anchored
+                                                        (ClientJson.array "messages" anchored
                                                          |> List.exists (fun item ->
-                                                             ClientJson.text "record" item = firstInput))
+                                                             ClientJson.text "id" item = firstInput))
                                                         "byte trimming keeps the requested jump target visible"
 
                                                     Expect.equal

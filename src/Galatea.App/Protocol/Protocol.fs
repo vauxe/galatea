@@ -13,7 +13,7 @@ open Galatea.App.ResultWorkflow
 
 /// The host and its clients must run the same protocol version.
 module WireProtocol =
-    let version = 8L
+    let version = 9L
 
 /// Where a message goes. A selector names a root Session; a new Session needs `workdir`
 /// and can choose its model. An existing Session is addressed by its ID alone.
@@ -125,11 +125,12 @@ type Notification =
     | Host of HostSnapshot
     | Accepted of id: string * session: string * input: string * sequence: int64
     | Session of SessionSnapshot
-    | Call of CallSnapshot
-    | Control of session: string * input: string * sequence: int64 * text: string
-    | Reply of session: string * call: string * sequence: int64 * text: string * turn: string option
-
-    | Delta of session: string * turn: string * reasoning: bool * text: string
+    /// A stored message: new input, a model turn, a tool result, a summary, or a notice.
+    | Message of MessageSnapshot
+    /// A task changed state.
+    | Task of TaskSnapshot
+    /// Provisional text of the model step that follows message `after`, replaced by the stored turn.
+    | Delta of session: string * after: string option * reasoning: bool * text: string
     | Problem of ProtocolProblem
     | Quitting of id: string
     | Sessions of id: string * page: SessionPage
@@ -350,7 +351,6 @@ module Protocol =
         let root =
             match notification with
             | Notification.Session snapshot -> (HostJson.serializeToNode snapshot |> nonNull).AsObject()
-            | Notification.Call snapshot -> (HostJson.serializeToNode snapshot |> nonNull).AsObject()
             | _ -> JsonObject()
 
         let text = JsonOut.text root
@@ -379,24 +379,16 @@ module Protocol =
             text "input" input
             number "sequence" sequence
         | Notification.Session _ -> text "kind" "session"
-        | Notification.Call _ -> text "kind" "call"
-        | Notification.Control(session, input, sequence, body) ->
-            text "kind" "control"
-            text "session" session
-            text "input" input
-            number "sequence" sequence
-            text "text" body
-        | Notification.Reply(session, call, sequence, body, turn) ->
-            text "kind" "reply"
-            text "session" session
-            text "call" call
-            number "sequence" sequence
-            text "text" body
-            optional "turn" turn
-        | Notification.Delta(session, turn, reasoning, body) ->
+        | Notification.Message message ->
+            text "kind" "message"
+            root["message"] <- HostJson.serializeToNode message
+        | Notification.Task task ->
+            text "kind" "task"
+            root["task"] <- HostJson.serializeToNode task
+        | Notification.Delta(session, after, reasoning, body) ->
             text "kind" "delta"
             text "session" session
-            text "turn" turn
+            optional "after" after
             text "content_kind" (if reasoning then "reasoning" else "text")
             text "text" body
         | Notification.Settings(id, snapshot) ->

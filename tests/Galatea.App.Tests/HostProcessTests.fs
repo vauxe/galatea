@@ -950,8 +950,9 @@ let tests =
 
                                                     let! awaited32 =
                                                         client.Until(fun event ->
-                                                            text "kind" event = "reply"
-                                                            && text "session" event = session)
+                                                            Galatea.Tui.ClientJson.assistantReply event
+                                                            |> Option.exists (fun (owner, _) ->
+                                                                Some owner = Option.ofObj session))
 
                                                     awaited32 |> ignore
                                                     do! client.Close()
@@ -1525,14 +1526,12 @@ let tests =
                                                     Expect.isTrue
                                                         (events
                                                          |> Array.exists (fun item ->
-                                                             text "kind" item = "reply"
-                                                             && (text "text" item
-                                                                 |> Option.ofObj
-                                                                 |> Option.defaultValue "")
-                                                                 .Contains(
+                                                             Galatea.Tui.ClientJson.assistantReply item
+                                                             |> Option.exists (fun (_, reply) ->
+                                                                 reply.Contains(
                                                                      "hello foreground",
                                                                      StringComparison.Ordinal
-                                                                 )))
+                                                                 ))))
                                                         "final committed reply survives EOF"
 
                                                     Expect.isFalse

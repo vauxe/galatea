@@ -33,7 +33,7 @@ let private answer id state =
 
 let private answerWithEntry id state =
     let entries =
-        [| {| id = "stale-entry"
+        [| {| id = "stream:stale-entry"
               kind = "assistant"
               label = "Agent"
               text = "old history"
@@ -62,7 +62,18 @@ let private projectedIds state =
 let private historyPage entries continuation state =
     let cursor = state.conversations["main"].cursor
     let loading, effects = apply (ClientAction.LoadHistory(cursor, None)) state
-    let request, _ = sentHistory effects
+
+    // A live record can already have started the conversation's first history read.
+    let request =
+        if
+            effects
+            |> List.exists (function
+                | ClientEffect.Send(HistoryRequest _) -> true
+                | _ -> false)
+        then
+            fst (sentHistory effects)
+        else
+            loading.conversations["main"].historyRequest |> Option.map fst |> Option.get
 
     let fields =
         [ "entries", HostJson.serializeToElement entries ]
@@ -121,7 +132,7 @@ let tests =
                         |> send
                             "detail"
                             { ConversationQuery.empty with
-                                record = Some(RecordId.create "turn") }
+                                record = Some(RecordId.create "a/turn") }
 
                     Expect.isTrue pending.pending[historyId].current "inspection preserves the transcript request"
                     Expect.isTrue pending.pending["search"].current "details do not supersede search"
@@ -132,16 +143,15 @@ let tests =
                                 "detail",
                                 HostJson.serializeToElement
                                     {| entries =
-                                        [| {| id = "observation"
-                                              kind = "observation"
-                                              call = "turn"
+                                        [| {| id = "call:a/turn"
+                                              kind = "tool"
                                               text = "detail"
                                               sequence = 1L |} |] |}
                             ))
                             pending
 
                     Expect.equal
-                        detailed.conversations["main"].toolDetails["turn"].Head.text
+                        detailed.conversations["main"].toolDetails["a/turn"].Head.text
                         "detail"
                         "raw requests populate their detail destination"
 
@@ -388,7 +398,7 @@ let tests =
                         let first =
                             Notification.Delta(
                                 "session",
-                                "turn",
+                                Some "turn",
                                 firstReasoning,
                                 if firstReasoning then "thinking" else "answer"
                             )
@@ -396,7 +406,7 @@ let tests =
                         let second =
                             Notification.Delta(
                                 "session",
-                                "turn",
+                                Some "turn",
                                 not firstReasoning,
                                 if firstReasoning then "answer" else "thinking"
                             )
@@ -413,7 +423,7 @@ let tests =
 
                         let replied =
                             streamed
-                            |> receive (Notification.Reply("session", "reply", 30L, "preview", Some "turn"))
+                            |> receive (HistoryResponseFixtures.reply "session" "turn" 10L "exact retained answer")
 
                         Expect.equal (projectedIds replied) expected "reply confirms text in its original place"
 
@@ -448,75 +458,7 @@ let tests =
                             "confirmed thinking"
                             "reasoning is confirmed from the model CallObservation"
 
-                testCase "compact history preserves an exact reply read while upgrading its position"
-                <| fun _ ->
-                    let answerId = "stream:turn"
-                    let exactText = "The complete answer retained by the model CallObservation."
-
-                    let streamed =
-                        seeded "main" "session"
-                        |> receive (Notification.Delta("session", "turn", true, "checking"))
-                        |> receive (Notification.Delta("session", "turn", false, "A longer live answer"))
-
-                    let replied, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Reply("session", "reply", 30L, "preview", Some "turn")))
-                            streamed
-
-                    let readId, readBody =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
-                            | _ -> None)
-
-                    Expect.equal (ClientJson.text "view" readBody) "record_text" "short reply preview starts exact read"
-                    let byteCount = int64 (System.Text.Encoding.UTF8.GetByteCount exactText)
-
-                    let exactResponse =
-                        HostJson.serializeToElement
-                            {| entry = answerId
-                               field = "text"
-                               range_start = 0L
-                               range_end = byteCount
-                               total_bytes = byteCount
-                               complete = true
-                               text = exactText |}
-
-                    let exact =
-                        receive (HistoryResponseFixtures.notification (readId, exactResponse)) replied
-
-                    Expect.equal
-                        exact.conversations["main"].items[answerId].fullText[RecordField.Text]
-                        exactText
-                        "source read is exact"
-
-                    let compact =
-                        [| {| id = answerId
-                              kind = "assistant"
-                              label = "Assistant"
-                              text = "short history preview"
-                              sequence = 10L
-                              state = "complete"
-                              availability = "chunked" |} |]
-
-                    let confirmed = historyPage compact None exact
-                    let item = confirmed.conversations["main"].items[answerId]
-
-                    Expect.equal item.recordPosition (Some 10L) "history supplies the model CallObservation position"
-                    Expect.equal item.text exactText "compact preview does not replace exact text"
-                    Expect.equal item.fullText[RecordField.Text] exactText "exact source remains available"
-
-                    Expect.equal
-                        item.availability
-                        (Some ContentAvailability.Exact)
-                        "history does not downgrade availability"
-
-                    Expect.equal
-                        (projectedIds confirmed)
-                        [ answerId + ":reasoning"; answerId ]
-                        "history confirmation keeps the live display slots"
-
-                testCase "late reply and deltas do not replace retained answer or reasoning"
+                testCase "late deltas do not replace a stored answer or reasoning"
                 <| fun _ ->
                     let answerId = "stream:turn"
                     let reasonId = answerId + ":reasoning"
@@ -529,9 +471,8 @@ let tests =
 
                     let late =
                         retained
-                        |> receive (Notification.Reply("session", "reply", 30L, "reply preview", Some "turn"))
-                        |> receive (Notification.Delta("session", "turn", false, "late answer"))
-                        |> receive (Notification.Delta("session", "turn", true, "late reasoning"))
+                        |> receive (Notification.Delta("session", Some "turn", false, "late answer"))
+                        |> receive (Notification.Delta("session", Some "turn", true, "late reasoning"))
 
                     Expect.equal (projectedIds late) [ reasonId; answerId ] "late events add no duplicate rows"
 
@@ -548,72 +489,12 @@ let tests =
                     Expect.equal
                         late.conversations["main"].items[answerId].recordPosition
                         (Some 10L)
-                        "the reply's delivery position does not replace the CallObservation position"
-
-                testCase "older history cannot downgrade a complete retained item"
-                <| fun _ ->
-                    let answerId = "stream:turn"
-
-                    let retained =
-                        seeded "main" "session"
-                        |> historyPage
-                            (observationEntries "turn" "observation" 10L "reason" "exact answer")
-                            (Some "older")
-
-                    let oldPage =
-                        [| {| id = answerId
-                              kind = "assistant"
-                              label = "Assistant"
-                              text = "stale preview"
-                              sequence = 5L
-                              state = "complete"
-                              availability = "chunked" |} |]
-
-                    let afterOldPage = historyPage oldPage None retained
-                    let item = afterOldPage.conversations["main"].items[answerId]
-                    Expect.equal item.text "exact answer" "older page cannot replace exact text"
-
-                    Expect.equal
-                        item.availability
-                        (Some ContentAvailability.Exact)
-                        "older page cannot downgrade availability"
-
-                    Expect.equal item.recordPosition (Some 10L) "older page cannot move the record position"
-
-                testCase "equal-position compact history cannot downgrade exact retained text"
-                <| fun _ ->
-                    let answerId = "stream:turn"
-
-                    let retained =
-                        seeded "main" "session"
-                        |> historyPage
-                            (observationEntries "turn" "observation" 10L "reason" "complete answer")
-                            (Some "older")
-
-                    let compact =
-                        [| {| id = answerId
-                              kind = "assistant"
-                              label = "Assistant"
-                              text = "short preview"
-                              sequence = 10L
-                              state = "complete"
-                              availability = "chunked" |} |]
-
-                    let repeated = historyPage compact None retained
-                    let item = repeated.conversations["main"].items[answerId]
-                    Expect.equal item.text "complete answer" "equal-position preview cannot replace exact text"
-
-                    Expect.equal
-                        item.availability
-                        (Some ContentAvailability.Exact)
-                        "equal-position preview cannot downgrade availability"
-
-                    Expect.equal item.recordPosition (Some 10L) "record position remains stable"
+                        "late deltas do not move the stored position"
 
                 testCase "reading tool arguments does not mask newer exact history text"
                 <| fun _ ->
                     let preview =
-                        [| {| id = "call:open"
+                        [| {| id = "call:a/open"
                               kind = "tool"
                               label = "open"
                               text = "output preview"
@@ -626,7 +507,7 @@ let tests =
                     let initial = seeded "main" "session" |> historyPage preview (Some "older")
 
                     let reading, effects =
-                        apply (ClientAction.LoadRecordText("call:open", RecordField.Arguments)) initial
+                        apply (ClientAction.LoadRecordText("call:a/open", RecordField.Arguments)) initial
 
                     let request, body =
                         effects
@@ -643,7 +524,7 @@ let tests =
                             (HistoryResponseFixtures.notification (
                                 request,
                                 HostJson.serializeToElement
-                                    {| entry = "call:open"
+                                    {| entry = "call:a/open"
                                        field = "arguments"
                                        range_start = 0L
                                        range_end = byteCount
@@ -654,7 +535,7 @@ let tests =
                             reading
 
                     let exactHistory =
-                        [| {| id = "call:open"
+                        [| {| id = "call:a/open"
                               kind = "tool"
                               label = "open"
                               text = "Complete output"
@@ -665,56 +546,11 @@ let tests =
                               availability = "exact" |} |]
 
                     let merged = historyPage exactHistory None completedRead
-                    let item = merged.conversations["main"].items["call:open"]
+                    let item = merged.conversations["main"].items["call:a/open"]
                     Expect.equal item.text "Complete output" "exact history text replaces the preview"
                     Expect.equal item.availability (Some ContentAvailability.Exact) "the source is now exact"
                     Expect.equal item.arguments (Some exactArguments) "the exact argument read survives"
                     Expect.equal item.fullText[RecordField.Arguments] exactArguments "argument bytes remain available"
-
-                testCase "new tool CallObservation replaces its Call row and stale duplicate cannot reverse it"
-                <| fun _ ->
-                    let call =
-                        [| {| id = "call:open"
-                              kind = "tool"
-                              label = "open"
-                              text = "Waiting for output"
-                              sequence = 10L
-                              record = "call-record"
-                              state = "running"
-                              availability = "exact" |} |]
-
-                    let initial = seeded "main" "session" |> historyPage call (Some "older")
-
-                    let completedAndStale =
-                        [| {| id = "call:open"
-                              kind = "tool"
-                              label = "open"
-                              text = "File contents"
-                              sequence = 20L
-                              record = "observation-record"
-                              state = "returned"
-                              availability = "exact" |}
-                           {| id = "call:open"
-                              kind = "tool"
-                              label = "open"
-                              text = "Waiting for output"
-                              sequence = 10L
-                              record = "call-record"
-                              state = "running"
-                              availability = "exact" |} |]
-
-                    let merged = historyPage completedAndStale None initial
-                    let item = merged.conversations["main"].items["call:open"]
-                    Expect.equal (projectedIds merged) [ "call:open" ] "the Call and CallObservation share one row"
-                    Expect.equal item.text "File contents" "newer CallObservation result is visible"
-                    Expect.equal item.state ItemState.Returned "stale Call cannot restore the running state"
-
-                    Expect.equal
-                        item.record
-                        (Some(RecordId.create "observation-record"))
-                        "the row retains the CallObservation source identity"
-
-                    Expect.equal item.recordPosition (Some 20L) "newer CallObservation position wins"
 
                 testCase "accepted input keeps its pending display slot"
                 <| fun _ ->
@@ -735,11 +571,11 @@ let tests =
                     let pending, _ = apply (ClientAction.SendMessage("request", "new message")) initial
 
                     let withLater =
-                        receive (Notification.Reply("session", "later", 30L, "later reply", None)) pending
+                        receive (HistoryResponseFixtures.reply "session" "later" 30L "later reply") pending
 
                     Expect.equal
                         (projectedIds withLater)
-                        [ "input:old"; "pending:request"; "call:later" ]
+                        [ "input:old"; "pending:request"; "stream:later" ]
                         "a later reply follows the pending input"
 
                     let accepted =
@@ -747,7 +583,7 @@ let tests =
 
                     Expect.equal
                         (projectedIds accepted)
-                        [ "input:old"; "input:new"; "call:later" ]
+                        [ "input:old"; "input:new"; "stream:later" ]
                         "admission replaces the pending identity in its original slot"
 
                     Expect.equal
@@ -755,55 +591,9 @@ let tests =
                         "new message"
                         "input text survives"
 
-                testCase "model history marks only selected inputs included across pages and windows"
-                <| fun () ->
-                    let inputs =
-                        [| {| id = "input:selected"
-                              kind = "user"
-                              label = "You"
-                              text = "first"
-                              sequence = 10L
-                              state = "pending" |}
-                           {| id = "input:remaining"
-                              kind = "user"
-                              label = "You"
-                              text = "second"
-                              sequence = 11L
-                              state = "pending" |} |]
-
-                    let started =
-                        [| {| id = "call:model"
-                              kind = "model"
-                              label = "Model"
-                              text = ""
-                              sequence = 12L
-                              state = "running"
-                              metadata = {| included_inputs = [ "selected" ] |} |} |]
-
-                    for evidenceFirst in [ true; false ] do
-                        let seed = seeded "main" "session"
-
-                        let merged =
-                            if evidenceFirst then
-                                seed |> historyPage started (Some "older") |> historyPage inputs None
-                            else
-                                seed |> historyPage inputs (Some "more") |> historyPage started None
-
-                        Expect.equal
-                            merged.conversations["main"].items["input:selected"].state
-                            ItemState.Included
-                            "selected input updates"
-
-                        Expect.equal
-                            merged.conversations["main"].items["input:remaining"].state
-                            ItemState.Pending
-                            "context overflow remains withdrawable"
-
-                        Expect.equal (projectedIds merged).Length 2 "dispatch evidence adds no display row"
-
                 testCase "late admission preserves a retained input already loaded from history"
                 <| fun _ ->
-                    for inputState in [ "pending"; "included" ] do
+                    for inputState in [ "included" ] do
                         let initial = seeded "main" "session"
                         let pending, _ = apply (ClientAction.SendMessage("request", "local draft")) initial
 
@@ -828,8 +618,8 @@ let tests =
 
                         Expect.equal
                             item.record
-                            (Some(RecordId.create "input-record"))
-                            "retained source identity remains attached"
+                            (Some(RecordId.create "new"))
+                            "the stored input's identity remains attached"
 
                         Expect.equal
                             item.availability
@@ -850,8 +640,8 @@ let tests =
 
                     let live =
                         seeded "main" "session"
-                        |> receive (Notification.Delta("session", "newer", false, "first shown"))
-                        |> receive (Notification.Delta("session", "older", false, "second shown"))
+                        |> receive (Notification.Delta("session", Some "newer", false, "first shown"))
+                        |> receive (Notification.Delta("session", Some "older", false, "second shown"))
 
                     let entries =
                         [| {| id = firstLive
@@ -881,14 +671,7 @@ let tests =
                               text = "second retained"
                               sequence = 10L
                               state = "complete"
-                              availability = "exact" |}
-                           {| id = "input:old"
-                              kind = "user"
-                              label = "You"
-                              text = "stale duplicate"
-                              sequence = 3L
-                              state = "complete"
-                              availability = "chunked" |} |]
+                              availability = "exact" |} |]
 
                     let merged = historyPage entries None live
 
@@ -897,45 +680,7 @@ let tests =
                         [ "input:old"; "input:middle"; firstLive; secondLive ]
                         "new history enters by record position while live first-appearance order remains"
 
-                    Expect.equal merged.conversations["main"].items["input:old"].text "old" "stale duplicate is ignored"
                     Expect.equal (projectedIds merged |> List.distinct |> List.length) 4 "duplicate IDs show once"
-
-                testCase "a later CallObservation keeps its reasoning after the previous answer and tool"
-                <| fun _ ->
-                    let oldReason = "stream:first:reasoning"
-                    let oldAnswer = "stream:first"
-                    let tool = "call:open"
-                    let newReason = "stream:second:reasoning"
-                    let newAnswer = "stream:second"
-
-                    let streamed =
-                        seeded "main" "session"
-                        |> receive (Notification.Delta("session", "first", true, "read the file"))
-                        |> receive (Notification.Delta("session", "first", false, "Opening it."))
-                        |> receive (Notification.Reply("session", "reply-first", 20L, "Opening it.", Some "first"))
-
-                    let entries =
-                        Array.append
-                            [| {| id = tool
-                                  kind = "tool"
-                                  label = "open"
-                                  text = "file contents"
-                                  sequence = 12L
-                                  state = "returned"
-                                  availability = "exact" |} |]
-                            (observationEntries "first" "a" 10L "read the file" "Opening it.")
-
-                    let oldComplete = historyPage entries None streamed
-
-                    let next =
-                        oldComplete
-                        |> receive (Notification.Delta("session", "second", true, "now answer"))
-                        |> receive (Notification.Delta("session", "second", false, "Final answer."))
-
-                    Expect.equal
-                        (projectedIds next)
-                        [ oldReason; oldAnswer; tool; newReason; newAnswer ]
-                        "the new CallObservation follows the completed tool round"
 
                 testCase "initial history and older pages put reasoning before the same CallObservation answer"
                 <| fun _ ->

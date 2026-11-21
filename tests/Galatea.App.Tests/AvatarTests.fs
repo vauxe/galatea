@@ -1810,7 +1810,7 @@ let tests =
                                                 peer.Notify(
                                                     Notification.Delta(
                                                         "main",
-                                                        "call-avatar",
+                                                        Some "call-avatar",
                                                         false,
                                                         "Actual backend stream"
                                                     ),
@@ -1943,7 +1943,7 @@ let tests =
                                                 peer.Notify(
                                                     Notification.Delta(
                                                         "main",
-                                                        "call-after-failure",
+                                                        Some "call-after-failure",
                                                         false,
                                                         "Backend still works"
                                                     ),

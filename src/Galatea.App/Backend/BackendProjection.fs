@@ -145,8 +145,8 @@ module internal BackendProjection =
     /// keep this identity in history, so their streamed text and their stored record share one item.
     let turnAfter (session: SessionId) (head: MessageId option) =
         match head with
-        | Some(MessageId id) -> "turn-" + id
-        | None -> "turn-start-" + sessionText session
+        | Some(MessageId id) -> id
+        | None -> "start-" + sessionText session
 
     let private turnOf (message: Message) =
         turnAfter message.session message.parent
@@ -483,6 +483,149 @@ module internal BackendProjection =
                           source = Some "harness:notice"
                           state = Some ItemState.Complete } ]
 
+    let private outcomeRecord (files: Map<FileRef, int64>) (outcome: Outcome) : OutcomeRecord =
+        let kind, parts =
+            match outcome with
+            | Outcome.Returned parts -> OutcomeKind.Returned, parts
+            | Outcome.Failed _ -> OutcomeKind.Failed, []
+            | Outcome.Denied _ -> OutcomeKind.Denied, []
+            | Outcome.Cancelled -> OutcomeKind.Cancelled, []
+            | Outcome.Unknown _ -> OutcomeKind.Unknown, []
+
+        { kind = kind
+          text = fst (capped partTextBytes (outcomeText outcome))
+          parts = parts |> List.truncate maximumParts |> List.map (historyPart files) }
+
+    let private sourceText =
+        function
+        | Source.User -> "user"
+        | Source.Agent(SessionId id) -> "agent:" + id
+        | Source.Task(TaskId id) -> "task:" + id
+        | Source.Harness name -> "harness:" + name
+
+    /// A stored message as the protocol carries it, with text members cut at the record text limits.
+    let messageRecord (context: ProjectionContext) (files: Map<FileRef, int64>) (stored: StoredMessage) =
+        let message = stored.message
+        let mutable complete = true
+
+        let cut maximum (text: string) =
+            let prefix, shortened = capped maximum text
+
+            if shortened then
+                complete <- false
+
+            prefix
+
+        let parts (values: Part list) =
+            values
+            |> List.iter (function
+                | Part.Text text when int64 (Encoding.UTF8.GetByteCount text) > partTextBytes -> complete <- false
+                | _ -> ())
+
+            if values.Length > maximumParts then
+                complete <- false
+
+            values |> List.truncate maximumParts |> List.map (historyPart files)
+
+        let empty: MessageSnapshot =
+            { session = sessionText message.session
+              id = messageText message.id
+              parent = message.parent |> Option.map messageText
+              sequence = stored.sequence
+              at_ms = message.at.ToUnixTimeMilliseconds()
+              queued = stored.queued
+              kind = MessageKind.Notice
+              source = None
+              parts = []
+              part_count = 0
+              text = None
+              reasoning = None
+              tool_calls = []
+              model = None
+              call_id = None
+              outcome = None
+              task = None
+              complete = true }
+
+        let record =
+            match message.body with
+            | MessageBody.Input(source, values) ->
+                { empty with
+                    kind = MessageKind.Input
+                    source = Some(sourceText source)
+                    parts = parts values
+                    part_count = values.Length }
+            | MessageBody.Assistant turn ->
+                { empty with
+                    kind = MessageKind.Assistant
+                    model = Some turn.model
+                    parts = parts turn.parts
+                    part_count = turn.parts.Length
+                    reasoning =
+                        turn.reasoning
+                        |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                        |> Option.map (cut itemTextBytes)
+                    tool_calls =
+                        turn.calls
+                        |> List.map (fun call ->
+                            let arguments, shortened = capped argumentBytes call.arguments
+
+                            { id = call.id
+                              name = call.name
+                              arguments = arguments
+                              arguments_complete = not shortened
+                              subject =
+                                context.subject call.name call.arguments
+                                |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " "))) }) }
+            | MessageBody.Result(callId, reply) ->
+                { empty with
+                    kind = MessageKind.Result
+                    call_id = Some callId
+                    outcome =
+                        match reply with
+                        | TaskReply.Finished outcome -> Some(outcomeRecord files outcome)
+                        | TaskReply.Started _ -> None
+                    task =
+                        match reply with
+                        | TaskReply.Started(id, _) -> Some(taskText id)
+                        | TaskReply.Finished _ -> None }
+            | MessageBody.Summary text ->
+                { empty with
+                    kind = MessageKind.Summary
+                    text = Some(cut itemTextBytes text) }
+            | MessageBody.Notice text ->
+                { empty with
+                    kind = MessageKind.Notice
+                    text = Some(cut itemTextBytes text) }
+
+        { record with complete = complete }
+
+    /// A task as the protocol carries it, with its host-derived display summary.
+    let taskRecord (context: ProjectionContext) (files: Map<FileRef, int64>) (task: TaskRecord) : TaskSnapshot =
+        let outcome =
+            match task.state with
+            | TaskState.Done outcome -> Some outcome
+            | _ -> None
+
+        let (FileRef output) = task.output
+
+        { session = sessionText task.session
+          id = taskText task.id
+          call_id = task.callId
+          name = task.name
+          arguments = fst (capped argumentBytes task.arguments)
+          state =
+            match task.state with
+            | TaskState.Pending -> TaskRunState.Pending
+            | TaskState.Waiting -> TaskRunState.Waiting
+            | TaskState.Running -> TaskRunState.Running
+            | TaskState.Done _ -> TaskRunState.Done
+          outcome = outcome |> Option.map (outcomeRecord files)
+          output = output
+          started_at_ms = task.startedAt |> Option.map _.ToUnixTimeMilliseconds()
+          finished_at_ms = task.finishedAt |> Option.map _.ToUnixTimeMilliseconds()
+          summary = summary context task.name task.arguments outcome }
+
     let private callState =
         function
         | TaskState.Pending -> CallRunState.Admitted
@@ -693,11 +836,32 @@ module internal BackendProjection =
             | _ -> Error "Conversation cursor is invalid."
         | _ -> Error "Conversation cursor is invalid."
 
-    let private fits (page: HistoryPage) =
+    let private fits (page: ConversationPage) =
         (HostJson.serializeToUtf8Bytes page).Length <= ClientLimits.maxReplyUtf8Bytes
 
-    /// A page of chain items in `(after, snapshot]`, newest last. The cursor continues toward older items.
-    let page context (view: SessionView) (query: ConversationQuery) : Result<HistoryPage, string> =
+    let private searchable (stored: StoredMessage) =
+        match stored.message.body with
+        | MessageBody.Input(_, parts) -> [ textOf parts ]
+        | MessageBody.Assistant turn ->
+            textOf turn.parts :: (turn.reasoning |> Option.toList)
+            @ (turn.calls |> List.collect (fun call -> [ call.name; call.arguments ]))
+        | MessageBody.Result(_, TaskReply.Finished outcome) -> [ outcomeText outcome ]
+        | MessageBody.Result _ -> []
+        | MessageBody.Summary text
+        | MessageBody.Notice text -> [ text ]
+
+    /// The assistant turn on the chain that issued `callId` before `index`.
+    let private issuer (chain: StoredMessage array) index callId =
+        chain[.. index - 1]
+        |> Array.tryFindBack (fun stored ->
+            match stored.message.body with
+            | MessageBody.Assistant turn -> turn.calls |> List.exists (fun call -> call.id = callId)
+            | _ -> false)
+
+    /// A page of chain messages in `(after, snapshot]`, oldest first, with the tasks they refer to. A record
+    /// filter selects one message, or an assistant turn and the results of one of its calls; a search matches
+    /// message text and keeps the turn that issued a matching result. The cursor continues toward older messages.
+    let page context (view: SessionView) (query: ConversationQuery) : Result<ConversationPage, string> =
         result {
             let! cursor = query.cursor |> traverseOption decodeCursor
 
@@ -720,33 +884,89 @@ module internal BackendProjection =
 
             do! check (query.query |> Option.forall (fun text -> text.Length <= 256)) "Conversation search is too long."
 
-            let matches (item: HistoryItem) =
-                item.sequence <= snapshot
-                && (query.after |> Option.forall (fun after -> item.sequence > after))
-                && (query.record |> Option.forall (fun record -> item.record = Some record))
-                && (query.query
-                    |> Option.forall (fun text ->
-                        [ Some item.label; item.text; item.arguments ]
-                        |> List.choose id
-                        |> List.exists (fun value -> value.Contains(text, StringComparison.OrdinalIgnoreCase))))
+            let chain =
+                view.chain
+                |> List.filter (fun stored ->
+                    stored.sequence <= snapshot
+                    && (query.after |> Option.forall (fun after -> stored.sequence > after)))
+                |> Array.ofList
 
-            let eligible = items context view |> List.filter matches |> Array.ofList
+            let recordMatch (stored: StoredMessage) =
+                match query.record with
+                | None -> true
+                | Some record ->
+                    let id = messageText stored.message.id
+
+                    match record.value.Split('/', 2) with
+                    | [| assistant; callId |] ->
+                        id = assistant
+                        || (match stored.message.body with
+                            | MessageBody.Result(reply, _) -> reply = callId
+                            | _ -> false)
+                    | _ -> id = record.value
+
+            let textMatch (stored: StoredMessage) =
+                match query.query with
+                | None -> true
+                | Some text ->
+                    searchable stored
+                    |> List.exists (fun value -> value.Contains(text, StringComparison.OrdinalIgnoreCase))
+
+            let selected =
+                chain
+                |> Array.mapi (fun index stored ->
+                    if recordMatch stored && textMatch stored then
+                        match stored.message.body with
+                        | MessageBody.Result(callId, _) when query.query.IsSome ->
+                            (issuer chain index callId |> Option.toList) @ [ stored ]
+                        | _ -> [ stored ]
+                    else
+                        [])
+                |> List.concat
+                |> List.distinctBy _.message.id
+                |> Array.ofList
 
             let ending =
                 match cursor, query.around with
-                | Some cursor, _ -> min cursor.before eligible.Length
+                | Some cursor, _ -> min cursor.before selected.Length
                 | None, Some around ->
-                    match eligible |> Array.tryFindIndex (fun item -> item.record = Some around) with
-                    | Some index -> min eligible.Length (index + 1 + query.pageSize / 2)
-                    | None -> eligible.Length
-                | None, None -> eligible.Length
+                    match
+                        selected
+                        |> Array.tryFindIndex (fun stored -> messageText stored.message.id = around.value)
+                    with
+                    | Some index -> min selected.Length (index + 1 + query.pageSize / 2)
+                    | None -> selected.Length
+                | None, None -> selected.Length
+
+            let tasksOf (messages: StoredMessage list) =
+                let calls =
+                    messages
+                    |> List.collect (fun stored ->
+                        match stored.message.body with
+                        | MessageBody.Assistant turn -> turn.calls |> List.map _.id
+                        | _ -> [])
+                    |> Set.ofList
+
+                let started =
+                    messages
+                    |> List.choose (fun stored ->
+                        match stored.message.body with
+                        | MessageBody.Result(_, TaskReply.Started(id, _)) -> Some id
+                        | _ -> None)
+                    |> Set.ofList
+
+                view.tasks
+                |> List.filter (fun task -> started.Contains task.id || calls.Contains task.callId)
+                |> List.map (taskRecord context view.files)
 
             let rec build size =
                 let start = max 0 (ending - size)
+                let messages = selected[start .. ending - 1] |> List.ofArray
 
                 let candidate =
                     { snapshot = Some snapshot
-                      entries = eligible[start .. ending - 1] |> List.ofArray
+                      messages = messages |> List.map (messageRecord context view.files)
+                      tasks = tasksOf messages
                       cursor =
                         if start > 0 then
                             Some(encodeCursor { snapshot = snapshot; before = start })

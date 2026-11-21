@@ -515,7 +515,7 @@ let tests =
                                                         peer.Notify(
                                                             Notification.Delta(
                                                                 "main",
-                                                                "after-worker",
+                                                                Some "after-worker",
                                                                 false,
                                                                 "Conversation still works"
                                                             ),

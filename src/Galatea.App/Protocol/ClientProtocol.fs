@@ -23,25 +23,14 @@ module NotificationWire =
           input: string
           sequence: int64 }
 
-    type Control =
-        { kind: string
-          session: string
-          input: string
-          sequence: int64
-          text: string }
+    type Message = { kind: string; message: JsonElement }
 
-    type Reply =
-        { kind: string
-          session: string
-          call: string
-          sequence: int64
-          text: string
-          turn: string option }
+    type Task = { kind: string; task: JsonElement }
 
     type Delta =
         { kind: string
           session: string
-          turn: string
+          after: string option
           content_kind: string
           text: string }
 
@@ -158,7 +147,7 @@ module ClientProtocol =
                 | "reasoning" -> Ok true
                 | _ -> Error "$.content_kind must be one of: text, reasoning."
 
-            return Notification.Delta(wire.session, wire.turn, reasoning, wire.text)
+            return Notification.Delta(wire.session, wire.after, reasoning, wire.text)
         }
 
     let private history =
@@ -219,19 +208,20 @@ module ClientProtocol =
               StrictJson.decodeElement<NotificationWire.Accepted> root
               |> Result.map (fun w -> Notification.Accepted(w.id, w.session, w.input, w.sequence)))
           "session", (fun root -> SessionSnapshot.decodeNotification root |> Result.map Notification.Session)
-          "call",
+          "message",
           (fun root ->
-              ReplyChecks.wire<SnapshotWire.Call> "$" root
-              |> Result.bind (CallSnapshotDecoder.decode "$")
-              |> Result.map Notification.Call)
-          "control",
+              StrictJson.decodeElement<NotificationWire.Message> root
+              |> Result.bind (fun w ->
+                  ReplyChecks.wire<MessageSnapshot> "$.message" w.message
+                  |> Result.bind (ConversationRecords.validateMessage "$.message"))
+              |> Result.map Notification.Message)
+          "task",
           (fun root ->
-              StrictJson.decodeElement<NotificationWire.Control> root
-              |> Result.map (fun w -> Notification.Control(w.session, w.input, w.sequence, w.text)))
-          "reply",
-          (fun root ->
-              StrictJson.decodeElement<NotificationWire.Reply> root
-              |> Result.map (fun w -> Notification.Reply(w.session, w.call, w.sequence, w.text, w.turn)))
+              StrictJson.decodeElement<NotificationWire.Task> root
+              |> Result.bind (fun w ->
+                  ReplyChecks.wire<TaskSnapshot> "$.task" w.task
+                  |> Result.bind (ConversationRecords.validateTask "$.task"))
+              |> Result.map Notification.Task)
           "delta", delta
           "problem",
           (fun root ->

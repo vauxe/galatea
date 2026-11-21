@@ -228,7 +228,7 @@ let tests =
                                     do!
                                         send
                                             writer
-                                            (Notification.Delta("shared-session", "turn-1", false, "shared stream"))
+                                            (Notification.Delta("shared-session", Some "turn-1", false, "shared stream"))
                                             cancellation.Token
 
 
@@ -241,13 +241,7 @@ let tests =
 
                                 for writer in [ firstWriter; secondWriter ] do
                                     let reply =
-                                        Notification.Reply(
-                                            "shared-session",
-                                            "reply-call",
-                                            2L,
-                                            "confirmed reply",
-                                            Some "turn-1"
-                                        )
+                                        HistoryResponseFixtures.reply "shared-session" "turn-1" 2L "confirmed reply"
 
                                     do! send writer reply cancellation.Token
                                     do! send writer reply cancellation.Token

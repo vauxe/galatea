@@ -14,9 +14,11 @@
     <Compile Include="OwnedProcess.fs" />
     <Compile Include="WindowsProcessJob.fs" />
     <Compile Include="ResultWorkflow.fs" />
+    <Compile Include="UnicodeText.fs" />
     <Compile Include="Protocol/WireValue.fs" />
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
+    <Compile Include="Protocol/ConversationRecords.fs" />
     <Compile Include="Protocol/HistorySlices.fs" />
     <Compile Include="Protocol/SettingsContracts.fs" />
     <Compile Include="Protocol/HistoryResponse.fs" />
@@ -75,6 +77,7 @@
     <Compile Include="Tui/TerminalKeys.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
     <Compile Include="Tui/ClientIdentity.fs" />
+    <Compile Include="Tui/RecordProjection.fs" />
     <Compile Include="Tui/ElementExtensions.fs" />
     <Compile Include="Tui/TerminalLayout.fs" />
     <Compile Include="Tui/CommandCompletion.fs" />
@@ -135,7 +138,6 @@
     <Compile Include="Tui/TerminalClientRuntime.fs" />
     <Compile Include="Tui/TerminalClientView.fs" />
     <Compile Include="Tui/TerminalClient.fs" />
-    <Compile Include="UnicodeText.fs" />
     <Compile Include="HostFilePath.fs" />
     <Compile Include="ContentMedia.fs" />
     <Compile Include="ImageColorProfile.fs" />

@@ -18,7 +18,11 @@ let private ok =
     | Ok value -> value
     | Error error -> failtestf "%A" error
 
-let private kind (item: JsonElement) = item.GetProperty("kind").GetString()
+/// A stored model turn reads as `reply`, the event these tests wait for.
+let private kind (item: JsonElement) =
+    match ClientJson.assistantReply item with
+    | Some _ -> "reply"
+    | None -> item.GetProperty("kind").GetString() |> nonNull
 
 let private ready directory (server: Task<Result<'a, string>>) =
     task {
@@ -681,11 +685,9 @@ let tests =
 
                                     let! awaited57 =
                                         receive readerA (fun item ->
-                                            kind item = "reply"
-                                            && (item.GetProperty("text").GetString()
-                                                |> Option.ofObj
-                                                |> Option.defaultValue "")
-                                                .Contains("after-idle", StringComparison.Ordinal))
+                                            ClientJson.assistantReply item
+                                            |> Option.exists (fun (_, text) ->
+                                                text.Contains("after-idle", StringComparison.Ordinal)))
 
                                     awaited57 |> ignore
                                     stop.Cancel()

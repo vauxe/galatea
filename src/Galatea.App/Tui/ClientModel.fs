@@ -165,6 +165,57 @@ module ClientItem =
         else
             text
 
+/// A conversation page as the client displays it: items derived from the page's messages and tasks.
+type HistoryPage =
+    { snapshot: int64 option
+      entries: HistoryItem list
+      cursor: string option }
+
+/// The stored messages and tasks of one Session that this client has read, and its streaming model step.
+type SessionRecords =
+    {
+        messages: Map<string, MessageSnapshot>
+        tasks: Map<string, TaskSnapshot>
+        /// The message the streaming model step follows, from its first delta until its turn is stored.
+        step: string option option
+    }
+
+module SessionRecords =
+    let empty =
+        { messages = Map.empty
+          tasks = Map.empty
+          step = None }
+
+    let addMessages (messages: MessageSnapshot list) (records: SessionRecords) =
+        { records with
+            messages =
+                (records.messages, messages)
+                ||> List.fold (fun known message -> known.Add(message.id, message)) }
+
+    let addTasks (tasks: TaskSnapshot list) (records: SessionRecords) =
+        { records with
+            tasks =
+                (records.tasks, tasks)
+                ||> List.fold (fun known task -> known.Add(task.id, task)) }
+
+    /// The conversation in display order: attached messages by sequence, then queued input.
+    let chain (records: SessionRecords) =
+        let attached, queued =
+            records.messages
+            |> Map.toList
+            |> List.map snd
+            |> List.partition (fun message -> not message.queued)
+
+        (attached |> List.sortBy _.sequence) @ (queued |> List.sortBy _.sequence)
+
+    let items (records: SessionRecords) =
+        RecordProjection.items (chain records) (records.tasks |> Map.toList |> List.map snd)
+
+    /// The latest stored position this client has read for the Session.
+    let position (records: SessionRecords) =
+        records.messages
+        |> Map.fold (fun latest _ message -> max latest message.sequence) 0L
+
 [<RequireQualifiedAccess>]
 type ClientPanelData =
     | Question of QuestionSnapshot
@@ -897,6 +948,8 @@ type ClientSnapshot =
         sessionInstance: string option
         host: HostSnapshot option
         sessions: Map<string, SessionSnapshot>
+        /// Messages and tasks read for each Session ID; display items derive from them.
+        records: Map<string, SessionRecords>
         calls: Map<string, CallSnapshot>
         pending: Map<string, PendingRequest>
         queued: Map<string, QueuedMessage list>

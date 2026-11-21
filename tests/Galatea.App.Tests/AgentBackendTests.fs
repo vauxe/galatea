@@ -89,7 +89,7 @@ let private allPages (view: SessionView) (query: ConversationQuery) =
         match BackendProjection.page context view { query with cursor = cursor } with
         | Error reason -> failtest reason
         | Ok page ->
-            let acc = page.entries :: acc
+            let acc = page.messages :: acc
 
             match page.cursor with
             | Some next when guard > 0 -> go (Some next) acc (guard - 1)
@@ -104,10 +104,74 @@ let private bodyGen =
           Gen.elements [ "answer"; "more" ] |> Gen.map (fun text -> turn text [])
           Gen.constant (MessageBody.Notice "Interrupted.") ]
 
+/// The same Session as protocol records, for the client-side projection.
+let private records (view: SessionView) =
+    view.chain |> List.map (BackendProjection.messageRecord context view.files),
+    view.tasks |> List.map (BackendProjection.taskRecord context view.files)
+
 let private projectionTests =
     testList
         "agent backend projection/unit"
-        [ testCase "history paging covers the active chain exactly once in order"
+        [ testCase "the client projection of records matches the host projection of storage"
+          <| fun () ->
+              let call id name =
+                  { id = id
+                    name = name
+                    arguments = "{\"command\":\"" + id + "\"}" }
+
+              let assistant =
+                  MessageBody.Assistant
+                      { model = "fake"
+                        parts = [ Part.Text "working" ]
+                        calls = [ call "c1" "run"; call "c2" "probe"; call "c3" "run" ]
+                        reasoning = Some "thinking"
+                        native = None
+                        usage = Usage.zero
+                        stop = StopReason.ToolUse }
+
+              let view =
+                  linear
+                      [ user "start"
+                        MessageBody.Input(Source.Harness "user-shell", [ Part.Text "$ ls" ])
+                        MessageBody.Input(Source.Agent(SessionId "child"), [ Part.Text "from child" ])
+                        assistant
+                        MessageBody.Result("c1", TaskReply.Finished(Outcome.Returned [ Part.Text "ok" ]))
+                        MessageBody.Result("c2", TaskReply.Started(TaskId "t2", FileRef "tasks/t2.out"))
+                        MessageBody.Result("c3", TaskReply.Finished(Outcome.Denied "no"))
+                        MessageBody.Input(Source.Task(TaskId "t2"), [ Part.Text "t2 finished" ])
+                        MessageBody.Summary "earlier work"
+                        MessageBody.Notice "Stopped."
+                        turn "done" [] ]
+
+              let task id callId state =
+                  { id = TaskId id
+                    session = session.id
+                    callId = callId
+                    name = "probe"
+                    arguments = "{}"
+                    state = state
+                    output = FileRef("tasks/" + id + ".out")
+                    startedAt = Some at
+                    finishedAt = None }
+
+              let view =
+                  { view with
+                      tasks = [ task "t2" "c2" (TaskState.Done(Outcome.Failed "broke")) ] }
+
+              let messages, tasks = records view
+
+              Expect.equal
+                  (Galatea.Tui.RecordProjection.items messages tasks)
+                  (BackendProjection.items context view)
+                  "items"
+
+              for task in view.tasks do
+                  Expect.equal
+                      (Galatea.Tui.RecordProjection.call messages (BackendProjection.taskRecord context view.files task))
+                      (BackendProjection.call context view task)
+                      "calls"
+
+          testCase "history paging covers the active chain's messages exactly once in order"
           <| fun () ->
               let arbitrary =
                   gen {
@@ -121,12 +185,15 @@ let private projectionTests =
                   properties,
                   Prop.forAll arbitrary (fun (bodies, size) ->
                       let view = linear bodies
-                      let expected = BackendProjection.items context view |> List.map _.id
+
+                      let expected =
+                          view.chain |> List.map (_.message.id >> BackendProjection.messageText)
+
                       let paged = allPages view (conversation size) |> List.map _.id
                       paged = expected)
               )
 
-          testCase "catch-up paging returns exactly the items after the known position"
+          testCase "catch-up paging returns exactly the messages after the known position"
           <| fun () ->
               let arbitrary =
                   gen {
@@ -143,9 +210,9 @@ let private projectionTests =
                       let view = linear bodies
 
                       let expected =
-                          BackendProjection.items context view
-                          |> List.filter (fun item -> item.sequence > int64 after)
-                          |> List.map _.id
+                          view.chain
+                          |> List.filter (fun stored -> stored.sequence > int64 after)
+                          |> List.map (_.message.id >> BackendProjection.messageText)
 
                       let query =
                           { conversation size with
@@ -198,9 +265,9 @@ let private projectionTests =
               Expect.equal
                   (items |> List.map (fun item -> item.kind, item.id))
                   [ ItemKind.User, "input:m0"
-                    ItemKind.Assistant, "stream:turn-m0"
+                    ItemKind.Assistant, "stream:m0"
                     ItemKind.Tool, "call:m1/c1"
-                    ItemKind.Summary, "stream:turn-m2"
+                    ItemKind.Summary, "stream:m2"
                     ItemKind.Notice, "input:m4" ]
                   "one item per visible fact; results fold into their call"
 
@@ -266,7 +333,7 @@ let private projectionTests =
                           through = Some 3L })
                   "stale"
 
-          testCase "a streaming turn opens on its first delta and settles on its record"
+          testCase "a streaming step names the message it follows until its turn is stored"
           <| fun () ->
               let view = linear [ user "hi" ]
 
@@ -279,19 +346,19 @@ let private projectionTests =
               let first, state =
                   Presentation.event context (Event.Delta(session.id, false, "he")) observed Presentation.empty
 
-              Expect.isFalse (Presentation.observes (Event.Delta(session.id, false, "x")) state) "turn is open"
+              Expect.isFalse (Presentation.observes (Event.Delta(session.id, false, "x")) state) "the step is open"
 
               let second, state =
                   Presentation.event context (Event.Delta(session.id, false, "llo")) None state
 
-              let calls notifications =
+              let afters notifications =
                   notifications
                   |> List.choose (function
-                      | Notification.Call call -> Some(call.call, call.state)
+                      | Notification.Delta(_, after, _, text) -> Some(after, text)
                       | _ -> None)
 
-              Expect.equal (calls first) [ "turn-m0", CallRunState.Running ] "first delta opens the turn"
-              Expect.isEmpty (calls second) "later deltas continue it"
+              Expect.equal (afters first) [ Some "m0", "he" ] "the first delta follows the head"
+              Expect.equal (afters second) [ Some "m0", "llo" ] "later deltas keep the step"
 
               let message =
                   { id = MessageId "m1"
@@ -300,11 +367,17 @@ let private projectionTests =
                     at = at
                     body = turn "hello" [] }
 
-              let settled, state =
+              let stored, state =
                   Presentation.event context (Event.MessageAppended message) observed state
 
-              Expect.equal (calls settled) [ "turn-m0", CallRunState.Settled ] "the record settles the turn"
-              Expect.isTrue state.turns.IsEmpty "no turn stays open"
+              Expect.isTrue
+                  (stored
+                   |> List.exists (function
+                       | Notification.Message record -> record.id = "m1" && record.kind = MessageKind.Assistant
+                       | _ -> false))
+                  "the stored turn is sent as a record"
+
+              Expect.isTrue state.steps.IsEmpty "no step stays open"
 
           testCase "unchanged snapshots are not published twice"
           <| fun () ->
@@ -476,7 +549,8 @@ let private historyOf (client: Client) id session =
                 )
             )
         with
-        | Notification.History(_, HistoryReply.Conversation page) -> return page.entries
+        | Notification.History(_, HistoryReply.Conversation page) ->
+            return Galatea.Tui.RecordProjection.items page.messages page.tasks
         | other -> return failtestf "expected history, got %A" other
     }
 
@@ -535,14 +609,12 @@ let private e2eTests =
                       let! _ =
                           client.WaitFor(
                               (function
-                              | Notification.Call call when
-                                  call.session = session
-                                  && call.target = CallTargetView.Model
-                                  && call.state = CallRunState.Settled
+                              | Notification.Message record when
+                                  record.session = session && record.kind = MessageKind.Assistant
                                   ->
                                   Some()
                               | _ -> None),
-                              "the model call settles"
+                              "the model turn is stored"
                           )
 
                       let! entries = historyOf client "h1" session
@@ -770,7 +842,9 @@ let private e2eTests =
                       let! _ =
                           client.WaitFor(
                               (function
-                              | Notification.Control(s, _, _, "Interrupted.") when s = session -> Some()
+                              | Notification.Message { session = s
+                                                       kind = MessageKind.Notice
+                                                       text = Some "Interrupted." } when s = session -> Some()
                               | _ -> None),
                               "the interruption notice"
                           )

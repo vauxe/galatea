@@ -144,30 +144,36 @@ let tests =
         "terminal client"
         [ testList
               "unit"
-              [ testCase "Call categories distinguish models from identically named tools"
+              [ testCase "tool rows come from model tool calls, never from the model step itself"
                 <| fun () ->
-                    for target, visible in
-                        [ CallTargetView.Model, false
-                          CallTargetView.Compaction, false
-                          CallTargetView.Tool "model", true
-                          CallTargetView.Tool "compact", true
-                          CallTargetView.Tool "reply", true ] do
+                    for name in [ "model"; "compact"; "reply" ] do
                         let initial = ClientState.create "/tmp" "main"
 
-                        let bound, _ =
-                            ClientTransition.update 120 40 (ClientEvent.Received(Notification.Session session)) initial
+                        let receive notification state =
+                            ClientTransition.update 120 40 (ClientEvent.Received notification) state |> fst
 
-                        let snapshot =
-                            { call CallRunState.Running None 2L with
-                                target = target }
+                        let updated =
+                            initial
+                            |> receive (Notification.Session session)
+                            |> receive (Notification.Delta("s", Some "input", false, "working"))
+                            |> receive (
+                                Notification.Message(
+                                    HistoryResponseFixtures.assistant
+                                        "s"
+                                        "a1"
+                                        (Some "input")
+                                        2L
+                                        ""
+                                        [ HistoryResponseFixtures.call "c1" name "{}" ]
+                                )
+                            )
 
-                        let updated, _ =
-                            ClientTransition.update 120 40 (ClientEvent.Received(Notification.Call snapshot)) bound
+                        let items = updated.conversations["main"].items
+                        Expect.isTrue (items.ContainsKey "call:a1/c1") ("a tool named " + name + " has a row")
 
-                        Expect.equal
-                            (updated.conversations["main"].items.ContainsKey("call:" + snapshot.call))
-                            visible
-                            "only explicit model categories are omitted from tool rows"
+                        Expect.isFalse
+                            (items |> Map.exists (fun _ item -> item.kind = ItemKind.Model))
+                            "the model step has no row"
                 testCase "rename uses the selected Session ID and preserves Unicode title"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "random-selector"
@@ -621,163 +627,6 @@ let tests =
 
                     let _, effects = act detail bound
                     Expect.equal (ClientJson.text "session_id" (sentHistoryRead effects)) "s" "detail uses ID"
-                testCase "reply parts merge by sequence and deduplicate by Call"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let receive packet state =
-                        (ClientTransition.update 120 40) (ClientEvent.Received packet) state |> fst
-
-                    let first = bound |> receive (Notification.Reply("s", "r2", 2L, "B", Some "turn"))
-
-                    let merged = first |> receive (Notification.Reply("s", "r1", 1L, "A", Some "turn"))
-
-                    let duplicate =
-                        merged |> receive (Notification.Reply("s", "r1", 1L, "A", Some "turn"))
-
-                    Expect.equal duplicate.conversations["main"].items["stream:turn"].text "AB" "ordered once"
-                    let _, copyEffects = act ClientAction.CopyLatest duplicate
-                    let copyBody = sentHistoryRead copyEffects
-
-                    Expect.equal
-                        (ClientJson.text "record" copyBody)
-                        "turn"
-                        "live reply copying resolves the model CallObservation"
-
-                    Expect.equal
-                        (ClientJson.text "view" copyBody)
-                        "record_text"
-                        "notification previews are not treated as source"
-
-                    let loading, effects = act (ClientAction.LoadHistory(None, None)) duplicate
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use page =
-                        JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"stream:turn\",\"kind\":\"assistant\",\"label\":\"Agent\",\"text\":\"confirmed\",\"sequence\":3,\"state\":\"complete\"}]}"
-
-                    let confirmed =
-                        loading |> receive (HistoryResponseFixtures.notification (id, page.RootElement))
-
-                    let late =
-                        confirmed |> receive (Notification.Reply("s", "r3", 4L, "C", Some "turn"))
-
-                    Expect.equal
-                        late.conversations["main"].items["stream:turn"].text
-                        "confirmed"
-                        "retained history wins"
-                testCase "completion previews preserve live text until exact source confirms it"
-                <| fun _ ->
-                    let bound, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
-
-                    let live, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "A long streamed answer")))
-                            bound
-
-                    let confirming, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Reply("s", "reply", 3L, "A long…", Some "turn")))
-                            live
-
-                    let entry = confirming.conversations["main"].items["stream:turn"]
-                    Expect.equal entry.text "A long streamed answer" "preview does not replace received body"
-
-                    Expect.equal
-                        entry.availability
-                        (Some ContentAvailability.Provisional)
-                        "live text is not claimed as the retained record"
-
-                    let requestId, body =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
-                            | _ -> None)
-
-                    Expect.equal
-                        (ClientJson.text "record" body)
-                        "turn"
-                        "automatic completion reads the retained identity"
-
-                    Expect.equal (ClientJson.text "entry" body) "stream:turn" "display selection stays independent"
-
-                    let copying, duplicate =
-                        act (ClientAction.CopyItem(entry.id, CopyContent.Record RecordField.Text)) confirming
-
-                    Expect.isEmpty duplicate "copy shares the in-flight source read"
-                    let source = "A corrected final answer"
-                    let bytes = int64 (Encoding.UTF8.GetByteCount source)
-
-                    let response =
-                        HostJson.serializeToElement
-                            {| entry = entry.id
-                               field = "text"
-                               range_start = 0L
-                               range_end = bytes
-                               total_bytes = bytes
-                               complete = true
-                               text = source |}
-
-                    let confirmed, copied =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (requestId, response)))
-                            copying
-
-                    Expect.equal confirmed.conversations["main"].items.Count 1 "same display item"
-                    Expect.equal confirmed.conversations["main"].items[entry.id].text source "retained source wins"
-
-                    Expect.equal
-                        confirmed.conversations["main"].items[entry.id].availability
-                        (Some ContentAvailability.Exact)
-                        "content confirmed"
-
-                    Expect.equal copied [ ClientEffect.Copy source ] "copy uses confirmed text, not the live candidate"
-
-                testCase "exact history replaces a same-sequence completion preview"
-                <| fun _ ->
-                    let bound, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
-
-                    let preview, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Reply("s", "reply", 3L, "preview", Some "turn")))
-                            bound
-
-                    let loading, effects = act (ClientAction.LoadHistory(None, None)) preview
-
-                    let request =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use page =
-                        JsonDocument.Parse
-                            """{"entries":[{"id":"stream:turn","kind":"assistant","text":"exact retained answer","sequence":3,"state":"complete","availability":"exact"}]}"""
-
-                    let exact, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (request, page.RootElement)))
-                            loading
-
-                    Expect.equal
-                        exact.conversations["main"].items["stream:turn"].text
-                        "exact retained answer"
-                        "confirmation improves completeness without a new sequence or identity"
-
                 testCase "permission mode cycles default, accept edits, plan, auto without reaching bypass"
                 <| fun () ->
                     for current, expected in
@@ -1212,7 +1061,7 @@ let tests =
                         act (ClientAction.ClearReveal(HistoryTarget.recordOnly (RecordId.create "record"))) loading
 
                     Expect.isNone (ClientState.conversation cleared).reveal "reveal consumed"
-                testCase "successful model Call waits for the retained reply"
+                testCase "a stored model turn completes its streamed item"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
 
@@ -1221,392 +1070,17 @@ let tests =
 
                     let streamed, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "partial")))
+                            (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "partial")))
                             bound
 
                     let settled, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Call(call CallRunState.Settled "a" 2L)))
+                            (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 2L "partial and done"))
                             streamed
 
-                    Expect.equal
-                        settled.conversations["main"].items["stream:turn"].state
-                        ItemState.Streaming
-                        "successful completion is not an interruption"
-                testCase "one host command card separates approval from execution through updates and resizing"
-                <| fun _ ->
-                    let update notification state =
-                        ClientTransition.update 120 40 (ClientEvent.Received notification) state |> fst
-
-                    let review status =
-                        Some
-                            { reviewer = "model"
-                              status = status
-                              rationale = "Within scope." }
-
-                    let request =
-                        { call CallRunState.Running "" 1L with
-                            call = "host-command"
-                            target = CallTargetView.Tool "shell"
-                            approval = review "reviewing"
-                            summary =
-                                Some
-                                    { action = "Run on host"
-                                      subject = Some "printf 'approved task'"
-                                      outcome = None
-                                      detail =
-                                        Some
-                                            "Backend host · unrestricted account access · outside Docker.\nDirectory: `/tmp/中文`\nRequest reason: `Complete the requested task.`\nCommand:\n```text\nprintf 'approved task'\n```" } }
-
-                    let initial =
-                        ClientState.create "/tmp" "main" |> update (Notification.Session session)
-
-                    let reviewing = initial |> update (Notification.Call request)
-
-                    let entry width height snapshot =
-                        let projected = ClientPresentationFixture.initialize width height snapshot
-
-                        let entries =
-                            projected.interaction.readers[ReaderKey.Conversation "main"].Entries
-                            |> List.filter (fun value -> value.id = "call:host-command")
-
-                        entries |> List.exactlyOne
-
-                    let pending = entry 120 40 reviewing
-                    Expect.stringContains pending.summary.text "Reviewing" "explicit review state"
-                    Expect.stringContains pending.text "printf 'approved task'" "command shown before decision"
-                    Expect.stringContains pending.text "unrestricted account access" "scope shown before decision"
-                    Expect.stringContains pending.text "/tmp/中文" "directory shown before decision"
-
-                    let approved =
-                        { request with
-                            sequence = 2L
-                            approval = review "approved" }
-
-                    let running = reviewing |> update (Notification.Call approved)
-
-                    let finished =
-                        running
-                        |> update (
-                            Notification.Call
-                                { approved with
-                                    state = CallRunState.Settled
-                                    sequence = 3L
-                                    result =
-                                        Some
-                                            """{"status":"ok","execution_target":"host","command_state":"exited","exit_code":0}"""
-                                    summary =
-                                        approved.summary
-                                        |> Option.map (fun summary -> { summary with outcome = Some "exit 0" }) }
-                        )
-
-                    for width, height in [ 120, 40; 80, 24; 60, 40; 160, 16; 40, 12 ] do
-                        let executed = entry width height finished
-                        Expect.stringContains executed.summary.text "Approved" "review retained"
-                        Expect.stringContains executed.summary.text "Run on host" "target explicit"
-                        Expect.stringContains executed.summary.text "exit 0" "execution outcome separate"
-                        Expect.stringContains executed.text "Within scope." "rationale shown"
-                        Expect.stringContains executed.text "printf 'approved task'" "same command retained"
-                        Expect.stringContains executed.text "Execution target: `host`" "result is readable"
-                        Expect.stringContains executed.text "unrestricted account access" "scope retained"
-
-                    let retained = entry 80 24 { finished with calls = Map.empty }
-                    Expect.stringContains retained.summary.text "Approved" "no dependency on live call map"
-                    Expect.stringContains retained.text "printf 'approved task'" "no cross-record lookup"
-                    let stale = finished |> update (Notification.Call request) |> entry 80 24
-
-                    Expect.stringContains stale.summary.text "Approved" "older review event cannot overwrite execution"
-
-                    for status, label in
-                        [ "denied", "Approval denied"
-                          "failed", "Review failed"
-                          "cancelled", "Review cancelled"
-                          "awaiting_user", "Awaiting approval" ] do
-                        let projected =
-                            initial
-                            |> update (
-                                Notification.Call
-                                    { request with
-                                        approval = review status }
-                            )
-                            |> entry 40 12
-
-                        Expect.stringContains projected.summary.text label "review outcomes stay distinct"
-
-                    let launchFailed =
-                        running
-                        |> update (
-                            Notification.Call
-                                { approved with
-                                    state = CallRunState.Settled
-                                    sequence = 3L
-                                    problem = Some "Launch failed" }
-                        )
-                        |> entry 80 24
-
-                    Expect.stringContains launchFailed.summary.text "Approved" "approval is not launch success"
-                    Expect.stringContains launchFailed.text "Launch failed" "execution failure retained"
-                testCase "tool expansion shows latest outcome and diagnostic records remain loadable"
-                <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
-
-                    let bound, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Session session)) initial
-
-                    let tool =
-                        { call CallRunState.Running "a" 1L with
-                            target = (CallTargetView.Tool "shell")
-                            arguments = Some "{\"command\":\"pwd\"}" }
-
-                    let listed, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Call tool)) bound
-
-                    let requested, effects = act (ClientAction.ToggleDetails "call:turn") listed
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use page =
-                        JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"call:turn\",\"kind\":\"tool\",\"label\":\"shell\",\"call\":\"turn\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\",\"sequence\":1},{\"id\":\"observation:2\",\"kind\":\"observation\",\"call\":\"turn\",\"text\":\"second\",\"state\":\"returned\",\"sequence\":3},{\"id\":\"observation:1\",\"record\":\"1\",\"kind\":\"observation\",\"call\":\"turn\",\"text\":\"first\",\"state\":\"failed\",\"sequence\":2}]}"
-
-                    let detailed, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, page.RootElement)))
-                            requested
-
-                    let view = detailed.conversations["main"]
-
-                    Expect.equal
-                        view.items["call:turn"].text
-                        listed.conversations["main"].items["call:turn"].text
-                        "detail does not replace the Call preview"
-
-                    Expect.equal
-                        (view.toolDetails["turn"] |> List.map _.id)
-                        [ "call:turn"; "observation:2"; "observation:1" ]
-                        "raw detail records retain response order"
-
-                    Expect.equal
-                        (view.toolDetails["turn"] |> List.item 1 |> _.text)
-                        "second"
-                        "CallObservation text remains raw"
-
-                    let projected = ClientPresentationFixture.initialize 100 40 detailed
-
-                    let text =
-                        projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
-                        |> List.find (fun entry -> entry.id = "call:turn")
-                        |> _.text
-
-                    Expect.isFalse (text.Contains "pwd") "arguments require explicit inspection"
-                    Expect.isFalse (text.Contains "first") "older observations require explicit inspection"
-                    Expect.isTrue (text.Contains "second") "latest outcome is readable immediately"
-
-                    let diagnostics =
-                        ToolPresentation.detailProjection view.items["call:turn"] view.toolDetails["turn"]
-
-                    Expect.isTrue
-                        (diagnostics.arguments |> Option.exists (fun value -> value.Contains "pwd"))
-                        "arguments remain inspectable"
-
-                    Expect.equal
-                        (diagnostics.records |> List.map _.id)
-                        [ "call:turn"; "observation:1"; "observation:2" ]
-                        "diagnostics preserve ordered source identities"
-
-                    Expect.isFalse (view.items.ContainsKey "observation:1") "CallObservation remains inside tool detail"
-
-                    let loading, effects =
-                        act (ClientAction.LoadRecordText("observation:1", RecordField.Text)) detailed
-
-                    let request =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use full =
-                        JsonDocument.Parse
-                            "{\"entry\":\"observation:1\",\"field\":\"text\",\"range_start\":0,\"range_end\":14,\"total_bytes\":14,\"complete\":true,\"text\":\"first retained\"}"
-
-                    let loaded, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (request, full.RootElement)))
-                            loading
-
-                    Expect.equal
-                        ((ClientConversations.tryItem "observation:1" (ClientState.conversation loaded)).Value.fullText[RecordField.Text])
-                        "first retained"
-                        "full diagnostic text is stored with its source record"
-
-                    let _, effects =
-                        act (ClientAction.CopyItem("observation:1", CopyContent.Record RecordField.Text)) loaded
-
-                    Expect.isTrue
-                        (effects
-                         |> List.exists (function
-                             | ClientEffect.Copy "first retained" -> true
-                             | _ -> false))
-                        "copy uses exact loaded diagnostic text"
-
-                testCase "tool detail renders result text through the generic formatter beside its reference"
-                <| fun _ ->
-                    let bound, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
-
-                    let tool =
-                        { call CallRunState.Running "a" 1L with
-                            target = (CallTargetView.Tool "open")
-                            summary =
-                                Some
-                                    { action = "Read"
-                                      subject = Some "example.txt"
-                                      outcome = None
-                                      detail = None }
-                            arguments = Some "{\"path\":\"example.txt\"}" }
-
-                    let listed, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Call tool)) bound
-
-                    let requested, effects = act (ClientAction.ToggleDetails "call:turn") listed
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    let metadata =
-                        JsonSerializer.Serialize
-                            {| text = "first\nsecond"
-                               offset = 0
-                               end_offset = 12
-                               file_byte_length = 12
-                               byte_length = 12
-                               digest = String.replicate 64 "a"
-                               available = true
-                               text_truncated = false |}
-
-                    let raw =
-                        metadata
-                        + "\n[content sha256:"
-                        + String.replicate 64 "a"
-                        + "; 12 bytes; text/plain]\n"
-
-                    let page =
-                        HostJson.serializeToElement
-                            {| entries =
-                                [| {| id = "observation:open"
-                                      kind = "observation"
-                                      call = "turn"
-                                      sequence = 2L
-                                      text = raw
-                                      state = "returned"
-                                      parts =
-                                       [| {| kind = "text"
-                                             text = metadata
-                                             digest = ""
-                                             media_type = ""
-                                             byte_length = 0L |}
-                                          {| kind = "reference"
-                                             text = ""
-                                             digest = String.replicate 64 "a"
-                                             media_type = "text/plain"
-                                             byte_length = 12L |} |] |} |] |}
-
-                    let detailed, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, page)))
-                            requested
-
-                    let observation =
-                        detailed.conversations["main"].toolDetails["turn"]
-                        |> List.find (fun item -> item.id = "observation:open")
-
-                    Expect.equal observation.text raw "CallObservation retains exact open output"
-                    Expect.equal observation.parts.Length 2 "inline text and content reference remain distinct"
-
-                    let projected = ClientPresentationFixture.initialize 100 40 detailed
-
-                    let text =
-                        projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
-                        |> List.find (fun entry -> entry.id = "call:turn")
-                        |> _.text
-
-                    Expect.isTrue
-                        (text.Contains "Text:\n```text\nfirst\nsecond\n```")
-                        "multi-line text is a literal block with its real newline"
-
-                    Expect.isFalse (text.Contains "first\\nsecond") "text is not escaped JSON"
-
-                    Expect.isTrue
-                        (text.Contains("Text attachment · View full content", StringComparison.Ordinal))
-                        "the retained reference stays visible as its own part"
-
-                    let entry =
-                        projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
-                        |> List.find (fun entry -> entry.id = "call:turn")
-
-                    Expect.equal entry.label "running · Read · example.txt" "the header keeps state and path only"
-                testCase "a newer live tool Call invalidates cached detail"
-                <| fun _ ->
-                    let bound, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create "/tmp" "main")
-
-                    let tool =
-                        { call CallRunState.Running "a" 1L with
-                            target = (CallTargetView.Tool "shell") }
-
-                    let listed, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Call tool)) bound
-
-                    let requested, effects = act (ClientAction.ToggleDetails "call:turn") listed
-
-                    let id =
-                        effects
-                        |> List.pick (function
-                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
-                            | _ -> None)
-
-                    use page =
-                        JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"call:turn\",\"kind\":\"tool\",\"call\":\"turn\",\"sequence\":1},{\"id\":\"observation:a\",\"kind\":\"observation\",\"call\":\"turn\",\"text\":\"old result\",\"sequence\":2}]}"
-
-                    let detailed, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, page.RootElement)))
-                            requested
-
-                    Expect.isTrue (detailed.conversations["main"].toolDetails.ContainsKey "turn") "detail was cached"
-
-                    let duplicate, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Call tool)) detailed
-
-                    Expect.isTrue
-                        (duplicate.conversations["main"].toolDetails.ContainsKey "turn")
-                        "duplicate Call keeps detail"
-
-                    let newer, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Call
-                                    { tool with
-                                        sequence = 3L
-                                        state = CallRunState.Settled }
-                            ))
-                            duplicate
-
-                    Expect.isFalse
-                        (newer.conversations["main"].toolDetails.ContainsKey "turn")
-                        "newer Call drops stale detail"
+                    let item = settled.conversations["main"].items["stream:turn"]
+                    Expect.equal item.state ItemState.Complete "the stored turn completes the streamed item"
+                    Expect.equal item.text "partial and done" "the stored text replaces the streamed text"
                 testCase "expanding visible reasoning never inserts raw model-call detail into the conversation"
                 <| fun _ ->
                     let bound, _ =
@@ -1616,7 +1090,7 @@ let tests =
 
                     let streamed, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("s", "turn", true, "Visible summary")))
+                            (ClientEvent.Received(Notification.Delta("s", Some "turn", true, "Visible summary")))
                             bound
 
                     let expanded, effects =
@@ -1897,7 +1371,7 @@ let tests =
                             | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
-                    Expect.equal (ClientJson.text "record" firstBody) "observation-raw" "query uses raw record"
+                    Expect.equal (ClientJson.text "record" firstBody) "m-turn" "the read names the stored message"
                     Expect.equal (ClientJson.text "entry" firstBody) "stream:turn" "entry keeps display identity"
                     Expect.equal (ClientJson.number "maximum_bytes" firstBody) 16384L "backend chunk bound"
 
@@ -2258,7 +1732,7 @@ let tests =
 
                                 let! awaited6 = history
                                 use page = JsonDocument.Parse(awaited6 |> ok)
-                                let entries = page.RootElement.GetProperty("items").GetProperty("entries")
+                                let entries = page.RootElement.GetProperty("items").GetProperty("messages")
 
                                 Expect.isGreaterThan
                                     (entries.GetArrayLength())
@@ -2268,7 +1742,8 @@ let tests =
                                 Expect.isTrue
                                     (entries.EnumerateArray()
                                      |> Seq.exists (fun entry ->
-                                         ClientJson.text "kind" entry = "user"
+                                         ClientJson.text "kind" entry = "input"
+                                         && ClientJson.text "source" entry = "user"
                                          && (ClientJson.array "parts" entry
                                              |> List.exists (fun part ->
                                                  ClientJson.text "kind" part = "text"

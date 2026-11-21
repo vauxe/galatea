@@ -150,7 +150,6 @@ let layerRules =
       true, "src/Galatea.App/Avatar/", [ "Core"; "Runtime"; "Protocol"; "Tui" ]
       true, "src/Galatea.App/Tui/", [ "Runtime" ]
       true, "src/Galatea.App/Tools/", [ "Core"; "Runtime"; "Json"; "Protocol"; "Avatar"; "Tui" ]
-      false, "src/Galatea.App/Providers/LegacyAuth.fs", [ "Runtime"; "Terminal"; "Avatar"; "Tui" ]
       true, "src/Galatea.App/Providers/", [ "Core"; "Runtime"; "Terminal"; "Avatar"; "Tui" ]
       true, "src/Galatea.App/Backend/", [ "Core"; "Runtime"; "Terminal"; "Avatar"; "Tui" ] ]
     |> List.map (fun (isPrefix, path, layers) -> isPrefix, path, Set.ofList layers)

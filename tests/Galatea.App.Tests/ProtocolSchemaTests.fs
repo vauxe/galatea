@@ -28,6 +28,16 @@ let private wireModules =
           "SnapshotWire"
           "HistoryReplyWire" ]
 
+/// Records the protocol carries whole, outside a wire module: the core's messages and tasks and their parts.
+let private records =
+    [ typeof<MessageSnapshot>
+      typeof<TaskSnapshot>
+      typeof<CallRecord>
+      typeof<OutcomeRecord>
+      typeof<HistoryPart>
+      typeof<ToolSummary>
+      typeof<ConversationPage> ]
+
 let private flags = BindingFlags.Public ||| BindingFlags.NonPublic
 
 let private strings (values: string seq) =
@@ -135,13 +145,16 @@ let private generate () =
     |> Array.iter (fun target ->
         definitions[(nonNull target.DeclaringType).Name + "." + target.Name] <- recordSchema serializer target)
 
+    for target in records do
+        definitions[target.Name] <- recordSchema serializer target
+
     let root = JsonObject()
     root["$schema"] <- JsonValue.Create "https://json-schema.org/draft/2020-12/schema"
     root["title"] <- JsonValue.Create "Galatea client protocol"
 
     root["description"] <-
         JsonValue.Create
-            "Shapes of the JSON objects clients send and receive, generated from the protocol's wire records. docs/client.md defines their meaning. Members typed `true` are JSON values: reply `items` whose shape depends on `view` (see the HistoryReplyWire definitions), or settings edits where absent keeps a value and null clears it. Do not edit; run the protocol schema test with GALATEA_UPDATE_SCHEMA=1 to regenerate."
+            "Shapes of the JSON objects clients send and receive, generated from the protocol's wire records. docs/client.md defines their meaning. Members typed `true` are JSON values: reply `items` whose shape depends on `view` (ConversationPage for `conversation`; see also the HistoryReplyWire definitions), the `message` and `task` members of those notifications (MessageSnapshot and TaskSnapshot), or settings edits where absent keeps a value and null clears it. Do not edit; run the protocol schema test with GALATEA_UPDATE_SCHEMA=1 to regenerate."
 
     root["x-protocol-version"] <- JsonValue.Create(WireProtocol.version: int64)
     root["x-problem-codes"] <- strings (keys typeof<ProblemCode>)

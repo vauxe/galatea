@@ -615,38 +615,26 @@ let tests =
                                                      | _ -> false)
 
 
-                                            let item position text =
-                                                { id = "input:" + string position
-                                                  record = Some(RecordId.create (string position))
-                                                  session = "session-id"
-                                                  sequence = position
-                                                  recorded_at_ms = position
-                                                  kind = ItemKind.User
-                                                  label = "You"
-                                                  tool = None
-                                                  text = Some text
-                                                  state = Some ItemState.Complete
-                                                  call = None
-                                                  turn = None
-                                                  source = Some "user"
-                                                  parts = []
-                                                  part_count = 0
-                                                  arguments = None
-                                                  summary = None
-                                                  metadata =
-                                                    Some
-                                                        { ItemMetadata.empty with
-                                                            starts_turn = Some true }
-                                                  availability = ContentAvailability.Exact }
-
                                             do!
                                                 notify (
                                                     Notification.History(
                                                         Request.id history,
                                                         HistoryReply.Conversation
                                                             { snapshot = Some 2L
-                                                              entries =
-                                                                [ item 2L "latest prompt"; item 1L "older prompt" ]
+                                                              messages =
+                                                                [ HistoryResponseFixtures.user
+                                                                      "session-id"
+                                                                      "1"
+                                                                      None
+                                                                      1L
+                                                                      "older prompt"
+                                                                  HistoryResponseFixtures.user
+                                                                      "session-id"
+                                                                      "2"
+                                                                      (Some "1")
+                                                                      2L
+                                                                      "latest prompt" ]
+                                                              tasks = []
                                                               cursor = None }
                                                     )
                                                 )
@@ -805,7 +793,8 @@ let tests =
                                                         Request.id refresh,
                                                         HistoryReply.Conversation
                                                             { snapshot = Some 3L
-                                                              entries = []
+                                                              messages = []
+                                                              tasks = []
                                                               cursor = None }
                                                     )
                                                 )
@@ -1815,7 +1804,7 @@ let tests =
                                 do!
                                     (send
                                         writer
-                                        (Notification.Reply("session-id", "reply-call", 2L, "review answer", None))
+                                        (HistoryResponseFixtures.reply "session-id" "reply-call" 2L "review answer")
                                         cancellation.Token)
 
                                 do! presentation.WaitFor("review answer", cancellation.Token)
@@ -1848,47 +1837,16 @@ let tests =
                                         writer
                                         "history"
                                         (Request.id searchHistory)
-                                        """{"entries":[{"id":"call:reply-call","label":"Agent","text":"review answer"}]}"""
+                                        """{"entries":[{"id":"stream:reply-call","text":"review answer"}]}"""
                                         cancellation.Token
 
-                                do! presentation.WaitFor("Agent · review answer", cancellation.Token)
+                                do! presentation.WaitFor("Assistant · review answer", cancellation.Token)
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForAbsent("Find in conversation", cancellation.Token)
 
                                 presentation.Push("\u0010copy\r")
 
-                                let! copyRead =
-                                    expectRequest
-                                        reader
-                                        writer
-                                        presentation
-                                        cancellation.Token
-                                        "copy exact reply"
-                                        (function
-                                         | HistoryRequest(_, body) when ClientJson.text "view" body = "record_text" ->
-                                             true
-                                         | _ -> false)
-
-
-                                match copyRead with
-                                | HistoryRequest(_, body) ->
-                                    Expect.equal
-                                        (ClientJson.text "session_id" body)
-                                        "session-id"
-                                        "copy reads retained reply"
-
-                                    Expect.equal (ClientJson.text "field" body) "text" "copy requests exact text"
-                                | _ -> failtest "Expected retained reply read."
-
-                                do!
-                                    sendQuery
-                                        writer
-                                        "history"
-                                        (Request.id copyRead)
-                                        """{"entry":"call:reply-call","field":"text","range_start":0,"range_end":13,"total_bytes":13,"complete":true,"text":"review answer"}"""
-                                        cancellation.Token
-
-
+                                // The stored reply is exact, so copying needs no further read.
                                 do!
                                     presentation.WaitFor(
                                         "No graphical clipboard session is available.",
@@ -2056,27 +2014,44 @@ let tests =
                                 do! presentation.WaitForAbsent("Copy full status", cancellation.Token)
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
 
-                                let call =
-                                    { session = "child-id"
-                                      call = "tool-call"
-                                      target = (CallTargetView.Tool "demo.inspect")
-                                      state = CallRunState.Running
-                                      sequence = 4L
+                                do!
+                                    send
+                                        writer
+                                        (Notification.Message(
+                                            HistoryResponseFixtures.assistant
+                                                "child-id"
+                                                "a1"
+                                                None
+                                                4L
+                                                ""
+                                                [ HistoryResponseFixtures.call
+                                                      "tool-call"
+                                                      "demo.inspect"
+                                                      "inspection argument marker" ]
+                                        ))
+                                        cancellation.Token
 
-                                      arguments = Some "inspection argument marker"
-                                      result = None
-                                      summary = None
-                                      approval = None
-                                      problem = None }
+                                do!
+                                    send
+                                        writer
+                                        (Notification.Task(
+                                            HistoryResponseFixtures.task
+                                                "child-id"
+                                                "t1"
+                                                "tool-call"
+                                                "demo.inspect"
+                                                TaskRunState.Running
+                                                None
+                                        ))
+                                        cancellation.Token
 
-                                do! (send writer (Notification.Call call) cancellation.Token)
                                 do! presentation.WaitFor("demo.inspect", cancellation.Token)
                                 do! presentation.TabToRegion("conversation", cancellation.Token)
                                 presentation.Push("\r")
 
                                 let! toolDetail =
                                     expectRequest reader writer presentation cancellation.Token "tool detail" (function
-                                        | HistoryRequest(_, body) when ClientJson.text "record" body = "tool-call" ->
+                                        | HistoryRequest(_, body) when ClientJson.text "record" body = "a1/tool-call" ->
                                             true
                                         | _ -> false)
 
@@ -2086,7 +2061,7 @@ let tests =
                                         writer
                                         "history"
                                         (Request.id toolDetail)
-                                        """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}]}"""
+                                        """{"entries":[]}"""
                                         cancellation.Token
 
 

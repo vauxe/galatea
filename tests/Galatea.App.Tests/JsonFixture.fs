@@ -60,3 +60,23 @@ module ClientJson =
         match field name element with
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> Seq.toList
         | _ -> []
+
+    /// The Session and text of a raw `message` notification that stores a model turn.
+    let assistantReply (item: System.Text.Json.JsonElement) =
+        match item.TryGetProperty "kind" with
+        | true, kind when kind.GetString() = "message" ->
+            let message = item.GetProperty "message"
+
+            if message.GetProperty("kind").GetString() = "assistant" then
+                let text =
+                    message.GetProperty("parts").EnumerateArray()
+                    |> Seq.choose (fun part ->
+                        match part.TryGetProperty "text" with
+                        | true, value -> value.GetString() |> Option.ofObj
+                        | _ -> None)
+                    |> String.concat ""
+
+                Some(message.GetProperty("session").GetString() |> nonNull, text)
+            else
+                None
+        | _ -> None

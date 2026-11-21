@@ -250,13 +250,7 @@ let tests =
                             120
                             40
                             (ClientEvent.Received(
-                                Notification.History(
-                                    request,
-                                    HistoryReply.Conversation
-                                        { snapshot = None
-                                          entries = []
-                                          cursor = None }
-                                )
+                                Notification.History(request, HistoryResponseFixtures.page [] [] None)
                             ))
                             loading
 
@@ -963,7 +957,7 @@ let tests =
 
                     let addChunk (state: ClientSnapshot) =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("main", "turn", false, chunk)))
+                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, chunk)))
                             state
                         |> fst
 
@@ -998,7 +992,7 @@ let tests =
 
                     let addChunk (state: ClientSnapshot) =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("main", "turn", false, chunk)))
+                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, chunk)))
                             state
                         |> fst
 
@@ -1066,7 +1060,7 @@ let tests =
 
                     let delta text state =
                         (ClientTransition.update 80 24)
-                            (ClientEvent.Received(Notification.Delta("main", "turn", false, text)))
+                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, text)))
                             state
                         |> fst
 
@@ -1109,7 +1103,7 @@ let tests =
 
                     let delta text state =
                         (ClientTransition.update 80 24)
-                            (ClientEvent.Received(Notification.Delta("main", "turn", false, text)))
+                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, text)))
                             state
                         |> fst
 
@@ -1221,7 +1215,7 @@ let tests =
 
                     let changed, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("main", "turn", false, "new streamed output")))
+                            (ClientEvent.Received(Notification.Delta("main", Some "turn", false, "new streamed output")))
                             hidden
 
                     let reconciled = ClientPresentationFixture.refresh hidden 80 24 changed

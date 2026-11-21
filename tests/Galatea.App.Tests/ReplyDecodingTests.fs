@@ -56,43 +56,50 @@ let private snapshot: SessionSnapshot =
             { estimated_tokens = Some 12L
               window_tokens = 1000L } }
 
-let private item: HistoryItem =
-    { id = "stream:turn"
-      record = Some(RecordId.create "record-1")
-      session = "s"
-      sequence = 7L
-      recorded_at_ms = 1000L
-      kind = ItemKind.Assistant
-      label = "Assistant"
-      tool = Some "shell"
+let private textPart: HistoryPart =
+    { kind = ContentPartKind.Text
       text = Some "hello"
-      state = Some ItemState.Complete
-      call = Some "c-1"
-      turn = Some "turn"
-      source = Some "model"
-      parts =
-        [ { kind = ContentPartKind.Text
-            text = Some "hello"
-            digest = None
-            media_type = None
-            byte_length = None
-            preview = None }
-          { kind = ContentPartKind.Reference
-            text = None
-            digest = Some "digest"
-            media_type = Some "text/plain"
-            byte_length = Some 9L
-            preview = Some "preview" } ]
-      part_count = 2
-      arguments = Some "{}"
-      summary =
-        Some
+      digest = None
+      media_type = None
+      byte_length = None
+      preview = None }
+
+let private referencePart: HistoryPart =
+    { kind = ContentPartKind.Reference
+      text = None
+      digest = Some "digest"
+      media_type = Some "text/plain"
+      byte_length = Some 9L
+      preview = Some "preview" }
+
+let private message: MessageSnapshot =
+    { HistoryResponseFixtures.assistant
+          "s"
+          "m1"
+          (Some "m0")
+          7L
+          ""
+          [ { HistoryResponseFixtures.call "c1" "shell" "{}" with
+                subject = Some "ls" } ] with
+        at_ms = 1000L
+        parts = [ textPart; referencePart ]
+        part_count = 2
+        reasoning = Some "thinking" }
+
+let private task: TaskSnapshot =
+    { HistoryResponseFixtures.task
+          "s"
+          "t1"
+          "c1"
+          "shell"
+          TaskRunState.Done
+          (Some(HistoryResponseFixtures.outcome OutcomeKind.Failed "exit 1")) with
+        finished_at_ms = Some 5L
+        summary =
             { action = "Run"
               subject = Some "ls"
               outcome = Some "exit 1"
-              detail = Some "Reviewed command" }
-      metadata = None
-      availability = ContentAvailability.Exact }
+              detail = Some "Reviewed command" } }
 
 let private capabilities: CapabilityPage =
     { session_id = "s"
@@ -174,14 +181,29 @@ let private values: (string * Notification) list =
       "accepted", Notification.Accepted("a", "s", "input", 3L)
       "session", Notification.Session snapshot
       "session minimal", Notification.Session(QueryResponseFixtures.snapshot "s")
-      "call tool", Notification.Call(call (CallTargetView.Tool "shell") CallRunState.Running 1L)
-      "call model", Notification.Call(call CallTargetView.Model CallRunState.Settled 2L)
-      "call compaction", Notification.Call(call CallTargetView.Compaction CallRunState.Running 3L)
-      "control", Notification.Control("s", "input", 4L, "pause")
-      "reply with turn", Notification.Reply("s", "c", 5L, "text", Some "turn")
-      "reply without turn", Notification.Reply("s", "c", 5L, "text", None)
-      "delta text", Notification.Delta("s", "turn", false, "chunk")
-      "delta reasoning", Notification.Delta("s", "turn", true, "chunk")
+      "message assistant", Notification.Message message
+      "message input", Notification.Message(HistoryResponseFixtures.user "s" "m0" None 1L "hello")
+      "message queued input",
+      Notification.Message
+          { HistoryResponseFixtures.user "s" "m9" None 9L "" with
+              queued = true }
+      "message finished result",
+      Notification.Message(
+          HistoryResponseFixtures.finished
+              "s"
+              "m2"
+              (Some "m1")
+              8L
+              "c1"
+              (HistoryResponseFixtures.outcome OutcomeKind.Returned "ok")
+      )
+      "message started result", Notification.Message(HistoryResponseFixtures.started "s" "m3" (Some "m2") 9L "c2" "t2")
+      "message notice", Notification.Message(HistoryResponseFixtures.notice "s" "m4" (Some "m3") 10L "Stopped.")
+      "task done", Notification.Task task
+      "task running", Notification.Task(HistoryResponseFixtures.task "s" "t2" "c2" "shell" TaskRunState.Running None)
+      "delta text", Notification.Delta("s", Some "turn", false, "chunk")
+      "delta first step", Notification.Delta("s", None, false, "chunk")
+      "delta reasoning", Notification.Delta("s", Some "turn", true, "chunk")
       "problem full",
       Notification.Problem
           { id = Some "r"
@@ -200,13 +222,8 @@ let private values: (string * Notification) list =
           "h",
           HistoryReply.Conversation
               { snapshot = Some 9L
-                entries =
-                  [ item
-                    { item with
-                        record = None
-                        parts = []
-                        part_count = 0
-                        text = None } ]
+                messages = [ HistoryResponseFixtures.user "s" "m0" None 6L "hello"; message ]
+                tasks = [ task ]
                 cursor = Some "older" }
       )
       "history conversation bare",
@@ -214,7 +231,8 @@ let private values: (string * Notification) list =
           "h",
           HistoryReply.Conversation
               { snapshot = None
-                entries = []
+                messages = []
+                tasks = []
                 cursor = None }
       )
       "history record text",
@@ -288,37 +306,49 @@ let tests =
               for name, value in values do
                   Expect.equal (decode (Protocol.encode value)) (Ok value) name
 
-          testCase "history metadata round-trips as typed item facts and rejects unknown fields"
+          testCase "message records reject unknown members and members outside their kind"
           <| fun () ->
-              let metadata =
-                  { ItemMetadata.empty with
-                      starts_turn = Some true
-                      included_inputs = Some [ "i1"; "i2" ] }
-
-              let notification =
+              let page =
                   Notification.History(
                       "h",
                       HistoryReply.Conversation
                           { snapshot = None
-                            entries = [ { item with metadata = Some metadata } ]
+                            messages = [ message ]
+                            tasks = []
                             cursor = None }
                   )
 
-              match decode (Protocol.encode notification) with
-              | Ok(Notification.History(_, HistoryReply.Conversation page)) ->
-                  Expect.equal page.entries.Head.metadata (Some metadata) "metadata"
-              | other -> failtestf "%A" other
-
               let unknownField =
-                  mutate notification (fun root ->
-                      let entries = ((child root "items")["entries"] |> nonNull).AsArray()
-                      let entry = (entries[0] |> nonNull).AsObject()
-                      (child entry "metadata")["future"] <- JsonValue.Create 42)
+                  mutate page (fun root ->
+                      let messages = ((child root "items")["messages"] |> nonNull).AsArray()
+                      (messages[0] |> nonNull).AsObject()["future"] <- JsonValue.Create 42)
 
               Expect.equal
                   (decode unknownField)
-                  (problemOf "h" "$.items.entries[0].metadata.future is not a known field")
-                  "unknown metadata field is rejected"
+                  (problemOf "h" "$.items.messages[0].future is not a known field")
+                  "unknown message member is rejected"
+
+              let sourceless =
+                  mutate (Notification.Message(HistoryResponseFixtures.user "s" "m0" None 1L "x")) (fun root ->
+                      (child root "message").Remove "source" |> ignore)
+
+              Expect.equal
+                  (decode sourceless)
+                  (Error "$.message.source is required for this message kind.")
+                  "input names its producer"
+
+              let both =
+                  mutate (Notification.Message(HistoryResponseFixtures.started "s" "m3" None 1L "c" "t")) (fun root ->
+                      (child root "message")["outcome"] <-
+                          JsonNode.Parse """{"kind":"returned","text":"","parts":[]}""")
+
+              Expect.isError (decode both) "a result is finished or started, not both"
+
+              let notDone =
+                  mutate (Notification.Task task) (fun root ->
+                      (child root "task")["state"] <- JsonValue.Create "running")
+
+              Expect.isError (decode notDone) "only a done task carries an outcome"
 
           testCase "an absent optional member is None, null is rejected, and a required member must be present"
           <| fun () ->
@@ -358,9 +388,9 @@ let tests =
           testCase "an omitted optional member rejects an explicit null"
           <| fun () ->
               let raw =
-                  mutate (Notification.Reply("s", "c", 1L, "text", None)) (fun root -> root["turn"] <- null)
+                  mutate (Notification.Delta("s", Some "m0", false, "text")) (fun root -> root["after"] <- null)
 
-              Expect.equal (decode raw) (Error "$.turn cannot be null") "turn"
+              Expect.equal (decode raw) (Error "$.after cannot be null") "after"
 
               let problem =
                   mutate
@@ -373,43 +403,53 @@ let tests =
 
               Expect.equal (decode problem) (Error "$.id cannot be null") "problem id"
 
-          testCase "a Call snapshot decodes absent optional members, rejects null, and requires the others"
+          testCase "a task decodes absent optional members, rejects null, and requires the others"
           <| fun () ->
-              let original =
-                  Notification.Call(call (CallTargetView.Tool "shell") CallRunState.Running 1L)
+              let running =
+                  { HistoryResponseFixtures.task "s" "t2" "c2" "shell" TaskRunState.Running None with
+                      started_at_ms = Some 1L
+                      finished_at_ms = Some 2L }
+
+              let original = Notification.Task running
+              let optional = [ "started_at_ms"; "finished_at_ms" ]
 
               let bare =
-                  { call (CallTargetView.Tool "shell") CallRunState.Running 1L with
-                      arguments = None
-                      result = None
-                      problem = None
-                      summary = None
-                      approval = None }
-
-              let optional = [ "arguments"; "result"; "problem"; "summary"; "approval" ]
-
-              let absent (root: JsonObject) =
-                  for name in optional do
-                      root.Remove name |> ignore
-
-              Expect.equal (decode (mutate original absent)) (Ok(Notification.Call bare)) "absent members are None"
-
-              for name in optional do
-                  Expect.equal
-                      (decode (mutate original (fun root -> root[name] <- null)))
-                      (Error("$." + name + " cannot be null"))
-                      (name + " null")
+                  { running with
+                      started_at_ms = None
+                      finished_at_ms = None }
 
               Expect.equal
-                  (decode (mutate original (fun root -> (child root "approval")["rationale"] <- null)))
-                  (Error "$.approval.rationale cannot be null")
-                  "nested null"
+                  (decode (
+                      mutate original (fun root ->
+                          for name in optional do
+                              (child root "task").Remove name |> ignore)
+                  ))
+                  (Ok(Notification.Task bare))
+                  "absent members are None"
 
-              for name in [ "session"; "call"; "target"; "target_kind"; "state"; "sequence" ] do
+              for name in optional @ [ "outcome" ] do
                   Expect.equal
-                      (decode (mutate original (fun root -> root.Remove name |> ignore)))
-                      (Error("$." + name + " is required"))
+                      (decode (mutate original (fun root -> (child root "task")[name] <- null)))
+                      (Error("$.task." + name + " cannot be null"))
+                      (name + " null")
+
+              for name in
+                  [ "session"
+                    "id"
+                    "call_id"
+                    "name"
+                    "arguments"
+                    "state"
+                    "output"
+                    "summary" ] do
+                  Expect.equal
+                      (decode (mutate original (fun root -> (child root "task").Remove name |> ignore)))
+                      (Error("$.task." + name + " is required"))
                       (name + " required")
+
+          testCase "a Session snapshot's active Calls reject null and accept absent optional members"
+          <| fun () ->
+              let optional = [ "arguments"; "result"; "problem"; "summary"; "approval" ]
 
               Expect.equal
                   (decode (
@@ -422,23 +462,22 @@ let tests =
               let nestedAbsent =
                   mutate (Notification.Session snapshot) (fun root ->
                       for entry in (root["active_calls"] |> nonNull).AsArray() do
-                          absent ((entry |> nonNull).AsObject())
+                          for name in optional do
+                              (entry |> nonNull).AsObject().Remove name |> ignore
 
                       root.Remove "question" |> ignore)
 
               match decode nestedAbsent with
               | Ok(Notification.Session value) ->
                   Expect.isNone value.question "absent question"
-
                   Expect.all value.active_calls (fun call -> call.approval.IsNone) "calls without optional members"
               | other -> failtestf "%A" other
 
           testCase "a tool summary decodes absent members and rejects null, unknown, and missing members"
           <| fun () ->
-              let original =
-                  Notification.Call(call (CallTargetView.Tool "shell") CallRunState.Running 1L)
+              let original = Notification.Task task
 
-              let summary (root: JsonObject) = child root "summary"
+              let summary (root: JsonObject) = child (child root "task") "summary"
 
               let minimal =
                   mutate original (fun root ->
@@ -446,100 +485,85 @@ let tests =
                           (summary root).Remove name |> ignore)
 
               match decode minimal with
-              | Ok(Notification.Call value) ->
+              | Ok(Notification.Task value) ->
                   Expect.equal
                       value.summary
-                      (Some
-                          { action = "Run"
-                            subject = None
-                            outcome = None
-                            detail = None })
+                      { action = "Run"
+                        subject = None
+                        outcome = None
+                        detail = None }
                       "only the action is required"
               | other -> failtestf "%A" other
 
               for name in [ "subject"; "outcome"; "detail" ] do
                   Expect.equal
                       (decode (mutate original (fun root -> (summary root)[name] <- null)))
-                      (Error("$.summary." + name + " cannot be null"))
+                      (Error("$.task.summary." + name + " cannot be null"))
                       (name + " null")
 
               Expect.equal
                   (decode (mutate original (fun root -> (summary root).Remove "action" |> ignore)))
-                  (Error "$.summary.action is required")
+                  (Error "$.task.summary.action is required")
                   "action required"
 
               Expect.isError
                   (decode (mutate original (fun root -> (summary root)["future"] <- JsonValue.Create 1)))
                   "unknown summary members are rejected"
 
-          testCase "a history item decodes absent optional members, rejects null, and requires the others"
+          testCase "a message record decodes absent optional members, rejects null, and requires the others"
           <| fun () ->
               let page =
                   Notification.History(
                       "h",
                       HistoryReply.Conversation
                           { snapshot = Some 1L
-                            entries = [ item ]
+                            messages = [ message ]
+                            tasks = []
                             cursor = None }
                   )
 
               let entry (root: JsonObject) =
-                  let first = ((child root "items")["entries"] |> nonNull).AsArray()[0]
+                  let first = ((child root "items")["messages"] |> nonNull).AsArray()[0]
                   (first |> nonNull).AsObject()
 
-              let optional =
-                  [ "record"
-                    "tool"
-                    "text"
-                    "state"
-                    "call"
-                    "turn"
-                    "source"
-                    "arguments"
-                    "summary" ]
+              let optional = [ "parent"; "reasoning" ]
 
               let bare =
-                  { item with
-                      record = None
-                      tool = None
-                      text = None
-                      state = None
-                      call = None
-                      turn = None
-                      source = None
-                      arguments = None
-                      summary = None }
+                  { message with
+                      parent = None
+                      reasoning = None }
 
-              let bareItem =
+              match
                   decode (
                       mutate page (fun root ->
                           for name in optional do
                               (entry root).Remove name |> ignore)
                   )
-
-              match bareItem with
+              with
               | Ok(Notification.History(_, HistoryReply.Conversation value)) ->
-                  Expect.equal value.entries.Head bare "absent members are None"
+                  Expect.equal value.messages.Head bare "absent members are None"
               | other -> failtestf "%A" other
 
-              for name in optional @ [ "metadata" ] do
+              for name in optional @ [ "text"; "source"; "call_id"; "outcome"; "task" ] do
                   Expect.equal
                       (decode (mutate page (fun root -> (entry root)[name] <- null)))
-                      (problemOf "h" ("$.items.entries[0]." + name + " cannot be null"))
+                      (problemOf "h" ("$.items.messages[0]." + name + " cannot be null"))
                       (name + " null")
 
               for name in
                   [ "session"
+                    "id"
                     "sequence"
-                    "recorded_at_ms"
+                    "at_ms"
+                    "queued"
                     "kind"
-                    "label"
                     "parts"
                     "part_count"
-                    "availability" ] do
+                    "tool_calls"
+                    "complete" ] do
                   Expect.equal
                       (decode (mutate page (fun root -> (entry root).Remove name |> ignore)))
-                      (problemOf "h" ("$.items.entries[0]." + name + " is required"))
+                      (problemOf "h" ("$.items.messages[0]." + name + " is required"))
                       (name + " required")
 
               let part (root: JsonObject) =
@@ -548,27 +572,22 @@ let tests =
               for name in [ "text"; "digest"; "media_type"; "byte_length"; "preview" ] do
                   Expect.equal
                       (decode (mutate page (fun root -> (part root)[name] <- null)))
-                      (problemOf "h" ("$.items.entries[0].parts[0]." + name + " cannot be null"))
+                      (problemOf "h" ("$.items.messages[0].parts[0]." + name + " cannot be null"))
                       ("part " + name + " null")
 
               Expect.equal
                   (decode (mutate page (fun root -> (part root).Remove "kind" |> ignore)))
-                  (problemOf "h" "$.items.entries[0].parts[0].kind is required")
+                  (problemOf "h" "$.items.messages[0].parts[0].kind is required")
                   "part kind required"
 
-          testCase "a host-encoded Call snapshot with absent values contains no null and decodes to an equal value"
+          testCase "host-encoded records with absent values contain no null and decode to equal values"
           <| fun () ->
-              let bare =
-                  { call (CallTargetView.Tool "legacy") CallRunState.Running 1L with
-                      arguments = None
-                      result = None
-                      problem = None
-                      approval = None }
-
-              let encoded = Protocol.encode (Notification.Call bare)
-
-              Expect.isFalse (encoded.Contains "null") "the host omits absent members"
-              Expect.equal (decode encoded) (Ok(Notification.Call bare)) "the value survives"
+              for notification in
+                  [ Notification.Task(HistoryResponseFixtures.task "s" "t" "c" "shell" TaskRunState.Pending None)
+                    Notification.Message(HistoryResponseFixtures.user "s" "m" None 1L "") ] do
+                  let encoded = Protocol.encode notification
+                  Expect.isFalse (encoded.Contains "null") "the host omits absent members"
+                  Expect.equal (decode encoded) (Ok notification) "the value survives"
 
           testCase "an unknown member names its path"
           <| fun () ->
@@ -586,8 +605,9 @@ let tests =
           testCase "a malformed reply body becomes a problem for its request"
           <| fun () ->
               Expect.equal
-                  (decode """{"kind":"history","id":"h","view":"conversation","items":{"entries":[{"id":3}]}}""")
-                  (problemOf "h" "$.items.entries[0].id has the wrong value type")
+                  (decode
+                      """{"kind":"history","id":"h","view":"conversation","items":{"messages":[{"id":3}],"tasks":[]}}""")
+                  (problemOf "h" "$.items.messages[0].id has the wrong value type")
                   "history"
 
               Expect.equal
@@ -639,7 +659,7 @@ let tests =
               Expect.equal
                   (decode """{"kind":"unknown"}""")
                   (Error
-                      "$.kind must be one of: quitting, host, accepted, session, call, control, reply, delta, problem, history, sessions, settings, renamed")
+                      "$.kind must be one of: quitting, host, accepted, session, message, task, delta, problem, history, sessions, settings, renamed")
                   "kind"
 
           testCase "Session snapshot rules name their path"

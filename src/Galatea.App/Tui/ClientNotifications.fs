@@ -122,59 +122,6 @@ module internal ClientNotifications =
                 { state with
                     calls = state.calls.Add(call.call, call) }
 
-            let preview =
-                call.result
-                |> Option.orElse call.problem
-                |> Option.orElse call.arguments
-                |> Option.defaultValue ""
-
-            let displayState =
-                if call.state = CallRunState.Blocked then
-                    ItemState.Blocked
-                elif call.state = CallRunState.Settled && call.problem.IsSome then
-                    ItemState.Failed
-                else
-                    match call.state with
-                    | CallRunState.Admitted -> ItemState.Admitted
-                    | CallRunState.Running -> ItemState.Running
-                    | CallRunState.Settled -> ItemState.Settled
-                    | CallRunState.Blocked -> ItemState.Blocked
-
-            let displayLabel =
-                if displayState = ItemState.Failed || displayState = ItemState.Blocked then
-                    call.target.name
-                    + (call.problem
-                       |> Option.map (fun problem ->
-                           " · "
-                           + (if problem.Length > 80 then
-                                  problem.Substring(0, 80) + "…"
-                              else
-                                  problem))
-                       |> Option.defaultValue "")
-                else
-                    call.target.name
-
-            let entry =
-                { item
-                      ("call:" + call.call)
-                      ItemKind.Tool
-                      displayLabel
-                      preview
-                      (ClientItemSource.Record call.sequence)
-                      displayState with
-                    call = Some call.call
-                    tool = Some call.target.name
-                    record = Some(RecordId.create call.call)
-                    arguments = call.arguments
-                    summary = call.summary
-                    metadata =
-                        call.approval
-                        |> Option.map (fun approval ->
-                            { ItemMetadata.empty with
-                                approval = Some approval }) }
-
-            let next = if call.target.isModel then next else add target entry next
-
             let next =
                 if state.calls.TryFind call.call = Some call then
                     next
@@ -210,13 +157,7 @@ module internal ClientNotifications =
                 else
                     next
 
-            if
-                call.state <> CallRunState.Running
-                && (target = next.selected || next.conversations[target].historyLoaded)
-            then
-                history false target None None next
-            else
-                next, []
+            next, []
 
     let private receivedCall (call: CallSnapshot) (state: ClientSnapshot) =
         if
@@ -288,7 +229,12 @@ module internal ClientNotifications =
                     feedback = ClientFeedback.progress msg next.feedback }
             | None -> next
 
-        let next = if pathChanged then resetSessionHistory key next else next
+        let next =
+            if pathChanged then
+                { resetSessionHistory key next with
+                    records = next.records.Remove snapshot.session }
+            else
+                next
 
         let attention =
             if canClearAttention snapshot then
@@ -807,6 +753,65 @@ module internal ClientNotifications =
                     next,
                 []
 
+    let private updateRecords session update (state: ClientSnapshot) =
+        { state with
+            records =
+                state.records
+                |> Map.change session (fun current -> Some(update (defaultArg current SessionRecords.empty))) }
+
+    /// Items that derive from history and replace provisional rows; model and result rows stay internal.
+    let private displayable (entry: HistoryItem) =
+        not (
+            List.contains
+                entry.kind
+                [ ItemKind.Model
+                  ItemKind.Reply
+                  ItemKind.Observation
+                  ItemKind.Control
+                  ItemKind.ToolResult
+                  ItemKind.Input ]
+        )
+
+    /// Merges display items into a conversation. Existing rows keep their place and longer retained text.
+    let private mergeEntries target (entries: HistoryItem list) (state: ClientSnapshot) =
+        let entries = entries |> List.filter displayable |> List.map ofHistoryItem
+
+        change
+            target
+            (fun view ->
+                let items =
+                    entries
+                    |> List.fold
+                        (fun items entry ->
+                            let entry = sharedShell state view entry
+                            Map.add entry.id (mergeItem (Map.tryFind entry.id items) entry) items)
+                        view.items
+
+                ConversationItems.mergeHistory items view)
+            state
+
+    /// Rederives a Session's display items after a live record changed. Rows that appear now follow the rows
+    /// already shown, in arrival order; existing rows keep their place.
+    let private presentRecords session (state: ClientSnapshot) =
+        match state.records.TryFind session with
+        | Some records ->
+            let target = keyFor session state
+
+            SessionRecords.items records
+            |> List.filter displayable
+            |> List.fold
+                (fun current entry ->
+                    let entry = ofHistoryItem entry
+
+                    let unchanged =
+                        current.conversations.TryFind target
+                        |> Option.bind (fun view -> view.items.TryFind entry.id)
+                        |> Option.exists (fun shown -> shown = mergeItem (Some shown) entry)
+
+                    if unchanged then current else add target entry current)
+                state
+        | None -> state
+
     let private receivedHistory id (reply: HistoryReply) (state: ClientSnapshot) =
         match state.pending.TryFind id with
         | None -> state, []
@@ -858,7 +863,32 @@ module internal ClientNotifications =
                     { next with
                         feedback = requestFeedback pending id "Record response has no matching reader." next },
                     []
-            | HistoryReply.Conversation data ->
+            | HistoryReply.Conversation records ->
+                let session =
+                    match pending.request with
+                    | Request.ReadHistory(_, read) -> Some read.session
+                    | _ -> None
+
+                // The conversation keeps every record it has read, so a call's later results settle its item; a
+                // detail or panel page shows only its own records.
+                let next =
+                    match session with
+                    | Some session when pending.operation = ClientOperation.History ->
+                        updateRecords
+                            session
+                            (SessionRecords.addMessages records.messages
+                             >> SessionRecords.addTasks records.tasks)
+                            next
+                    | _ -> next
+
+                let data: HistoryPage =
+                    { snapshot = records.snapshot
+                      entries =
+                        match session |> Option.bind next.records.TryFind with
+                        | Some known when pending.operation = ClientOperation.History -> SessionRecords.items known
+                        | _ -> RecordProjection.items records.messages records.tasks
+                      cursor = records.cursor }
+
                 match pending.operation, historySnapshot pending.request data with
                 | ClientOperation.History, _ when not (currentHistory pending.target id pending.request next) ->
                     next, []
@@ -884,38 +914,7 @@ module internal ClientNotifications =
                                     includedInputs = Set.union view.includedInputs included })
                             next
 
-                    let entries =
-                        data.entries
-                        |> List.filter (fun entry ->
-                            let kind = entry.kind
-
-                            not (
-                                List.contains
-                                    kind
-                                    [ ItemKind.Model
-                                      ItemKind.Reply
-                                      ItemKind.Observation
-                                      ItemKind.Control
-                                      ItemKind.ToolResult
-                                      ItemKind.Input ]
-                            ))
-                        |> List.map ofHistoryItem
-
-                    let next =
-                        change
-                            pending.target
-                            (fun view ->
-                                let items =
-                                    entries
-                                    |> List.fold
-                                        (fun items entry ->
-                                            let entry = sharedShell next view entry
-                                            let merged = mergeItem (Map.tryFind entry.id items) entry
-                                            Map.add entry.id merged items)
-                                        view.items
-
-                                ConversationItems.mergeHistory items view)
-                            next
+                    let next = mergeEntries pending.target data.entries next
 
                     let freshCursor = data.cursor
                     let catchingUp = query.after.IsSome
@@ -1145,89 +1144,87 @@ module internal ClientNotifications =
             else
                 add target entry state, []
 
-    let private receivedControl session input sequence text (state: ClientSnapshot) =
-        let target = keyFor session state
-        let id = "input:" + input
+    /// The position a model step's Call sorts at: after every record the client or host has seen.
+    let private stepPosition session (state: ClientSnapshot) =
+        let read =
+            state.records.TryFind session
+            |> Option.map SessionRecords.position
+            |> Option.defaultValue 0L
 
+        let hosted =
+            state.sessions.TryFind session
+            |> Option.map _.history_position
+            |> Option.defaultValue 0L
+
+        1L + max read hosted
+
+    /// Ends the streaming model step of a Session, marking unfinished text interrupted when it carries a problem.
+    let private settleStep session (problem: string option) (state: ClientSnapshot) =
+        match state.records.TryFind session |> Option.bind _.step with
+        | None -> state, []
+        | Some after ->
+            let call =
+                RecordProjection.modelCall
+                    session
+                    (RecordProjection.turnAfter session after)
+                    (stepPosition session state)
+                    CallRunState.Settled
+                    problem
+
+            state
+            |> updateRecords session (fun records -> { records with step = None })
+            |> applyCall call
+
+    let private receivedMessage (message: MessageSnapshot) (state: ClientSnapshot) =
+        let next =
+            updateRecords message.session (SessionRecords.addMessages [ message ]) state
+
+        let next, effects =
+            match message.kind with
+            | MessageKind.Assistant
+            | MessageKind.Summary -> settleStep message.session None next
+            | MessageKind.Notice -> settleStep message.session message.text next
+            | MessageKind.Input
+            | MessageKind.Result -> next, []
+
+        let next = presentRecords message.session next
+        let target = keyFor message.session next
+
+        // The selected conversation reads its history once, so later synchronization knows where it stands.
         if
-            state.conversations.TryFind target
-            |> Option.exists (fun view -> view.items.ContainsKey id)
+            target = next.selected
+            && next.connected
+            && next.conversations.TryFind target
+               |> Option.exists (fun view -> not view.historyLoaded && view.historyRequest.IsNone)
         then
-            state, []
+            let loaded, more = history false target None None next
+            loaded, effects @ more
         else
-            let entry =
-                { item id ItemKind.Control "control" text (ClientItemSource.Record sequence) ItemState.Complete with
-                    record = Some(RecordId.create input)
-                    availability = Some ContentAvailability.Chunked }
+            next, effects
 
-            add target entry state, []
+    let private receivedTask (task: TaskSnapshot) (state: ClientSnapshot) =
+        let next = updateRecords task.session (SessionRecords.addTasks [ task ]) state
+        let chain = next.records[task.session] |> SessionRecords.chain
+        let next, effects = applyCall (RecordProjection.call chain task) next
+        presentRecords task.session next, effects
 
-    let private receivedReply session call sequence text turn (state: ClientSnapshot) =
-        let target = keyFor session state
+    /// Streamed text opens the step's model Call on its first delta, then appends to the provisional turn.
+    let private receivedStepDelta session (after: string option) reasoning text (state: ClientSnapshot) =
+        let turn = RecordProjection.turnAfter session after
 
-        let id =
-            match turn with
-            | Some t -> "stream:" + t
-            | _ -> "call:" + call
+        let next, opened =
+            match state.records.TryFind session |> Option.bind _.step with
+            | Some _ -> state, []
+            | None ->
+                let call =
+                    RecordProjection.modelCall session turn (stepPosition session state) CallRunState.Running None
 
-        let previous =
-            state.conversations.TryFind target
-            |> Option.bind (fun view -> view.items.TryFind id)
+                state
+                |> updateRecords session (fun records -> { records with step = Some after })
+                |> applyCall call
 
-        let parts =
-            match previous |> Option.map _.source with
-            | Some(ClientItemSource.Reply parts) -> parts
-            | _ -> Map.empty
-
-        if
-            parts.ContainsKey call
-            || (previous |> Option.exists (fun item -> item.recordPosition.IsSome))
-        then
-            state, []
-        else
-            let parts = parts.Add(call, (sequence, text))
-
-            let combined =
-                parts
-                |> Map.toList
-                |> List.sortBy (fun (call, (sequence, _)) -> sequence, call)
-                |> List.map (snd >> snd)
-                |> String.concat ""
-
-            let exact =
-                previous |> Option.bind (fun item -> item.fullText.TryFind RecordField.Text)
-
-            let displayed, availability =
-                match exact, previous with
-                | Some retained, _ -> ClientText.ofString retained, ContentAvailability.Exact
-                | None, Some prior when ClientText.length prior.textContent > combined.Length ->
-                    prior.textContent, ContentAvailability.Provisional
-                | _ -> ClientText.ofString combined, ContentAvailability.Chunked
-
-            let entry =
-                { item id ItemKind.Assistant "Agent" combined (ClientItemSource.Reply parts) ItemState.Complete with
-                    textContent = displayed
-                    call = turn |> Option.orElse (Some call)
-                    turn = turn
-                    record = Some(RecordId.create (turn |> Option.defaultValue call))
-                    // A reply event confirms execution, but its text may only be
-                    // a preview. Preserve a longer live body until the record is read.
-                    availability = Some availability
-                    fullText =
-                        exact
-                        |> Option.map (fun text -> Map.ofList [ RecordField.Text, text ])
-                        |> Option.defaultValue Map.empty }
-
-            let next = change target (ConversationItems.put entry) state
-
-            if
-                availability = ContentAvailability.Provisional
-                && next.connected
-                && target = next.selected
-            then
-                loadTextFor target id RecordField.Text next
-            else
-                next, []
+        let next, effects = receivedDelta session turn reasoning text next
+        next, opened @ effects
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
@@ -1244,7 +1241,15 @@ module internal ClientNotifications =
                 host = Some host
                 sessionInstance = Some host.instance },
             []
-        | Notification.Session snapshot -> receivedSession snapshot state
+        | Notification.Session snapshot ->
+            let next, effects = receivedSession snapshot state
+
+            // A step that stops without a stored turn, such as an interrupted request, ends here.
+            if snapshot.state = SessionRunState.Running then
+                next, effects
+            else
+                let next, settled = settleStep snapshot.session (Some "Stopped.") next
+                next, effects @ settled
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
         | Notification.Problem problem -> receivedProblem problem state
         | Notification.Settings(id, settings) -> receivedSettings id settings state
@@ -1252,10 +1257,9 @@ module internal ClientNotifications =
         | Notification.Sessions(id, data) -> receivedSessions id data state
         | Notification.Capabilities(id, data) -> receivedCapabilities id data state
         | Notification.Renamed(id, _) -> receivedRenamed id state
-        | Notification.Call call -> receivedCall call state
-        | Notification.Delta(session, turn, reasoning, text) -> receivedDelta session turn reasoning text state
-        | Notification.Control(session, input, sequence, text) -> receivedControl session input sequence text state
-        | Notification.Reply(session, call, sequence, text, turn) -> receivedReply session call sequence text turn state
+        | Notification.Message message -> receivedMessage message state
+        | Notification.Task task -> receivedTask task state
+        | Notification.Delta(session, after, reasoning, text) -> receivedStepDelta session after reasoning text state
 
     let onReferenceSearchDue target key version queryText (state: ClientSnapshot) =
         if

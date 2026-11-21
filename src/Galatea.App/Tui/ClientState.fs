@@ -105,6 +105,7 @@ module internal ClientState =
           sessionInstance = None
           host = None
           sessions = Map.empty
+          records = Map.empty
           calls = Map.empty
           pending = Map.empty
           queued = Map.empty
@@ -434,13 +435,26 @@ module internal ClientState =
             state.sessionInstance = Some snapshot.instance && snapshot.history_position > 0L)
         |> Option.map _.history_position
 
+    /// The latest position this conversation has read, from history or from live records.
+    let private knownThrough target (state: ClientSnapshot) =
+        let view = state.conversations[target]
+
+        view.historyThrough
+        |> Option.orElse (
+            view.session
+            |> Option.bind state.records.TryFind
+            |> Option.map SessionRecords.position
+            |> Option.filter (fun position -> position > 0L)
+        )
+
     let synchronizeHistory initiatedByUser target state =
         let view = state.conversations[target]
+        let known = knownThrough target state
 
         match historyBoundary target state with
         | Some boundary when
             (target = state.selected || view.historyLoaded)
-            && boundary > defaultArg view.historyThrough 0L
+            && boundary > defaultArg known 0L
             ->
             requestHistory
                 initiatedByUser
@@ -450,7 +464,7 @@ module internal ClientState =
                   around = None
                   record = None
                   cursor = None
-                  after = view.historyThrough |> Option.filter (fun position -> position <= boundary)
+                  after = known |> Option.filter (fun position -> position <= boundary)
                   through = Some boundary
                   pageSize = 32 }
                 state
@@ -460,7 +474,8 @@ module internal ClientState =
         if
             cursor.IsNone
             && around.IsNone
-            && state.conversations[target].historyThrough.IsSome
+            && (knownThrough target state).IsSome
+            && (historyBoundary target state).IsSome
         then
             synchronizeHistory initiatedByUser target state
         else

@@ -687,7 +687,7 @@ let tests =
 
                     let streamed, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "before")))
+                            (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "before")))
                             seeded
 
                     let offline, _ =
@@ -700,7 +700,7 @@ let tests =
 
                     let late, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "after")))
+                            (ClientEvent.Received(Notification.Delta("s", Some "turn", false, "after")))
                             online
 
                     Expect.equal
@@ -710,9 +710,7 @@ let tests =
 
                     let complete, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Reply("s", "reply", 10L, "before missing after", Some "turn")
-                            ))
+                            (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 10L "before missing after"))
                             late
 
                     Expect.equal
@@ -722,7 +720,7 @@ let tests =
 
                     Expect.equal
                         complete.conversations["main"].items[partial.id].label
-                        "Agent"
+                        "Assistant"
                         "incomplete warning clears with confirmation"
 
                 testCase "typed Session filters round-trip with explicit wire defaults"
@@ -832,7 +830,7 @@ let tests =
 
                     let live, _ =
                         (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Reply("s", "live", 1L, "live result", Some "turn")))
+                            (ClientEvent.Received(HistoryResponseFixtures.reply "s" "turn" 1L "live result"))
                             newer
 
                     let partial, effects =
@@ -937,15 +935,7 @@ let tests =
 
                     Expect.isFalse (ended.calls.ContainsKey "tool") "fresh snapshot removes stale running state"
 
-                    let late, effects =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Call active)) ended
-
-                    Expect.isFalse
-                        (late.calls.ContainsKey "tool")
-                        "late pre-snapshot notification cannot resurrect execution"
-
-                    Expect.isEmpty effects "stale event cannot trigger a query"
-                    let caughtUp, effects = historyPage firstId 5L None [] late
+                    let caughtUp, effects = historyPage firstId 5L None [] ended
                     let id, query = historyRequest effects
 
                     Expect.equal
@@ -955,7 +945,7 @@ let tests =
 
                     let completed =
                         { historyItem 9L with
-                            id = "call:tool"
+                            id = "call:a/tool"
                             kind = ItemKind.Tool
                             call = Some "tool"
                             state = Some ItemState.Settled
@@ -973,7 +963,7 @@ let tests =
                             caughtUp
 
                     Expect.equal
-                        (ClientState.conversation settled).items["call:tool"].text
+                        (ClientState.conversation settled).items["call:a/tool"].text
                         "saved result"
                         "retained result replaces stale tool display"
 
