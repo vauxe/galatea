@@ -1,8 +1,6 @@
 // Bounded two-color fitting with a current-frame quality bound, temporal regularization, and colored Braille mode.
 struct Options { columns:u32, rows:u32, reset:u32, mode:u32 }
 struct Cell { codepoint:u32, foreground:u32, background:u32, material:u32, worldY:u32 }
-@group(0) @binding(0) var scene:texture_2d<f32>;
-@group(0) @binding(1) var picking:texture_2d<u32>;
 @group(0) @binding(2) var<storage,read> glyphs:array<u32>;
 @group(0) @binding(3) var<uniform> options:Options;
 @group(0) @binding(4) var<storage,read_write> cells:array<Cell>;
@@ -122,11 +120,12 @@ fn bayer4(x:u32,y:u32)->f32 {
     let cell=group.y*options.columns+group.x;
     let pos=vec2<i32>(group.xy*vec2(8u,16u)+vec2(lane%8u,lane/8u));
     let sampleIndex=u32(pos.y)*options.columns*8u+u32(pos.x);
-    let pick=textureLoad(picking,pos,0);
-    let word=source[sampleIndex].x;
+    // Resolved samples carry material identity in the top byte and world height in the second word.
+    let resolvedSample=source[sampleIndex];
+    let word=resolvedSample.x;
     let color=unpack(word);
     samples[lane]=color;
-    picks[lane]=vec2(pick.x&255u,pick.y|(pick.z<<16u));
+    picks[lane]=vec2(word>>24u,resolvedSample.y);
     changes[lane]=select(1u,0u,word==previousSource[sampleIndex]);
     workgroupBarrier();
     if lane==0u {

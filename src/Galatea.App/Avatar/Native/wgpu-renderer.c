@@ -76,8 +76,12 @@ static void yield_readback(void) {
 }
 
 #define VERTEX_STRIDE 48
+#define BLOOM_LEVELS 5
+/* Supersampled targets stay under this many pixels; larger grids fall back to a lower scale. */
+#define QUALITY_PIXELS 2400000u
+#define MAX_SCALE 3
 
-typedef enum { ShadowOff, ShadowFiltered, ShadowSoft, ShadowArea8 = 8, ShadowArea16 = 16 } ShadowMode;
+typedef enum { ShadowOff, ShadowSoft } ShadowMode;
 
 typedef struct {
   WGPUInstance instance;
@@ -88,33 +92,35 @@ typedef struct {
       outline, translucent_back, translucent, brow_bleed,
       transparent_pick, picking_opaque_cull, picking_opaque, picking_cutout_cull,
       shadow_pipeline, shadow_opaque_cull, shadow_opaque, shadow_cutout_cull,
-      bloom_pipeline;
+      bloom_pipeline, bloom_up_pipeline;
   WGPUShaderModule shadow_shader;
   WGPUPipelineLayout scene_layout, shadow_layout, bloom_layout;
-  WGPUComputePipeline resolve, adaptive, skinning;
+  WGPUComputePipeline resolve, adaptive, skinning, downsample;
   WGPUBuffer rest_vertices, morphs, pose;
   WGPUBindGroup skinning_group;
   int bone_count, pose_count, pose_ready;
-  WGPUPipelineLayout adaptive_layout;
+  WGPUPipelineLayout adaptive_layout, resolve_layout;
   WGPUBuffer vertices, indices, uniform, options, glyphs, cells, anchors,
-      resolved, staging, bloom_params_h, bloom_params_v;
-  WGPUBindGroup scene_group, adaptive_group, shadow_group, bloom_group_h, bloom_group_v;
+      resolved, resolved_high, graphics, staging, sample_params, graphics_params;
+  WGPUBuffer bloom_params[2 * BLOOM_LEVELS];
+  WGPUBindGroup scene_group, adaptive_group, resolve_group, graphics_group, shadow_group;
+  WGPUBindGroup bloom_groups[2 * BLOOM_LEVELS];
   WGPUSampler sampler, shadow_sampler, environment_sampler, linear_clamp;
   Texture shadow, shadow_depth_color, environment, environment_brdf, flat_normal;
   float lighting[16];
   float post[4];
-  WGPUTextureView shadow_layers[16];
-  int shadow_layer_count, is_gl;
   ShadowMode shadow_mode;
   int environment_ready;
   char asset_directory[4096];
-  int studio;
   Texture *textures;
   Material *materials;
-  Texture color, picking, depth, geometry, bloom_a, bloom_b;
+  Texture color, picking, depth, geometry;
+  Texture bloom_down[BLOOM_LEVELS], bloom_up[BLOOM_LEVELS];
   Texture color_msaa, depth_msaa;
+  /* width/height: 8x16 sample grid; target_*: supersampled render targets; out_*: graphics output. */
   int texture_count, material_count, vertex_count, index_count, width, height,
-      history, output_mode, glyph_mode; /* output: 0 cells, 1 capture, 2 pixels; glyph_mode: 0 full, 1 braille */
+      target_width, target_height, out_width, out_height, scale, bloom_levels,
+      history, output_mode, glyph_mode; /* output: 0 cells, 1 capture, 2 pixels, 3 graphics; glyph_mode: 0 full, 1 braille */
   WGPULimits limits;
   size_t staging_size, glyph_bytes;
   Readback *readback;
@@ -282,79 +288,68 @@ static void free_texture(Texture *t) {
 static WGPURenderPipeline pipeline_variant(Renderer *, WGPUShaderModule, int, float, WGPUCullMode, int);
 static WGPURenderPipeline pipeline(Renderer *, WGPUShaderModule, int, float);
 
-/* One selected mode owns its targets and pipeline. Disabled bindings use 1x1 placeholders. */
+/* Enabled shadows own one 2048x2048 depth map and packed depth target. Disabled bindings use 1x1 placeholders. */
 static int prepare_shadow(Renderer *r, ShadowMode mode) {
-  if(r->shadow.view && r->shadow_mode==mode) return 1;
-  int layers=mode>=ShadowArea8?(int)mode:1;
-  int size=mode==ShadowOff?1:2048, raw_size=mode==ShadowSoft?2048:1;
-  int pipe_mode=mode==ShadowSoft?5:4;
-  float bias=mode>=ShadowArea8?0.f:2.5f;
-  WGPUTextureDescriptor descriptor=WGPU_TEXTURE_DESCRIPTOR_INIT;
-  // Only GL needs a spare backing layer for one-layer depth-array sampling.
-  descriptor.size=(WGPUExtent3D){(uint32_t)size,(uint32_t)size,(uint32_t)(r->is_gl && layers==1?2:layers)};
-  descriptor.format=WGPUTextureFormat_Depth32Float;
-  descriptor.usage=WGPUTextureUsage_RenderAttachment|WGPUTextureUsage_TextureBinding;
-  Texture next={.texture=wgpuDeviceCreateTexture(r->device,&descriptor)};
-  Texture raw=texture(r,raw_size,raw_size,1,WGPUTextureFormat_RGBA8Unorm,
-      WGPUTextureUsage_TextureBinding|(mode==ShadowSoft?WGPUTextureUsage_RenderAttachment:0));
-  WGPURenderPipeline next_pipeline=mode==ShadowOff?NULL:
-      pipeline_variant(r,r->shadow_shader,pipe_mode,bias,WGPUCullMode_None,0);
-  WGPURenderPipeline next_cutout_cull=mode==ShadowOff?NULL:
-      pipeline_variant(r,r->shadow_shader,pipe_mode,bias,WGPUCullMode_Back,0);
-  WGPURenderPipeline next_opaque=mode==ShadowOff?NULL:
-      pipeline_variant(r,r->shadow_shader,pipe_mode,bias,WGPUCullMode_None,1);
-  WGPURenderPipeline next_opaque_cull=mode==ShadowOff?NULL:
-      pipeline_variant(r,r->shadow_shader,pipe_mode,bias,WGPUCullMode_Back,1);
-  WGPUTextureView layer_views[16]={0};
-  WGPUTextureViewDescriptor view=WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
-  view.dimension=WGPUTextureViewDimension_2DArray;view.arrayLayerCount=(uint32_t)layers;
-  if(next.texture) next.view=wgpuTextureCreateView(next.texture,&view);
-  view.dimension=WGPUTextureViewDimension_2D;view.arrayLayerCount=1;
-  for(int i=0;i<layers && next.view && mode!=ShadowOff;i++) {
-    view.baseArrayLayer=(uint32_t)i;layer_views[i]=wgpuTextureCreateView(next.texture,&view);
+  if (r->shadow.view && r->shadow_mode == mode) return 1;
+  int size = mode == ShadowOff ? 1 : 2048;
+  Texture next = texture(r, size, size, 1, WGPUTextureFormat_Depth32Float,
+      WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+  Texture raw = texture(r, size, size, 1, WGPUTextureFormat_RGBA8Unorm,
+      WGPUTextureUsage_TextureBinding | (mode == ShadowSoft ? WGPUTextureUsage_RenderAttachment : 0));
+  WGPURenderPipeline next_pipeline = mode == ShadowOff ? NULL :
+      pipeline_variant(r, r->shadow_shader, 5, 2.5f, WGPUCullMode_None, 0);
+  WGPURenderPipeline next_cutout_cull = mode == ShadowOff ? NULL :
+      pipeline_variant(r, r->shadow_shader, 5, 2.5f, WGPUCullMode_Back, 0);
+  WGPURenderPipeline next_opaque = mode == ShadowOff ? NULL :
+      pipeline_variant(r, r->shadow_shader, 5, 2.5f, WGPUCullMode_None, 1);
+  WGPURenderPipeline next_opaque_cull = mode == ShadowOff ? NULL :
+      pipeline_variant(r, r->shadow_shader, 5, 2.5f, WGPUCullMode_Back, 1);
+  int complete = next.view && raw.view &&
+      (mode == ShadowOff || (next_pipeline && next_cutout_cull && next_opaque && next_opaque_cull));
+  if (!complete || atomic_load(&r->lifecycle.failed)) {
+    DROP(RenderPipeline, next_pipeline);
+    DROP(RenderPipeline, next_cutout_cull);
+    DROP(RenderPipeline, next_opaque);
+    DROP(RenderPipeline, next_opaque_cull);
+    free_texture(&raw);
+    free_texture(&next);
+    return fail(r, "Shadow resource allocation failed.");
   }
-  int complete=next.view && raw.view &&
-      (mode==ShadowOff || (next_pipeline && next_cutout_cull && next_opaque && next_opaque_cull));
-  for(int i=0;i<layers && mode!=ShadowOff;i++) complete=complete && layer_views[i];
-  if(!complete || atomic_load(&r->lifecycle.failed)) {
-    for(int i=0;i<layers;i++) DROP(TextureView,layer_views[i]);
-    DROP(RenderPipeline,next_pipeline);
-    DROP(RenderPipeline,next_cutout_cull);
-    DROP(RenderPipeline,next_opaque);
-    DROP(RenderPipeline,next_opaque_cull);
-    free_texture(&raw);free_texture(&next);
-    return fail(r,"Shadow resource allocation failed.");
-  }
-  DROP(BindGroup,r->shadow_group);
-  for(int i=0;i<16;i++) DROP(TextureView,r->shadow_layers[i]);
-  DROP(RenderPipeline,r->shadow_pipeline);r->shadow_pipeline=next_pipeline;
-  DROP(RenderPipeline,r->shadow_cutout_cull);r->shadow_cutout_cull=next_cutout_cull;
-  DROP(RenderPipeline,r->shadow_opaque);r->shadow_opaque=next_opaque;
-  DROP(RenderPipeline,r->shadow_opaque_cull);r->shadow_opaque_cull=next_opaque_cull;
-  free_texture(&r->shadow);r->shadow=next;
-  free_texture(&r->shadow_depth_color);r->shadow_depth_color=raw;
-  memcpy(r->shadow_layers,layer_views,sizeof(layer_views));
-  r->shadow_layer_count=mode==ShadowOff?0:layers;r->shadow_mode=mode;
+  DROP(BindGroup, r->shadow_group);
+  DROP(RenderPipeline, r->shadow_pipeline); r->shadow_pipeline = next_pipeline;
+  DROP(RenderPipeline, r->shadow_cutout_cull); r->shadow_cutout_cull = next_cutout_cull;
+  DROP(RenderPipeline, r->shadow_opaque); r->shadow_opaque = next_opaque;
+  DROP(RenderPipeline, r->shadow_opaque_cull); r->shadow_opaque_cull = next_opaque_cull;
+  free_texture(&r->shadow); r->shadow = next;
+  free_texture(&r->shadow_depth_color); r->shadow_depth_color = raw;
+  r->shadow_mode = mode;
   return 1;
 }
 
 static void clear_targets(Renderer *r) {
   DROP(BindGroup, r->adaptive_group);
-  DROP(BindGroup, r->bloom_group_h);
-  DROP(BindGroup, r->bloom_group_v);
+  DROP(BindGroup, r->resolve_group);
+  DROP(BindGroup, r->graphics_group);
+  for (int i = 0; i < 2 * BLOOM_LEVELS; i++) DROP(BindGroup, r->bloom_groups[i]);
   free_texture(&r->color);
   free_texture(&r->picking);
   free_texture(&r->depth);
   free_texture(&r->geometry);
-  free_texture(&r->bloom_a);
-  free_texture(&r->bloom_b);
+  for (int i = 0; i < BLOOM_LEVELS; i++) {
+    free_texture(&r->bloom_down[i]);
+    free_texture(&r->bloom_up[i]);
+  }
   free_texture(&r->color_msaa);
   free_texture(&r->depth_msaa);
   DROP(Buffer, r->cells);
   DROP(Buffer, r->anchors);
   DROP(Buffer, r->resolved);
+  DROP(Buffer, r->resolved_high);
+  DROP(Buffer, r->graphics);
   DROP(Buffer, r->staging);
   r->width = r->height = r->history = 0;
+  r->target_width = r->target_height = r->out_width = r->out_height = 0;
+  r->scale = r->bloom_levels = 0;
   r->staging_size = 0;
 }
 
@@ -384,7 +379,6 @@ API void avatar_gpu_destroy(Renderer *r) {
   free_texture(&r->flat_normal);
   DROP(BindGroup, r->scene_group);
   DROP(BindGroup, r->shadow_group);
-  for(int i=0;i<16;i++) DROP(TextureView,r->shadow_layers[i]);
   free_texture(&r->shadow);
   free_texture(&r->shadow_depth_color);
   free_texture(&r->environment);
@@ -402,8 +396,9 @@ API void avatar_gpu_destroy(Renderer *r) {
   DROP(Buffer, r->uniform);
   DROP(Buffer, r->options);
   DROP(Buffer, r->glyphs);
-  DROP(Buffer, r->bloom_params_h);
-  DROP(Buffer, r->bloom_params_v);
+  for (int i = 0; i < 2 * BLOOM_LEVELS; i++) DROP(Buffer, r->bloom_params[i]);
+  DROP(Buffer, r->sample_params);
+  DROP(Buffer, r->graphics_params);
   DROP(RenderPipeline, r->scene);
   DROP(RenderPipeline, r->scene_opaque_cull);
   DROP(RenderPipeline, r->scene_opaque);
@@ -421,6 +416,7 @@ API void avatar_gpu_destroy(Renderer *r) {
   DROP(RenderPipeline, r->shadow_opaque);
   DROP(RenderPipeline, r->shadow_cutout_cull);
   DROP(RenderPipeline, r->bloom_pipeline);
+  DROP(RenderPipeline, r->bloom_up_pipeline);
   DROP(ShaderModule, r->shadow_shader);
   DROP(PipelineLayout, r->scene_layout);
   DROP(PipelineLayout, r->shadow_layout);
@@ -428,7 +424,9 @@ API void avatar_gpu_destroy(Renderer *r) {
   DROP(ComputePipeline, r->skinning);
   DROP(ComputePipeline, r->resolve);
   DROP(ComputePipeline, r->adaptive);
+  DROP(ComputePipeline, r->downsample);
   DROP(PipelineLayout, r->adaptive_layout);
+  DROP(PipelineLayout, r->resolve_layout);
   DROP(Sampler, r->sampler);
   DROP(Queue, r->queue);
   if (r->device)
@@ -500,12 +498,12 @@ static int prepare_environment(Renderer *r) {
 }
 
 // mode: 0 opaque MSAA, 1 ordered translucent backfaces MSAA, 2 ordered translucent frontfaces MSAA,
-//       3 picking/geometry, 4 depth shadow, 5 packed-depth shadow, 6 inverted-hull MSAA outline,
+//       3 picking/geometry, 5 packed-depth shadow, 6 inverted-hull MSAA outline,
 //       7 occluded brow/eyelash see-through bangs MSAA.
 static WGPURenderPipeline pipeline_variant(Renderer *r, WGPUShaderModule module, int mode, float shadow_bias,
                                            WGPUCullMode cull_override, int guaranteed_opaque) {
   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-  int is_shadow = mode == 4 || mode == 5;
+  int is_shadow = mode == 5;
   d.layout = is_shadow ? r->shadow_layout : r->scene_layout;
   d.vertex.module = module;
   d.vertex.entryPoint = S(mode == 6 ? "outline_vertex" : is_shadow ? "shadow_vertex" : "scene_vertex");
@@ -546,12 +544,11 @@ static WGPURenderPipeline pipeline_variant(Renderer *r, WGPUShaderModule module,
       mode == 6 ? "outline_fragment" :
       (mode == 1 || mode == 2) ? "translucent_fragment" :
       mode == 3 ? (guaranteed_opaque ? "picking_opaque_fragment" : "picking_fragment") :
-      mode == 4 ? (guaranteed_opaque ? "shadow_opaque_fragment" : "shadow_fragment") :
       mode == 5 ? (guaranteed_opaque ? "shadow_opaque_depth_fragment" : "shadow_depth_fragment") :
       (guaranteed_opaque ? "scene_opaque_fragment" : "scene_fragment");
   fs.entryPoint = S(frag_entry);
-  fs.targetCount = mode == 4 ? 0 : mode == 3 ? 2 : 1;
-  fs.targets = mode == 4 ? NULL : targets;
+  fs.targetCount = mode == 3 ? 2 : 1;
+  fs.targets = targets;
   d.fragment = &fs;
   WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT;
   depth.format = WGPUTextureFormat_Depth32Float;
@@ -612,7 +609,7 @@ static WGPUPipelineLayout scene_layout(Renderer *r, int shadows) {
       entries[i].binding=(uint32_t)i;entries[i].visibility=WGPUShaderStage_Fragment;
     }
     entries[0].texture.sampleType = WGPUTextureSampleType_Depth;
-    entries[0].texture.viewDimension = WGPUTextureViewDimension_2DArray;
+    entries[0].texture.viewDimension = WGPUTextureViewDimension_2D;
     entries[1].binding = 1;
     entries[1].sampler.type = WGPUSamplerBindingType_Comparison;
     entries[2].texture.sampleType = entries[4].texture.sampleType = WGPUTextureSampleType_Float;
@@ -631,9 +628,10 @@ static WGPUPipelineLayout scene_layout(Renderer *r, int shadows) {
   return result;
 }
 
-static WGPUPipelineLayout bloom_pipeline_layout(Renderer *r, WGPURenderPipeline *out_pipeline, WGPUShaderModule module) {
-  WGPUBindGroupLayoutEntry entries[3];
-  for (int i = 0; i < 3; i++) {
+static WGPUPipelineLayout bloom_pipeline_layout(Renderer *r, WGPURenderPipeline *out_down,
+                                                WGPURenderPipeline *out_up, WGPUShaderModule module) {
+  WGPUBindGroupLayoutEntry entries[4];
+  for (int i = 0; i < 4; i++) {
     entries[i] = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
     entries[i].binding = (uint32_t)i;
     entries[i].visibility = WGPUShaderStage_Fragment;
@@ -643,8 +641,10 @@ static WGPUPipelineLayout bloom_pipeline_layout(Renderer *r, WGPURenderPipeline 
   entries[1].sampler.type = WGPUSamplerBindingType_Filtering;
   entries[2].buffer.type = WGPUBufferBindingType_Uniform;
   entries[2].buffer.minBindingSize = 16;
+  entries[3].texture.sampleType = WGPUTextureSampleType_Float;
+  entries[3].texture.viewDimension = WGPUTextureViewDimension_2D;
   WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-  desc.entryCount = 3; desc.entries = entries;
+  desc.entryCount = 4; desc.entries = entries;
   WGPUBindGroupLayout group = wgpuDeviceCreateBindGroupLayout(r->device, &desc);
   WGPUPipelineLayoutDescriptor pl = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
   pl.bindGroupLayoutCount = 1; pl.bindGroupLayouts = &group;
@@ -655,7 +655,7 @@ static WGPUPipelineLayout bloom_pipeline_layout(Renderer *r, WGPURenderPipeline 
   target.format = WGPUTextureFormat_RGBA16Float;
   WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
   fs.module = module;
-  fs.entryPoint = S("bloom_fragment");
+  fs.entryPoint = S("bloom_down");
   fs.targetCount = 1;
   fs.targets = &target;
   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
@@ -664,43 +664,54 @@ static WGPUPipelineLayout bloom_pipeline_layout(Renderer *r, WGPURenderPipeline 
   d.vertex.entryPoint = S("bloom_vertex");
   d.fragment = &fs;
   d.multisample.count = 1;
-  *out_pipeline = wgpuDeviceCreateRenderPipeline(r->device, &d);
+  *out_down = wgpuDeviceCreateRenderPipeline(r->device, &d);
+  fs.entryPoint = S("bloom_up");
+  *out_up = wgpuDeviceCreateRenderPipeline(r->device, &d);
   return layout;
 }
 
-static WGPUPipelineLayout adaptive_layout(Renderer *r) {
-  WGPUBindGroupLayoutEntry entries[11];
-  for (int i=0;i<11;i++) {
-    entries[i]=(WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    int binding = i < 9 ? i : i + 1;
-    entries[i].binding=(uint32_t)binding;
-    entries[i].visibility=WGPUShaderStage_Compute;
-    if (binding==0 || binding==1 || binding==7 || binding==10) {
-      entries[i].texture.sampleType=binding==1?WGPUTextureSampleType_Uint:WGPUTextureSampleType_Float;
-      entries[i].texture.viewDimension=WGPUTextureViewDimension_2D;
-    } else if (binding==8) {
-      entries[i].sampler.type=WGPUSamplerBindingType_Filtering;
+/* Compute bindings. Fitting uses glyphs, cells, anchors, and resolved samples; resolve and downsample
+ * use the scene targets and both resolved buffers. Separate layouts keep each stage within the
+ * four storage buffers that GL backends allow. */
+static const uint32_t fit_bindings[] = {2, 3, 4, 5, 6};
+static const uint32_t resolve_bindings[] = {0, 1, 3, 6, 7, 8, 10, 11, 12, 13};
+#define FIT_BINDINGS (sizeof(fit_bindings) / sizeof(fit_bindings[0]))
+#define RESOLVE_BINDINGS (sizeof(resolve_bindings) / sizeof(resolve_bindings[0]))
+
+static WGPUPipelineLayout compute_layout(Renderer *r, const uint32_t *bindings, size_t count) {
+  WGPUBindGroupLayoutEntry entries[16];
+  for (size_t i = 0; i < count; i++) {
+    uint32_t binding = bindings[i];
+    entries[i] = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entries[i].binding = binding;
+    entries[i].visibility = WGPUShaderStage_Compute;
+    if (binding == 0 || binding == 1 || binding == 7 || binding == 10) {
+      entries[i].texture.sampleType = binding == 1 ? WGPUTextureSampleType_Uint : WGPUTextureSampleType_Float;
+      entries[i].texture.viewDimension = WGPUTextureViewDimension_2D;
+    } else if (binding == 8) {
+      entries[i].sampler.type = WGPUSamplerBindingType_Filtering;
     } else {
-      entries[i].buffer.type=(binding==3 || binding==11)?WGPUBufferBindingType_Uniform:
-        binding==2?WGPUBufferBindingType_ReadOnlyStorage:WGPUBufferBindingType_Storage;
-      if (binding==3) entries[i].buffer.minBindingSize=16;
-      if (binding==11) entries[i].buffer.minBindingSize=192;
+      int uniform = binding == 3 || binding == 11 || binding == 13;
+      entries[i].buffer.type = uniform ? WGPUBufferBindingType_Uniform :
+        binding == 2 ? WGPUBufferBindingType_ReadOnlyStorage : WGPUBufferBindingType_Storage;
+      if (binding == 3 || binding == 13) entries[i].buffer.minBindingSize = 16;
+      if (binding == 11) entries[i].buffer.minBindingSize = 192;
     }
   }
-  WGPUBindGroupLayoutDescriptor desc=WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-  desc.entryCount=11;desc.entries=entries;
-  WGPUBindGroupLayout group=wgpuDeviceCreateBindGroupLayout(r->device,&desc);
-  WGPUPipelineLayoutDescriptor pipeline=WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-  pipeline.bindGroupLayoutCount=1;pipeline.bindGroupLayouts=&group;
-  WGPUPipelineLayout result=wgpuDeviceCreatePipelineLayout(r->device,&pipeline);
-  DROP(BindGroupLayout,group);
+  WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+  desc.entryCount = count; desc.entries = entries;
+  WGPUBindGroupLayout group = wgpuDeviceCreateBindGroupLayout(r->device, &desc);
+  WGPUPipelineLayoutDescriptor pipeline = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+  pipeline.bindGroupLayoutCount = 1; pipeline.bindGroupLayouts = &group;
+  WGPUPipelineLayout result = wgpuDeviceCreatePipelineLayout(r->device, &pipeline);
+  DROP(BindGroupLayout, group);
   return result;
 }
 
 API int avatar_gpu_texture(Renderer *r, int index, int width, int height,
                            const unsigned char *rgba);
 
-API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
+API Renderer *avatar_gpu_create_v2(const char *directory, int textures,
                                 int materials, const char *selection,
                                 char *error, int capacity) {
   Renderer *r = calloc(1, sizeof(*r));
@@ -818,7 +829,6 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
       score = -1;
     if (score > best) {
       best = score;
-      r->is_gl = is_gl;
       DROP(Adapter, r->adapter);
       r->adapter = adapters[i];
       adapters[i] = NULL;
@@ -900,7 +910,7 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
     DROP(ShaderModule, module);
     goto failed;
   }
-  r->bloom_layout = bloom_pipeline_layout(r, &r->bloom_pipeline, module);
+  r->bloom_layout = bloom_pipeline_layout(r, &r->bloom_pipeline, &r->bloom_up_pipeline, module);
   DROP(ShaderModule, module);
   if (atomic_load(&r->lifecycle.failed))
     goto failed;
@@ -928,7 +938,8 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
     goto failed;
   }
   WGPUComputePipelineDescriptor compute = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-  r->adaptive_layout = adaptive_layout(r);
+  r->adaptive_layout = compute_layout(r, fit_bindings, FIT_BINDINGS);
+  r->resolve_layout = compute_layout(r, resolve_bindings, RESOLVE_BINDINGS);
   compute.layout = r->adaptive_layout;
   compute.compute.module = module;
   compute.compute.entryPoint = S("main");
@@ -938,7 +949,11 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
   module = shader(r, directory, "resolve.wgsl");
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
   compute.compute.module=module;
+  compute.layout = r->resolve_layout;
   r->resolve=wgpuDeviceCreateComputePipeline(r->device,&compute);
+  compute.compute.entryPoint = S("downsample");
+  r->downsample=wgpuDeviceCreateComputePipeline(r->device,&compute);
+  compute.compute.entryPoint = S("main");
   DROP(ShaderModule,module);
   module = shader(r, directory, "skinning.wgsl");
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
@@ -951,9 +966,11 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
       buffer(r, 192, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
   r->options =
       buffer(r, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
-  r->bloom_params_h =
+  for (int i = 0; i < 2 * BLOOM_LEVELS; i++)
+    r->bloom_params[i] = buffer(r, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
+  r->sample_params =
       buffer(r, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
-  r->bloom_params_v =
+  r->graphics_params =
       buffer(r, 16, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, NULL);
   WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
   entry.binding = 0;
@@ -963,6 +980,12 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
       wgpuRenderPipelineGetBindGroupLayout(r->scene, 0);
   r->scene_group = bind(r, layout, &entry, 1);
   DROP(BindGroupLayout, layout);
+  {
+    float init_len = sqrtf(0.35f * 0.35f + 0.45f * 0.45f + 0.82f * 0.82f);
+    float defaults[16] = {-0.35f / init_len, 0.45f / init_len, -0.82f / init_len, 1.2f,
+                          0.34f, 0.14f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f};
+    memcpy(r->lighting, defaults, sizeof(defaults));
+  }
   if(!prepare_shadow(r,ShadowOff)) goto failed;
   WGPUSamplerDescriptor comparison = WGPU_SAMPLER_DESCRIPTOR_INIT;
   comparison.magFilter = comparison.minFilter = WGPUFilterMode_Linear;
@@ -1708,9 +1731,9 @@ API int avatar_gpu_post(Renderer *r, const float *values) {
   return 1;
 }
 
-static WGPUBindGroup bind_bloom_pass(Renderer *r, WGPUTextureView src, WGPUBuffer params) {
-  WGPUBindGroupEntry entries[3];
-  for (int i = 0; i < 3; i++) {
+static WGPUBindGroup bind_bloom_pass(Renderer *r, WGPUTextureView src, WGPUTextureView base, WGPUBuffer params) {
+  WGPUBindGroupEntry entries[4];
+  for (int i = 0; i < 4; i++) {
     entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
     entries[i].binding = (uint32_t)i;
   }
@@ -1718,95 +1741,177 @@ static WGPUBindGroup bind_bloom_pass(Renderer *r, WGPUTextureView src, WGPUBuffe
   entries[1].sampler = r->linear_clamp;
   entries[2].buffer = params;
   entries[2].size = 16;
+  entries[3].textureView = base;
   WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(r->bloom_pipeline, 0);
-  WGPUBindGroup group = bind(r, layout, entries, 3);
+  WGPUBindGroup group = bind(r, layout, entries, 4);
   DROP(BindGroupLayout, layout);
   return group;
 }
 
-static int resize(Renderer *r, int width, int height, int output_mode) {
-  size_t pixels = (size_t)width * height,
-         cell_bytes = pixels / 128 * 20,
-         bytes = (output_mode == 2 ? 0 : cell_bytes) + (output_mode ? pixels * 8 : 0);
-  if (width == r->width && height == r->height && r->staging_size == bytes && r->adaptive_group)
-    return 1;
-  // 28 bytes of single-sample targets, 48 of MSAA, 4 of half-res bloom, 12 of compute storage = 92 B/px.
-  if (pixels * 92 + cell_bytes + bytes > 512u * 1024u * 1024u)
-    return fail(r, "Avatar frame targets exceed the 512 MiB budget.");
-  if (width < 8 || height < 16 || width % 8 || height % 16 ||
-      width > (int)r->limits.maxTextureDimension2D ||
-      height > (int)r->limits.maxTextureDimension2D ||
-      pixels * 8 > r->limits.maxStorageBufferBindingSize ||
-      bytes > r->limits.maxBufferSize)
-    return fail(r, "Frame exceeds GPU limits or is not an 8x16 cell grid.");
-  clear_targets(r);
-  int bw = width / 2 > 0 ? width / 2 : 1;
-  int bh = height / 2 > 0 ? height / 2 : 1;
-  r->color = texture(r, width, height, 1, WGPUTextureFormat_RGBA16Float,
-                     WGPUTextureUsage_RenderAttachment |
-                         WGPUTextureUsage_TextureBinding);
-  r->picking = texture(r, width, height, 1, WGPUTextureFormat_RGBA16Uint,
-                       WGPUTextureUsage_RenderAttachment |
-                           WGPUTextureUsage_TextureBinding);
-  r->depth = texture(r, width, height, 1, WGPUTextureFormat_Depth32Float,
-                     WGPUTextureUsage_RenderAttachment);
-  r->geometry = texture(r, width, height, 1, WGPUTextureFormat_RGBA16Float,
-                        WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
-  r->bloom_a = texture(r, bw, bh, 1, WGPUTextureFormat_RGBA16Float,
-                       WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
-  r->bloom_b = texture(r, bw, bh, 1, WGPUTextureFormat_RGBA16Float,
-                       WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
-  r->color_msaa = texture_samples(r, width, height, 1, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_RenderAttachment, 4);
-  r->depth_msaa = texture_samples(r, width, height, 1, WGPUTextureFormat_Depth32Float, WGPUTextureUsage_RenderAttachment, 4);
-  r->cells = buffer(r, pixels / 128 * 20,
-                    WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
-  r->anchors = buffer(r, pixels * 4, WGPUBufferUsage_Storage, NULL);
-  r->resolved = buffer(r, pixels * 8, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
-  r->staging =
-      buffer(r, bytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, NULL);
-  r->staging_size = bytes;
-  r->output_mode = output_mode;
-  r->bloom_group_h = bind_bloom_pass(r, r->color.view, r->bloom_params_h);
-  r->bloom_group_v = bind_bloom_pass(r, r->bloom_a.view, r->bloom_params_v);
-  WGPUBindGroupEntry entries[11];
-  for (int i = 0; i < 11; i++) {
-    entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
-    entries[i].binding = (uint32_t)(i < 9 ? i : i + 1);
+/* Bloom: level 0 is half the target; each level halves again while both sides keep at least 8 texels. */
+static int prepare_bloom(Renderer *r) {
+  int w[BLOOM_LEVELS], h[BLOOM_LEVELS];
+  w[0] = r->target_width / 2 > 0 ? r->target_width / 2 : 1;
+  h[0] = r->target_height / 2 > 0 ? r->target_height / 2 : 1;
+  int levels = 1;
+  while (levels < BLOOM_LEVELS && w[levels - 1] / 2 >= 8 && h[levels - 1] / 2 >= 8) {
+    w[levels] = w[levels - 1] / 2;
+    h[levels] = h[levels - 1] / 2;
+    levels++;
   }
-  entries[0].textureView = r->color.view;
-  entries[1].textureView = r->picking.view;
-  entries[2].buffer = r->glyphs;
-  entries[2].size = r->glyph_bytes;
-  entries[3].buffer = r->options;
-  entries[3].size = 16;
-  entries[4].buffer = r->cells;
-  entries[4].size = pixels / 128 * 20;
-  entries[5].buffer = r->anchors;
-  entries[5].size = pixels * 4;
-  entries[6].buffer = r->resolved;
-  entries[6].size = pixels * 8;
-  entries[7].textureView = r->bloom_b.view;
-  entries[8].sampler = r->linear_clamp;
-  entries[9].textureView = r->geometry.view;
-  entries[10].buffer = r->uniform;
-  entries[10].size = 192;
-  WGPUBindGroupLayout layout =
-      wgpuComputePipelineGetBindGroupLayout(r->adaptive, 0);
-  r->adaptive_group = bind(r, layout, entries, 11);
+  const WGPUTextureUsage usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+  for (int i = 0; i < levels; i++) {
+    r->bloom_down[i] = texture(r, w[i], h[i], 1, WGPUTextureFormat_RGBA16Float, usage);
+    if (i < levels - 1)
+      r->bloom_up[i] = texture(r, w[i], h[i], 1, WGPUTextureFormat_RGBA16Float, usage);
+  }
+  if (atomic_load(&r->lifecycle.failed)) return 0;
+  for (int i = 0; i < levels; i++) {
+    int sw = i == 0 ? r->target_width : w[i - 1], sh = i == 0 ? r->target_height : h[i - 1];
+    WGPUTextureView source = i == 0 ? r->color.view : r->bloom_down[i - 1].view;
+    float params[4] = {1.f / (float)sw, 1.f / (float)sh, 0.88f, i == 0 ? 1.f : 0.f};
+    wgpuQueueWriteBuffer(r->queue, r->bloom_params[i], 0, params, sizeof(params));
+    r->bloom_groups[i] = bind_bloom_pass(r, source, source, r->bloom_params[i]);
+  }
+  for (int i = levels - 2; i >= 0; i--) {
+    int smaller = i + 1;
+    WGPUTextureView source = smaller == levels - 1 ? r->bloom_down[smaller].view : r->bloom_up[smaller].view;
+    float params[4] = {1.f / (float)w[smaller], 1.f / (float)h[smaller], i == 0 ? 1.f / (float)levels : 1.f, 0.f};
+    wgpuQueueWriteBuffer(r->queue, r->bloom_params[BLOOM_LEVELS + i], 0, params, sizeof(params));
+    r->bloom_groups[BLOOM_LEVELS + i] =
+        bind_bloom_pass(r, source, r->bloom_down[i].view, r->bloom_params[BLOOM_LEVELS + i]);
+  }
+  r->bloom_levels = levels;
+  return !atomic_load(&r->lifecycle.failed);
+}
+
+static WGPUTextureView bloom_result(const Renderer *r) {
+  return r->bloom_levels > 1 ? r->bloom_up[0].view : r->bloom_down[0].view;
+}
+
+static WGPUBindGroup bind_compute(Renderer *r, WGPUComputePipeline pipeline, const uint32_t *bindings,
+                                  size_t count, WGPUBuffer destination, size_t destination_bytes, WGPUBuffer params) {
+  size_t pixels = (size_t)r->width * r->height, target = (size_t)r->target_width * r->target_height;
+  WGPUBindGroupEntry entries[16];
+  for (size_t i = 0; i < count; i++) {
+    entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+    entries[i].binding = bindings[i];
+    switch (bindings[i]) {
+    case 0: entries[i].textureView = r->color.view; break;
+    case 1: entries[i].textureView = r->picking.view; break;
+    case 2: entries[i].buffer = r->glyphs; entries[i].size = r->glyph_bytes; break;
+    case 3: entries[i].buffer = r->options; entries[i].size = 16; break;
+    case 4: entries[i].buffer = r->cells; entries[i].size = pixels / 128 * 20; break;
+    case 5: entries[i].buffer = r->anchors; entries[i].size = pixels * 4; break;
+    case 6: entries[i].buffer = destination; entries[i].size = destination_bytes; break;
+    case 7: entries[i].textureView = bloom_result(r); break;
+    case 8: entries[i].sampler = r->linear_clamp; break;
+    case 10: entries[i].textureView = r->geometry.view; break;
+    case 11: entries[i].buffer = r->uniform; entries[i].size = 192; break;
+    case 12: entries[i].buffer = r->resolved_high; entries[i].size = target * 8; break;
+    case 13: entries[i].buffer = params; entries[i].size = 16; break;
+    }
+  }
+  WGPUBindGroupLayout layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0);
+  WGPUBindGroup group = bind(r, layout, entries, count);
   DROP(BindGroupLayout, layout);
+  return group;
+}
+
+/* Bytes per supersampled target pixel: 28 single-sample, 48 MSAA, at most 6 bloom chain, 8 resolved. */
+#define TARGET_BYTES 90u
+#define FRAME_BUDGET (512u * 1024u * 1024u)
+
+static size_t staging_bytes(size_t pixels, size_t out_pixels, int output_mode) {
+  size_t cell_bytes = pixels / 128 * 20;
+  switch (output_mode) {
+  case 0: return cell_bytes;
+  case 1: return cell_bytes + pixels * 8;
+  case 2: return pixels * 8;
+  default: return cell_bytes + out_pixels * 8;
+  }
+}
+
+/* Largest scale up to the request whose targets fit the quality cap, frame budget, and GPU limits. */
+static int choose_scale(const Renderer *r, int width, int height, int requested, size_t fixed_bytes) {
+  int scale = requested < 1 ? 1 : requested > MAX_SCALE ? MAX_SCALE : requested;
+  for (; scale > 1; scale--) {
+    size_t tw = (size_t)width * scale, th = (size_t)height * scale, target = tw * th;
+    if (target <= QUALITY_PIXELS && target * TARGET_BYTES + fixed_bytes <= FRAME_BUDGET &&
+        tw <= r->limits.maxTextureDimension2D && th <= r->limits.maxTextureDimension2D &&
+        target * 8 <= r->limits.maxStorageBufferBindingSize)
+      break;
+  }
+  return scale;
+}
+
+static int resize(Renderer *r, int width, int height, int requested_scale, int out_width, int out_height,
+                  int output_mode) {
+  if (width < 8 || height < 16 || width % 8 || height % 16)
+    return fail(r, "Frame is not an 8x16 cell grid.");
+  if (output_mode != 3) out_width = out_height = 0;
+  size_t pixels = (size_t)width * height, out_pixels = (size_t)out_width * out_height,
+         cell_bytes = pixels / 128 * 20, bytes = staging_bytes(pixels, out_pixels, output_mode),
+         fixed = pixels * 12 + cell_bytes + bytes + out_pixels * 8;
+  int scale = choose_scale(r, width, height, requested_scale, fixed);
+  if (width == r->width && height == r->height && scale == r->scale && out_width == r->out_width &&
+      out_height == r->out_height && output_mode == r->output_mode && r->staging_size == bytes &&
+      r->adaptive_group)
+    return 1;
+  size_t target = pixels * scale * scale;
+  if (target * TARGET_BYTES + fixed > FRAME_BUDGET)
+    return fail(r, "Avatar frame targets exceed the 512 MiB budget.");
+  if (width * scale > (int)r->limits.maxTextureDimension2D ||
+      height * scale > (int)r->limits.maxTextureDimension2D ||
+      target * 8 > r->limits.maxStorageBufferBindingSize ||
+      out_pixels * 8 > r->limits.maxStorageBufferBindingSize ||
+      bytes > r->limits.maxBufferSize)
+    return fail(r, "Frame exceeds GPU limits.");
+  clear_targets(r);
   r->width = width;
   r->height = height;
+  r->scale = scale;
+  r->target_width = width * scale;
+  r->target_height = height * scale;
+  r->out_width = out_width;
+  r->out_height = out_height;
+  int tw = r->target_width, th = r->target_height;
+  r->color = texture(r, tw, th, 1, WGPUTextureFormat_RGBA16Float,
+                     WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+  r->picking = texture(r, tw, th, 1, WGPUTextureFormat_RGBA16Uint,
+                       WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+  r->depth = texture(r, tw, th, 1, WGPUTextureFormat_Depth32Float, WGPUTextureUsage_RenderAttachment);
+  r->geometry = texture(r, tw, th, 1, WGPUTextureFormat_RGBA16Float,
+                        WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+  r->color_msaa = texture_samples(r, tw, th, 1, WGPUTextureFormat_RGBA16Float, WGPUTextureUsage_RenderAttachment, 4);
+  r->depth_msaa = texture_samples(r, tw, th, 1, WGPUTextureFormat_Depth32Float, WGPUTextureUsage_RenderAttachment, 4);
+  r->cells = buffer(r, cell_bytes, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
+  r->anchors = buffer(r, pixels * 4, WGPUBufferUsage_Storage, NULL);
+  r->resolved = buffer(r, pixels * 8, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
+  r->resolved_high = buffer(r, target * 8, WGPUBufferUsage_Storage, NULL);
+  if (out_pixels)
+    r->graphics = buffer(r, out_pixels * 8, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
+  r->staging = buffer(r, bytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, NULL);
+  r->staging_size = bytes;
+  r->output_mode = output_mode;
+  if (atomic_load(&r->lifecycle.failed) || !prepare_bloom(r)) return 0;
+  uint32_t sample_params[4] = {(uint32_t)width, (uint32_t)height, (uint32_t)tw, (uint32_t)th};
+  wgpuQueueWriteBuffer(r->queue, r->sample_params, 0, sample_params, sizeof(sample_params));
+  r->adaptive_group = bind_compute(r, r->adaptive, fit_bindings, FIT_BINDINGS, r->resolved, pixels * 8, NULL);
+  r->resolve_group = bind_compute(r, r->resolve, resolve_bindings, RESOLVE_BINDINGS, r->resolved, pixels * 8,
+                                  r->sample_params);
+  if (out_pixels) {
+    uint32_t graphics_params[4] = {(uint32_t)out_width, (uint32_t)out_height, (uint32_t)tw, (uint32_t)th};
+    wgpuQueueWriteBuffer(r->queue, r->graphics_params, 0, graphics_params, sizeof(graphics_params));
+    r->graphics_group = bind_compute(r, r->resolve, resolve_bindings, RESOLVE_BINDINGS, r->graphics,
+                                     out_pixels * 8, r->graphics_params);
+  }
   return !atomic_load(&r->lifecycle.failed);
 }
 
 API int avatar_gpu_lighting_v2(Renderer *r, const float *values) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (!values) {
-    r->studio = 0; r->history = 0;
-    memset(r->post, 0, sizeof(r->post));
-    if(!prepare_shadow(r,ShadowOff)) return 0;
-    bind_lighting(r);return !atomic_load(&r->lifecycle.failed);
-  }
+  if (!values) return fail(r, "Missing studio lighting parameters.");
   for (int i = 0; i < 16; i++)
     if (!isfinite(values[i]) || fabsf(values[i]) > 100000.f)
       return fail(r, "Studio lighting requires finite bounded values.");
@@ -1814,18 +1919,17 @@ API int avatar_gpu_lighting_v2(Renderer *r, const float *values) {
   if (length < 0.0001f || values[11] < 0.01f ||
       values[3] < 0 || values[3] > 8 || values[4] < 0 || values[4] > 4 ||
       values[5] < 0 || values[5] > 2 || values[6] < 0 || values[6] > 1 ||
-      values[7] <= 0 || values[7] > 8 || values[12]<0 || values[12]>4 ||
-      values[13]<0 || values[13]>0.35f ||
-      (values[14]!=0.f && values[14]!=8.f && values[14]!=16.f) || values[15]!=0.f)
+      values[7] <= 0 || values[7] > 8 || values[12] < 0 || values[12] > 4 ||
+      values[13] < 0 || values[13] > 0.35f ||
+      values[14] != 0.f || values[15] != 0.f)
     return fail(r, "Invalid studio direction, intensity, shadow amount, exposure, or volume.");
   memcpy(r->lighting, values, sizeof(r->lighting));
   for (int i = 0; i < 3; i++) r->lighting[i] /= length;
-  r->studio = 1; r->history = 0;
-  ShadowMode mode=values[6]==0.f?ShadowOff:values[13]==0.f?ShadowFiltered:
-      values[14]==0.f?ShadowSoft:(ShadowMode)(int)values[14];
-  if(!prepare_shadow(r,mode)) return 0;
+  r->history = 0;
+  ShadowMode mode = values[6] == 0.f ? ShadowOff : ShadowSoft;
+  if (!prepare_shadow(r, mode)) return 0;
   bind_lighting(r);
-  if(values[12]>0.f && !prepare_environment(r)) return 0;
+  if (values[12] > 0.f && !prepare_environment(r)) return 0;
   return 1;
 }
 
@@ -1848,7 +1952,7 @@ static int material_visible(Renderer *r, Material *m, float minimum, float maxim
 static void compute_shadow_volume(const Renderer *r, const float *p, float out_volume[4]) {
   float cx = r->lighting[8], cy = r->lighting[9], cz = r->lighting[10];
   float radius = r->lighting[11];
-  float scale = p[13];
+  float scale = p[12];
   if (scale > 0.f && scale < 0.99f) {
     cx = p[0]; cy = p[1]; cz = p[2];
     radius = fmaxf(0.01f, radius * scale);
@@ -1878,51 +1982,43 @@ static void compute_shadow_volume(const Renderer *r, const float *p, float out_v
   out_volume[3] = radius;
 }
 
-static int submit(Renderer *r, int width, int height, const float *p, int output_mode) {
+static int submit(Renderer *r, int grid_width, int grid_height, int requested_scale, int out_width,
+                  int out_height, const float *p, int output_mode) {
   if (r->readback) return fail(r, "A readback is already pending.");
   if (!p) return fail(r, "Missing frame parameters.");
-  if (atomic_load(&r->lifecycle.failed) || !resize(r, width, height, output_mode))
+  if (atomic_load(&r->lifecycle.failed) ||
+      !resize(r, grid_width, grid_height, requested_scale, out_width, out_height, output_mode))
     return 0;
+  /* Scene passes run on the supersampled target; downsampling restores the 8x16 grid. */
+  int width = r->target_width, height = r->target_height;
   float frame[48] = {0};
   frame[0] = p[0]; frame[1] = p[1]; frame[2] = p[2];
   frame[4] = cosf(p[4]); frame[5] = sinf(p[4]);
   frame[6] = cosf(p[5]); frame[7] = sinf(p[5]);
   frame[8] = p[3];
   frame[9] = 3.14f * (float)height / ((float)width * p[6]);
-  frame[10] = p[11];
-  frame[11] = p[12]; /* modelHeight */
+  frame[10] = p[10];
+  frame[11] = p[11]; /* modelHeight */
   frame[12] = (float)width; frame[13] = (float)height;
   frame[14] = p[6]; frame[15] = p[9];
-  frame[16] = p[7]; frame[17] = p[8]; frame[18] = p[10];
-  if (r->studio) {
-    memcpy(frame + 20, r->lighting, 8 * sizeof(float));
-    compute_shadow_volume(r, p, frame + 28);
-    frame[32] = 1.f;
-    frame[33] = r->lighting[12];
-    frame[34] = r->lighting[13];
-    frame[35] = r->lighting[13] > 0.f ? r->lighting[14] : 0.f;
-    memcpy(frame + 36, p + 14, 4 * sizeof(float)); /* headWorldPos + headRadius */
-    frame[40] = p[18]; frame[41] = p[19]; frame[42] = p[20]; /* headForward */
-    memcpy(frame + 44, r->post, 4 * sizeof(float));
-  } else {
-    frame[20] = -0.4f; frame[21] = 0.7f; frame[22] = -0.6f;
-    frame[31] = 1.f;
-  }
-  uint32_t options[4] = {(uint32_t)width / 8, (uint32_t)height / 16,
+  /* The floor-shadow anchor arrives in grid pixels; targets are supersampled. */
+  frame[16] = p[7] * (float)r->scale; frame[17] = p[8] * (float)r->scale; frame[18] = 0.f;
+  memcpy(frame + 20, r->lighting, 8 * sizeof(float));
+  compute_shadow_volume(r, p, frame + 28);
+  frame[32] = 1.f;
+  frame[33] = r->lighting[12];
+  frame[34] = r->lighting[13];
+  frame[35] = 0.f;
+  memcpy(frame + 36, p + 13, 4 * sizeof(float)); /* headWorldPos + headRadius */
+  frame[40] = p[17]; frame[41] = p[18]; frame[42] = p[19]; /* headForward */
+  memcpy(frame + 44, r->post, 4 * sizeof(float));
+  uint32_t options[4] = {(uint32_t)grid_width / 8, (uint32_t)grid_height / 16,
                          (uint32_t)!r->history, (uint32_t)r->glyph_mode};
   if (!r->skinning_group || !r->pose_ready)
     return fail(r,"A complete pose is required before rendering.");
   wgpuQueueWriteBuffer(r->queue, r->uniform, 0, frame, sizeof(frame));
   wgpuQueueWriteBuffer(r->queue, r->options, 0, options, sizeof(options));
-  int bloom_active = r->studio && r->post[1] > 0.f;
-  if (bloom_active) {
-    int bw = width / 2 > 0 ? width / 2 : 1;
-    int bh = height / 2 > 0 ? height / 2 : 1;
-    float params_h[4] = {1.f / (float)bw, 0.f, 0.88f, 1.f};
-    float params_v[4] = {0.f, 1.f / (float)bh, 0.88f, 0.f};
-    wgpuQueueWriteBuffer(r->queue, r->bloom_params_h, 0, params_h, sizeof(params_h));
-    wgpuQueueWriteBuffer(r->queue, r->bloom_params_v, 0, params_v, sizeof(params_v));
-  }
+  int bloom_active = r->post[1] > 0.f;
 
   if (r->tex_encoded || r->tex_linear) {
     free(r->tex_encoded); r->tex_encoded = NULL; r->tex_encoded_cap = 0;
@@ -1936,21 +2032,21 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
     wgpuComputePassEncoderDispatchWorkgroups(skin, (uint32_t)((r->vertex_count + 63) / 64), 1, 1);
     wgpuComputePassEncoderEnd(skin); DROP(ComputePassEncoder, skin);
   }
-  for (int sample = 0; sample < r->shadow_layer_count; sample++) {
+  if (r->shadow_mode == ShadowSoft) {
     WGPURenderPassDepthStencilAttachment shadow_depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-    shadow_depth.view = r->shadow_layers[sample];
+    shadow_depth.view = r->shadow.view;
     shadow_depth.depthLoadOp = WGPULoadOp_Clear;
     shadow_depth.depthStoreOp = WGPUStoreOp_Store;
     shadow_depth.depthClearValue = 1;
-    WGPURenderPassDescriptor shadow_pass = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    shadow_pass.depthStencilAttachment = &shadow_depth;
     WGPURenderPassColorAttachment raw_depth = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     raw_depth.view = r->shadow_depth_color.view;
-    raw_depth.loadOp = WGPULoadOp_Clear; raw_depth.storeOp = WGPUStoreOp_Store;
+    raw_depth.loadOp = WGPULoadOp_Clear;
+    raw_depth.storeOp = WGPUStoreOp_Store;
     raw_depth.clearValue = (WGPUColor){1, 1, 1, 1};
-    if (r->shadow_mode == ShadowSoft) {
-      shadow_pass.colorAttachmentCount = 1; shadow_pass.colorAttachments = &raw_depth;
-    }
+    WGPURenderPassDescriptor shadow_pass = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    shadow_pass.depthStencilAttachment = &shadow_depth;
+    shadow_pass.colorAttachmentCount = 1;
+    shadow_pass.colorAttachments = &raw_depth;
     WGPURenderPassEncoder shadow_draw = wgpuCommandEncoderBeginRenderPass(encoder, &shadow_pass);
     wgpuRenderPassEncoderSetBindGroup(shadow_draw, 0, r->scene_group, 0, NULL);
     wgpuRenderPassEncoderSetVertexBuffer(shadow_draw, 0, r->vertices, 0, (size_t)r->vertex_count * VERTEX_STRIDE);
@@ -1976,7 +2072,7 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
         wgpuRenderPassEncoderSetBindGroup(shadow_draw, 1, m->group, 0, NULL);
         group1_bound = 1;
       }
-      wgpuRenderPassEncoderDrawIndexed(shadow_draw, (uint32_t)m->count, 1, (uint32_t)m->first, 0, (uint32_t)sample);
+      wgpuRenderPassEncoderDrawIndexed(shadow_draw, (uint32_t)m->count, 1, (uint32_t)m->first, 0, 0);
     }
     wgpuRenderPassEncoderEnd(shadow_draw);
     DROP(RenderPassEncoder, shadow_draw);
@@ -2023,7 +2119,7 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
       wgpuRenderPassEncoderSetBindGroup(draw, 1, m->group, 0, NULL);
       wgpuRenderPassEncoderDrawIndexed(draw, (uint32_t)m->count, 1, (uint32_t)m->first, 0, 0);
     }
-    if (r->studio) {
+    {
       for (int i = 0; i < r->material_count; i++) {
         Material *m = &r->materials[i];
         if (m->data[10] <= 0.f || m->data[11] <= 0.f) continue;
@@ -2055,18 +2151,16 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
       wgpuRenderPassEncoderDrawIndexed(draw, (uint32_t)m->count, 1, (uint32_t)m->first, 0, 0);
     }
     // Anime see-through bangs pass: occluded front-facing eyebrows/eyelashes transmit softly through hair.
-    if (r->studio) {
-      for (int i = 0; i < r->material_count; i++) {
-        Material *m = &r->materials[i];
-        if (m->data[24] <= 0.f) continue;
-        if (!material_visible(r, m, 0.05f, INFINITY)) continue;
-        if (cur_pipe != r->brow_bleed) {
-          wgpuRenderPassEncoderSetPipeline(draw, r->brow_bleed);
-          cur_pipe = r->brow_bleed;
-        }
-        wgpuRenderPassEncoderSetBindGroup(draw, 1, m->group, 0, NULL);
-        wgpuRenderPassEncoderDrawIndexed(draw, (uint32_t)m->count, 1, (uint32_t)m->first, 0, 0);
+    for (int i = 0; i < r->material_count; i++) {
+      Material *m = &r->materials[i];
+      if (m->data[24] <= 0.f) continue;
+      if (!material_visible(r, m, 0.05f, INFINITY)) continue;
+      if (cur_pipe != r->brow_bleed) {
+        wgpuRenderPassEncoderSetPipeline(draw, r->brow_bleed);
+        cur_pipe = r->brow_bleed;
       }
+      wgpuRenderPassEncoderSetBindGroup(draw, 1, m->group, 0, NULL);
+      wgpuRenderPassEncoderDrawIndexed(draw, (uint32_t)m->count, 1, (uint32_t)m->first, 0, 0);
     }
     wgpuRenderPassEncoderEnd(draw);
     DROP(RenderPassEncoder, draw);
@@ -2121,21 +2215,21 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
     DROP(RenderPassEncoder, draw);
   }
 
-  // Optional half-resolution separable HDR bloom passes.
+  // Optional HDR bloom: downsample chain from the scene, then accumulate back up to half resolution.
   if (bloom_active) {
-    WGPUTextureView targets[2] = {r->bloom_a.view, r->bloom_b.view};
-    WGPUBindGroup groups[2] = {r->bloom_group_h, r->bloom_group_v};
-    for (int b = 0; b < 2; b++) {
+    for (int pass = 0; pass < 2 * r->bloom_levels - 1; pass++) {
+      int down = pass < r->bloom_levels;
+      int level = down ? pass : 2 * r->bloom_levels - 2 - pass;
       WGPURenderPassColorAttachment att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-      att.view = targets[b];
+      att.view = down ? r->bloom_down[level].view : r->bloom_up[level].view;
       att.loadOp = WGPULoadOp_Clear;
       att.storeOp = WGPUStoreOp_Store;
-      WGPURenderPassDescriptor pass = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-      pass.colorAttachmentCount = 1;
-      pass.colorAttachments = &att;
-      WGPURenderPassEncoder draw = wgpuCommandEncoderBeginRenderPass(encoder, &pass);
-      wgpuRenderPassEncoderSetPipeline(draw, r->bloom_pipeline);
-      wgpuRenderPassEncoderSetBindGroup(draw, 0, groups[b], 0, NULL);
+      WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+      pass_desc.colorAttachmentCount = 1;
+      pass_desc.colorAttachments = &att;
+      WGPURenderPassEncoder draw = wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+      wgpuRenderPassEncoderSetPipeline(draw, down ? r->bloom_pipeline : r->bloom_up_pipeline);
+      wgpuRenderPassEncoderSetBindGroup(draw, 0, r->bloom_groups[down ? level : BLOOM_LEVELS + level], 0, NULL);
       wgpuRenderPassEncoderDraw(draw, 3, 1, 0, 0);
       wgpuRenderPassEncoderEnd(draw);
       DROP(RenderPassEncoder, draw);
@@ -2143,30 +2237,43 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
   }
 
   {
-    WGPUComputePassEncoder resolve_pass =
-        wgpuCommandEncoderBeginComputePass(encoder, NULL);
+    WGPUComputePassEncoder resolve_pass = wgpuCommandEncoderBeginComputePass(encoder, NULL);
     wgpuComputePassEncoderSetPipeline(resolve_pass, r->resolve);
-    wgpuComputePassEncoderSetBindGroup(resolve_pass, 0, r->adaptive_group, 0, NULL);
+    wgpuComputePassEncoderSetBindGroup(resolve_pass, 0, r->resolve_group, 0, NULL);
     wgpuComputePassEncoderDispatchWorkgroups(resolve_pass, (uint32_t)(width / 8), (uint32_t)(height / 8), 1);
     wgpuComputePassEncoderEnd(resolve_pass);
     DROP(ComputePassEncoder, resolve_pass);
   }
+  // Separate compute passes enforce strict storage-buffer memory barriers on GL backends.
+  {
+    WGPUComputePassEncoder sample_pass = wgpuCommandEncoderBeginComputePass(encoder, NULL);
+    wgpuComputePassEncoderSetPipeline(sample_pass, r->downsample);
+    wgpuComputePassEncoderSetBindGroup(sample_pass, 0, r->resolve_group, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(sample_pass, (uint32_t)(grid_width / 8), (uint32_t)(grid_height / 8), 1);
+    if (r->graphics_group) {
+      wgpuComputePassEncoderSetBindGroup(sample_pass, 0, r->graphics_group, 0, NULL);
+      wgpuComputePassEncoderDispatchWorkgroups(sample_pass, (uint32_t)((r->out_width + 7) / 8),
+                                               (uint32_t)((r->out_height + 7) / 8), 1);
+    }
+    wgpuComputePassEncoderEnd(sample_pass);
+    DROP(ComputePassEncoder, sample_pass);
+  }
+  size_t cell_bytes = (size_t)grid_width * grid_height / 128 * 20;
   if (output_mode != 2) {
-    // Separate compute pass enforces a strict storage-buffer memory barrier on GL backends.
-    WGPUComputePassEncoder fit_pass =
-        wgpuCommandEncoderBeginComputePass(encoder, NULL);
+    WGPUComputePassEncoder fit_pass = wgpuCommandEncoderBeginComputePass(encoder, NULL);
     wgpuComputePassEncoderSetPipeline(fit_pass, r->adaptive);
     wgpuComputePassEncoderSetBindGroup(fit_pass, 0, r->adaptive_group, 0, NULL);
-    wgpuComputePassEncoderDispatchWorkgroups(fit_pass, (uint32_t)(width / 8), (uint32_t)(height / 16), 1);
+    wgpuComputePassEncoderDispatchWorkgroups(fit_pass, (uint32_t)(grid_width / 8), (uint32_t)(grid_height / 16), 1);
     wgpuComputePassEncoderEnd(fit_pass);
     DROP(ComputePassEncoder, fit_pass);
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, r->cells, 0, r->staging, 0, cell_bytes);
   }
-  if (output_mode != 2)
-    wgpuCommandEncoderCopyBufferToBuffer(encoder, r->cells, 0, r->staging, 0,
-        (size_t)width * height / 128 * 20);
-  if (output_mode)
+  if (output_mode == 1 || output_mode == 2)
     wgpuCommandEncoderCopyBufferToBuffer(encoder, r->resolved, 0, r->staging,
-        output_mode == 2 ? 0 : (size_t)width * height / 128 * 20, (size_t)width * height * 8);
+        output_mode == 2 ? 0 : cell_bytes, (size_t)grid_width * grid_height * 8);
+  if (output_mode == 3)
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, r->graphics, 0, r->staging, cell_bytes,
+        (size_t)r->out_width * r->out_height * 8);
   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
   wgpuQueueSubmit(r->queue, 1, &commands);
   DROP(CommandBuffer, commands);
@@ -2217,7 +2324,8 @@ API int avatar_gpu_wait_cells(Renderer *r) {
 static int collect(Renderer *r, uint32_t *out, size_t bytes,
                    uint32_t *samples, size_t sample_bytes) {
   size_t cell_bytes = r->output_mode == 2 ? 0 : (size_t)r->width * r->height / 128 * 20;
-  size_t required_samples = r->output_mode ? (size_t)r->width * r->height * 8 : 0;
+  size_t required_samples = r->output_mode == 3 ? (size_t)r->out_width * r->out_height * 8 :
+                            r->output_mode ? (size_t)r->width * r->height * 8 : 0;
   if (!r->readback || atomic_load(&r->readback->state) != 1 ||
       atomic_load(&r->lifecycle.failed) || (cell_bytes && (!out || bytes < cell_bytes)) ||
       (required_samples && (!samples || sample_bytes < required_samples)))
@@ -2241,7 +2349,8 @@ API int avatar_gpu_collect_cells(Renderer *r, uint32_t *out, size_t bytes) {
 
 API int avatar_gpu_collect_capture(Renderer *r, uint32_t *out, size_t bytes,
                                    uint32_t *samples, size_t sample_bytes) {
-  if (r->output_mode != 1) return fail(r, "No diagnostic capture was submitted.");
+  if (r->output_mode != 1 && r->output_mode != 3)
+    return fail(r, "No diagnostic capture or graphics frame was submitted.");
   return collect(r, out, bytes, samples, sample_bytes);
 }
 
@@ -2250,20 +2359,32 @@ API int avatar_gpu_submit_cells(Renderer *r, const float *vertices, int columns,
   if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024)
     return fail(r, "Invalid terminal grid dimensions.");
   if (vertices) return fail(r, "CPU vertex uploads are unsupported.");
-  return submit(r, columns * 8, rows * 16, p, 0);
+  return submit(r, columns * 8, rows * 16, 2, 0, 0, p, 0);
 }
 
 API int avatar_gpu_submit_capture(Renderer *r, int columns, int rows, const float *p) {
   if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024 ||
       (size_t)columns * rows > 262144)
     return fail(r, "Invalid diagnostic grid dimensions.");
-  return submit(r, columns * 8, rows * 16, p, 1);
+  return submit(r, columns * 8, rows * 16, 2, 0, 0, p, 1);
+}
+
+/* Graphics frames return fitted cells for hit-testing plus pixels area-filtered to width x height. */
+API int avatar_gpu_submit_graphics(Renderer *r, int columns, int rows, int width, int height, const float *p) {
+  if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024 ||
+      (size_t)columns * rows > 262144)
+    return fail(r, "Invalid graphics grid dimensions.");
+  if (width < 1 || height < 1 || width > 8192 || height > 8192 || (size_t)width * height > 8388608)
+    return fail(r, "Invalid graphics output dimensions.");
+  int scale_x = (width + columns * 8 - 1) / (columns * 8), scale_y = (height + rows * 16 - 1) / (rows * 16);
+  int scale = scale_x > scale_y ? scale_x : scale_y;
+  return submit(r, columns * 8, rows * 16, scale < 2 ? 2 : scale, width, height, p, 3);
 }
 
 API int avatar_gpu_submit_pixels(Renderer *r, int width, int height, const float *p) {
   if (width < 8 || height < 16 || width > 8192 || height > 8192)
     return fail(r, "Invalid pixel viewport dimensions.");
-  return submit(r, width, height, p, 2);
+  return submit(r, width, height, 2, 0, 0, p, 2);
 }
 
 API int avatar_gpu_collect_pixels(Renderer *r, uint32_t *samples, size_t bytes) {

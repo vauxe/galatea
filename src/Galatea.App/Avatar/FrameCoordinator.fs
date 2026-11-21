@@ -177,7 +177,6 @@ module FrameAcceptance =
         && a.ActionStart = b.ActionStart
         && a.Expression = b.Expression
         && a.SpeakingUntil = b.SpeakingUntil
-        && a.Light = b.Light
         && a.Mode = b.Mode
 
 /// Runs independently from terminal output. The capture callback reads an immutable input snapshot.

@@ -299,7 +299,6 @@ let capture name (state: SceneState) =
                speakingUntil = state.SpeakingUntil
                pan = [| state.Pan.X; state.Pan.Y; state.Pan.Z |]
                gaze = [| state.Gaze.X; state.Gaze.Y |]
-               light = state.Light
                occupiedSamples = occupied
                modelRgbRmse = sqrt (squaredError / float (occupied * 3)) |}
     )
@@ -315,8 +314,7 @@ try
           "left", { Scene.initial with Yaw = -0.75f }
           "right", { Scene.initial with Yaw = 0.75f }
           "side", { Scene.initial with Yaw = 1.5f }
-          "full", Scene.fullView Scene.initial
-          "warm", { Scene.initial with Light = 1 } ] do
+          "full", Scene.fullView Scene.initial ] do
         renderer.Reset()
 
         let settled =

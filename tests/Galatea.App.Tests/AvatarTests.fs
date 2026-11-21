@@ -24,7 +24,6 @@ let private options =
       Glyphs = AvatarGlyphMode.Full
       Layout = AvatarStageMode.Split
       Gpu = None
-      Lighting = AvatarLighting.Studio
       RenderFps = 60.
       OutputFps = 60. }
 
@@ -195,13 +194,17 @@ type private FakeRenderer(?fail: bool, ?graphicsPng: string) =
 
                     new CellFrame(request.Columns, request.Rows, png, graphicsFormat = GraphicsFormat.KittyPng)
                 elif request.State.Mode = AvatarRenderMode.Sixel then
-                    let srcW = request.Columns * 8
-                    let srcH = request.Rows * 16
+                    let srcW, srcH =
+                        GpuRaster.graphicsOutputSize
+                            request.Columns
+                            request.Rows
+                            request.CellPixelWidth
+                            request.CellPixelHeight
+
                     let samples = Array.create (srcW * srcH * 2) 0x00c8e063u
 
                     let struct (utf8Buf, utf8Len) =
-                        lock gate (fun () ->
-                            sixelEncoder.EncodeUtf8 request.CellPixelWidth request.CellPixelHeight srcW srcH samples)
+                        lock gate (fun () -> sixelEncoder.EncodeUtf8 srcW srcH samples)
 
                     new CellFrame(
                         request.Columns,
@@ -413,6 +416,12 @@ let tests =
                           JsonSerializer.Serialize
                               {| model = options.Model
                                  display = "terminal" |}
+                          JsonSerializer.Serialize
+                              {| model = options.Model
+                                 lighting = "authored" |}
+                          JsonSerializer.Serialize
+                              {| model = options.Model
+                                 lighting = "studio" |}
                           "[]" ] do
                         use document = JsonDocument.Parse json
                         Expect.throws (fun () -> AvatarOptions.parse document.RootElement |> ignore) "strict options"
@@ -420,32 +429,15 @@ let tests =
                     let saved = AvatarOptions.toJson (Some options)
                     Expect.equal (AvatarOptions.parse saved) (Some options) "round trip"
 
-                    let authored =
-                        { options with
-                            Lighting = AvatarLighting.Authored }
-
-                    Expect.equal
-                        (AvatarOptions.toJson (Some authored) |> AvatarOptions.parse)
-                        (Some authored)
-                        "authored lighting"
-
-                    Expect.throws
-                        (fun () ->
-                            AvatarOptions.validate
-                                { authored with
-                                    Materials = Some options.Model }
-                            |> ignore)
-                        "profile needs studio"
-
                     use minimal =
                         JsonDocument.Parse(JsonSerializer.Serialize {| model = options.Model |})
 
                     let defaults = AvatarOptions.parse minimal.RootElement |> Option.get
 
                     Expect.equal
-                        (defaults.RenderFps, defaults.OutputFps, defaults.Lighting, defaults.Glyphs)
-                        (60., 60., AvatarLighting.Studio, AvatarGlyphMode.Full)
-                        "rate lighting and glyph defaults"
+                        (defaults.RenderFps, defaults.OutputFps, defaults.Graphics, defaults.Glyphs)
+                        (60., 60., AvatarGraphics.Auto, AvatarGlyphMode.Full)
+                        "rate graphics and glyph defaults"
 
                     let braille =
                         { options with
@@ -455,6 +447,20 @@ let tests =
                         (AvatarOptions.toJson (Some braille) |> AvatarOptions.parse)
                         (Some braille)
                         "braille glyph mode round-trips"
+
+                    use brailleMinimal =
+                        JsonDocument.Parse(
+                            JsonSerializer.Serialize
+                                {| model = options.Model
+                                   glyphs = "braille" |}
+                        )
+
+                    let parsedBraille = AvatarOptions.parse brailleMinimal.RootElement |> Option.get
+
+                    Expect.equal
+                        (parsedBraille.Graphics, parsedBraille.Glyphs)
+                        (AvatarGraphics.Off, AvatarGlyphMode.Braille)
+                        "braille without graphics defaults graphics off"
 
                     Expect.throws
                         (fun () ->
@@ -472,8 +478,30 @@ let tests =
                             |> ignore)
                         "braille and sixel graphics modes are mutually exclusive"
 
+                    let autoConfigured =
+                        { options with
+                            Graphics = AvatarGraphics.Auto }
+
+                    let autoJson = AvatarOptions.toJson (Some autoConfigured)
+                    Expect.isFalse (autoJson.TryGetProperty("graphics") |> fst) "default auto graphics omitted"
+                    Expect.equal (AvatarOptions.parse autoJson) (Some autoConfigured) "auto graphics round-trips"
+
+                    for rawGraphics in [ "true"; "\"auto\"" ] do
+                        use doc =
+                            JsonDocument.Parse(
+                                sprintf
+                                    """{"model":%s,"graphics":%s}"""
+                                    (JsonSerializer.Serialize options.Model)
+                                    rawGraphics
+                            )
+
+                        Expect.equal
+                            (AvatarOptions.parse doc.RootElement |> Option.get).Graphics
+                            AvatarGraphics.Auto
+                            "explicit auto graphics"
+
                     for gfxMode, expectedJson in
-                        [ AvatarGraphics.Auto, "true"
+                        [ AvatarGraphics.Off, "false"
                           AvatarGraphics.Kitty, "\"kitty\""
                           AvatarGraphics.Sixel, "\"sixel\"" ] do
                         let configured = { options with Graphics = gfxMode }
@@ -1177,19 +1205,29 @@ let tests =
                         renderedResize
                         "\u001b_Ga=d,d=i,i=42,q=2\u001b\\"
                         "terminal resize deletes lingering Kitty placement"
-                testCase
-                    "Sixel adaptive 64-color encoder resamples cell pixels RLE-compresses and erases without Kitty APC"
+                testCase "Graphics output covers cells at their pixel size within the pixel cap"
                 <| fun () ->
-                    // 4x2 cells (32x32 source pixels) resampled to Windows Terminal 10x20 cell pixels (40x40 output).
+                    Expect.equal (GpuRaster.graphicsOutputSize 4 2 10 20) (40, 40) "cell pixel size is used directly"
+                    Expect.equal (GpuRaster.graphicsOutputSize 4 2 0 0) (4, 2) "pixel sizes clamp to at least one"
+
+                    let width, height = GpuRaster.graphicsOutputSize 1024 256 20 40
+                    Expect.isLessThanOrEqual (int64 width * int64 height) 8_388_608L "pixel cap holds"
+                    Expect.isLessThanOrEqual width 8192 "width limit holds"
+                    Expect.isLessThanOrEqual height 8192 "height limit holds"
+                    Expect.isTrue (abs (float width / float height - 2.0) < 0.01) "aspect ratio is kept"
+                testCase
+                    "Sixel adaptive 64-color encoder keeps cell-sized pixels RLE-compresses and erases without Kitty APC"
+                <| fun () ->
+                    // 4x2 cells rendered at Windows Terminal 10x20 cell pixels (40x40 source and output).
                     let cols, rows = 4, 2
-                    let srcW, srcH = cols * 8, rows * 16
+                    let srcW, srcH = GpuRaster.graphicsOutputSize cols rows 10 20
                     let samples = Array.zeroCreate<uint32> (srcW * srcH * 2)
 
                     // Populate > 300 distinct gradient colors plus a bright cyan eye highlight to exercise 256-box median cut.
                     for y = 0 to srcH - 1 do
                         for x = 0 to srcW - 1 do
                             let r, g, b =
-                                if x >= 12 && x <= 19 && y >= 10 && y <= 21 then
+                                if x >= 15 && x <= 24 && y >= 12 && y <= 27 then
                                     99, 224, 200
                                 else
                                     (x * 7) &&& 255, (y * 8) &&& 255, ((x + y) * 4) &&& 255
@@ -1197,7 +1235,7 @@ let tests =
                             samples[(y * srcW + x) * 2] <- uint32 r ||| (uint32 g <<< 8) ||| (uint32 b <<< 16)
 
                     let encoder = SixelCodec.Encoder()
-                    let struct (utf8Buf, utf8Len) = encoder.EncodeUtf8 10 20 srcW srcH samples
+                    let struct (utf8Buf, utf8Len) = encoder.EncodeUtf8 srcW srcH samples
 
                     use frame =
                         new CellFrame(
@@ -1221,7 +1259,7 @@ let tests =
                     Expect.stringStarts
                         sixelText
                         "\u001bP0;1;0q\"1;1;40;40#"
-                        "DCS header specifies P2=1 and resampled 40x40 raster attributes"
+                        "DCS header specifies P2=1 and 40x40 raster attributes"
 
                     Expect.isTrue (sixelText.EndsWith("\u001b\\", StringComparison.Ordinal)) "Sixel ends with ST"
                     Expect.isFalse (sixelText.EndsWith("-\u001b\\", StringComparison.Ordinal)) "no trailing graphics LF"
@@ -1403,8 +1441,7 @@ let tests =
 
                                     File.WriteAllText(profilePath, json)
 
-                                    let settings =
-                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    let settings = MaterialProfile.load loaded (Some profilePath)
 
                                     Expect.equal
                                         (settings.Materials |> Array.map _.Role)
@@ -1435,7 +1472,7 @@ let tests =
                                         )
 
                                     File.WriteAllText(profilePath, toonJson)
-                                    let toon = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    let toon = MaterialProfile.load loaded (Some profilePath)
 
                                     Expect.equal
                                         toon.Materials[0].Toon
@@ -1455,8 +1492,7 @@ let tests =
 
                                     File.WriteAllText(profilePath, painted)
 
-                                    let paint =
-                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    let paint = MaterialProfile.load loaded (Some profilePath)
 
                                     Expect.equal
                                         paint.Materials[0].Layers[4..7]
@@ -1471,37 +1507,18 @@ let tests =
 
                                     File.WriteAllText(profilePath, extended)
 
-                                    let studio =
-                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    let studio = MaterialProfile.load loaded (Some profilePath)
 
                                     Expect.equal
                                         studio.Lighting[12..13]
                                         [| 0.9f; 0.2f |]
                                         "explicit studio reflection and angular radius"
 
-                                    for samples in [ 0; 8; 16 ] do
-                                        File.WriteAllText(
-                                            profilePath,
-                                            extended.Replace(
-                                                "\"key\":1.2",
-                                                sprintf "\"key\":1.2,\"shadowSamples\":%d" samples
-                                            )
-                                        )
-
-                                        let sampled =
-                                            MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
-
-                                        Expect.equal
-                                            sampled.Lighting[14]
-                                            (float32 samples)
-                                            "explicit emitter sample count"
-
                                     let reject name (content: string) =
                                         File.WriteAllText(profilePath, content)
 
                                         Expect.throws
-                                            (fun () ->
-                                                MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
+                                            (fun () -> MaterialProfile.load loaded (Some profilePath) |> ignore)
                                             name
 
                                     reject "wrong model fingerprint" (json.Replace(digest, String.replicate 64 "0"))
@@ -1561,15 +1578,19 @@ let tests =
                                         "unknown lighting field"
                                         (json.Replace("\"key\":1.2", "\"key\":1.2,\"unknown\":1"))
 
+                                    reject
+                                        "removed shadowSamples field"
+                                        (json.Replace("\"key\":1.2", "\"key\":1.2,\"shadowSamples\":16"))
+
+                                    reject
+                                        "removed tonemap field"
+                                        (json.Replace("\"key\":1.2", "\"key\":1.2,\"tonemap\":\"agx\""))
+
                                     for field, value in
                                         [ "reflection", "-0.1"
                                           "reflection", "4.1"
                                           "sourceRadius", "-0.1"
-                                          "sourceRadius", "0.36"
-                                          "shadowSamples", "-1"
-                                          "shadowSamples", "4"
-                                          "shadowSamples", "8.5"
-                                          "shadowSamples", "32" ] do
+                                          "sourceRadius", "0.36" ] do
                                         reject
                                             "invalid studio lighting range"
                                             (json.Replace("\"key\":1.2", "\"key\":1.2,\"" + field + "\":" + value))
@@ -1581,7 +1602,6 @@ let tests =
                                         (fun () ->
                                             MaterialProfile.load
                                                 { loaded with SourceSha256 = None }
-                                                (Some true)
                                                 (Some profilePath)
                                             |> ignore)
                                         "unidentified model cannot use a pinned profile"
@@ -1598,19 +1618,7 @@ let tests =
                                                        wrap = 0.2f
                                                        authoredBlend = 0.25f |} |} |}
 
-                                    File.WriteAllText(profilePath, legacy)
-                                    let old = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
-
-                                    Expect.equal
-                                        old.Materials[0].Surface
-                                        old.Materials[1].Surface
-                                        "legacy name mapping is preserved"
-
-                                    return
-                                        Expect.equal
-                                            old.Materials[0].Surface
-                                            [| 0.4f; 0.f; 0.03f; 0.2f; 0.f; 0.25f; 1.f; 0.f |]
-                                            "legacy optical values are preserved"
+                                    return reject "legacy unversioned profile is rejected" legacy
                                 })
 
                     }
@@ -2527,8 +2535,7 @@ let tests =
                                                    exposure = 1.f
                                                    ao = 0.4f
                                                    bloom = 0.25f
-                                                   hairShadow = 0.35f
-                                                   tonemap = "agx" |}
+                                                   hairShadow = 0.35f |}
                                                materials =
                                                 [| {| index = 0
                                                       name = "material"
@@ -2549,29 +2556,19 @@ let tests =
 
                                     File.WriteAllText(profilePath, validJson)
 
-                                    let parsed =
-                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    let parsed = MaterialProfile.load loaded (Some profilePath)
 
-                                    Expect.equal parsed.Post [| 0.4f; 0.25f; 0.35f; 1.f |] "post-processing parsed"
+                                    Expect.equal parsed.Post [| 0.4f; 0.25f; 0.35f; 0.f |] "post-processing parsed"
                                     Expect.isTrue parsed.Materials[0].Normal.IsSome "normalMap loaded"
                                     Expect.isTrue parsed.Materials[0].Sdf.IsSome "sdfMap loaded"
 
-                                    // Orphan normalStrength without normalMap and invalid tonemap must fail.
+                                    // Orphan normalStrength without normalMap must fail.
                                     let orphanNormal = validJson.Replace("\"normalMap\":\"map.bmp\",", "")
                                     File.WriteAllText(profilePath, orphanNormal)
 
                                     Expect.throws
-                                        (fun () ->
-                                            MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
+                                        (fun () -> MaterialProfile.load loaded (Some profilePath) |> ignore)
                                         "normalStrength requires normalMap"
-
-                                    let badTonemap = validJson.Replace("\"agx\"", "\"reinhard\"")
-                                    File.WriteAllText(profilePath, badTonemap)
-
-                                    Expect.throws
-                                        (fun () ->
-                                            MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
-                                        "invalid tonemap rejected"
 
                                     // Runtime font calibration check when a host TTF is available.
                                     let defaultAtlas =
@@ -2717,7 +2714,7 @@ let tests =
                                             Joints = [||]
                                             Height = 15.8f }
 
-                                    let inferred = MaterialProfile.load humanoid (Some true) None |> Option.get
+                                    let inferred = MaterialProfile.load humanoid None
                                     Expect.equal inferred.Materials.Length 6 "all humanoid materials classified"
                                     Expect.equal inferred.Materials[0].Role MaterialProfile.Role.Eye "eye inferred"
                                     Expect.isGreaterThan inferred.Materials[0].Anime[3] 0.1f "iris parallax enabled"
@@ -2761,17 +2758,13 @@ let tests =
 
                                     File.WriteAllText(seeThroughPath, v2WithSeeThrough "true")
 
-                                    let parsedBool =
-                                        MaterialProfile.load singleModel (Some true) (Some seeThroughPath)
-                                        |> Option.get
+                                    let parsedBool = MaterialProfile.load singleModel (Some seeThroughPath)
 
                                     Expect.isGreaterThan parsedBool.Materials[0].SeeThrough 0.2f "bool seeThrough"
 
                                     File.WriteAllText(seeThroughPath, v2WithSeeThrough "0.42")
 
-                                    let parsedNum =
-                                        MaterialProfile.load singleModel (Some true) (Some seeThroughPath)
-                                        |> Option.get
+                                    let parsedNum = MaterialProfile.load singleModel (Some seeThroughPath)
 
                                     Expect.floatClose
                                         Accuracy.medium
@@ -2782,9 +2775,7 @@ let tests =
                                     File.WriteAllText(seeThroughPath, v2WithSeeThrough "1.5")
 
                                     Expect.throws
-                                        (fun () ->
-                                            MaterialProfile.load singleModel (Some true) (Some seeThroughPath)
-                                            |> ignore)
+                                        (fun () -> MaterialProfile.load singleModel (Some seeThroughPath) |> ignore)
                                         "out-of-range seeThrough rejected"
 
                                     // 2. Horizontal skirt cross-joint (横ジョイント) bounds lateral pleat separation.

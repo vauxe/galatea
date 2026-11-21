@@ -269,7 +269,6 @@ module internal WorkerProcess =
             new StageRenderer.Renderer(
                 model,
                 ?gpu = options.Gpu,
-                studio = (options.Lighting = AvatarLighting.Studio),
                 ?materialProfile = options.Materials,
                 ?motionProfile = options.Motion,
                 ?fontPath = options.Font,
@@ -293,6 +292,8 @@ module internal WorkerProcess =
                         state,
                         columns,
                         rows,
+                        cellPixelWidth,
+                        cellPixelHeight,
                         pngScratch.EncodeUtf8,
                         graphicsFormat = GraphicsFormat.KittyPng
                     )
@@ -303,7 +304,9 @@ module internal WorkerProcess =
                         state,
                         columns,
                         rows,
-                        sixelEncoder.EncodeUtf8 cellPixelWidth cellPixelHeight,
+                        cellPixelWidth,
+                        cellPixelHeight,
+                        sixelEncoder.EncodeUtf8,
                         graphicsFormat = GraphicsFormat.SixelDcs
                     )
                 | AvatarRenderMode.Braille ->

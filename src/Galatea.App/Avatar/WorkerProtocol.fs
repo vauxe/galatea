@@ -27,7 +27,7 @@ module internal WorkerProtocol =
     let graphicsFrame = 6uy
     let sixelFrame = 7uy
     let controlLimit = 65536
-    let requestLimit = 86
+    let requestLimit = 82
     let maximumGraphicsFrameBytes = 8 * 1024 * 1024
 
     let private base64Chars =
@@ -183,12 +183,11 @@ module internal WorkerProtocol =
         BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(52, 8), state.SpeakingUntil)
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(60, 4), state.Gaze.X)
         BinaryPrimitives.WriteSingleLittleEndian(span.Slice(64, 4), state.Gaze.Y)
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(68, 4), state.Light)
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(72, 4), renderModeCode state.Mode)
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(76, 4), request.Columns)
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(80, 4), request.Rows)
-        span[84] <- byte request.CellPixelWidth
-        span[85] <- byte request.CellPixelHeight
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(68, 4), renderModeCode state.Mode)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(72, 4), request.Columns)
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(76, 4), request.Rows)
+        span[80] <- byte request.CellPixelWidth
+        span[81] <- byte request.CellPixelHeight
         buf
 
     let private readFiniteSingle (span: ReadOnlySpan<byte>) offset =
@@ -236,19 +235,16 @@ module internal WorkerProtocol =
               Expression = readChoice span 48 expressions
               SpeakingUntil = readFiniteDouble span 52
               Gaze = Vector2(readFiniteSingle span 60, readFiniteSingle span 64)
-              Light = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(68, 4))
-              Mode = readChoice span 72 renderModes }
+              Mode = readChoice span 68 renderModes }
 
-        let columns = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(76, 4))
-        let rows = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(80, 4))
-        let cellPixelWidth = int span[84]
-        let cellPixelHeight = int span[85]
+        let columns = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(72, 4))
+        let rows = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(76, 4))
+        let cellPixelWidth = int span[80]
+        let cellPixelHeight = int span[81]
         dimensions columns rows |> ignore
 
         if
             state.Zoom <= 0.f
-            || state.Light < 0
-            || state.Light > 1
             || cellPixelWidth < 1
             || cellPixelWidth > 128
             || cellPixelHeight < 1

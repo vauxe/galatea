@@ -13,6 +13,10 @@ struct Options { columns: u32, rows: u32, reset: u32, reserved: u32 }
 @group(0) @binding(8) var bloomSampler: sampler;
 @group(0) @binding(10) var geometry: texture_2d<f32>;
 @group(0) @binding(11) var<uniform> frame: Frame;
+// Supersampled resolve output; `downsample` filters it into `resolved` at the requested size.
+@group(0) @binding(12) var<storage, read_write> resolvedHigh: array<vec2<u32>>;
+struct Resample { outSize: vec2<u32>, inSize: vec2<u32> }
+@group(0) @binding(13) var<uniform> resample: Resample;
 
 fn encode_srgb(c: vec3<f32>) -> vec3<f32> {
     let v = max(c, vec3(0.0));
@@ -46,15 +50,7 @@ fn agx_tonemap(linearRgb: vec3<f32>) -> vec3<f32> {
 }
 
 fn display_color(c: vec3<f32>) -> vec3<f32> {
-    if frame.studio.x == 0.0 { return c; }
-    let exposed = max(c * frame.environment.w, vec3(0.0));
-    if frame.post.w > 0.5 {
-        return agx_tonemap(exposed);
-    }
-    let peak = max(exposed.x, max(exposed.y, exposed.z));
-    let shoulder = 0.65;
-    let mapped = shoulder + (1.0 - shoulder) * (1.0 - exp(-max(peak - shoulder, 0.0) / (1.0 - shoulder)));
-    return exposed * select(1.0, mapped / max(peak, 0.00001), peak > shoulder);
+    return agx_tonemap(max(c * frame.environment.w, vec3(0.0)));
 }
 
 fn background(pos: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
@@ -62,8 +58,7 @@ fn background(pos: vec2<i32>, size: vec2<i32>) -> vec3<f32> {
     let dx = (p.x - f32(size.x) * 0.5) * frame.viewport.z / f32(size.y);
     let dy = p.y / f32(size.y);
     let halo = max(0.0, 1.0 - length(vec2(dx, dy - 0.4)));
-    var base = vec3(0.025, 0.04, 0.07) + vec3(0.035, 0.055, 0.075) * halo;
-    if frame.floorLight.z != 0.0 { base = vec3(0.105, 0.065, 0.12) + vec3(0.06, 0.025, 0.035) * halo; }
+    let base = vec3(0.025, 0.04, 0.07) + vec3(0.035, 0.055, 0.075) * halo;
     let shadowPos = vec2((p.x - frame.floorLight.x) * frame.viewport.z / (f32(size.y) * 0.19 * frame.viewport.w),
                          (p.y - frame.floorLight.y) / (f32(size.y) * 0.022 * frame.viewport.w));
     let shadow = 0.52 * exp(-2.0 * dot(shadowPos, shadowPos));
@@ -98,12 +93,12 @@ fn view_light_dir2d() -> vec2<f32> {
 }
 
 // Halo-free horizon/symmetric pair contact ambient occlusion in view space.
-fn contact_ao(pos: vec2<i32>, size: vec2<i32>, centerDepth: f32) -> f32 {
+fn contact_ao(pos: vec2<i32>, size: vec2<i32>, centerDepth: f32, ssScale: f32) -> f32 {
     if frame.post.x <= 0.0 || centerDepth <= 0.0 { return 1.0; }
     let modelScale = max(frame.projection.w, 1.0);
     let maxThickness = modelScale * 0.045;
     let minBias = centerDepth * 0.0025;
-    let radiusPx = clamp(f32(size.y) * 0.018 * frame.viewport.w, 2.0, 14.0);
+    let radiusPx = clamp(f32(size.y) * 0.018 * frame.viewport.w, 2.0 * ssScale, 14.0 * ssScale);
     var occlusion = 0.0;
     for (var i = 0u; i < 4u; i++) {
         let stepVec = spiral8[i] * radiusPx;
@@ -128,9 +123,9 @@ fn contact_ao(pos: vec2<i32>, size: vec2<i32>, centerDepth: f32) -> f32 {
 }
 
 // 8-tap silky screen-space depth-offset bangs shadow cast cleanly onto face, skin, & eye surfaces.
-fn hair_drop_shadow(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32, stepDir: vec2<f32>) -> f32 {
+fn hair_drop_shadow(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32, stepDir: vec2<f32>, ssScale: f32) -> f32 {
     if frame.post.z <= 0.0 || (role != 1u && role != 2u && role != 3u) || centerDepth <= 0.0 { return 0.0; }
-    let maxOffsetPx = clamp(f32(size.y) * 0.030 * frame.viewport.w, 3.0, 24.0);
+    let maxOffsetPx = clamp(f32(size.y) * 0.030 * frame.viewport.w, 3.0 * ssScale, 24.0 * ssScale);
     let maxDepthGap = max(frame.projection.w, 1.0) * 0.24;
     let perp = vec2(-stepDir.y, stepDir.x);
     var hit = 0.0;
@@ -153,11 +148,12 @@ fn hair_drop_shadow(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
 }
 
 // Depth-offset screen-space razor silhouette rim light (warm key sun rim + cool moonlight kick rim).
-fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32, baseAlbedo: vec3<f32>, stepDir: vec2<f32>) -> vec3<f32> {
+fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32, baseAlbedo: vec3<f32>, stepDir: vec2<f32>, ssScale: f32) -> vec3<f32> {
     let rimStrength = frame.environment.y;
     if rimStrength <= 0.0 || role == 3u || centerDepth <= 0.0 { return vec3(0.0); }
-    let resScale = clamp(f32(size.y) / 600.0, 0.75, 2.5);
-    let offsetPx = max(1.6, 2.1 * resScale);
+    let logicalH = f32(size.y) / ssScale;
+    let resScale = clamp(logicalH / 600.0, 0.75, 2.5);
+    let offsetPx = max(1.6, 2.1 * resScale) * ssScale;
     let depthJump = max(frame.projection.w, 1.0) * 0.042;
 
     // Sample outward toward key light (warm sun rim) and opposite shadow side (cool cyan kick rim).
@@ -200,7 +196,7 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
     let baseLinear = clamp(geomSample.gba, vec3(0.0), vec3(1.0));
 
     // Interior same-material subpixel luma-contrast tangent anti-aliasing smooths high-contrast cel terminators and catchlights without softening silhouettes.
-    if material != 0u && frame.studio.x != 0.0 && frame.head.w > 0.0 && coverage > 0.95 && all(pos > vec2(0)) && all(pos < size - vec2(1)) {
+    if material != 0u && frame.head.w > 0.0 && coverage > 0.95 && all(pos > vec2(0)) && all(pos < size - vec2(1)) {
         let pW = pos + vec2(-1, 0);
         let pE = pos + vec2(1, 0);
         let pN = pos + vec2(0, -1);
@@ -245,8 +241,10 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
         }
     }
 
+    let ssScale = max(1.0, f32(size.y) / f32(max(options.rows * 16u, 1u)));
+
     // Foreground-protected 8-tap Vogel disk portrait bokeh Depth-of-Field on distant rear hair/accessories in Close framing.
-    if material != 0u && frame.studio.x != 0.0 && frame.head.w > 0.0 && centerDepth > 0.0 {
+    if material != 0u && frame.head.w > 0.0 && centerDepth > 0.0 {
         let closeFactor = clamp((frame.projection.w * 0.465 - frame.projection.x) / max(frame.projection.w * 0.075, 0.01), 0.0, 1.0);
         if closeFactor > 0.0 {
             let forward = vec3(-frame.camera.y * frame.camera.z, frame.camera.w, frame.camera.x * frame.camera.z);
@@ -255,8 +253,9 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
             let farStart = focusDepth + frame.head.w * 0.85;
             if centerDepth > farStart {
                 let cocNorm = clamp((centerDepth - farStart) / max(frame.head.w * 2.1, 0.01), 0.0, 1.0);
-                let resScale = clamp(f32(size.y) / 360.0, 0.65, 3.0);
-                let radiusPx = cocNorm * closeFactor * 2.8 * resScale;
+                let logicalH = f32(size.y) / ssScale;
+                let resScale = clamp(logicalH / 360.0, 0.65, 3.0);
+                let radiusPx = cocNorm * closeFactor * 2.8 * resScale * ssScale;
                 if radiusPx >= 0.45 {
                     var accRgb = foreground;
                     var accW = 1.0;
@@ -282,19 +281,19 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
         }
     }
 
-    if material != 0u && frame.studio.x != 0.0 {
+    if material != 0u {
         let stepDir = view_light_dir2d();
-        let ao = contact_ao(pos, size, centerDepth);
+        let ao = contact_ao(pos, size, centerDepth, ssScale);
         foreground *= ao;
-        let hairShadow = hair_drop_shadow(pos, size, role, centerDepth, stepDir);
+        let hairShadow = hair_drop_shadow(pos, size, role, centerDepth, stepDir, ssScale);
         if hairShadow > 0.0 {
             foreground *= mix(vec3(1.0), vec3(0.74, 0.56, 0.61), hairShadow);
         }
-        foreground += screen_space_rim(pos, size, role, centerDepth, baseLinear, stepDir);
+        foreground += screen_space_rim(pos, size, role, centerDepth, baseLinear, stepDir, ssScale);
     }
 
     var bloomAdd = vec3(0.0);
-    if frame.studio.x != 0.0 && frame.post.y > 0.0 && coverage > 0.0 {
+    if frame.post.y > 0.0 && coverage > 0.0 {
         bloomAdd = textureSampleLevel(bloomTex, bloomSampler, (vec2<f32>(pos) + vec2(0.5)) / vec2<f32>(size), 0.0).rgb * frame.post.y;
     }
     let gradedFg = display_color(foreground + bloomAdd);
@@ -302,8 +301,10 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
     var rgb = encode_srgb(gradedFg * coverage + bgLinear * (1.0 - coverage));
 
     // Crisp internal material/depth crease ink complementing 4x MSAA inverted-hull silhouette outlines.
+    // Neighbors step by the supersampling scale so lines keep one grid sample of weight after downsampling.
     let strength = f32((pick.w >> 12u) & 15u) / 15.0;
-    if material != 0u && strength > 0.0 && all(pos > vec2(0)) && all(pos < size - vec2(1)) {
+    let inkStep = max(1, size.x / i32(max(options.columns * 8u, 1u)));
+    if material != 0u && strength > 0.0 && all(pos >= vec2(inkStep)) && all(pos < size - vec2(inkStep)) {
         var silhouette = 0.0;
         var internal = 0.0;
         let center = max(geomSample.r, 0.000001);
@@ -312,7 +313,7 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
             vec2(-1, -1), vec2(1, -1), vec2(-1, 1), vec2(1, 1)
         );
         for (var i = 0u; i < 8u; i++) {
-            let direction = directions[i];
+            let direction = directions[i] * inkStep;
             let weight = select(0.7071, 1.0, i < 4u);
             let other = textureLoad(picking, pos + direction, 0).x & 255u;
             if other == 0u {
@@ -331,11 +332,82 @@ fn screen_space_rim(pos: vec2<i32>, size: vec2<i32>, role: u32, centerDepth: f32
         let baseSrgb = encode_srgb(baseLinear);
         let luma = dot(baseSrgb, vec3(0.299, 0.587, 0.114));
         let saturated = clamp(mix(vec3(luma), baseSrgb, 1.55) * 0.36, vec3(0.03), vec3(0.65));
-        let effectiveTint = select(0.0, tintStrength, frame.studio.x != 0.0);
-        let edge = mix(authoredEdge, mix(authoredEdge, saturated, 0.80), effectiveTint);
+        let edge = mix(authoredEdge, mix(authoredEdge, saturated, 0.80), tintStrength);
         let amount = max(0.58 * silhouette, 0.34 * internal * smoothstep(0.5, 1.0, coverage)) * strength * coverage;
         rgb = mix(rgb, edge, amount);
     }
     let c = vec3<u32>(clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5));
-    resolved[id.y * u32(size.x) + id.x] = vec2(c.x | (c.y << 8u) | (c.z << 16u) | (material << 24u), pick.y | (pick.z << 16u));
+    resolvedHigh[id.y * u32(size.x) + id.x] = vec2(c.x | (c.y << 8u) | (c.z << 16u) | (material << 24u), pick.y | (pick.z << 16u));
+}
+
+fn decode_word(word: u32) -> vec3<f32> {
+    let c = vec3<f32>(vec3(word & 255u, (word >> 8u) & 255u, (word >> 16u) & 255u)) / 255.0;
+    return select(c / 12.92, pow((c + vec3(0.055)) / 1.055, vec3(2.4)), c > vec3(0.04045));
+}
+
+// Area-filters supersampled resolve output in linear light with exact fractional texel coverage on downsampled
+// axes and linear interpolation on upsampled axes. Picking takes the covered sample nearest the center.
+@compute @workgroup_size(8, 8) fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
+    let outSize = resample.outSize;
+    let inSize = resample.inSize;
+    if any(id.xy >= outSize) { return; }
+    if all(outSize == inSize) {
+        resolved[id.y * outSize.x + id.x] = resolvedHigh[id.y * inSize.x + id.x];
+        return;
+    }
+    let scale = vec2<f32>(inSize) / vec2<f32>(outSize);
+    let center = (vec2<f32>(id.xy) + vec2(0.5)) * scale;
+    let nearest = min(vec2<u32>(center), inSize - vec2(1u));
+    var pickWord = resolvedHigh[nearest.y * inSize.x + nearest.x];
+    var bestMaterial = pickWord.x >> 24u;
+
+    let upX = outSize.x > inSize.x;
+    let upY = outSize.y > inSize.y;
+    let f0 = vec2<f32>(id.xy) * scale;
+    let f1 = vec2<f32>(id.xy + vec2(1u)) * scale;
+    let p = clamp(center - vec2(0.5), vec2(0.0), vec2<f32>(inSize - vec2(1u)));
+    let p0 = vec2<u32>(p);
+    let t = p - vec2<f32>(p0);
+
+    let loX = select(min(u32(floor(f0.x)), inSize.x - 1u), p0.x, upX);
+    let hiX = select(min(max(loX + 1u, u32(ceil(f1.x))), inSize.x), min(p0.x + 2u, inSize.x), upX);
+    let loY = select(min(u32(floor(f0.y)), inSize.y - 1u), p0.y, upY);
+    let hiY = select(min(max(loY + 1u, u32(ceil(f1.y))), inSize.y), min(p0.y + 2u, inSize.y), upY);
+
+    var bestDistance = 1e30;
+    var sum = vec3(0.0);
+    var weightSum = 0.0;
+    for (var y = loY; y < hiY; y++) {
+        let wy = select(
+            max(0.0, min(f1.y, f32(y + 1u)) - max(f0.y, f32(y))),
+            select(t.y, 1.0 - t.y, y == loY),
+            upY
+        );
+        if wy <= 0.0 { continue; }
+        for (var x = loX; x < hiX; x++) {
+            let wx = select(
+                max(0.0, min(f1.x, f32(x + 1u)) - max(f0.x, f32(x))),
+                select(t.x, 1.0 - t.x, x == loX),
+                upX
+            );
+            let w = wx * wy;
+            if w <= 0.0 { continue; }
+            let word = resolvedHigh[y * inSize.x + x];
+            sum += decode_word(word.x) * w;
+            weightSum += w;
+            if !upX && !upY {
+                let material = word.x >> 24u;
+                let offset = vec2<f32>(f32(x), f32(y)) + vec2(0.5) - center;
+                let distance = dot(offset, offset);
+                if material != 0u && distance < bestDistance {
+                    bestDistance = distance;
+                    bestMaterial = material;
+                    pickWord = word;
+                }
+            }
+        }
+    }
+    let rgb = encode_srgb(sum / max(weightSum, 1e-6));
+    let c = vec3<u32>(clamp(rgb, vec3(0.0), vec3(1.0)) * 255.0 + vec3(0.5));
+    resolved[id.y * outSize.x + id.x] = vec2(c.x | (c.y << 8u) | (c.z << 16u) | (bestMaterial << 24u), pickWord.y);
 }

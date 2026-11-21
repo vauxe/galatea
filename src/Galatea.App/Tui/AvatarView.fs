@@ -453,9 +453,7 @@ type internal AvatarView
                                "Click character: nod / wave | Double-click character: reset"
                                "Bottom bar buttons switch Chars/Braille/Graphics & Split/Cinema/Full"
                                "In Full mode, just start typing anywhere to message Galatea"
-                               "Lighting: "
-                               + string<AvatarLighting> options.Lighting
-                               + " · Mode: "
+                               "Mode: "
                                + string<AvatarRenderMode> state.Mode
                                + " · Stage: "
                                + string<AvatarStageMode> stageMode

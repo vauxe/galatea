@@ -119,11 +119,9 @@ module MaterialProfile =
         use profile = JsonDocument.Parse input
         let settings = profile.RootElement
 
-        let strict =
-            match settings.TryGetProperty "version" with
-            | false, _ -> false
-            | true, value when value.ValueKind = JsonValueKind.Number && value.GetInt32() = 2 -> true
-            | _ -> invalidArg "materialProfile" "Unsupported material profile version."
+        match settings.TryGetProperty "version" with
+        | true, value when value.ValueKind = JsonValueKind.Number && value.GetInt32() = 2 -> ()
+        | _ -> invalidArg "materialProfile" "Unsupported material profile version."
 
         let fields allowed (element: JsonElement) =
             if element.ValueKind <> JsonValueKind.Object then
@@ -138,19 +136,18 @@ module MaterialProfile =
                 if not (List.contains field.Name allowed) then
                     invalidArg "materialProfile" ("Unknown material profile field: " + field.Name)
 
-        if strict then
-            fields [ "version"; "model"; "modelSha256"; "lighting"; "materials" ] settings
+        fields [ "version"; "model"; "modelSha256"; "lighting"; "materials" ] settings
 
-            let fingerprint =
-                settings.GetProperty("modelSha256").GetString()
-                |> Option.ofObj
-                |> Option.defaultWith (fun () -> invalidArg "materialProfile" "modelSha256 is required.")
+        let fingerprint =
+            settings.GetProperty("modelSha256").GetString()
+            |> Option.ofObj
+            |> Option.defaultWith (fun () -> invalidArg "materialProfile" "modelSha256 is required.")
 
-            if fingerprint.Length <> 64 || not (fingerprint |> Seq.forall Uri.IsHexDigit) then
-                invalidArg "materialProfile" "modelSha256 requires a SHA-256 hexadecimal digest."
+        if fingerprint.Length <> 64 || not (fingerprint |> Seq.forall Uri.IsHexDigit) then
+            invalidArg "materialProfile" "modelSha256 requires a SHA-256 hexadecimal digest."
 
-            if model.SourceSha256 <> Some(fingerprint.ToUpperInvariant()) then
-                invalidArg "materialProfile" "The material profile targets different PMX bytes."
+        if model.SourceSha256 <> Some(fingerprint.ToUpperInvariant()) then
+            invalidArg "materialProfile" "The material profile targets different PMX bytes."
 
         let applies = settings.GetProperty("model").GetString() = model.Name
 
@@ -163,22 +160,19 @@ module MaterialProfile =
         let number (element: JsonElement) (name: string) = element.GetProperty(name).GetSingle()
         let light = settings.GetProperty("lighting")
 
-        if strict then
-            fields
-                [ "direction"
-                  "key"
-                  "fill"
-                  "rim"
-                  "shadow"
-                  "exposure"
-                  "reflection"
-                  "sourceRadius"
-                  "shadowSamples"
-                  "ao"
-                  "bloom"
-                  "hairShadow"
-                  "tonemap" ]
-                light
+        fields
+            [ "direction"
+              "key"
+              "fill"
+              "rim"
+              "shadow"
+              "exposure"
+              "reflection"
+              "sourceRadius"
+              "ao"
+              "bloom"
+              "hairShadow" ]
+            light
 
         let direction =
             light.GetProperty("direction").EnumerateArray()
@@ -193,10 +187,11 @@ module MaterialProfile =
                for name in [ "key"; "fill"; "rim"; "shadow"; "exposure" ] do
                    yield number light name
                yield! volume
-               for name in [ "reflection"; "sourceRadius"; "shadowSamples" ] do
-                   match strict, light.TryGetProperty name with
-                   | true, (true, value) -> yield value.GetSingle()
+               for name in [ "reflection"; "sourceRadius" ] do
+                   match light.TryGetProperty name with
+                   | true, value -> yield value.GetSingle()
                    | _ -> yield 0.f
+               yield 0.f
                yield 0.f |]
 
         if lighting |> Array.exists (fun x -> not (Single.IsFinite x) || abs x > 100000.f) then
@@ -219,13 +214,12 @@ module MaterialProfile =
             || lighting[12] > 4.f
             || lighting[13] < 0.f
             || lighting[13] > 0.35f
-            || not (List.contains lighting[14] [ 0.f; 8.f; 16.f ])
         then
             invalidArg "materialProfile" "Invalid studio direction, intensity, shadow amount, exposure, or volume."
 
         let postNumber name minimum maximum fallback =
-            match strict, light.TryGetProperty(name: string) with
-            | true, (true, value) ->
+            match light.TryGetProperty(name: string) with
+            | true, value ->
                 let v = value.GetSingle()
 
                 if not (Single.IsFinite v) || v < minimum || v > maximum then
@@ -234,109 +228,83 @@ module MaterialProfile =
                 v
             | _ -> fallback
 
-        let tonemapMode =
-            match strict, light.TryGetProperty "tonemap" with
-            | true, (true, value) when value.ValueKind = JsonValueKind.String ->
-                match value.GetString() with
-                | "standard" -> 0.f
-                | "agx" -> 1.f
-                | _ -> invalidArg "materialProfile" "tonemap must be 'standard' or 'agx'."
-            | true, (true, _) -> invalidArg "materialProfile" "tonemap must be a string."
-            | _ -> 0.f
-
         let post =
             [| postNumber "ao" 0.f 2.f 0.f
                postNumber "bloom" 0.f 3.f 0.f
                postNumber "hairShadow" 0.f 2.f 0.f
-               tonemapMode |]
+               0.f |]
 
         let entries = ResizeArray<MaterialSettings>()
-
-        for key in [ "occlusionStrength"; "occlusionRadius" ] do
-            if light.TryGetProperty(key) |> fst then
-                invalidArg "materialProfile" (key + " was removed from the simplified renderer.")
 
         let materials = settings.GetProperty("materials")
 
         let indexed = Dictionary<int, JsonElement>()
 
-        if strict then
-            if materials.ValueKind <> JsonValueKind.Array then
-                invalidArg "materialProfile" "Version 2 materials must be an indexed array."
+        if materials.ValueKind <> JsonValueKind.Array then
+            invalidArg "materialProfile" "Version 2 materials must be an indexed array."
 
-            for entry in materials.EnumerateArray() do
-                fields
-                    [ "index"
-                      "name"
-                      "role"
-                      "roughness"
-                      "metalness"
-                      "reflectance"
-                      "wrap"
-                      "authoredBlend"
-                      "roughnessMap"
-                      "normalMap"
-                      "normalStrength"
-                      "sdfMap"
-                      "normalSmooth"
-                      "selfShadow"
-                      "subsurface"
-                      "subsurfaceColor"
-                      "sheen"
-                      "sheenColor"
-                      "hairSpecular"
-                      "hairShift"
-                      "irisDepth"
-                      "outlineTint"
-                      "seeThrough"
-                      "anisotropy"
-                      "anisotropyRotation"
-                      "clearCoat"
-                      "clearCoatRoughness"
-                      "paintColor"
-                      "paintWeight"
-                      "toon" ]
-                    entry
+        for entry in materials.EnumerateArray() do
+            fields
+                [ "index"
+                  "name"
+                  "role"
+                  "roughness"
+                  "metalness"
+                  "reflectance"
+                  "wrap"
+                  "authoredBlend"
+                  "roughnessMap"
+                  "normalMap"
+                  "normalStrength"
+                  "sdfMap"
+                  "normalSmooth"
+                  "selfShadow"
+                  "subsurface"
+                  "subsurfaceColor"
+                  "sheen"
+                  "sheenColor"
+                  "hairSpecular"
+                  "hairShift"
+                  "irisDepth"
+                  "outlineTint"
+                  "seeThrough"
+                  "anisotropy"
+                  "anisotropyRotation"
+                  "clearCoat"
+                  "clearCoatRoughness"
+                  "paintColor"
+                  "paintWeight"
+                  "toon" ]
+                entry
 
-                let index = entry.GetProperty("index").GetInt32()
+            let index = entry.GetProperty("index").GetInt32()
 
-                if
-                    index < 0
-                    || index >= model.Materials.Length
-                    || not (indexed.TryAdd(index, entry))
-                then
-                    invalidArg "materialProfile" "Material indices must be unique and within the model."
+            if
+                index < 0
+                || index >= model.Materials.Length
+                || not (indexed.TryAdd(index, entry))
+            then
+                invalidArg "materialProfile" "Material indices must be unique and within the model."
 
-                if entry.GetProperty("name").GetString() <> model.Materials[index].Name then
-                    invalidArg "materialProfile" "The indexed material name does not match the model."
+            if entry.GetProperty("name").GetString() <> model.Materials[index].Name then
+                invalidArg "materialProfile" "The indexed material name does not match the model."
 
-            if indexed.Count <> model.Materials.Length then
-                invalidArg "materialProfile" "The profile must describe every model material."
+        if indexed.Count <> model.Materials.Length then
+            invalidArg "materialProfile" "The profile must describe every model material."
 
         for i in 0 .. model.Materials.Length - 1 do
-            let name = model.Materials[i].Name
-
-            let entry =
-                if strict then
-                    indexed[i]
-                else
-                    match materials.TryGetProperty name with
-                    | true, entry -> entry
-                    | _ -> invalidArg "materialProfile" ("Missing studio material: " + name)
+            let entry = indexed[i]
 
             let role =
-                if not strict then
-                    Role.Generic
-                else
-                    match entry.GetProperty("role").GetString() with
-                    | "generic" -> Role.Generic
-                    | "face" -> Role.Face
-                    | "skin" -> Role.Skin
-                    | "eye" -> Role.Eye
-                    | "hair" -> Role.Hair
-                    | "cloth" -> Role.Cloth
-                    | "metal" -> Role.Metal
-                    | _ -> invalidArg "materialProfile" "Unknown material role."
+                match entry.GetProperty("role").GetString() with
+                | "generic" -> Role.Generic
+                | "face" -> Role.Face
+                | "skin" -> Role.Skin
+                | "eye" -> Role.Eye
+                | "hair" -> Role.Hair
+                | "cloth" -> Role.Cloth
+                | "metal" -> Role.Metal
+                | _ -> invalidArg "materialProfile" "Unknown material role."
 
             // Author-selected roles supply explicit starting values, not name heuristics.
             let roughness, metalness, reflectance, wrap, authored, anisotropy, coat =
@@ -355,33 +323,20 @@ module MaterialProfile =
                 | _ -> fallback
 
             let boundedOptional name minimum maximum fallback =
-                if not strict then
-                    fallback
-                else
-                    let v = optional name fallback
+                let v = optional name fallback
 
-                    if not (Single.IsFinite v) || v < minimum || v > maximum then
-                        invalidArg "materialProfile" ("Invalid range for material field: " + name)
+                if not (Single.IsFinite v) || v < minimum || v > maximum then
+                    invalidArg "materialProfile" ("Invalid range for material field: " + name)
 
-                    v
-
-            let surfaceValue name fallback =
-                if strict then optional name fallback else number entry name
-
-            match entry.TryGetProperty "environment" with
-            | true, value when value.GetSingle() <> 0.f ->
-                invalidArg
-                    "materialProfile"
-                    "Environment reflection assets were removed; omit environment or set it to zero."
-            | _ -> ()
+                v
 
             let values =
-                [| surfaceValue "roughness" roughness
-                   surfaceValue "metalness" metalness
-                   surfaceValue "reflectance" reflectance
-                   surfaceValue "wrap" wrap
+                [| optional "roughness" roughness
+                   optional "metalness" metalness
+                   optional "reflectance" reflectance
+                   optional "wrap" wrap
                    0.f
-                   surfaceValue "authoredBlend" authored
+                   optional "authoredBlend" authored
                    1.f
                    0.f |]
 
@@ -409,8 +364,8 @@ module MaterialProfile =
 
             let mutable normalMap = None
 
-            match strict, entry.TryGetProperty "normalMap" with
-            | true, (true, map) ->
+            match entry.TryGetProperty "normalMap" with
+            | true, map ->
                 let image = resolveProfileImage imageCache budget path "normalMap" map
 
                 normalMap <-
@@ -422,8 +377,8 @@ module MaterialProfile =
 
             let mutable sdfMap = None
 
-            match strict, entry.TryGetProperty "sdfMap" with
-            | true, (true, map) ->
+            match entry.TryGetProperty "sdfMap" with
+            | true, map ->
                 let image = resolveProfileImage imageCache budget path "sdfMap" map
 
                 let samples =
@@ -435,10 +390,6 @@ module MaterialProfile =
                           Height = image.Height
                           Samples = samples }
             | _ -> ()
-
-            for key in [ "scatterStrength"; "scatterRadius" ] do
-                if entry.TryGetProperty(key) |> fst then
-                    invalidArg "materialProfile" (key + " was removed from the simplified renderer.")
 
             let paint =
                 match entry.TryGetProperty "paintColor" with
@@ -460,9 +411,6 @@ module MaterialProfile =
             let toon =
                 match entry.TryGetProperty "toon" with
                 | true, band ->
-                    if not strict then
-                        invalidArg "materialProfile" "Toon controls require a version 2 profile."
-
                     fields [ "shadeColor"; "shift"; "softness"; "weight" ] band
                     let color = srgbTriple "Toon shadeColor" (band.GetProperty "shadeColor")
 
@@ -524,26 +472,26 @@ module MaterialProfile =
                 | Role.Generic -> 0.f, 0.f, 0.f, 0.f, 0.f, 0.f
 
             let sssColor =
-                match strict, entry.TryGetProperty "subsurfaceColor" with
-                | true, (true, c) -> srgbTriple "subsurfaceColor" c
+                match entry.TryGetProperty "subsurfaceColor" with
+                | true, c -> srgbTriple "subsurfaceColor" c
                 | _ -> [| 0.94f; 0.30f; 0.24f |]
 
             let sheenColor =
-                match strict, entry.TryGetProperty "sheenColor" with
-                | true, (true, c) -> srgbTriple "sheenColor" c
+                match entry.TryGetProperty "sheenColor" with
+                | true, c -> srgbTriple "sheenColor" c
                 | _ -> [| 0.92f; 0.94f; 1.0f |]
 
             let normalStrength =
                 if normalMap.IsSome then
                     boundedOptional "normalStrength" 0.f 2.f 1.f
                 else
-                    match strict, entry.TryGetProperty "normalStrength" with
-                    | true, (true, _) -> invalidArg "materialProfile" "normalStrength requires normalMap."
+                    match entry.TryGetProperty "normalStrength" with
+                    | true, _ -> invalidArg "materialProfile" "normalStrength requires normalMap."
                     | _ -> 0.f
 
             let seeThrough =
-                match strict, entry.TryGetProperty "seeThrough" with
-                | true, (true, value) ->
+                match entry.TryGetProperty "seeThrough" with
+                | true, value ->
                     match value.ValueKind with
                     | JsonValueKind.True -> 0.28f
                     | JsonValueKind.False -> 0.f
@@ -558,19 +506,19 @@ module MaterialProfile =
                 | _ -> 0.f
 
             let anime =
-                [| boundedOptional "normalSmooth" 0.f 1.f (if strict then defaultNormalSmooth else 0.f)
+                [| boundedOptional "normalSmooth" 0.f 1.f defaultNormalSmooth
                    boundedOptional "selfShadow" 0.f 1.f 1.f
-                   boundedOptional "outlineTint" 0.f 1.f (if strict then defaultOutlineTint else 0.f)
-                   boundedOptional "irisDepth" 0.f 0.5f (if strict then defaultIris else 0.f)
-                   boundedOptional "subsurface" 0.f 1.f (if strict then defaultSubsurface else 0.f)
+                   boundedOptional "outlineTint" 0.f 1.f defaultOutlineTint
+                   boundedOptional "irisDepth" 0.f 0.5f defaultIris
+                   boundedOptional "subsurface" 0.f 1.f defaultSubsurface
                    sssColor[0]
                    sssColor[1]
                    sssColor[2]
-                   boundedOptional "sheen" 0.f 1.f (if strict then defaultSheen else 0.f)
+                   boundedOptional "sheen" 0.f 1.f defaultSheen
                    sheenColor[0]
                    sheenColor[1]
                    sheenColor[2]
-                   boundedOptional "hairSpecular" 0.f 2.f (if strict then defaultHairSpec else 0.f)
+                   boundedOptional "hairSpecular" 0.f 2.f defaultHairSpec
                    boundedOptional "hairShift" -1.f 1.f 0.12f
                    normalStrength
                    float32 (roleCode role) |]
@@ -587,10 +535,9 @@ module MaterialProfile =
                   Normal = normalMap
                   Sdf = sdfMap }
 
-        Some
-            { Lighting = lighting
-              Post = post
-              Materials = entries.ToArray() }
+        { Lighting = lighting
+          Post = post
+          Materials = entries.ToArray() }
 
     /// Deterministic rig, morph, rigid-body, 3D head-space geometry, and sampled chromaticity optical inference
     /// for unprofiled humanoid PMX assets in Studio mode (no material-name string heuristics).
@@ -767,7 +714,12 @@ module MaterialProfile =
               SeeThrough = seeThrough
               Surface = [| roughness; metalness; reflectance; wrap; 0.f; authoredBlend; 1.f; 0.f |]
               Layers = [| anisotropy; 0.f; coat; 0.2f; 0.f; 0.f; 0.f; 0.f |]
-              Toon = toon
+              // An authored PMX Toon texture owns the diffuse ramp; inferred bands only cover untextured materials.
+              Toon =
+                if model.Materials[index].ToonTexture >= 0 then
+                    Array.zeroCreate 8
+                else
+                    toon
               Anime =
                 [| normalSmooth
                    selfShadow
@@ -1221,17 +1173,15 @@ module MaterialProfile =
                 [ [| -0.34f; 0.44f; -0.83f; 1.16f; 0.36f; 0.20f; 0.62f; 1.02f |]
                   shadowVolume model
                   [| 0.72f; 0.12f; 0.f; 0.f |] ]
-          Post = [| 0.42f; 0.20f; 0.52f; 1.f |]
+          Post = [| 0.42f; 0.20f; 0.52f; 0.f |]
           Materials = materials }
 
-    let load (model: Model) (studio: bool option) (materialProfile: string option) =
+    let load (model: Model) (materialProfile: string option) : Settings =
         let budget = Model.textureBudget model
 
-        match studio, materialProfile with
-        | Some false, Some _ -> invalidArg "materialProfile" "A studio material profile requires studio lighting."
-        | Some false, None -> None
-        | _, Some path -> loadProfile budget model path
-        | _, None ->
+        match materialProfile with
+        | Some path -> loadProfile budget model path
+        | None ->
             let headIdx =
                 model.Bones
                 |> Array.tryFindIndex (fun b -> b.Name = "頭")
@@ -1242,14 +1192,13 @@ module MaterialProfile =
                 |> Array.exists (fun b -> b.Name = "上半身" || b.Name = "首" || b.Name = "下半身")
 
             if headIdx >= 0 && hasTorso && model.Materials.Length >= 3 then
-                Some(inferTopologicalStudio model headIdx)
+                inferTopologicalStudio model headIdx
             else
                 // Synthetic and non-humanoid fixtures use baseline studio lighting without per-part role overrides.
-                Some
-                    { Lighting =
-                        Array.concat
-                            [ [| -0.35f; 0.45f; -0.82f; 1.2f; 0.34f; 0.14f; 0.6f; 1.f |]
-                              shadowVolume model
-                              [| 0.32f; 0.055f; 0.f; 0.f |] ]
-                      Post = [| 0.32f; 0.14f; 0.35f; 1.f |]
-                      Materials = [||] }
+                { Lighting =
+                    Array.concat
+                        [ [| -0.35f; 0.45f; -0.82f; 1.2f; 0.34f; 0.14f; 0.6f; 1.f |]
+                          shadowVolume model
+                          [| 0.32f; 0.055f; 0.f; 0.f |] ]
+                  Post = [| 0.32f; 0.14f; 0.35f; 0.f |]
+                  Materials = [||] }

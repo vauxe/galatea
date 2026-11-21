@@ -64,20 +64,25 @@ Interface preference saves preserve the avatar options.
 | `materials` | Optional absolute [studio profile](#material-profiles) path |
 | `motion` | Optional absolute [secondary-motion profile](#secondary-motion) or `.vmd` motion clip path, or `authored` to derive springs and colliders from PMX rigid bodies and joints |
 | `font` | Optional absolute TTF or OTF font path for runtime 8×16 glyph coverage calibration |
-| `graphics` | `false` by default; `true` or `auto` enables pixel graphics using Kitty PNG when the terminal answers the startup `a=q` Kitty graphics probe (or advertises direct Kitty support outside ConPTY), Sixel when the terminal advertises Sixel (`DA1 ;4`, `WT_SESSION`, or known Sixel terminal names), and falls back to character rendering when neither protocol is available (such as inside `tmux`/`screen` or plain xterm); `kitty` or `sixel` selects that protocol explicitly while preserving cell hit-testing |
+| `graphics` | `auto` by default (or `false` when `glyphs` is `braille`); `true` or `auto` enables pixel graphics using Kitty PNG when the terminal answers the startup `a=q` Kitty graphics probe (or advertises direct Kitty support outside ConPTY), Sixel when the terminal advertises Sixel (`DA1 ;4`, `WT_SESSION`, or known Sixel terminal names), and falls back to character rendering when neither protocol is available (such as inside `tmux`/`screen` or plain xterm); `false` selects character rendering directly; `kitty` or `sixel` selects that protocol explicitly while preserving cell hit-testing |
 | `glyphs` | `full` by default; `braille` renders colored Unicode Braille characters (`U+2801`–`U+28FF` and `U+0020`) using `2×4` subcell occupancy, screen-continuous `4×4` Bayer halftone dithering, local edge contrast, and bit-level temporal hysteresis (cannot be combined with enabled `graphics`) |
 | `layout` | `split` by default; `cinema` gives the stage ~75% viewport height above a compact bottom dialog strip; `full` fills the terminal above a 1-row subtitle/control strip and automatically expands a bottom composer when typing |
 | `gpu` | Optional adapter selector: `auto`, `discrete`, or an adapter-name substring |
-| `lighting` | `studio` by default; `authored` uses the model's authored lighting without a studio profile |
 | `render_fps` | Render ceiling; defaults to 60 FPS (bounded to 30 FPS for Kitty PNG and 24 FPS for Sixel streams when positive to prevent PTY/ConPTY pipe saturation); zero means uncapped |
 | `output_fps` | UI output ceiling; defaults to 60 FPS; zero means uncapped |
 
-With studio lighting and no `materials` field, humanoid rigs (`頭` plus torso hierarchy and at least three materials) automatically receive deterministic topological material roles and anime optical parameters (`face`, `eye`, `hair`, `skin`, `cloth`, `metal`, and occluded eyebrow/eyelash `seeThrough` transmission) derived strictly from bone weights, facial Morph displacements, dynamic rigid bodies, head-space bounds, and sampled texture chromaticity without inspecting material names; non-humanoid or minimal fixtures fall back to generic anime-cel key shading. Studio mode also applies soft PCSS shadows, studio reflections, lossless PMX `.spa`/`.sph` sphere-map luster fusion, paired-sample contact AO, selective HDR bloom, AgX tone mapping, interior same-material subpixel luma-contrast anti-aliasing, foreground-protected `Close` portrait bokeh depth-of-field, screen-space silhouette rim light, and 4× MSAA inverted-hull geometry outlines modulated by authored PMX per-vertex `EdgeScale`.
+With no `materials` field, humanoid rigs (`頭` plus torso hierarchy and at least three materials) automatically receive deterministic topological material roles and anime optical parameters (`face`, `eye`, `hair`, `skin`, `cloth`, `metal`, and occluded eyebrow/eyelash `seeThrough` transmission) derived strictly from bone weights, facial Morph displacements, dynamic rigid bodies, head-space bounds, and sampled texture chromaticity without inspecting material names; non-humanoid or minimal fixtures fall back to generic anime-cel key shading. The renderer always uses the studio pipeline with soft PCSS shadows, studio reflections, lossless PMX `.spa`/`.sph` sphere-map luster fusion, paired-sample contact AO, selective HDR bloom, AgX tone mapping, interior same-material subpixel luma-contrast anti-aliasing, foreground-protected `Close` portrait bokeh depth-of-field, screen-space silhouette rim light, and 4× MSAA inverted-hull geometry outlines modulated by authored PMX per-vertex `EdgeScale`.
+Inferred roles add Toon bands only to materials without a PMX Toon texture.
+
+Studio diffuse follows MMD's self-shadow shading for materials with a PMX Toon texture.
+The terminator is `saturate(3 * N·L)`, and the Toon texture's bottom row is the shadow color.
+The renderer keeps that color's hue but limits its linear luminance to 0.55, so light Toon ramps still model form under the key light.
+Cast shadows blend diffuse toward the same shadow color instead of darkening it toward black.
+A profile `toon` band, an `sdfMap`, or the analytic facial SDF replaces the terminator; without an explicit `shadeColor`, those also use the Toon shadow color.
 The default key light favors the front of the model.
 Diffuse fill and restrained shadows keep facial features readable in small character grids.
 Model-specific material profiles are user-supplied.
-The `materials` field requires `lighting` to be `studio`.
-The removed `poses` and experimental `display` fields are rejected; delete them from existing avatar preferences.
+The removed `lighting`, `poses`, and experimental `display` fields are rejected; delete them from existing avatar preferences.
 
 Rates must be finite and either zero or at least one FPS.
 Existing explicit rate values remain unchanged.
@@ -92,10 +97,7 @@ The avatar reports loading until its first frame arrives.
 
 ## Material profiles
 
-Profiles cannot exceed one MiB.
-A profile without `version` uses the legacy material-name object format.
-Legacy numeric material values retain their existing meaning.
-Version 2 binds the configuration to exact PMX bytes and explicit material indices:
+Profiles cannot exceed one MiB and require `"version": 2`, binding the configuration to exact PMX bytes and explicit material indices:
 
 ```json
 {
@@ -105,8 +107,8 @@ Version 2 binds the configuration to exact PMX bytes and explicit material indic
   "lighting": {
     "direction": [-0.35, 0.45, -0.82],
     "key": 1.1, "fill": 0.4, "rim": 0.08, "shadow": 0.65, "exposure": 1.0,
-    "reflection": 0.9, "sourceRadius": 0.2, "shadowSamples": 16,
-    "ao": 0.35, "bloom": 0.25, "hairShadow": 0.55, "tonemap": "agx"
+    "reflection": 0.9, "sourceRadius": 0.2,
+    "ao": 0.35, "bloom": 0.25, "hairShadow": 0.55
   },
   "materials": [
     { "index": 0, "name": "Face", "role": "face", "roughness": 0.55, "normalSmooth": 0.65, "subsurface": 0.35 },
@@ -120,7 +122,7 @@ Every material requires one unique zero-based index, its exact name, and a role.
 Repeated names are valid because indices identify materials.
 The digest binds PMX bytes; it does not bind external textures.
 Diagnostic manifests record texture hashes separately.
-Version 2 rejects unknown fields, duplicate fields, unsupported versions, missing entries, and mismatched asset metadata.
+Profiles reject unknown fields, duplicate fields, missing or unsupported versions, missing entries, and mismatched asset metadata.
 
 Roles supply artistic starting values; they do not infer material names or generate control textures.
 Every role supplies defaults for physical and stylized parameters:
@@ -172,9 +174,8 @@ Positive shifts enlarge the lit region.
 Screen derivatives provide minimum filtering, including when softness is zero.
 `weight` blends wrapped diffuse with the tinted band, from zero through one; its default is one.
 An absent object or zero weight retains the existing diffuse response.
-Legacy profiles reject this object.
 
-The band modifies direct diffuse shape shading before cast-shadow attenuation.
+The band modifies direct diffuse shape shading. Inside cast shadows, the band blends toward its shade color.
 Fill, rim, specular, clear coat, reflections, and the final authored blend retain their existing calculations.
 An optional `sdfMap` supplies a head-aligned facial shadow threshold texture (red channel, horizontally mirrored when the key light crosses the head's sagittal plane) that replaces geometric normals inside the `toon` band; when no `sdfMap` is bound on a `face` material with a valid head bone, the shader evaluates a real-time 3D analytic facial SDF in eye-centered head space with a yaw-adaptive cheek terminator and under-eye lit triangle.
 
@@ -193,23 +194,17 @@ Lighting requires a nonzero three-component direction and finite bounded values.
 Key accepts 0 through 8; fill accepts 0 through 4; rim accepts 0 through 2.
 Shadow accepts 0 through 1; exposure accepts greater than zero through 8.
 Direction components cannot exceed 100000 in magnitude.
-Version 2 optionally accepts `reflection` (`0` through `4`), `sourceRadius` (`0` through `0.35` radians), `ao` (`0` through `2`), `bloom` (`0` through `3`), `hairShadow` (`0` through `2`), and `tonemap` (`standard` or `agx`).
-Numeric post-processing fields default to zero and `tonemap` defaults to `standard`; legacy profiles keep all of them at baseline defaults.
+Lighting optionally accepts `reflection` (`0` through `4`), `sourceRadius` (`0` through `0.35` radians), `ao` (`0` through `2`), `bloom` (`0` through `3`), and `hairShadow` (`0` through `2`), each defaulting to zero.
 Reflection controls a procedural HDR studio environment with three softboxes, aligned with the key light.
 The renderer loads a prefiltered GGX environment and split-sum BRDF table when reflections are active.
 `ao` applies paired-sample screen-space contact ambient occlusion without dark background halos.
-`bloom` runs a half-resolution separable HDR bloom render pass above luminance `0.88` and composites glow over occupied character samples so empty stage cells retain exact terminal background colors.
+`bloom` extracts HDR highlights above luminance `0.88`, filters them through up to five downsampled levels starting at half resolution, accumulates the levels back to half resolution, and composites glow over occupied character samples so empty stage cells retain exact terminal background colors.
 `hairShadow` projects an eight-tap screen-space light-direction depth offset from `hair` materials onto underlying `face` and `eye` receivers, while positive `rim` also adds a depth-offset screen-space warm-key and cool-kick silhouette rim light along foreground depth discontinuities.
-`agx` applies inset-matrix gamut compression and filmic S-curve highlight rolloff before sRGB quantization so bright highlights retain hue saturation.
+The resolve pass always applies AgX inset-matrix gamut compression and filmic S-curve highlight rolloff before sRGB quantization so bright highlights retain hue saturation.
 
 The shadow volume tightens around `UpperBody` and `Close` framings to concentrate depth texels on portrait features and snaps light-space bounds to integer shadow texels so subtle breathing and camera pans do not shimmer.
-The shadow filter uses geometric receiver normals and receiver-plane depth correction.
-Zero source radius selects nine deterministic tent-filter taps.
-A positive angular radius selects 16 golden-angle Vogel disk blocker samples and 16 comparison samples for distance-dependent soft shadows without rectangular grid banding.
-Blocker depth correction uses the center of the sampled integer texel, capped at 32 shadow texels.
-Version 2 also accepts `shadowSamples`: zero, eight, or sixteen; the default is zero.
-With positive source radius, eight or sixteen selects separate depth maps for deterministic emitter directions and averages visibility across them.
-Zero source radius retains the single-map filter regardless of the sample setting.
+The shadow filter uses geometric receiver normals, receiver-plane depth correction, 16 golden-angle Vogel disk blocker samples, and 16 comparison samples for distance-dependent soft shadows without rectangular grid banding.
+Blocker depth correction uses the center of the sampled integer texel, capped at 32 shadow texels; zero `sourceRadius` collapses the penumbra to a tight minimum filter radius.
 
 Before authoring a profile, inspect material indices, normals, UV orientation, alpha boundaries, and representative animated poses.
 Use derived asset copies for repairs and retain their source terms.
@@ -222,7 +217,7 @@ An optional `motion` setting enables secondary bone dynamics or `.vmd` motion-cl
 Setting `"motion": "authored"` converts dynamic PMX rigid bodies (`mode > 0`) and their 6DOF spring joints into up to 256 bounded bone springs (including multi-link curved-hair chains, free-hanging T-pose joints, and up to 256 horizontal sibling skirt/cloth cross-joint distance constraints) and converts kinematic (`mode = 0`) or locked non-simulated rigid bodies (excluding planar Bullet guard walls and internal hair-root anchors masked out by descendant chains) into up to 96 sphere or capsule colliders.
 Supplying an absolute `.vmd` path loads a bounded MMD Vocaloid Motion Data v1 or v2 clip (`<= 64` MiB, up to `500,000` Shift-JIS bone and Morph keyframes, 30 FPS looping playback with cubic Bezier channel interpolation) and automatically pairs it with `"authored"` secondary physics; morph-only `.vmd` presets retain procedural idle posture while bone-driven `.vmd` clips preserve procedural blinking and expressions on tracks not overridden by the clip.
 Alternatively, supplying an absolute JSON profile path binds explicit springs and capsules to exact PMX bytes and bone indices.
-Motion works with either lighting mode and loads before GPU initialization.
+Motion loads before GPU initialization.
 Without it, unbound bones retain their authored rest rotations.
 JSON profiles cannot exceed 128 KiB; unknown fields, duplicate fields, mismatched bone names, and unsupported versions fail loading.
 
@@ -351,9 +346,14 @@ Client events -> selected conversation + camera state
 
 The client captures animation time from a monotonic clock.
 The renderer evaluates the captured scene and uploads reusable pose and dynamic Material Morph buffers.
-GPU passes perform Vertex and primary UV Morphs, skinning, opaque rasterization, two-pass ordered MSAA premultiplied alpha blending (backfaces first, then frontfaces), optional half-resolution HDR bloom, screen-space resolve, and character fitting.
+GPU passes perform Vertex and primary UV Morphs, skinning, opaque rasterization, two-pass ordered MSAA premultiplied alpha blending (backfaces first, then frontfaces), optional multi-level HDR bloom, screen-space resolve, linear-light downsampling, and character fitting.
+Scene, bloom, and resolve passes run on supersampled targets; [frame targets](#resources-and-builds) define the scale.
+Downsampling box-filters each 8×16 sampling-grid pixel from its supersampled samples and takes picking data from the covered sample nearest its center.
 Ordinary terminal rendering returns only packed characters, colors, and picking data to the CPU.
-When pixel graphics rendering is active (`graphics` set to `true`, `auto`, `kitty`, or `sixel`, or toggled live through `Render mode`), the worker instead reads back resolved pixels alongside packed hit-testing cells and encodes either a Sub-filtered ZLib PNG payload for Kitty (`a=T,f=100,i=42,q=2` across 2048-byte `q=2` chunks) or an adaptive 64-color RLE Sixel DCS stream (`ESC P 0;1;0 q " 1;1;Ph;Pv ... ESC \`) resampled to the terminal's logical `CSI 16 t` cell-pixel dimensions; `FrameOutput` closes DEC mode 2026 synchronized text updates before streaming graphics payloads so terminal sync buffers never overflow mid-frame, deletes Kitty image `42` or repaints uncovered cells to erase Sixel whenever a mode transition, resize, or modal scrim removes the graphic, and wraps bottom-edge Sixel output in `?8452h`/`?8452l` so full-height stages do not scroll the alternate screen.
+When pixel graphics rendering is active (`graphics` set to `true`, `auto`, `kitty`, or `sixel`, or toggled live through `Render mode`), the worker instead reads back resolved pixels alongside packed hit-testing cells and encodes either a Sub-filtered ZLib PNG payload for Kitty (`a=T,f=100,i=42,q=2` across 2048-byte `q=2` chunks) or an adaptive 64-color RLE Sixel DCS stream (`ESC P 0;1;0 q " 1;1;Ph;Pv ... ESC \`).
+Both formats carry pixels at the terminal's logical `CSI 16 t` cell-pixel dimensions (8×16 when unreported), area-filtered on the GPU from the supersampled targets (or bilinearly interpolated when the capped targets are smaller) and scaled down uniformly to at most 8,388,608 pixels and 8192 pixels per side.
+Hit-testing cells still come from the 8×16 sampling grid.
+`FrameOutput` closes DEC mode 2026 synchronized text updates before streaming graphics payloads so terminal sync buffers never overflow mid-frame, deletes Kitty image `42` or repaints uncovered cells to erase Sixel whenever a mode transition, resize, or modal scrim removes the graphic, and wraps bottom-edge Sixel output in `?8452h`/`?8452l` so full-height stages do not scroll the alternate screen.
 The child sends frames to the client through a private pipe restricted to the same user.
 Only one frame request can be outstanding; there is no frame request backlog.
 The client validates message lengths, Kitty Base64 or Sixel DCS byte ranges, and cell values before presentation.
@@ -446,19 +446,13 @@ Borderline bounds retain the draw to accommodate sampler precision differences.
 
 Viewport targets and their compute buffers have a combined 512 MiB allocation budget.
 The native renderer checks this budget before allocating resized targets.
+Render targets use an integer supersampling scale of the 8×16 sampling grid: 2 for character, Braille, and capture output, and up to 3 for pixel graphics when the cell pixel size exceeds twice the grid.
+The renderer lowers the scale until supersampled targets stay within 2,400,000 pixels, the frame budget, and GPU texture and storage limits; large grids render at scale 1.
 Model assets, fixed lighting textures, and driver overhead are separate.
 
-Shadow targets and pipelines follow the selected lighting mode.
-Disabled shadows use only one-pixel binding placeholders and allocate no shadow pipelines.
-Enabled shadows use 2048-square depth layers.
-Single-map modes use 16 MiB of depth storage, or 32 MiB on GL for its depth-array compatibility requirement.
-Only single-map soft shadows allocate and write an additional 16 MiB packed depth target for blocker searches.
-Default filtered shadows and multi-direction shadows do not write packed depth.
-
-Eight-direction shadows use 128 MiB; sixteen-direction shadows use 256 MiB, excluding binding placeholders and driver overhead.
-These fixed targets are separate from the viewport allocation budget.
-Mode changes allocate replacements before releasing previous targets; switching between eight and sixteen directions can briefly require 384 MiB.
-Only the selected shadow mode's pipelines remain allocated.
+Shadow targets and pipelines are allocated only when shadow strength is positive.
+Disabled shadows use one-pixel binding placeholders and allocate no shadow pipelines.
+Enabled shadows use one 2048-square `Depth32Float` map (16 MiB) and one 2048-square `RGBA8Unorm` packed depth target (16 MiB) for single-map PCSS blocker searches, separate from the viewport allocation budget.
 
 The native build generates `studio.bin` from `tools/Avatar/studio-assets.c`.
 App packages this asset beside its shaders.
@@ -520,8 +514,8 @@ dotnet fsi tests/Avatar/check-renderer.fsx
 
 These checks use synthetic geometry to verify sidedness, transparency, lighting, picking, shadows, and frame-budget rejection.
 They also verify selective Toon shading, zero-weight compatibility, deterministic hard bands, and retained cast shadows.
-They also isolate environment reflection energy, roughness response, reproducible soft shadows, and zero-radius compatibility across emitter sample settings.
-An unobstructed curved receiver checks false self-shadowing in each sampling mode, separately from the reference character's layered contact regions.
+They also isolate environment reflection energy, roughness response, reproducible soft shadows, and zero-radius behavior.
+An unobstructed curved receiver checks false self-shadowing, separately from the reference character's layered contact regions.
 With `GALATEA_AVATAR_CHECKS=ON`, CMake builds `check-studio` for deterministic HDR prefilter and BRDF integration checks.
 Run that executable after changing environment generation; it requires no GPU.
 The character stability check compares animated substitutions with independent fitting while enforcing the current-frame error bound:

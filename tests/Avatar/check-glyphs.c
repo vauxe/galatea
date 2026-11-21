@@ -78,7 +78,7 @@ int main(int argc,char **argv) {
   if(argc<2 || argc>3){fprintf(stderr,"Usage: check-glyphs SHADER_DIRECTORY [GPU]\n");return 2;}
   if(!check_loader()){fprintf(stderr,"Atlas loader checks failed\n");return 1;}
   char error[4096];
-  Renderer *r=avatar_gpu_create_selected(argv[1],0,1,argc==3?argv[2]:"auto",error,sizeof(error));
+  Renderer *r=avatar_gpu_create_v2(argv[1],0,1,argc==3?argv[2]:"auto",error,sizeof(error));
   if(!r){fprintf(stderr,"%s\n",error);return 1;}
   printf("GPU: %s\n",avatar_gpu_description(r));
   size_t size=0;unsigned char *bytes=file_data(r,argv[1],"glyphs.bin",&size);

@@ -23,7 +23,6 @@ let private options =
       Glyphs = AvatarGlyphMode.Full
       Layout = AvatarStageMode.Split
       Gpu = None
-      Lighting = AvatarLighting.Studio
       RenderFps = 30.
       OutputFps = 30. }
 

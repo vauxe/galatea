@@ -42,7 +42,6 @@ type SceneState =
       Expression: Expression
       SpeakingUntil: float
       Gaze: Vector2
-      Light: int
       Mode: AvatarRenderMode }
 
 module CameraInput =

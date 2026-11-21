@@ -11,7 +11,6 @@ module StageRenderer =
         (
             model: Model,
             ?gpu: string,
-            ?studio: bool,
             ?materialProfile: string,
             ?motionProfile: string,
             ?fontPath: string,
@@ -57,7 +56,6 @@ module StageRenderer =
             new GpuRaster.Renderer(
                 model,
                 ?gpu = gpu,
-                ?studio = studio,
                 ?materialProfile = materialProfile,
                 ?fontPath = fontPath,
                 ?glyphMode = glyphMode,
@@ -91,7 +89,6 @@ module StageRenderer =
             match previous with
             | Some old when
                 old.Composition <> state.Composition
-                || old.Light <> state.Light
                 || old.Mode <> state.Mode
                 || old.Time > state.Time
                 || isCameraJump old state
@@ -134,8 +131,16 @@ module StageRenderer =
                 gpu.CaptureFrame(state, prepare state, columns, rows, token))
 
         member internal _.RenderGraphicsFrame
-            (state, columns, rows, encodeUtf8, ?graphicsFormat: GraphicsFormat, ?cancellationToken: CancellationToken)
-            =
+            (
+                state,
+                columns,
+                rows,
+                cellPixelWidth,
+                cellPixelHeight,
+                encodeUtf8,
+                ?graphicsFormat: GraphicsFormat,
+                ?cancellationToken: CancellationToken
+            ) =
             lock gate (fun () ->
                 check ()
                 let token = defaultArg cancellationToken CancellationToken.None
@@ -146,6 +151,8 @@ module StageRenderer =
                     prepare state,
                     columns,
                     rows,
+                    cellPixelWidth,
+                    cellPixelHeight,
                     encodeUtf8,
                     token,
                     ?graphicsFormat = graphicsFormat

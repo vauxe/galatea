@@ -43,7 +43,7 @@ module GpuRaster =
         let Library = "galatea-avatar-gpu"
 
         [<DllImport(Library, CharSet = CharSet.Ansi)>]
-        extern nativeint avatar_gpu_create_selected(
+        extern nativeint avatar_gpu_create_v2(
             [<MarshalAs(UnmanagedType.LPUTF8Str)>] string directory,
             int textures,
             int materials,
@@ -158,6 +158,16 @@ module GpuRaster =
         extern int avatar_gpu_submit_capture(nativeint renderer, int columns, int rows, float32[] parameters)
 
         [<DllImport(Library)>]
+        extern int avatar_gpu_submit_graphics(
+            nativeint renderer,
+            int columns,
+            int rows,
+            int width,
+            int height,
+            float32[] parameters
+        )
+
+        [<DllImport(Library)>]
         extern int avatar_gpu_submit_pixels(nativeint renderer, int width, int height, float32[] parameters)
 
         [<DllImport(Library)>]
@@ -174,6 +184,24 @@ module GpuRaster =
 
         [<DllImport(Library)>]
         extern void avatar_gpu_cancel_cells(nativeint renderer)
+
+    /// Graphics pixels cover each cell at its reported pixel size, scaled down uniformly to fit
+    /// 8,388,608 pixels and 8192 pixels per side.
+    let graphicsOutputSize columns rows (cellPixelWidth: int) (cellPixelHeight: int) =
+        let width = int64 columns * int64 (Math.Clamp(cellPixelWidth, 1, 128))
+        let height = int64 rows * int64 (Math.Clamp(cellPixelHeight, 1, 255))
+
+        let scale =
+            [ 1.0
+              sqrt (8_388_608.0 / float (width * height))
+              8192.0 / float width
+              8192.0 / float height ]
+            |> List.min
+
+        if scale >= 1.0 then
+            int width, int height
+        else
+            max 1 (int (float width * scale)), max 1 (int (float height * scale))
 
     type private Handle(value: nativeint) =
         inherit SafeHandle(0n, true)
@@ -198,7 +226,7 @@ module GpuRaster =
 
         let pointer =
             try
-                Native.avatar_gpu_create_selected (
+                Native.avatar_gpu_create_v2 (
                     Path.Combine(NativeLibraries.AssetDirectory, "shaders"),
                     model.Textures.Length,
                     model.Materials.Length,
@@ -222,7 +250,6 @@ module GpuRaster =
         (
             model: Model,
             ?gpu: string,
-            ?studio: bool,
             ?materialProfile: string,
             ?fontPath: string,
             ?glyphMode: AvatarGlyphMode,
@@ -232,11 +259,8 @@ module GpuRaster =
             if model.Materials.Length < 1 || model.Materials.Length > Model.maximumMaterials then
                 invalidArg "model" (sprintf "Avatar models require 1 to %d materials." Model.maximumMaterials)
 
-            if studio = Some false && materialProfile.IsSome then
-                invalidArg "materialProfile" "A studio material profile requires studio lighting."
-
         let gate = obj ()
-        let profile = MaterialProfile.load model studio materialProfile
+        let profile = MaterialProfile.load model materialProfile
 
         let customAtlasBytes =
             fontPath
@@ -378,13 +402,10 @@ module GpuRaster =
                             0.f
 
                     let seeThrough =
-                        match profile with
-                        | Some settings ->
-                            settings.Materials
-                            |> Array.tryFind (fun m -> m.Index = i)
-                            |> Option.map _.SeeThrough
-                            |> Option.defaultValue 0.f
-                        | None -> 0.f
+                        profile.Materials
+                        |> Array.tryFind (fun m -> m.Index = i)
+                        |> Option.map _.SeeThrough
+                        |> Option.defaultValue 0.f
 
                     Native.avatar_gpu_surface (
                         handle.Pointer,
@@ -603,59 +624,38 @@ module GpuRaster =
 
                 poseData[0] <- float32 model.Bones.Length
 
-                match profile with
-                | None -> ()
-                | Some settings ->
-                    Native.avatar_gpu_lighting_v2 (handle.Pointer, settings.Lighting) |> check
-                    Native.avatar_gpu_post (handle.Pointer, settings.Post) |> check
+                Native.avatar_gpu_lighting_v2 (handle.Pointer, profile.Lighting) |> check
+                Native.avatar_gpu_post (handle.Pointer, profile.Post) |> check
 
-                    for material in settings.Materials do
-                        Native.avatar_gpu_pbr (handle.Pointer, material.Index, material.Surface)
+                for material in profile.Materials do
+                    Native.avatar_gpu_pbr (handle.Pointer, material.Index, material.Surface)
+                    |> check
+
+                    Native.avatar_gpu_layers (handle.Pointer, material.Index, material.Layers)
+                    |> check
+
+                    Native.avatar_gpu_toon (handle.Pointer, material.Index, material.Toon) |> check
+
+                    Native.avatar_gpu_anime (handle.Pointer, material.Index, material.Anime)
+                    |> check
+
+                    match material.Roughness with
+                    | None -> ()
+                    | Some map ->
+                        Native.avatar_gpu_roughness (handle.Pointer, material.Index, map.Width, map.Height, map.Samples)
                         |> check
 
-                        Native.avatar_gpu_layers (handle.Pointer, material.Index, material.Layers)
+                    match material.Normal with
+                    | None -> ()
+                    | Some map ->
+                        Native.avatar_gpu_normal_map (handle.Pointer, material.Index, map.Width, map.Height, map.Pixels)
                         |> check
 
-                        Native.avatar_gpu_toon (handle.Pointer, material.Index, material.Toon) |> check
-
-                        Native.avatar_gpu_anime (handle.Pointer, material.Index, material.Anime)
+                    match material.Sdf with
+                    | None -> ()
+                    | Some map ->
+                        Native.avatar_gpu_sdf_map (handle.Pointer, material.Index, map.Width, map.Height, map.Samples)
                         |> check
-
-                        match material.Roughness with
-                        | None -> ()
-                        | Some map ->
-                            Native.avatar_gpu_roughness (
-                                handle.Pointer,
-                                material.Index,
-                                map.Width,
-                                map.Height,
-                                map.Samples
-                            )
-                            |> check
-
-                        match material.Normal with
-                        | None -> ()
-                        | Some map ->
-                            Native.avatar_gpu_normal_map (
-                                handle.Pointer,
-                                material.Index,
-                                map.Width,
-                                map.Height,
-                                map.Pixels
-                            )
-                            |> check
-
-                        match material.Sdf with
-                        | None -> ()
-                        | Some map ->
-                            Native.avatar_gpu_sdf_map (
-                                handle.Pointer,
-                                material.Index,
-                                map.Width,
-                                map.Height,
-                                map.Samples
-                            )
-                            |> check
             with _ ->
                 handle.Dispose()
                 reraise ()
@@ -795,7 +795,6 @@ module GpuRaster =
                floorPoint.X
                floorPoint.Y
                state.Zoom
-               float32 state.Light
                model.Height * 100.f
                model.Height
                shadowScale
@@ -892,13 +891,16 @@ module GpuRaster =
             this.Render(state, pose, columns, rows, false, defaultArg cancellationToken CancellationToken.None)
             |> fst
 
-        /// Pooled zero-LOH capture + inline payload encoding for Kitty or Sixel graphics frames.
+        /// Pooled capture and inline payload encoding for Kitty or Sixel graphics frames.
+        /// Pixels arrive at `graphicsOutputSize`; cells still use the 8×16 fitting grid for hit-testing.
         member _.RenderGraphicsFrame
             (
                 state: SceneState,
                 pose: Pose,
                 columns: int,
                 rows: int,
+                cellPixelWidth: int,
+                cellPixelHeight: int,
                 encodeUtf8: int -> int -> uint32 array -> struct (byte array * int),
                 token: CancellationToken,
                 ?graphicsFormat: GraphicsFormat
@@ -917,13 +919,14 @@ module GpuRaster =
 
                 token.ThrowIfCancellationRequested()
                 let parameters = prepare state pose (columns * 8) (rows * 16) 1.f
-                let sampleLen = columns * rows * 128 * 2
+                let width, height = graphicsOutputSize columns rows cellPixelWidth cellPixelHeight
+                let sampleLen = width * height * 2
                 let rented = ArrayPool<uint32>.Shared.Rent sampleLen
                 let mutable resultFrame: CellFrame option = None
 
                 try
                     try
-                        Native.avatar_gpu_submit_capture (handle.Pointer, columns, rows, parameters)
+                        Native.avatar_gpu_submit_graphics (handle.Pointer, columns, rows, width, height, parameters)
                         |> check
 
                         GpuCompletion.wait
@@ -951,7 +954,7 @@ module GpuRaster =
                             |> check
 
                             GC.KeepAlive(handle)
-                            let struct (utf8Buf, utf8Len) = encodeUtf8 (columns * 8) (rows * 16) rented
+                            let struct (utf8Buf, utf8Len) = encodeUtf8 width height rented
 
                             let frame =
                                 new CellFrame(

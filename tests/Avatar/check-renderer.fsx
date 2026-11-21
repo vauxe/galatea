@@ -247,6 +247,7 @@ checkPixelOwnership ()
 // A sloped, smooth-shaded surface must not shadow itself across the filter footprint.
 let checkSlopedReceiver () =
     let fixture = model true 1.f false
+    let fingerprint = String.replicate 64 "1"
 
     let profile =
         System.IO.Path.Combine(System.IO.Path.GetTempPath(), "avatar-shadow-" + Guid.NewGuid().ToString("N") + ".json")
@@ -255,6 +256,7 @@ let checkSlopedReceiver () =
         for slope in [ -1.2f; 0.f; 1.2f ] do
             let source =
                 { fixture with
+                    SourceSha256 = Some fingerprint
                     Vertices =
                         fixture.Vertices
                         |> Array.map (fun v ->
@@ -266,7 +268,9 @@ let checkSlopedReceiver () =
                 System.IO.File.WriteAllText(
                     profile,
                     System.Text.Json.JsonSerializer.Serialize
-                        {| model = source.Name
+                        {| version = 2
+                           model = source.Name
+                           modelSha256 = fingerprint
                            lighting =
                             {| direction = [| -0.35f; 0.45f; -0.82f |]
                                key = 1.2f
@@ -275,12 +279,14 @@ let checkSlopedReceiver () =
                                shadow = shadow
                                exposure = 1.f |}
                            materials =
-                            {| surface =
-                                {| roughness = 0.6f
-                                   metalness = 0.f
-                                   reflectance = 0.03f
-                                   wrap = 0.f
-                                   authoredBlend = 0.f |} |} |}
+                            [| {| index = 0
+                                  name = "surface"
+                                  role = "generic"
+                                  roughness = 0.6f
+                                  metalness = 0.f
+                                  reflectance = 0.03f
+                                  wrap = 0.f
+                                  authoredBlend = 0.f |} |] |}
                 )
 
                 use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
@@ -365,7 +371,7 @@ let checkSdef () =
                             Bones = [| 0 |]
                             Weights = [| 1.f |] }) }
 
-        use gpu = new GpuRaster.Renderer(source, studio = false)
+        use gpu = new GpuRaster.Renderer(source)
 
         use actual =
             gpu.RenderPixels(
@@ -376,7 +382,7 @@ let checkSdef () =
                 384
             )
 
-        use oracle = new GpuRaster.Renderer(expected, studio = false)
+        use oracle = new GpuRaster.Renderer(expected)
 
         use reference =
             oracle.RenderPixels(
@@ -421,7 +427,7 @@ let checkStudioLighting () =
 
     let fingerprint = String.replicate 64 "A"
 
-    let sampledPixels samples source reflection radius roughness shadow key =
+    let pixels source reflection radius roughness shadow key =
         let source =
             { source with
                 SourceSha256 = Some fingerprint }
@@ -440,8 +446,7 @@ let checkStudioLighting () =
                        shadow = shadow
                        exposure = 1.f
                        reflection = reflection
-                       sourceRadius = radius
-                       shadowSamples = samples |}
+                       sourceRadius = radius |}
                    materials =
                     source.Materials
                     |> Array.mapi (fun index material ->
@@ -457,8 +462,6 @@ let checkStudioLighting () =
         use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
         use frame = renderer.RenderPixels(state, 640, 384)
         frame.Words.ToArray()
-
-    let pixels = sampledPixels 0
 
     let rgb word =
         [| for shift in [ 0; 8; 16 ] -> int ((word >>> shift) &&& 255u) |] |> Array.sum
@@ -519,32 +522,6 @@ let checkStudioLighting () =
                 (transition soft)
                 (transition hard))
             (transition soft > transition hard)
-
-        for samples in [ 8; 16 ] do
-            let area = sampledPixels samples source 0.f 0.2f 0.6f 1.f 1.2f
-            check (sprintf "area %d retains a real occluder" samples) (changed unshadowed area > 100)
-            check (sprintf "area %d widens the shadow transition" samples) (transition area > transition hard)
-
-            check
-                (sprintf "area %d reproduces fixed inputs" samples)
-                (area = sampledPixels samples source 0.f 0.2f 0.6f 1.f 1.2f)
-
-            check
-                (sprintf "area %d with zero radius preserves point lighting" samples)
-                (hard = sampledPixels samples source 0.f 0.f 0.6f 1.f 1.2f)
-
-            let empty =
-                sampledPixels samples (receiverScene false false true) 0.f 0.2f 0.6f 1.f 1.2f
-
-            let back =
-                sampledPixels samples (receiverScene false true false) 0.f 0.2f 0.6f 1.f 1.2f
-
-            check (sprintf "area %d rejects single-sided backfaces" samples) (empty = back)
-
-            let doubleBack =
-                sampledPixels samples (receiverScene true true false) 0.f 0.2f 0.6f 1.f 1.2f
-
-            check (sprintf "area %d retains double-sided occlusion" samples) (changed empty doubleBack > 100)
 
         for slope in [ -1.2f; 0.f; 1.2f ] do
             let sloped =
@@ -766,7 +743,7 @@ let checkCurvedReceiver () =
     let path =
         IO.Path.Combine(IO.Path.GetTempPath(), "avatar-curve-" + Guid.NewGuid().ToString("N") + ".json")
 
-    let pixels samples radius shadow =
+    let pixels radius shadow =
         IO.File.WriteAllText(
             path,
             System.Text.Json.JsonSerializer.Serialize
@@ -780,8 +757,7 @@ let checkCurvedReceiver () =
                        rim = 0.f
                        shadow = shadow
                        exposure = 1.f
-                       sourceRadius = radius
-                       shadowSamples = samples |}
+                       sourceRadius = radius |}
                    materials =
                     [| {| index = 0
                           name = "surface"
@@ -799,15 +775,15 @@ let checkCurvedReceiver () =
         [ 0; 8; 16 ] |> List.sumBy (fun shift -> int ((word >>> shift) &&& 255u))
 
     try
-        let reference = pixels 0 0.2f 0.f
+        let reference = pixels 0.2f 0.f
 
         let visible =
             [| for i in 0..2 .. reference.Length - 2 do
                    if reference[i] >>> 24 <> 0u then
                        yield i |]
 
-        for samples, radius in [ 0, 0.f; 0, 0.2f; 8, 0.2f; 16, 0.2f ] do
-            let actual = pixels samples radius 1.f
+        for radius in [ 0.f; 0.2f ] do
+            let actual = pixels radius 1.f
 
             let changed =
                 visible
@@ -815,12 +791,7 @@ let checkCurvedReceiver () =
                 |> Array.length
 
             check
-                (sprintf
-                    "unobstructed curved receiver has no widespread acne (%d, %g, %d/%d)"
-                    samples
-                    radius
-                    changed
-                    visible.Length)
+                (sprintf "unobstructed curved receiver has no widespread acne (%g, %d/%d)" radius changed visible.Length)
                 (visible.Length > 10000 && float changed / float visible.Length < 0.005)
     finally
         IO.File.Delete path
@@ -1009,7 +980,7 @@ let checkAnimeAndPipelineExtensions () =
               Height = 2.f }
 
         let sampleCenter scene =
-            use r = new StageRenderer.Renderer(scene, studio = false)
+            use r = new StageRenderer.Renderer(scene)
             use px = r.RenderPixels(state, 320, 192)
             px.Words[(96 * 320 + 160) * 2]
 
@@ -1061,7 +1032,7 @@ let checkAnimeAndPipelineExtensions () =
                                     TextureTint = Vector4.One } |] } |] }
 
         do
-            use r = new StageRenderer.Renderer(uvMatModel, studio = false)
+            use r = new StageRenderer.Renderer(uvMatModel)
             use neutralPx = r.RenderPixels(state, 320, 192)
 
             use uvShiftedPx =
@@ -1117,7 +1088,7 @@ let checkAnimeAndPipelineExtensions () =
                                     TextureTint = Vector4.Zero } |] } |] }
 
         do
-            use r = new StageRenderer.Renderer(hiddenDecalModel, studio = false)
+            use r = new StageRenderer.Renderer(hiddenDecalModel)
             use hiddenPx = r.RenderPixels(state, 320, 192)
 
             use revealedPx =
@@ -1142,7 +1113,7 @@ let checkAnimeAndPipelineExtensions () =
                 (countHit (hiddenPx.Words.ToArray()) = 0
                  && countHit (revealedPx.Words.ToArray()) > 100)
 
-        // 3. Anime optical extensions (Kajiya-Kay hair specular, Subsurface band, Screen-space hair drop shadow, HDR bloom & AgX).
+        // 3. Anime optical extensions (Kajiya-Kay hair specular, Subsurface band, Screen-space hair drop shadow, and HDR bloom).
         let fingerprint = String.replicate 64 "E"
         let layeredHairFace = receiverScene true false false
 
@@ -1153,7 +1124,7 @@ let checkAnimeAndPipelineExtensions () =
 
         let profilePath = IO.Path.Combine(tempRoot, "anime-profile.json")
 
-        let renderHairFace hairShadow bloom sss hairSpec tonemap =
+        let renderHairFace hairShadow bloom sss hairSpec =
             IO.File.WriteAllText(
                 profilePath,
                 Text.Json.JsonSerializer.Serialize
@@ -1170,8 +1141,7 @@ let checkAnimeAndPipelineExtensions () =
                            reflection = 0.6f
                            ao = 0.f
                            bloom = bloom
-                           hairShadow = hairShadow
-                           tonemap = tonemap |}
+                           hairShadow = hairShadow |}
                        materials =
                         [| box
                                {| index = 0
@@ -1191,8 +1161,8 @@ let checkAnimeAndPipelineExtensions () =
             use px = r.RenderPixels(state, 320, 192)
             px.Words.ToArray()
 
-        let baseNoDrop = renderHairFace 0.f 0.f 0.f 0.f "standard"
-        let withDrop = renderHairFace 0.9f 0.f 0.f 0.f "standard"
+        let baseNoDrop = renderHairFace 0.f 0.f 0.f 0.f
+        let withDrop = renderHairFace 0.9f 0.f 0.f 0.f
 
         let faceShadowedPixels =
             [| for i in 0..2 .. baseNoDrop.Length - 2 do
@@ -1203,7 +1173,7 @@ let checkAnimeAndPipelineExtensions () =
             "screen-space hair drop shadow casts onto underlying face receiver without shadow maps"
             (faceShadowedPixels.Length > 25)
 
-        let withHairSpec = renderHairFace 0.f 0.f 0.f 1.5f "standard"
+        let withHairSpec = renderHairFace 0.f 0.f 0.f 1.5f
 
         let hairEnergy (words: uint32 array) =
             [| for i in 0..2 .. words.Length - 2 do
@@ -1215,10 +1185,8 @@ let checkAnimeAndPipelineExtensions () =
             "Kajiya-Kay shifted hair specular adds visible anisotropic highlight energy"
             (hairEnergy withHairSpec > hairEnergy baseNoDrop)
 
-        let withBloom = renderHairFace 0.f 1.2f 0.5f 1.5f "standard"
-        let withAgx = renderHairFace 0.f 1.2f 0.5f 1.5f "agx"
+        let withBloom = renderHairFace 0.f 1.2f 0.5f 1.5f
         check "HDR bloom alters surface highlight radiance" (withBloom <> withHairSpec)
-        check "AgX filmic tonemapping modifies highlight gamut compression" (withAgx <> withBloom)
 
         // 4. 4x MSAA Inverted-Hull Geometry Outline modulated by per-vertex EdgeScale without expanding picking hit mask.
         let outlineScene edgeScale =
@@ -1254,7 +1222,7 @@ let checkAnimeAndPipelineExtensions () =
                            EdgeColor = Vector4(0.1f, 0.05f, 0.08f, 1.f) } |] }
 
         let renderOutline edgeScale =
-            use r = new StageRenderer.Renderer(outlineScene edgeScale, studio = true)
+            use r = new StageRenderer.Renderer(outlineScene edgeScale)
             use px = r.RenderPixels(state, 320, 192)
             px.Words.ToArray()
 
@@ -1298,10 +1266,10 @@ let checkAnimeAndPipelineExtensions () =
                                 ) }) }
 
         use fullR =
-            new StageRenderer.Renderer(brailleScene, studio = true, glyphMode = AvatarGlyphMode.Full)
+            new StageRenderer.Renderer(brailleScene, glyphMode = AvatarGlyphMode.Full)
 
         use brailleR =
-            new StageRenderer.Renderer(brailleScene, studio = true, glyphMode = AvatarGlyphMode.Braille)
+            new StageRenderer.Renderer(brailleScene, glyphMode = AvatarGlyphMode.Braille)
 
         use fullCells = fullR.RenderFrame(state, 40, 20)
         use brailleCells = brailleR.RenderFrame(state, 40, 20)
@@ -1493,6 +1461,175 @@ let checkAnimeAndPipelineExtensions () =
             "see-through bangs transmits occluded eyebrows while leaving unoccluded eyebrows unchanged"
             (channel 0 occludedOn > channel 0 occludedOff + 35
              && unoccludedOn = unoccludedOff)
+
+        // 7. AQ1: Studio cast shadows on a PMX Toon material blend toward the Toon bottom-row shadow color instead of black.
+        let aq1Fingerprint = String.replicate 64 "7"
+        let aq1Profile = IO.Path.Combine(tempRoot, "aq1-profile.json")
+
+        let renderToonShadow shadowColorOpt shadow =
+            let baseScene = receiverScene true false false
+
+            let textures, toonIdx =
+                match shadowColorOpt with
+                | Some bottom ->
+                    [| { Texture.Width = 1
+                         Height = 2
+                         Pixels = [| Rgba32(255uy, 255uy, 255uy, 255uy); bottom |] } |],
+                    0
+                | None -> [||], -1
+
+            let scene =
+                { baseScene with
+                    Name = "aq1-toon-shadow"
+                    SourceSha256 = Some aq1Fingerprint
+                    Textures = textures
+                    Materials =
+                        [| baseScene.Materials[0]
+                           { baseScene.Materials[1] with
+                               Diffuse = Vector4(0.95f, 0.95f, 0.95f, 1.f)
+                               ToonTexture = toonIdx } |] }
+
+            IO.File.WriteAllText(
+                aq1Profile,
+                Text.Json.JsonSerializer.Serialize
+                    {| version = 2
+                       model = scene.Name
+                       modelSha256 = aq1Fingerprint
+                       lighting =
+                        {| direction = [| -0.35f; 0.45f; -0.82f |]
+                           key = 1.2f
+                           fill = 0.05f
+                           rim = 0.f
+                           shadow = shadow
+                           exposure = 1.f |}
+                       materials =
+                        [| box
+                               {| index = 0
+                                  name = scene.Materials[0].Name
+                                  role = "generic"
+                                  authoredBlend = 0.f |}
+                           box
+                               {| index = 1
+                                  name = scene.Materials[1].Name
+                                  role = "generic"
+                                  roughness = 0.95f
+                                  reflectance = 0.f
+                                  authoredBlend = 0.f |} |] |}
+            )
+
+            use r = new StageRenderer.Renderer(scene, materialProfile = aq1Profile)
+            use px = r.RenderPixels(state, 320, 192)
+            px.Words.ToArray()
+
+        let noToonUnshadowed = renderToonShadow None 0.f
+        let noToonShadowed = renderToonShadow None 1.f
+        let blueToonShadowed = renderToonShadow (Some(Rgba32(30uy, 90uy, 250uy, 255uy))) 1.f
+
+        let deepShadowIndices =
+            [| for i in 0..2 .. noToonUnshadowed.Length - 2 do
+                   if
+                       (noToonUnshadowed[i] >>> 24) = 2u
+                       && rgbSum noToonUnshadowed[i] - rgbSum noToonShadowed[i] > 180
+                   then
+                       yield i |]
+
+        let blueMean =
+            deepShadowIndices
+            |> Array.averageBy (fun i -> float (channel 16 blueToonShadowed[i] - channel 0 blueToonShadowed[i]))
+
+        let blackMean =
+            deepShadowIndices
+            |> Array.averageBy (fun i -> float (channel 16 noToonShadowed[i]))
+
+        let blueValMean =
+            deepShadowIndices
+            |> Array.averageBy (fun i -> float (channel 16 blueToonShadowed[i]))
+
+        check
+            "Studio PMX Toon cast shadows blend toward the authored bottom-row hue instead of black"
+            (deepShadowIndices.Length > 40 && blueMean > 60. && blueValMean > blackMean + 50.)
+
+        // 8. AQ5: GPU graphics output area-filters smoothly at non-integer ratios and supports mixed-axis scaling.
+        do
+            let baseM = model true 1.f false
+
+            let gradientModel =
+                let gradPixels =
+                    Array.init 256 (fun x ->
+                        let v = byte x
+                        Rgba32(v, v, v, 255uy))
+
+                { baseM with
+                    Vertices =
+                        [| for x, y, u in [ -2.f, -1.f, 0.f; -2.f, 3.f, 0.f; 2.f, 3.f, 1.f; 2.f, -1.f, 1.f ] ->
+                               { baseM.Vertices[0] with
+                                   Position = Vector3(x, y, 0.f)
+                                   UV = Vector2(u, 0.5f) } |]
+                    Indices = [| 0; 1; 2; 0; 2; 3 |]
+                    Textures =
+                        [| { Texture.Width = 256
+                             Height = 1
+                             Pixels = gradPixels } |]
+                    Materials =
+                        [| { baseM.Materials[0] with
+                               Count = 6
+                               Texture = 0
+                               Diffuse = Vector4.One } |] }
+
+            use r = new StageRenderer.Renderer(gradientModel)
+
+            let renderGraphics cols rows cw ch =
+                let mutable captured = 0, 0, Array.empty<uint32>
+
+                let encode =
+                    fun (w: int) (h: int) (samples: uint32 array) ->
+                        captured <- w, h, samples[0 .. w * h * 2 - 1]
+                        struct (Buffers.ArrayPool<byte>.Shared.Rent 4, 4)
+
+                let meth =
+                    typeof<StageRenderer.Renderer>
+                        .GetMethod(
+                            "RenderGraphicsFrame",
+                            Reflection.BindingFlags.Instance ||| Reflection.BindingFlags.NonPublic
+                        )
+
+                let args: obj array =
+                    [| box state; box cols; box rows; box cw; box ch; box encode; null; null |]
+
+                use _frame = meth.Invoke(r, args) :?> IDisposable
+                captured
+
+            // 80x24 grid at 10x20 cell pixels -> 800x480 from 1280x768 (1.6x non-integer downsampling ratio).
+            let gw, gh, gSamples = renderGraphics 80 24 10 20
+            let midRow = gh / 2
+
+            let diffs =
+                [| for x in gw / 4 .. (gw * 3 / 4) - 1 do
+                       let a = gSamples[(midRow * gw + x) * 2]
+                       let b = gSamples[(midRow * gw + x + 1) * 2]
+
+                       if (a >>> 24) = 1u && (b >>> 24) = 1u then
+                           yield abs (channel 0 b - channel 0 a) |]
+
+            let maxStep = if diffs.Length > 0 then Array.max diffs else 999
+
+            // Mixed-axis: 16x16 grid (128x256, scale 3 -> 384x768) to 32x12 cell pixels -> 512x192 (upscale X, downscale Y).
+            let mw, mh, mSamples = renderGraphics 16 16 32 12
+
+            let mixedCovered =
+                [| for i in 0..2 .. mSamples.Length - 2 do
+                       if (mSamples[i] >>> 24) = 1u && channel 0 mSamples[i] > 30 then
+                           yield i |]
+
+            check
+                "GPU graphics area filter preserves smooth non-integer gradients and handles mixed-axis scaling"
+                (gw = 800
+                 && gh = 480
+                 && diffs.Length > 100
+                 && maxStep <= 2
+                 && mw = 512
+                 && mh = 192
+                 && mixedCovered.Length > 100)
     finally
         IO.Directory.Delete(tempRoot, true)
 

@@ -18,7 +18,6 @@ module Scene =
           Expression = Expression.Neutral
           SpeakingUntil = 0.
           Gaze = Vector2.Zero
-          Light = 0
           Mode = AvatarRenderMode.Full }
 
     let resetView (state: SceneState) =

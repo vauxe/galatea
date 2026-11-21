@@ -20,7 +20,7 @@ struct Material {
 @group(1) @binding(5) var roughnessMap: texture_2d<f32>;
 @group(1) @binding(6) var normalMap: texture_2d<f32>;
 @group(1) @binding(7) var sdfMap: texture_2d<f32>;
-@group(2) @binding(0) var shadowMap: texture_depth_2d_array;
+@group(2) @binding(0) var shadowMap: texture_depth_2d;
 @group(2) @binding(1) var shadowFiltering: sampler_comparison;
 @group(2) @binding(2) var studioEnvironment: texture_2d<f32>;
 @group(2) @binding(3) var environmentFiltering: sampler;
@@ -43,22 +43,16 @@ struct Derivatives {
     projDy: vec3<f32>,
 }
 
-fn light_position_at(world: vec3<f32>, light: vec3<f32>) -> vec3<f32> {
+fn light_position(world: vec3<f32>) -> vec3<f32> {
+    let light = normalize(frame.key.xyz);
     let up = select(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), abs(light.y) > 0.95);
     let right = normalize(cross(up, -light));
     let vertical = cross(-light, right);
     let relative = (world - frame.shadowCenter.xyz) / frame.shadowCenter.w;
     return vec3(dot(relative, right), dot(relative, vertical), 0.5 - 0.5 * dot(relative, light));
 }
-fn light_position(world: vec3<f32>) -> vec3<f32> { return light_position_at(world, normalize(frame.key.xyz)); }
 
-const emitter8 = array<vec2<f32>, 8>(
-    vec2(0.25000000, 0.00000000), vec2(-0.31929009, 0.29249588),
-    vec2(0.04887247, -0.55687654), vec2(0.40244448, 0.52491756),
-    vec2(-0.73853511, -0.13063646), vec2(0.69960493, -0.44503139),
-    vec2(-0.23400416, 0.87048380), vec2(-0.44627131, -0.85926825)
-);
-// Deterministic golden-angle Vogel disk shared by multi-emitter shadows and single-map PCSS.
+// Deterministic golden-angle Vogel disk for single-map PCSS blocker search and PCF.
 const vogel16 = array<vec2<f32>, 16>(
     vec2(0.17677670, 0.00000000), vec2(-0.22577219, 0.20682582),
     vec2(0.03455805, -0.39377118), vec2(0.28457122, 0.37117276),
@@ -75,20 +69,9 @@ fn safe_unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return select(fallback, v * inverseSqrt(len2), len2 > 1e-12);
 }
 
-fn source_direction(sample: u32) -> vec3<f32> {
-    let axis = normalize(frame.key.xyz);
-    if frame.studio.w == 0.0 { return axis; }
-    let reference = select(vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0), abs(axis.y) > 0.95);
-    let right = normalize(cross(reference, axis));
-    let up = cross(axis, right);
-    var offset = vogel16[min(sample, 15u)];
-    if frame.studio.w == 8.0 { offset = emitter8[min(sample, 7u)]; }
-    return normalize(axis + tan(frame.studio.z) * (right * offset.x + up * offset.y));
-}
-
 struct ShadowVertex { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> }
-@vertex fn shadow_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>, @builtin(instance_index) sample: u32) -> ShadowVertex {
-    return ShadowVertex(vec4(light_position_at(position, source_direction(sample)), 1.0), uv);
+@vertex fn shadow_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> ShadowVertex {
+    return ShadowVertex(vec4(light_position(position), 1.0), uv);
 }
 
 fn effective_alpha(texAlpha: f32) -> f32 {
@@ -98,11 +81,6 @@ fn effective_alpha(texAlpha: f32) -> f32 {
 fn shadow_alpha(v: ShadowVertex, front: bool) {
     let alpha = effective_alpha(textureSample(albedo, filtering, v.uv).a);
     if (!front && material.surface.x == 0.0) || alpha < 0.5 { discard; }
-}
-@fragment fn shadow_fragment(v: ShadowVertex, @builtin(front_facing) front: bool) {
-    shadow_alpha(v, front);
-}
-@fragment fn shadow_opaque_fragment(_v: ShadowVertex) {
 }
 @fragment fn shadow_depth_fragment(v: ShadowVertex, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     shadow_alpha(v, front);
@@ -120,38 +98,9 @@ fn plane_gradient(dx: vec3<f32>, dy: vec3<f32>) -> vec2<f32> {
     return clamp(vec2(dy.y * dx.z - dx.y * dy.z, dx.x * dy.z - dy.x * dx.z) * inverse, vec2(-8.0), vec2(8.0));
 }
 
-fn area_visibility(world: vec3<f32>, normal: vec3<f32>, d: Derivatives) -> f32 {
-    let plane = cross(d.worldDx, d.worldDy);
-    let geometric = plane * inverseSqrt(max(dot(plane, plane), 1e-20));
-    let oriented = geometric * select(-1.0, 1.0, dot(geometric, normal) >= 0.0);
-    let texel = 1.0 / f32(textureDimensions(shadowMap).x);
-    var visible = 0.0;
-    for (var sample = 0u; sample < u32(frame.studio.w); sample++) {
-        let light = source_direction(sample);
-        let p0 = light_position_at(world, light);
-        let pX = light_position_at(world + d.worldDx, light) - p0;
-        let pY = light_position_at(world + d.worldDy, light) - p0;
-        let rX = vec3(pX.xy * vec2(0.5, -0.5), pX.z);
-        let rY = vec3(pY.xy * vec2(0.5, -0.5), pY.z);
-        let gradient = plane_gradient(rX, rY);
-        let position = light_position_at(world + oriented * (2.0 * frame.shadowCenter.w * texel * 0.1), light);
-        let depth = position.z - texel * 0.1;
-        let uv = position.xy * vec2(0.5, -0.5) + vec2(0.5);
-        if any(abs(position.xy) > vec2(0.998)) || position.z <= 0.0 || position.z >= 1.0 {
-            visible += 1.0;
-        } else {
-            let center = (floor(uv / texel) + vec2(0.5)) * texel;
-            visible += textureSampleCompareLevel(shadowMap, shadowFiltering, center, i32(sample), depth + dot(gradient, center - uv));
-        }
-    }
-    let shadowWeight = frame.environment.z * material.id.w;
-    return mix(1.0, visible / frame.studio.w, shadowWeight);
-}
-
 fn visibility(world: vec3<f32>, normal: vec3<f32>, d: Derivatives) -> f32 {
     let shadowWeight = frame.environment.z * material.id.w;
-    if frame.studio.x == 0.0 || shadowWeight == 0.0 { return 1.0; }
-    if frame.studio.w > 0.0 { return area_visibility(world, normal, d); }
+    if shadowWeight == 0.0 { return 1.0; }
     let plane = cross(d.worldDx, d.worldDy);
     let geometric = plane * inverseSqrt(max(dot(plane, plane), 1e-20));
     let oriented = geometric * select(-1.0, 1.0, dot(geometric, normal) >= 0.0);
@@ -162,47 +111,36 @@ fn visibility(world: vec3<f32>, normal: vec3<f32>, d: Derivatives) -> f32 {
     if any(abs(position.xy) > vec2(0.998)) || position.z <= 0.0 || position.z >= 1.0 { return 1.0; }
     let uv = position.xy * vec2(0.5, -0.5) + vec2(0.5);
     let depth = position.z - texel * (0.2 + 0.5 * (abs(gradient.x) + abs(gradient.y)));
-    if frame.studio.z > 0.0 {
-        let searchRadius = min(64.0 * texel, tan(frame.studio.z) * 0.12);
-        let size = vec2<i32>(textureDimensions(shadowDepth));
-        var separation = 0.0;
-        var blockers = 0.0;
-        for (var s = 0u; s < 16u; s++) {
-            let offset = vogel16[s] * searchRadius;
-            let sampleUv = uv + offset;
-            if all(sampleUv > vec2(0.0)) && all(sampleUv < vec2(1.0)) {
-                let pixel = clamp(vec2<i32>(sampleUv * vec2<f32>(size)), vec2(0), size - vec2(1));
-                let packed = textureLoad(shadowDepth, pixel, 0).rgb;
-                let stored = dot(packed, vec3(255.0, 65280.0, 16711680.0)) / 16777215.0;
-                let tapOffset = (vec2<f32>(pixel) + vec2(0.5)) / vec2<f32>(size) - uv;
-                let receiverDepth = depth + dot(gradient, tapOffset);
-                if stored < receiverDepth - texel * 0.5 {
-                    separation += receiverDepth - stored;
-                    blockers += 1.0;
-                }
+    let searchRadius = min(64.0 * texel, tan(frame.studio.z) * 0.12);
+    let size = vec2<i32>(textureDimensions(shadowDepth));
+    var separation = 0.0;
+    var blockers = 0.0;
+    for (var s = 0u; s < 16u; s++) {
+        let offset = vogel16[s] * searchRadius;
+        let sampleUv = uv + offset;
+        if all(sampleUv > vec2(0.0)) && all(sampleUv < vec2(1.0)) {
+            let pixel = clamp(vec2<i32>(sampleUv * vec2<f32>(size)), vec2(0), size - vec2(1));
+            let packed = textureLoad(shadowDepth, pixel, 0).rgb;
+            let stored = dot(packed, vec3(255.0, 65280.0, 16711680.0)) / 16777215.0;
+            let tapOffset = (vec2<f32>(pixel) + vec2(0.5)) / vec2<f32>(size) - uv;
+            let receiverDepth = depth + dot(gradient, tapOffset);
+            if stored < receiverDepth - texel * 0.5 {
+                separation += receiverDepth - stored;
+                blockers += 1.0;
             }
         }
-        if blockers == 0.0 { return 1.0; }
-        let radius = clamp(tan(frame.studio.z) * separation / blockers, texel * 1.5, texel * 32.0);
-        var value = 0.0;
-        var weightSum = 0.0;
-        for (var s = 0u; s < 16u; s++) {
-            let offset = vogel16[s] * radius;
-            let w = 1.0 - 0.35 * dot(vogel16[s], vogel16[s]);
-            value += w * textureSampleCompareLevel(shadowMap, shadowFiltering, uv + offset, 0, depth + dot(gradient, offset));
-            weightSum += w;
-        }
-        return mix(1.0, value / weightSum, shadowWeight);
     }
+    if blockers == 0.0 { return 1.0; }
+    let radius = clamp(tan(frame.studio.z) * separation / blockers, texel * 1.5, texel * 32.0);
     var value = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let offset = vec2(f32(x), f32(y)) * texel * 1.5;
-            let weight = f32((2 - abs(x)) * (2 - abs(y)));
-            value += weight * textureSampleCompareLevel(shadowMap, shadowFiltering, uv + offset, 0, depth + dot(gradient, offset));
-        }
+    var weightSum = 0.0;
+    for (var s = 0u; s < 16u; s++) {
+        let offset = vogel16[s] * radius;
+        let w = 1.0 - 0.35 * dot(vogel16[s], vogel16[s]);
+        value += w * textureSampleCompareLevel(shadowMap, shadowFiltering, uv + offset, depth + dot(gradient, offset));
+        weightSum += w;
     }
-    return mix(1.0, value / 16.0, shadowWeight);
+    return mix(1.0, value / weightSum, shadowWeight);
 }
 
 @vertex fn scene_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>) -> Vertex {
@@ -237,7 +175,7 @@ fn visibility(world: vec3<f32>, normal: vec3<f32>, d: Derivatives) -> f32 {
     let role = clamp(u32(material.id.y + 0.5), 0u, 15u);
     let roleScale = select(select(1.0, 0.78, role == 2u), 0.48, role == 1u);
     let rawEdge = material.surface.z * clamp(outline.w, 0.0, 4.0);
-    let resScale = clamp(frame.viewport.y / 600.0, 0.65, 2.8);
+    let resScale = clamp(frame.viewport.y / 600.0, 0.65, 6.0);
     let safeDepth = max(depth, 0.1);
     let distScale = clamp(frame.projection.w * 0.76 / max(safeDepth, 0.2), 0.48, 1.28);
     let pxWidth = clamp(rawEdge * 1.32 * distScale * roleScale, 0.0, 2.25) * resScale;
@@ -394,9 +332,18 @@ fn analytic_face_sdf(world: vec3<f32>, light: vec3<f32>) -> f32 {
     let chinShadow = smoothstep(-0.56, -0.78, hy) * 0.14;
     field -= chinShadow;
 
-    let threshold = clamp(0.50 - 0.46 * cosFront - material.band.x * 0.35, 0.03, 0.96);
-    let soft = clamp(material.band.y * 0.45, 0.025, 0.09);
+    let faceShift = select(0.02, material.band.x, material.shade.w > 0.0);
+    let faceSoftness = select(0.15, material.band.y, material.shade.w > 0.0);
+    let threshold = clamp(0.50 - 0.46 * cosFront - faceShift * 0.35, 0.03, 0.96);
+    let soft = clamp(faceSoftness * 0.45, 0.025, 0.09);
     return smoothstep(-soft, soft, field - threshold);
+}
+
+// Studio shadows keep the authored Toon hue but cap its linear luminance so key light still models form.
+const studioToonShadowLuma = 0.55;
+fn studio_toon_shadow(shadow: vec3<f32>) -> vec3<f32> {
+    let luma = dot(shadow, vec3(0.2126, 0.7152, 0.0722));
+    return shadow * min(1.0, studioToonShadowLuma / max(luma, 0.001));
 }
 
 fn studio_surface(
@@ -415,7 +362,8 @@ fn studio_surface(
     roughSample: f32,
     sdfSample: f32,
     coordGrad: f32,
-    variance: f32
+    variance: f32,
+    toonShadow: vec3<f32>
 ) -> vec3<f32> {
     let roleCode = clamp(u32(material.id.y + 0.5), 0u, 15u);
     let n = shadingNormal;
@@ -485,6 +433,14 @@ fn studio_surface(
     var diffuseResponse = vec3(diffuseCosine);
     var terminatorLit = diffuseCosine;
 
+    // MMD's self-shadow shading: the terminator is saturate(3 N.L), and the Toon texture's bottom row is the
+    // shadow color for both the terminator and cast shadows.
+    let hasToon = material.maps.z != 0.0;
+    let toonShade = studio_toon_shadow(toonShadow);
+    let toonLit = clamp(3.0 * shapeNdl, 0.0, 1.0);
+    let toonResponse = mix(toonShade, vec3(1.0), toonLit);
+    var shadowTint = vec3(0.0);
+    var toonOwned = false;
     let hasSdf = (u32(material.ambient.w) & 2u) != 0u;
     if hasSdf {
         let fwd = normalize(vec3(frame.headForward.x, 0.0, frame.headForward.z) + vec3(0.0, 0.0, 1e-5));
@@ -494,24 +450,34 @@ fn studio_surface(
         let coord = sdfSample - threshold + material.band.x;
         let soft = max(material.band.y * 0.25, 0.02);
         let sdfLit = smoothstep(-soft, soft, coord);
-        let shadeTint = select(vec3(0.86, 0.68, 0.70), material.shade.rgb, material.shade.w > 0.0);
+        let shadeTint = select(select(vec3(0.86, 0.68, 0.70), toonShade, hasToon), material.shade.rgb, material.shade.w > 0.0);
         diffuseResponse = mix(shadeTint, vec3(1.0), sdfLit);
         terminatorLit = sdfLit;
+        shadowTint = shadeTint;
+        toonOwned = true;
     } else if faceWeight > 0.0 && frame.head.w > 0.0 {
         let sdfLit = analytic_face_sdf(world, light);
-        let shadeTint = select(vec3(0.88, 0.71, 0.73), material.shade.rgb, material.shade.w > 0.0);
+        let shadeTint = select(select(vec3(0.88, 0.71, 0.73), toonShade, hasToon), material.shade.rgb, material.shade.w > 0.0);
         let weight = select(0.92, material.shade.w, material.shade.w > 0.0);
         let faceResp = mix(vec3(diffuseCosine), mix(shadeTint, vec3(1.0), sdfLit), weight);
         var bodyResp = vec3(diffuseCosine);
         var bodyTerm = diffuseCosine;
+        var bodyShadowTint = vec3(0.0);
         if material.shade.w > 0.0 {
             let coordinate = shapeNdl + material.band.x;
             let width = max(material.band.y, max(0.5 * coordGrad, 0.0001));
             bodyTerm = smoothstep(-width, width, coordinate);
             bodyResp = mix(bodyResp, mix(material.shade.rgb, vec3(1.0), bodyTerm), material.shade.w);
+            bodyShadowTint = mix(vec3(0.0), material.shade.rgb, material.shade.w);
+        } else if hasToon {
+            bodyResp = toonResponse;
+            bodyTerm = toonLit;
+            bodyShadowTint = toonShade;
         }
         diffuseResponse = mix(bodyResp, faceResp, faceWeight);
         terminatorLit = mix(bodyTerm, sdfLit, faceWeight);
+        shadowTint = mix(bodyShadowTint, mix(vec3(0.0), shadeTint, weight), faceWeight);
+        toonOwned = true;
     } else if material.shade.w > 0.0 {
         let coordinate = shapeNdl + material.band.x;
         let width = max(material.band.y, max(0.5 * coordGrad, 0.0001));
@@ -519,6 +485,13 @@ fn studio_surface(
         let toonResponse = mix(material.shade.rgb, vec3(1.0), lit);
         diffuseResponse = mix(diffuseResponse, toonResponse, material.shade.w);
         terminatorLit = lit;
+        shadowTint = mix(vec3(0.0), material.shade.rgb, material.shade.w);
+        toonOwned = true;
+    } else if hasToon {
+        diffuseResponse = toonResponse;
+        terminatorLit = toonLit;
+        shadowTint = toonShade;
+        toonOwned = true;
     }
 
     // Jewel-like Anime Eye Optics: upper-eyelid cool-indigo cast shadow, clean sclera, lower-iris caustic & dual cornea catchlights.
@@ -572,7 +545,9 @@ fn studio_surface(
         subsurfaceGlow = diffuse * material.sss.rgb * (bandArc * curv * 0.48 + backLight) * sssAmount * frame.key.w;
     }
 
-    let directDiffuse = diffuse * diffuseResponse * frame.key.w * effectiveVis + subsurfaceGlow * mix(0.35, 1.0, effectiveVis) + eyeBonus;
+    // Ramp-owned diffuse falls to its shadow tint inside cast shadows instead of to black.
+    let castResponse = select(diffuseResponse * effectiveVis, mix(min(shadowTint, diffuseResponse), diffuseResponse, effectiveVis), toonOwned);
+    let directDiffuse = diffuse * castResponse * frame.key.w + subsurfaceGlow * mix(0.35, 1.0, effectiveVis) + eyeBonus;
     let hairHalo = kajiya_hair_specular(b, n, view, light, base, uv) * frame.key.w * effectiveVis;
 
     var sheenTerm = vec3(0.0);
@@ -617,6 +592,7 @@ struct SampledInputs {
     texel: vec4<f32>,
     sphereSample: vec3<f32>,
     toonSample: vec3<f32>,
+    toonShadow: vec3<f32>,
     roughSample: f32,
     sdfSample: f32,
     coordGrad: f32,
@@ -698,20 +674,23 @@ fn sample_fragment_inputs(v: Vertex, front: bool) -> SampledInputs {
     );
     let evalSmooth = max(material.id.z, 0.90 * skinHeadMask);
     var evalShapeNormal = normal;
-    if frame.studio.x != 0.0 && evalSmooth > 0.0 && frame.head.w > 0.0 {
+    if evalSmooth > 0.0 && frame.head.w > 0.0 {
         let proxy = safe_unit((v.world - frame.head.xyz) * vec3(1.0, 0.78, 1.12) - frame.headForward.xyz * (frame.head.w * 0.25), normal);
         evalShapeNormal = safe_unit(mix(normal, proxy, evalSmooth), normal);
     }
 
     let ndl = dot(evalShapeNormal, light);
+    // MMD Toon lookup: v = 0.5 - 0.5 * N.L; the bottom row is the authored shadow color.
     var toonSample = vec3(1.0);
+    var toonShadow = vec3(1.0);
     if material.maps.z != 0.0 {
-        toonSample = textureSample(toonMap, filtering, vec2(0.5, 1.0 - clamp(ndl + 0.5, 0.0, 1.0))).rgb;
+        toonSample = textureSampleLevel(toonMap, filtering, vec2(0.5, clamp(0.5 - 0.5 * ndl, 0.0, 1.0)), 0.0).rgb;
+        toonShadow = textureSampleLevel(toonMap, filtering, vec2(0.5, 1.0), 0.0).rgb;
     }
     let alpha = effective_alpha(texel.a);
     return SampledInputs(
         geomNormal, normal, view, light, d, tbn, tbnValid, sampleUv,
-        texel, sphereSample, toonSample, roughSample, sdfSample, coordGrad, ndl, evalRole, alpha
+        texel, sphereSample, toonSample, toonShadow, roughSample, sdfSample, coordGrad, ndl, evalRole, alpha
     );
 }
 
@@ -750,26 +729,23 @@ fn shade_fragment_inputs(v: Vertex, s: SampledInputs) -> ShadeOutput {
         rgb += material.specular.rgb * energy * pow(max(dot(s.normal, halfDirection), 0.0), filteredPower);
     }
 
-    if frame.studio.x != 0.0 {
-        let visible = visibility(v.world, s.geomNormal, s.d);
-        if material.finish.z != 0.0 {
-            rgb = studio_surface(
-                s.geomNormal, s.normal, s.tbn, s.tbnValid, s.view, s.light,
-                studioBase, rgb, sphereAdd, visible, v.world, s.sampleUv,
-                s.roughSample, s.sdfSample, s.coordGrad, variance
-            );
-        } else {
-            let litFactor = smoothstep(-0.12, 0.38, s.ndl) * visible;
-            let warmTerminator = vec3(1.0, 0.78, 0.76) * (4.0 * litFactor * (1.0 - litFactor)) * 0.065;
-            let celShade = mix(vec3(0.72, 0.68, 0.78), vec3(1.01, 0.99, 0.98), litFactor);
-            let lightScale = clamp(0.64 + 0.33 * frame.key.w, 0.0, 2.5);
-            let rim = pow(1.0 - clamp(dot(s.normal, s.view), 0.0, 1.0), 4.4)
-                    * smoothstep(-0.2, 0.5, dot(s.normal, -s.light)) * frame.environment.y * 0.45;
-            let softReflect = studio_reflection(s.normal, s.view, 0.48, vec3(0.03)) * 0.12;
-            rgb = rgb * (celShade * lightScale + warmTerminator) + base * rim + softReflect;
-        }
+    let visible = visibility(v.world, s.geomNormal, s.d);
+    if material.finish.z != 0.0 {
+        rgb = studio_surface(
+            s.geomNormal, s.normal, s.tbn, s.tbnValid, s.view, s.light,
+            studioBase, rgb, sphereAdd, visible, v.world, s.sampleUv,
+            s.roughSample, s.sdfSample, s.coordGrad, variance, s.toonShadow
+        );
+    } else {
+        let litFactor = smoothstep(-0.12, 0.38, s.ndl) * visible;
+        let warmTerminator = vec3(1.0, 0.78, 0.76) * (4.0 * litFactor * (1.0 - litFactor)) * 0.065;
+        let celShade = mix(vec3(0.72, 0.68, 0.78), vec3(1.01, 0.99, 0.98), litFactor);
+        let lightScale = clamp(0.64 + 0.33 * frame.key.w, 0.0, 2.5);
+        let rim = pow(1.0 - clamp(dot(s.normal, s.view), 0.0, 1.0), 4.4)
+                * smoothstep(-0.2, 0.5, dot(s.normal, -s.light)) * frame.environment.y * 0.45;
+        let softReflect = studio_reflection(s.normal, s.view, 0.48, vec3(0.03)) * 0.12;
+        rgb = rgb * (celShade * lightScale + warmTerminator) + base * rim + softReflect;
     }
-    if frame.floorLight.z != 0.0 { rgb *= vec3(1.12, 0.84, 0.89); }
     return ShadeOutput(rgb, base * material.diffuse.rgb, s.alpha);
 }
 

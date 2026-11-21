@@ -100,9 +100,6 @@ module internal SixelCodec =
 
         let mutable pixelBins = Array.empty<uint16>
         let mutable planes = Array.empty<byte>
-        let mutable x0Tab = Array.empty<int>
-        let mutable x1Tab = Array.empty<int>
-        let mutable wxTab = Array.empty<int>
 
         let analyzeBox (idx: int) (startIdx: int) (length: int) =
             boxStart[idx] <- startIdx
@@ -152,32 +149,12 @@ module internal SixelCodec =
                 boxAxis[idx] <- 2uy
                 boxSpread[idx] <- db
 
-        member _.EncodeUtf8
-            (cellPixelWidth: int)
-            (cellPixelHeight: int)
-            (srcWidth: int)
-            (srcHeight: int)
-            (samples: uint32 array)
-            =
-            if srcWidth < 1 || srcHeight < 1 then
-                invalidArg "srcWidth" "Sixel source dimensions must be positive."
+        /// Encodes samples at their own size; callers supply pixels already sized to the terminal cells.
+        member _.EncodeUtf8 (srcWidth: int) (srcHeight: int) (samples: uint32 array) =
+            if srcWidth < 1 || srcHeight < 1 || int64 srcWidth * int64 srcHeight > 8_388_608L then
+                invalidArg "srcWidth" "Sixel source dimensions must be positive and at most 8,388,608 pixels."
 
-            let cols = max 1 (srcWidth / 8)
-            let rows = max 1 (srcHeight / 16)
-            let reqCw = Math.Clamp(cellPixelWidth, 1, 128)
-            let reqCh = Math.Clamp(cellPixelHeight, 1, 255)
-            let rawW = cols * reqCw
-            let rawH = rows * reqCh
-            // Supports 1:1 physical cell-pixel coverage up to 4K UHD (3840x2160 = 8.29M px) without top-left corner shrinkage.
-            let maxPixels = 8_388_608L
-
-            let dstW, dstH =
-                if int64 rawW * int64 rawH <= maxPixels then
-                    rawW, rawH
-                else
-                    let scale = sqrt (float maxPixels / float (int64 rawW * int64 rawH))
-                    max 1 (int (float rawW * scale)), max 1 (int (float rawH * scale))
-
+            let dstW, dstH = srcWidth, srcHeight
             let totalPixels = dstW * dstH
 
             if pixelBins.Length < totalPixels then
@@ -188,103 +165,31 @@ module internal SixelCodec =
 
             let mutable numBins = 0
 
-            // Pass 1: Fused resample (when cell pixel dimensions differ from 8x16) + vertical dither + 5-5-5 histogram.
-            if dstW = srcWidth && dstH = srcHeight then
-                for y = 0 to dstH - 1 do
-                    let d = rowDither[y &&& 3]
-                    let srcRow = y * srcWidth * 2
-                    let dstRow = y * dstW
-
-                    for x = 0 to dstW - 1 do
-                        let word = samples[srcRow + x * 2]
-                        let r = int (byte word)
-                        let g = int (byte (word >>> 8))
-                        let b = int (byte (word >>> 16))
-                        let r5 = int (clampByte (r + d)) >>> 3
-                        let g5 = int (clampByte (g + d)) >>> 3
-                        let b5 = int (clampByte (b + d)) >>> 3
-                        let bin = (r5 <<< 10) ||| (g5 <<< 5) ||| b5
-
-                        if counts[bin] = 0 then
-                            nonEmpty[numBins] <- bin
-                            numBins <- numBins + 1
-
-                        counts[bin] <- counts[bin] + 1
-                        sumR[bin] <- sumR[bin] + int64 r
-                        sumG[bin] <- sumG[bin] + int64 g
-                        sumB[bin] <- sumB[bin] + int64 b
-                        pixelBins[dstRow + x] <- uint16 bin
-            else
-                if x0Tab.Length < dstW then
-                    x0Tab <- Array.zeroCreate<int> dstW
-                    x1Tab <- Array.zeroCreate<int> dstW
-                    wxTab <- Array.zeroCreate<int> dstW
+            // Pass 1: vertical dither + 5-5-5 histogram.
+            for y = 0 to dstH - 1 do
+                let d = rowDither[y &&& 3]
+                let srcRow = y * srcWidth * 2
+                let dstRow = y * dstW
 
                 for x = 0 to dstW - 1 do
-                    let srcFx =
-                        if dstW = 1 then
-                            0
-                        else
-                            int (((int64 x * 2L + 1L) * int64 srcWidth * 128L) / int64 dstW - 128L)
+                    let word = samples[srcRow + x * 2]
+                    let r = int (byte word)
+                    let g = int (byte (word >>> 8))
+                    let b = int (byte (word >>> 16))
+                    let r5 = int (clampByte (r + d)) >>> 3
+                    let g5 = int (clampByte (g + d)) >>> 3
+                    let b5 = int (clampByte (b + d)) >>> 3
+                    let bin = (r5 <<< 10) ||| (g5 <<< 5) ||| b5
 
-                    let clamped = Math.Clamp(srcFx, 0, (srcWidth - 1) * 256)
-                    let ix = clamped >>> 8
-                    x0Tab[x] <- ix * 2
-                    x1Tab[x] <- min (srcWidth - 1) (ix + 1) * 2
-                    wxTab[x] <- clamped &&& 255
+                    if counts[bin] = 0 then
+                        nonEmpty[numBins] <- bin
+                        numBins <- numBins + 1
 
-                for y = 0 to dstH - 1 do
-                    let srcFy =
-                        if dstH = 1 then
-                            0
-                        else
-                            int (((int64 y * 2L + 1L) * int64 srcHeight * 128L) / int64 dstH - 128L)
-
-                    let clampedY = Math.Clamp(srcFy, 0, (srcHeight - 1) * 256)
-                    let iy = clampedY >>> 8
-                    let wy = clampedY &&& 255
-                    let invWy = 256 - wy
-                    let row0 = iy * srcWidth * 2
-                    let row1 = min (srcHeight - 1) (iy + 1) * srcWidth * 2
-                    let d = rowDither[y &&& 3]
-                    let dstRow = y * dstW
-
-                    for x = 0 to dstW - 1 do
-                        let ox0 = x0Tab[x]
-                        let ox1 = x1Tab[x]
-                        let wx = wxTab[x]
-                        let invWx = 256 - wx
-                        let w00 = samples[row0 + ox0]
-                        let w10 = samples[row0 + ox1]
-                        let w01 = samples[row1 + ox0]
-                        let w11 = samples[row1 + ox1]
-
-                        let rTop = int (byte w00) * invWx + int (byte w10) * wx
-                        let rBot = int (byte w01) * invWx + int (byte w11) * wx
-                        let r = (rTop * invWy + rBot * wy + 32768) >>> 16
-
-                        let gTop = int (byte (w00 >>> 8)) * invWx + int (byte (w10 >>> 8)) * wx
-                        let gBot = int (byte (w01 >>> 8)) * invWx + int (byte (w11 >>> 8)) * wx
-                        let g = (gTop * invWy + gBot * wy + 32768) >>> 16
-
-                        let bTop = int (byte (w00 >>> 16)) * invWx + int (byte (w10 >>> 16)) * wx
-                        let bBot = int (byte (w01 >>> 16)) * invWx + int (byte (w11 >>> 16)) * wx
-                        let b = (bTop * invWy + bBot * wy + 32768) >>> 16
-
-                        let r5 = int (clampByte (r + d)) >>> 3
-                        let g5 = int (clampByte (g + d)) >>> 3
-                        let b5 = int (clampByte (b + d)) >>> 3
-                        let bin = (r5 <<< 10) ||| (g5 <<< 5) ||| b5
-
-                        if counts[bin] = 0 then
-                            nonEmpty[numBins] <- bin
-                            numBins <- numBins + 1
-
-                        counts[bin] <- counts[bin] + 1
-                        sumR[bin] <- sumR[bin] + int64 r
-                        sumG[bin] <- sumG[bin] + int64 g
-                        sumB[bin] <- sumB[bin] + int64 b
-                        pixelBins[dstRow + x] <- uint16 bin
+                    counts[bin] <- counts[bin] + 1
+                    sumR[bin] <- sumR[bin] + int64 r
+                    sumG[bin] <- sumG[bin] + int64 g
+                    sumB[bin] <- sumB[bin] + int64 b
+                    pixelBins[dstRow + x] <- uint16 bin
 
             // Pass 2: Hybrid population/spread 64-box median cut + deduplicated Sixel percentage registers.
             let mutable paletteCount = 0

@@ -1,10 +1,11 @@
-// Half-resolution separable HDR bloom extraction and 9-tap bilinear tent/Gaussian blur.
+// Multi-level HDR bloom: a dual-filter downsample chain extracts highlights, then a tent upsample accumulates levels.
 struct BloomParams {
-    texelAndDir: vec4<f32>, // xy = step direction in UV, z = threshold, w = isExtractPass
+    texelAndValue: vec4<f32>, // xy = source texel size, z = threshold (down) or output scale (up), w = extract pass
 }
 @group(0) @binding(0) var sourceTex: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
 @group(0) @binding(2) var<uniform> params: BloomParams;
+@group(0) @binding(3) var baseTex: texture_2d<f32>;
 
 struct FullscreenVertex {
     @builtin(position) position: vec4<f32>,
@@ -28,24 +29,32 @@ fn soft_threshold(c: vec3<f32>, threshold: f32) -> vec3<f32> {
     return min(c * contribution, vec3(8.0));
 }
 
-@fragment fn bloom_fragment(v: FullscreenVertex) -> @location(0) vec4<f32> {
-    let stepUv = params.texelAndDir.xy;
-    if params.texelAndDir.w > 0.5 {
-        // Dual-filter 5-tap downsample + soft HDR highlight extraction + horizontal spread.
-        let o = stepUv;
-        let c0 = soft_threshold(textureSampleLevel(sourceTex, linearSampler, v.uv, 0.0).rgb, params.texelAndDir.z);
-        let c1 = soft_threshold(textureSampleLevel(sourceTex, linearSampler, v.uv - o * 1.3846154, 0.0).rgb, params.texelAndDir.z);
-        let c2 = soft_threshold(textureSampleLevel(sourceTex, linearSampler, v.uv + o * 1.3846154, 0.0).rgb, params.texelAndDir.z);
-        let c3 = soft_threshold(textureSampleLevel(sourceTex, linearSampler, v.uv - o * 3.2307692, 0.0).rgb, params.texelAndDir.z);
-        let c4 = soft_threshold(textureSampleLevel(sourceTex, linearSampler, v.uv + o * 3.2307692, 0.0).rgb, params.texelAndDir.z);
-        let sum = c0 * 0.22702703 + (c1 + c2) * 0.31621622 + (c3 + c4) * 0.07027027;
-        return vec4(sum, 1.0);
-    }
-    let c0 = textureSampleLevel(sourceTex, linearSampler, v.uv, 0.0).rgb;
-    let c1 = textureSampleLevel(sourceTex, linearSampler, v.uv - stepUv * 1.3846154, 0.0).rgb;
-    let c2 = textureSampleLevel(sourceTex, linearSampler, v.uv + stepUv * 1.3846154, 0.0).rgb;
-    let c3 = textureSampleLevel(sourceTex, linearSampler, v.uv - stepUv * 3.2307692, 0.0).rgb;
-    let c4 = textureSampleLevel(sourceTex, linearSampler, v.uv + stepUv * 3.2307692, 0.0).rgb;
-    let sum = c0 * 0.22702703 + (c1 + c2) * 0.31621622 + (c3 + c4) * 0.07027027;
-    return vec4(sum, 1.0);
+fn tap(uv: vec2<f32>) -> vec3<f32> {
+    let c = textureSampleLevel(sourceTex, linearSampler, uv, 0.0).rgb;
+    return select(c, soft_threshold(c, params.texelAndValue.z), params.texelAndValue.w > 0.5);
+}
+
+// Dual-filter downsample: the center plus four diagonal bilinear taps one source texel away.
+@fragment fn bloom_down(v: FullscreenVertex) -> @location(0) vec4<f32> {
+    let o = params.texelAndValue.xy;
+    let sum = tap(v.uv) * 4.0
+        + tap(v.uv + vec2(-o.x, -o.y)) + tap(v.uv + vec2(o.x, -o.y))
+        + tap(v.uv + vec2(-o.x, o.y)) + tap(v.uv + vec2(o.x, o.y));
+    return vec4(sum / 8.0, 1.0);
+}
+
+// 3x3 tent upsample of the smaller level added to this level's downsample.
+@fragment fn bloom_up(v: FullscreenVertex) -> @location(0) vec4<f32> {
+    let o = params.texelAndValue.xy;
+    var sum = textureSampleLevel(sourceTex, linearSampler, v.uv, 0.0).rgb * 4.0;
+    sum += (textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(-o.x, 0.0), 0.0).rgb
+          + textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(o.x, 0.0), 0.0).rgb
+          + textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(0.0, -o.y), 0.0).rgb
+          + textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(0.0, o.y), 0.0).rgb) * 2.0;
+    sum += textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(-o.x, -o.y), 0.0).rgb
+         + textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(o.x, -o.y), 0.0).rgb
+         + textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(-o.x, o.y), 0.0).rgb
+         + textureSampleLevel(sourceTex, linearSampler, v.uv + vec2(o.x, o.y), 0.0).rgb;
+    let base = textureSampleLevel(baseTex, linearSampler, v.uv, 0.0).rgb;
+    return vec4((base + sum / 16.0) * params.texelAndValue.z, 1.0);
 }
