@@ -814,8 +814,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
                     let status = initial |> act (ClientAction.OpenPanel PanelKind.Status) |> fst
-                    let budget = status |> act (ClientAction.OpenPanel PanelKind.Budget) |> fst
-                    let call = budget |> act (ClientAction.OpenCall "call-id") |> fst
+                    let tools = status |> act (ClientAction.OpenPanel PanelKind.Tools) |> fst
+                    let call = tools |> act (ClientAction.OpenCall "call-id") |> fst
                     let settings = call |> act (ClientAction.OpenPanel PanelKind.Settings) |> fst
                     let backCall = settings |> act ClientAction.ClosePanel |> fst
 
@@ -824,19 +824,16 @@ let tests =
                         (Some PanelKind.Call)
                         "settings returns to source"
 
-                    let backBudget = backCall |> act ClientAction.ClosePanel |> fst
+                    let backTools = backCall |> act ClientAction.ClosePanel |> fst
 
-                    Expect.equal
-                        (backBudget.panel |> Option.map _.name)
-                        (Some PanelKind.Budget)
-                        "Call returns to Budget"
+                    Expect.equal (backTools.panel |> Option.map _.name) (Some PanelKind.Tools) "Call returns to Tools"
 
-                    let backStatus = backBudget |> act ClientAction.ClosePanel |> fst
+                    let backStatus = backTools |> act ClientAction.ClosePanel |> fst
 
                     Expect.equal
                         (backStatus.panel |> Option.map _.name)
                         (Some PanelKind.Status)
-                        "Budget returns to Status"
+                        "Tools returns to Status"
 
                     let composer = backStatus |> act ClientAction.ClosePanel |> fst
                     Expect.isNone composer.panel "final Back reaches conversation"

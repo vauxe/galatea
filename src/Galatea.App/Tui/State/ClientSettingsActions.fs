@@ -43,9 +43,9 @@ module internal ClientSettingsActions =
 
             let summary =
                 match workdir, model, effort with
-                | _, Some m, Some e -> Some(sprintf "Model: %s · effort: %s." m e)
+                | _, Some m, Some e -> Some(sprintf "Model: %s · effort: %s." m (defaultArg e "default"))
                 | _, Some m, None -> Some(sprintf "Session model: %s." m)
-                | _, None, Some e -> Some(sprintf "Reasoning effort: %s." e)
+                | _, None, Some e -> Some(sprintf "Reasoning effort: %s." (defaultArg e "default"))
                 | Some w, None, None -> Some(sprintf "Working directory: %s." w)
                 | None, None, None -> None
 
@@ -56,7 +56,11 @@ module internal ClientSettingsActions =
                         { v with
                             workdir = defaultArg workdir v.workdir
                             modelChoice = choose v.modelChoice model
-                            effortChoice = choose v.effortChoice effort })
+                            effortChoice =
+                                match effort with
+                                | Some None -> BindingChoice.Inherited((draft state v.workdir).effort)
+                                | Some(Some value) -> BindingChoice.Explicit value
+                                | None -> choose v.effortChoice None })
                     state
 
             let next =
@@ -66,7 +70,7 @@ module internal ClientSettingsActions =
                         feedback = ClientFeedback.progress msg next.feedback }
                 | None -> next
 
-            if directoryChanged then
+            if directoryChanged || effort = Some None then
                 queryConfiguration next
             else
                 next, []
@@ -77,7 +81,7 @@ module internal ClientSettingsActions =
                 { BindingRequest.empty with
                     workdir = workdir
                     model = model
-                    reasoning_effort = effort |> Option.map Some }
+                    reasoning_effort = effort }
 
             sendControl (fun session -> ControlRequest.Bind(session, change)) state
 
@@ -85,34 +89,9 @@ module internal ClientSettingsActions =
         if workdir |> Option.exists String.IsNullOrWhiteSpace then
             reportValidation ClientOperation.Binding "Enter a working directory." state
         else
-            setBinding workdir model effort state
+            setBinding workdir model (Option.map Some effort) state
 
-    let private actClearEffort (state: ClientSnapshot) =
-        let state = resolveLocal ClientOperation.Binding state
-
-        if (conversation state).session.IsNone then
-            let next =
-                change
-                    state.selected
-                    (fun v ->
-                        { v with
-                            effortChoice = BindingChoice.Inherited((draft state v.workdir).effort) })
-                    state
-
-            let next =
-                { next with
-                    feedback = ClientFeedback.progress "Reasoning effort: default." next.feedback }
-
-            queryConfiguration next
-        else
-            sendControl
-                (fun session ->
-                    ControlRequest.Bind(
-                        session,
-                        { BindingRequest.empty with
-                            reasoning_effort = Some None }
-                    ))
-                state
+    let private actClearEffort (state: ClientSnapshot) = setBinding None None (Some None) state
 
     let private applyDefault context version field value state =
         let operation = ClientOperation.Settings SettingsOperation.SetDefaults
@@ -126,19 +105,97 @@ module internal ClientSettingsActions =
             | Ok edit -> querySettings context (SettingsRequest.SetDefaults(version, [ edit ])) state
             | Error reason -> reportValidation operation reason state
 
+    let private savePreferences inlineEditorVersion (updated: ClientPreferences) (state: ClientSnapshot) =
+        let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
+
+        let next = ClientPanels.update (fun panel -> { panel with notice = None }) next
+
+        let pending: PreferencesPending =
+            { operation = id
+              target = next.selected
+              preferences = updated
+              panelScope = state.panel |> Option.map _.scope
+              inlineEditorVersion = inlineEditorVersion }
+
+        { next with
+            preferencesPending = Some pending },
+        [ ClientEffect.SavePreferences(id, updated) ]
+
+    let private applyAvatarField inlineEditorVersion field value (state: ClientSnapshot) =
+        if state.preferencesPending.IsSome then
+            state, []
+        else
+            match AvatarSettingFields.apply field value state.preferences with
+            | Error reason -> reportValidation ClientOperation.Preferences reason state
+            | Ok updated ->
+                let retryingFailedAvatar = updated.avatar.IsSome && state.interaction.avatar.IsNone
+
+                if updated = state.preferences && not retryingFailedAvatar then
+                    let next = resolveLocal ClientOperation.Preferences state
+
+                    match inlineEditorVersion with
+                    | Some _ -> ClientPanels.update ClientPanel.clearSettingEdit next, []
+                    | None -> next, []
+                else
+                    savePreferences inlineEditorVersion updated state
+
+    let onPreferencesLoaded result (state: ClientSnapshot) =
+        match result with
+        | Ok preferences -> { state with preferences = preferences }, []
+        | Error problem ->
+            reportValidation ClientOperation.Preferences ("Interface preferences were not loaded: " + problem) state
+
+    let onPreferencesSaved operation (result: Result<unit, string>) (state: ClientSnapshot) =
+        match state.preferencesPending with
+        | Some pending when pending.operation = operation ->
+            let next = { state with preferencesPending = None }
+
+            let updateOrigin transform =
+                ClientPanels.map (fun panel ->
+                    if pending.panelScope = Some panel.scope then
+                        transform panel
+                    else
+                        panel)
+
+            match result with
+            | Error reason ->
+                let next = updateOrigin (fun panel -> { panel with notice = Some reason }) next
+
+                { next with
+                    feedback = localFeedbackFor pending.target ClientOperation.Preferences reason next },
+                []
+            | Ok() ->
+                let saved = pending.preferences
+
+                let summary =
+                    match saved.avatar with
+                    | Some _ -> "Avatar settings saved."
+                    | None -> "Avatar disabled."
+
+                let next =
+                    { next with
+                        preferences = saved
+                        interaction =
+                            match saved.avatar with
+                            | None -> { next.interaction with avatar = None }
+                            | Some _ -> next.interaction }
+                    |> resolveOperation ClientOperation.Preferences
+                    |> resolveOperation ClientOperation.Avatar
+                    |> updateOrigin (fun panel ->
+                        match pending.inlineEditorVersion, panel.settingField with
+                        | Some version, Some field when panel.editors[field].Version = version ->
+                            ClientPanel.clearSettingEdit panel
+                        | _ -> panel)
+
+                { next with
+                    feedback = ClientFeedback.progress summary next.feedback },
+                [ ClientEffect.ApplyAvatar saved.avatar ]
+        | _ -> state, []
+
     let private submitBudget (value: string) state =
         match Int64.TryParse value with
         | true, value when value >= 0L -> sendControl (fun session -> ControlRequest.Budget(session, value)) state
         | _ -> reportValidation ClientOperation.Budget "Enter a nonnegative integer total token budget." state
-
-    let actSubmitBudget state =
-        let fallback =
-            selectedSession state
-            |> Option.bind _.budget_limit
-            |> Option.map string<int64>
-            |> Option.defaultValue ""
-
-        submitBudget (panelText PanelField.TokenBudget fallback state) state
 
     let private actApplySessionField field (value: string) state =
         match field with
@@ -147,21 +204,6 @@ module internal ClientSettingsActions =
         | SettingField.Workdir -> actSetBinding (Some value) None None state
         | SettingField.ReasoningEffort when String.IsNullOrWhiteSpace value -> actClearEffort state
         | SettingField.ReasoningEffort -> actSetBinding None None (Some(value.Trim())) state
-        | SettingField.Tools ->
-            let values =
-                value.Split([| '\n'; ',' |], StringSplitOptions.RemoveEmptyEntries)
-                |> Array.map _.Trim()
-                |> Array.filter ((<>) "")
-                |> Array.toList
-
-            sendControl
-                (fun session ->
-                    ControlRequest.Bind(
-                        session,
-                        { BindingRequest.empty with
-                            tools = Some values }
-                    ))
-                state
         | _ -> state, []
 
     let actSubmitInline (state: ClientSnapshot) =
@@ -182,6 +224,7 @@ module internal ClientSettingsActions =
             | PanelField.TokenBudget ->
                 let next, effects = submitBudget value state
                 (if effects.IsEmpty then next else clear next), effects
+            | PanelField.Avatar avatarField -> applyAvatarField (Some editor.Version) avatarField value state
             | PanelField.Default _ when savingDefaults state -> state, []
             | PanelField.Default setting ->
                 let currentVersion = settings |> Option.map _.version |> Option.defaultValue ""
@@ -196,7 +239,7 @@ module internal ClientSettingsActions =
                 else
                     let next, effects =
                         applyDefault
-                            (RequestContext.InlineDefaultSave(field, editor.Version))
+                            (RequestContext.InlineDefaultSave(panel.scope, field, editor.Version))
                             version
                             setting
                             value
@@ -212,6 +255,23 @@ module internal ClientSettingsActions =
                     else
                         next, effects
             | _ -> state, []
+        | _ -> state, []
+
+    let applyPickedPath target version value state =
+        match target with
+        | PanelField.Session field -> actApplySessionField field value state
+        | PanelField.Default field ->
+            let settings = state.panel |> Option.bind _.settings
+
+            if
+                settings
+                |> Option.exists (fun snapshot ->
+                    snapshot.version = version && value = SettingFields.savedField field settings)
+            then
+                state, []
+            else
+                applyDefault RequestContext.Default version field value state
+        | PanelField.Avatar field -> applyAvatarField None field value state
         | _ -> state, []
 
     let actStepSetting field delta (state: ClientSnapshot) =
@@ -240,32 +300,88 @@ module internal ClientSettingsActions =
                 let version = settings |> Option.map _.version |> Option.defaultValue ""
                 applyDefault RequestContext.Default version name value state
             | _ -> state, []
+        | PanelField.Avatar name ->
+            let current = AvatarSettingFields.rawValue name state.preferences.avatar
+            let avatarChoices = AvatarSettingFields.choices name
+
+            match cycleChoice avatarChoices current delta with
+            | Some value when value <> current -> applyAvatarField None name value state
+            | _ -> state, []
         | _ -> state, []
 
-    let actSubmitToolsBinding (state: ClientSnapshot) =
-        match selectedSession state with
-        | Some session when session.state <> SessionRunState.Closed ->
-            let tools =
-                panelText (PanelField.Session SettingField.Tools) (String.concat ", " session.binding.tools) state
+    let actModelPicker action (state: ClientSnapshot) =
+        match state.panel with
+        | Some({ state = PanelState.ModelPicker(settings, selection) } as panel) ->
+            let activeModel, activeEffort = modelPickerBinding panel state
+            let effort = selection |> Option.defaultValue (defaultArg activeEffort "")
+            let optional value = if value = "" then None else Some value
 
-            actApplySessionField SettingField.Tools tools state
+            match action with
+            | ModelPickerAction.StepEffort delta ->
+                let choices = "" :: SettingFields.reasoningChoices (modelPickerSettings panel state)
+
+                match cycleChoice choices effort delta with
+                | Some value ->
+                    ClientPanels.update
+                        (fun panel ->
+                            { panel with
+                                state = PanelState.ModelPicker(settings, Some value) })
+                        state,
+                    []
+                | None -> state, []
+            | ModelPickerAction.EditCustom ->
+                let editor =
+                    ClientEditors.pageEditor panel PanelField.CustomModel (defaultArg activeModel "")
+
+                ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetField(PanelField.CustomModel, editor)) state,
+                []
+            | ModelPickerAction.ApplySession model ->
+                let model = model.Trim()
+
+                if model = "" then
+                    reportValidation ClientOperation.Binding "Enter a model ID." state
+                else
+                    let changedEffort =
+                        selection
+                        |> Option.filter ((<>) (defaultArg activeEffort ""))
+                        |> Option.map optional
+
+                    let next, effects = setBinding None (Some model) changedEffort state
+
+                    if (conversation state).session.IsSome && effects.IsEmpty then
+                        next, effects
+                    else
+                        let closed, closeEffects = closePanel next
+                        closed, effects @ closeEffects
+            | ModelPickerAction.SaveDefault model ->
+                let model = model.Trim()
+                let operation = ClientOperation.Settings SettingsOperation.SetDefaults
+
+                if model = "" then
+                    reportValidation operation "Enter a model ID." state
+                else
+                    match settings with
+                    | Some settings when settings.version <> "" ->
+                        querySettings
+                            RequestContext.Default
+                            (SettingsRequest.SetDefaults(
+                                settings.version,
+                                [ SettingEdit.Model(Some model); SettingEdit.ReasoningEffort(optional effort) ]
+                            ))
+                            state
+                    | _ -> reportValidation operation "Load configuration before editing defaults." state
         | _ -> state, []
 
     let actToggleTool tool (state: ClientSnapshot) =
         match selectedSession state with
         | Some session when session.state <> SessionRunState.Closed ->
-            let tools =
-                if List.contains tool session.binding.tools then
-                    session.binding.tools |> List.filter ((<>) tool)
-                else
-                    session.binding.tools @ [ tool ]
+            let current = allowedTools session state
 
-            let next =
-                ClientEditors.setPanelText
-                    state.selected
-                    (PanelField.Session SettingField.Tools)
-                    (String.concat ", " tools)
-                    state
+            let tools =
+                if List.contains tool current then
+                    List.filter ((<>) tool) current
+                else
+                    current @ [ tool ]
 
             sendControl
                 (fun session ->
@@ -274,5 +390,5 @@ module internal ClientSettingsActions =
                         { BindingRequest.empty with
                             tools = Some tools }
                     ))
-                next
+                state
         | _ -> state, []

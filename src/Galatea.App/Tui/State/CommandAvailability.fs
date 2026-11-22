@@ -19,16 +19,13 @@ module CommandAvailability =
                   ClientAction.OpenPanel PanelKind.Close ]
 
         let needsSession =
-            controlsSession
-            || List.contains
-                action
-                [ ClientAction.OpenPanel PanelKind.Budget
-                  ClientAction.OpenPanel PanelKind.Rewind ]
+            controlsSession || action = ClientAction.OpenPanel PanelKind.Rewind
 
         match action with
         | ClientAction.Quit
         | ClientAction.NewSession _
         | ClientAction.OpenPanel PanelKind.Settings
+        | ClientAction.OpenAvatarSettings
         | ClientAction.SetShellMode _
         | ClientAction.OpenPanel PanelKind.Help
         | ClientAction.OpenPanel PanelKind.Status

@@ -22,6 +22,8 @@ type ClientOperation =
     | Retry
     | Recovery
     | Notice
+    | Preferences
+    | Avatar
     | Settings of SettingsOperation
 
     static member ofHistory(request: HistoryRead) =

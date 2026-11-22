@@ -114,14 +114,7 @@ module internal StatusPanel =
         let calls =
             session
             |> Option.map (fun snapshot ->
-                [ "Running calls", plain (string<int> (ClientState.runningCalls snapshot state))
-                  "Allowed tools",
-                  plain (
-                      if snapshot.binding.tools.IsEmpty then
-                          "None"
-                      else
-                          String.concat ", " snapshot.binding.tools
-                  ) ])
+                [ "Running calls", plain (string<int> (ClientState.runningCalls snapshot state)) ])
             |> Option.defaultValue []
 
         [ "Session", sessionRows
@@ -131,7 +124,7 @@ module internal StatusPanel =
            else
                "Last known usage and budget"),
           usageRows
-          "Calls and access", calls ]
+          "Calls", calls ]
         |> List.filter (fun (_, rows) -> not rows.IsEmpty)
 
     let private blockedCalls state =

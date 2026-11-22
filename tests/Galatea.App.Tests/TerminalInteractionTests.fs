@@ -1718,11 +1718,8 @@ let tests =
                                                     presentation.Screen
                                         }
 
-                                do! waitKvRow "Session · Model" "◂ echo ▸"
-
-                                Expect.isTrue
-                                    (presentation.ScreenContains "New conversation")
-                                    "the Settings panel names its target"
+                                do! presentation.WaitFor("Select model · Draft · echo", cancellation.Token)
+                                do! presentation.WaitFor("1. echo · ✓", cancellation.Token)
 
                                 let focusByKeyboard target key =
                                     task {
@@ -1744,18 +1741,9 @@ let tests =
                                                     presentation.FocusBounds)
                                     }
 
-                                do!
-                                    presentation.WaitForFocusedMetric(
-                                        "settings:list:settings-fields",
-                                        cancellation.Token
-                                    )
-
-                                presentation.Push("\u001b[C")
-
-                                do! waitKvRow "Session · Model" "review-model"
-
-                                presentation.Push("\u001b")
-                                do! presentation.WaitForAbsent("Session & Global Configuration", cancellation.Token)
+                                do! presentation.WaitForFocusedMetric("model-picker:list", cancellation.Token)
+                                presentation.Push("\u001b[B\r")
+                                do! presentation.WaitForAbsent("Select model", cancellation.Token)
                                 presentation.Push("summarize the note\r")
 
                                 let! submitted =
@@ -1902,10 +1890,10 @@ let tests =
                                         cancellation.Token
 
 
-                                do! waitKvRow "Session · Model" "review-model"
+                                do! presentation.WaitFor("Select model · Session · review-model", cancellation.Token)
 
                                 presentation.Push("\u001b")
-                                do! presentation.WaitForAbsent("Session & Global Configuration", cancellation.Token)
+                                do! presentation.WaitForAbsent("Select model", cancellation.Token)
                                 presentation.Push("!")
                                 do! presentation.WaitFor("Shell · local", cancellation.Token)
 

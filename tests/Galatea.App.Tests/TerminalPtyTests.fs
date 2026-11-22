@@ -1173,18 +1173,12 @@ let private runKeyboardWorkflow () =
                     && text "operation" request = "get"
                     && not (fst (request.TryGetProperty "workdir")))
 
-            until (fun () -> screen.Contains "Session · Model") "model settings loading"
+            until (fun () -> screen.Contains "Select model") "model picker loading"
             do! respond "settings" (text "id" modelQuery) settings
-
-            let modelRow (value: string) =
-                screen.Rows
-                |> Array.exists (fun row -> row.Contains "Session · Model" && row.Contains value)
-
-            until (fun () -> modelRow "◂ fake ▸") "Session model choices loaded"
-            write "\u001b[C"
-            until (fun () -> modelRow "custom-model") "right arrow applies the Session model"
-
-            write "\u001b"
+            until (fun () -> screen.Contains "1. fake · ✓") "active model marked"
+            until (fun () -> screen.Contains "2. custom-model") "model choices loaded"
+            write "\u001b[B\r"
+            until (fun () -> not (screen.Contains "Select model")) "Enter applies the selected Session model"
             settle ()
             // `@` completion lists the launch directory locally; Enter inserts the path as text.
             write "@note"

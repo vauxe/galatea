@@ -40,7 +40,7 @@ module TerminalHelp =
         + "Exit or delete forward: "
         + configured KeyActionId.ComposerExit
         + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. Use /quit to exit explicitly.\n\n"
-        + "Move between controls and reading areas: Up/Down switch rows, Left/Right switch tabs (Status, Config, Tools, Budget) or cycle values directly in Config, Enter edits boxed text fields inline, and "
+        + "Move between controls and reading areas: Up/Down switch rows, Left/Right switch tabs (Status, Config, Tools, Budget, Avatar) or cycle setting choices, Enter edits values or opens the path picker, and "
         + configured KeyActionId.PanelNextControl
         + " / "
         + configured KeyActionId.PanelPreviousControl

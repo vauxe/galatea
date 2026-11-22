@@ -113,9 +113,9 @@ module internal ClientNotifications =
 
         let pathChanged = headRewound snapshot state
 
-        let bindingChanged =
+        let directoryChanged =
             previousOpt
-            |> Option.exists (fun previous -> previous.binding <> snapshot.binding)
+            |> Option.exists (fun previous -> previous.binding.workdir <> snapshot.binding.workdir)
 
         let key =
             state.conversations
@@ -177,7 +177,7 @@ module internal ClientNotifications =
                 next.attention.Add snapshot.session
 
         let next =
-            if bindingChanged then
+            if directoryChanged then
                 change
                     key
                     (fun view ->
@@ -188,7 +188,7 @@ module internal ClientNotifications =
                                     { capabilities with
                                         status = CapabilityStatus.Unavailable
                                         cursor = None
-                                        notice = Some "Session binding changed. Refresh capabilities." }) })
+                                        notice = Some "Working directory changed. Refresh capabilities." }) })
                     next
             else
                 next
@@ -197,7 +197,7 @@ module internal ClientNotifications =
             { next with
                 attention = attention
                 pending =
-                    if bindingChanged then
+                    if directoryChanged then
                         next.pending
                         |> Map.map (fun _ pending ->
                             if
@@ -424,8 +424,9 @@ module internal ClientNotifications =
 
     let private matchesInlineSave (pending: PendingRequest) (panel: ClientPanel) =
         match pending.context with
-        | RequestContext.InlineDefaultSave(field, version) ->
-            panel.owner = pending.target
+        | RequestContext.InlineDefaultSave(scope, field, version) ->
+            obj.ReferenceEquals(panel.scope, scope)
+            && panel.owner = pending.target
             && panel.settingField = Some field
             && panel.editors[field].Version = version
         | _ -> false
@@ -666,7 +667,7 @@ module internal ClientNotifications =
                 let feedback =
                     (next.feedback, next.conversations)
                     ||> Map.fold (fun feedback target _ ->
-                        (feedback, [ PanelKind.Settings ])
+                        (feedback, [ PanelKind.Settings; PanelKind.ModelPicker ])
                         ||> List.fold (fun feedback panel ->
                             ClientFeedback.resolve (ClientRequests.settingsReadOwner target panel) feedback))
 
@@ -992,7 +993,11 @@ module internal ClientNotifications =
                                 next.feedback
 
                         { view with
-                            entries = (view.entries @ page.entries) |> List.distinctBy _.name
+                            entries =
+                                if requestCursor.IsSome then
+                                    (view.entries @ page.entries) |> List.distinctBy _.name
+                                else
+                                    page.entries
                             cursor = page.cursor
                             status = CapabilityStatus.Ready
                             notice = None },
@@ -1388,7 +1393,10 @@ module internal ClientNotifications =
                         ("Reconnected; refreshing Session state and retained history.")
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
-        next, []
+        match next.panel with
+        | Some({ state = PanelState.Settings _ | PanelState.ModelPicker _ } as panel) ->
+            querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
+        | _ -> next, []
 
     let onShellFinished target id share result (state: ClientSnapshot) =
         let entry, message = ClientShell.capture id share result

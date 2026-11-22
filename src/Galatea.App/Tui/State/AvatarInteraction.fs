@@ -25,6 +25,7 @@ type AvatarAction =
     | TogglePause
     | CycleRenderMode
     | ConfigureGraphics of preferred: AvatarRenderMode * automatic: AvatarRenderMode option
+    | ApplyOptions of previous: AvatarOptions * next: AvatarOptions * capabilities: TerminalCapabilities option
     | CycleComposition
     | ResetCamera
     | Orbit of yaw: float32 * pitch: float32
@@ -64,56 +65,48 @@ module internal AvatarInteraction =
             Composition = avatar.camera.composition
             Mode = avatar.mode }
 
-    let private glyphMode (options: AvatarOptions) =
-        if options.Glyphs = AvatarGlyphMode.Braille then
-            AvatarRenderMode.Braille
+    let private stageFor =
+        function
+        | AvatarStageMode.Split -> AvatarStage.Split
+        | AvatarStageMode.Cinema -> AvatarStage.Cinema
+        | AvatarStageMode.Full -> AvatarStage.Full false
+
+    let private renderMode display (capabilities: TerminalCapabilities option) =
+        match display, capabilities with
+        | AvatarDisplay.Auto, Some caps when caps.KittyGraphics -> AvatarRenderMode.Graphics
+        | AvatarDisplay.Auto, Some caps when caps.Sixel -> AvatarRenderMode.Sixel
+        | AvatarDisplay.Auto, _
+        | AvatarDisplay.Chars, _ -> AvatarRenderMode.Full
+        | AvatarDisplay.Braille, _ -> AvatarRenderMode.Braille
+        | AvatarDisplay.Kitty, _ -> AvatarRenderMode.Graphics
+        | AvatarDisplay.Sixel, _ -> AvatarRenderMode.Sixel
+
+    let private graphicsMode display (capabilities: TerminalCapabilities option) =
+        if
+            display = AvatarDisplay.Sixel
+            || (capabilities |> Option.exists (fun caps -> caps.Sixel && not caps.KittyGraphics))
+        then
+            AvatarRenderMode.Sixel
         else
-            AvatarRenderMode.Full
+            AvatarRenderMode.Graphics
 
     let create (options: AvatarOptions) =
-        { stage =
-            match options.Layout with
-            | AvatarStageMode.Split -> AvatarStage.Split
-            | AvatarStageMode.Cinema -> AvatarStage.Cinema
-            | AvatarStageMode.Full -> AvatarStage.Full false
+        { stage = stageFor options.Layout
           diagnostics = false
           paused = false
-          mode =
-            match options.Graphics with
-            | AvatarGraphics.Sixel -> AvatarRenderMode.Sixel
-            | AvatarGraphics.Kitty -> AvatarRenderMode.Graphics
-            | AvatarGraphics.Auto
-            | AvatarGraphics.Off -> glyphMode options
-          graphicsMode =
-            if options.Graphics = AvatarGraphics.Sixel then
-                AvatarRenderMode.Sixel
-            else
-                AvatarRenderMode.Graphics
+          mode = renderMode options.Display None
+          graphicsMode = graphicsMode options.Display None
           camera = cameraFromScene Scene.initial }
 
-    let configureGraphics (options: AvatarOptions) (capabilities: TerminalCapabilities) =
-        let preferred =
-            match options.Graphics with
-            | AvatarGraphics.Kitty -> AvatarRenderMode.Graphics
-            | AvatarGraphics.Sixel -> AvatarRenderMode.Sixel
-            | AvatarGraphics.Auto
-            | AvatarGraphics.Off ->
-                if capabilities.Sixel && not capabilities.KittyGraphics then
-                    AvatarRenderMode.Sixel
-                else
-                    AvatarRenderMode.Graphics
+    let configureGraphics (options: AvatarOptions) capabilities =
+        let capabilities = Some capabilities
 
         let automatic =
-            if options.Graphics <> AvatarGraphics.Auto then
-                None
-            elif capabilities.KittyGraphics then
-                Some AvatarRenderMode.Graphics
-            elif capabilities.Sixel then
-                Some AvatarRenderMode.Sixel
-            else
-                Some(glyphMode options)
+            match options.Display with
+            | AvatarDisplay.Auto -> Some(renderMode options.Display capabilities)
+            | _ -> None
 
-        AvatarAction.ConfigureGraphics(preferred, automatic)
+        AvatarAction.ConfigureGraphics(graphicsMode options.Display capabilities, automatic)
 
     let setComposer openComposer avatar =
         match avatar.stage with
@@ -164,6 +157,20 @@ module internal AvatarInteraction =
             { avatar with
                 graphicsMode = preferred
                 mode = defaultArg automatic avatar.mode }
+        | AvatarAction.ApplyOptions(previous, next, capabilities) ->
+            let updated =
+                if next.Layout = previous.Layout then
+                    avatar
+                else
+                    { avatar with
+                        stage = stageFor next.Layout }
+
+            if next.Display = previous.Display then
+                updated
+            else
+                { updated with
+                    mode = renderMode next.Display capabilities
+                    graphicsMode = graphicsMode next.Display capabilities }
         | AvatarAction.CycleComposition ->
             let composition =
                 match camera.composition with

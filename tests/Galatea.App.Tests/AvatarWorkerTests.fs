@@ -16,16 +16,9 @@ open Galatea.Tui
 
 let private options =
     { Model = Path.Combine(Path.GetTempPath(), "unused-worker-model.pmx")
-      Toons = None
-      Materials = None
       Motion = None
-      Font = None
-      Graphics = AvatarGraphics.Off
-      Glyphs = AvatarGlyphMode.Full
       Layout = AvatarStageMode.Split
-      Gpu = None
-      RenderFps = 30.
-      OutputFps = 30. }
+      Display = AvatarDisplay.Chars }
 
 let private deadlines =
     { Startup = TimeSpan.FromSeconds 2.

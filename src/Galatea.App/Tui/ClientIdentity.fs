@@ -4,12 +4,13 @@ namespace Galatea.Tui
 [<RequireQualifiedAccess>]
 type PanelKind =
     | Settings
+    | ModelPicker
+    | PathPicker
     | Reference
     | Sessions
     | Search
     | Status
     | Question
-    | Budget
     | Tools
     | Call
     | Item
@@ -24,12 +25,13 @@ type PanelKind =
     member this.key =
         match this with
         | PanelKind.Settings -> "settings"
+        | PanelKind.ModelPicker -> "model-picker"
+        | PanelKind.PathPicker -> "path-picker"
         | PanelKind.Reference -> "reference"
         | PanelKind.Sessions -> "sessions"
         | PanelKind.Search -> "search"
         | PanelKind.Status -> "status"
         | PanelKind.Question -> "question"
-        | PanelKind.Budget -> "budget"
         | PanelKind.Tools -> "tools"
         | PanelKind.Call -> "call"
         | PanelKind.Item -> "item"
@@ -40,6 +42,9 @@ type PanelKind =
         | PanelKind.Close -> "close"
         | PanelKind.Leave -> "leave"
         | PanelKind.Rewind -> "rewind"
+
+module internal InspectorDeck =
+    let tabs = [| PanelKind.Status, "Status"; PanelKind.Settings, "Config" |]
 
 [<RequireQualifiedAccess>]
 type PanelListSlot =
@@ -116,6 +121,27 @@ type SettingField =
         | SettingField.Tools -> "Allowed tools"
 
 [<RequireQualifiedAccess>]
+type AvatarSettingField =
+    | Model
+    | Motion
+    | Layout
+    | Display
+
+    member this.key =
+        match this with
+        | AvatarSettingField.Model -> "model"
+        | AvatarSettingField.Motion -> "motion"
+        | AvatarSettingField.Layout -> "layout"
+        | AvatarSettingField.Display -> "display"
+
+    member this.label =
+        match this with
+        | AvatarSettingField.Model -> "Model"
+        | AvatarSettingField.Motion -> "Motion"
+        | AvatarSettingField.Layout -> "Layout"
+        | AvatarSettingField.Display -> "Display"
+
+[<RequireQualifiedAccess>]
 type CapabilityStatus =
     | Unavailable
     | Loading
@@ -146,7 +172,9 @@ type PanelField =
     | QuestionAnswer of question: string
     | Default of SettingField
     | Session of SettingField
+    | Avatar of AvatarSettingField
     | CapabilityQuery
+    | CustomModel
     | SessionTitle
     | TokenBudget
 
@@ -154,19 +182,29 @@ type PanelField =
     | SettingsFilter
     | SessionQuery
     | DirectoryFilter
+    | PathFilter
 
     member this.key =
         match this with
         | PanelField.QuestionAnswer id -> "answer:" + id
         | PanelField.Default field -> "default:" + field.key
         | PanelField.Session field -> "session:" + field.key
+        | PanelField.Avatar field -> "avatar:" + field.key
         | PanelField.CapabilityQuery -> "capability-query"
+        | PanelField.CustomModel -> "custom-model"
         | PanelField.SessionTitle -> "title"
         | PanelField.TokenBudget -> "budget"
         | PanelField.Query -> "query"
         | PanelField.SettingsFilter -> "settings-filter"
         | PanelField.SessionQuery -> "session-query"
         | PanelField.DirectoryFilter -> "directory-filter"
+        | PanelField.PathFilter -> "path-filter"
+
+    member this.isClosedChoice =
+        match this with
+        | PanelField.Default SettingField.Kind
+        | PanelField.Avatar(AvatarSettingField.Layout | AvatarSettingField.Display) -> true
+        | _ -> false
 
     member this.searchLike =
         match this with
@@ -174,7 +212,8 @@ type PanelField =
         | PanelField.CapabilityQuery
         | PanelField.SettingsFilter
         | PanelField.SessionQuery
-        | PanelField.DirectoryFilter -> true
+        | PanelField.DirectoryFilter
+        | PanelField.PathFilter -> true
         | _ -> false
 
 [<RequireQualifiedAccess>]
@@ -297,8 +336,6 @@ type OmniControl =
 type PanelButton =
     | Back
     | RefreshMetadata
-    | OpenRootBudget
-    | ApplyBudget
     | CloseSession
     | MoreResults
     | LoadArguments
@@ -328,6 +365,17 @@ type PanelButton =
     | ToggleChildren
     | ToggleAttention
     | CycleSessionState
+    | PathBack
+    | PathForward
+    | PathParent
+    | PathHome
+    | PathActivate
+    | PathExpand
+    | PathHidden
+    | PathAllFiles
+    | PathSelectFolder
+    | PathClear
+    | PathAuthored
     | Tab of PanelKind
     | LoadPartText of string * int
     | CopyPartText of string * int
@@ -341,8 +389,6 @@ type PanelButton =
         match this with
         | PanelButton.Back -> "back"
         | PanelButton.RefreshMetadata -> "refresh-metadata"
-        | PanelButton.OpenRootBudget -> "open-root-budget"
-        | PanelButton.ApplyBudget -> "apply-budget"
         | PanelButton.CloseSession -> "close-session"
         | PanelButton.MoreResults -> "more-results"
         | PanelButton.LoadArguments -> "load-arguments"
@@ -372,6 +418,17 @@ type PanelButton =
         | PanelButton.ToggleChildren -> "toggle-children"
         | PanelButton.ToggleAttention -> "toggle-attention"
         | PanelButton.CycleSessionState -> "cycle-session-state"
+        | PanelButton.PathBack -> "path-back"
+        | PanelButton.PathForward -> "path-forward"
+        | PanelButton.PathParent -> "path-parent"
+        | PanelButton.PathHome -> "path-home"
+        | PanelButton.PathActivate -> "path-activate"
+        | PanelButton.PathExpand -> "path-expand"
+        | PanelButton.PathHidden -> "path-hidden"
+        | PanelButton.PathAllFiles -> "path-all-files"
+        | PanelButton.PathSelectFolder -> "path-select-folder"
+        | PanelButton.PathClear -> "path-clear"
+        | PanelButton.PathAuthored -> "path-authored"
         | PanelButton.Tab(panel) -> "tab:" + panel.key
         | PanelButton.LoadPartText(id, index) -> "load-part-text:" + id + ":" + string<int> index
         | PanelButton.CopyPartText(id, index) -> "copy-part-text:" + id + ":" + string<int> index

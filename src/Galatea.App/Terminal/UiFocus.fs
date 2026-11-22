@@ -12,10 +12,11 @@ module internal UiFocus =
             |> List.tryLast
         | _ -> None
 
-    /// The layer content that receives keys: the topmost modal layer, or the root.
-    let scope root = modalLayer root |> Option.map snd
+    let scopeOf root =
+        let layer = modalLayer root |> Option.map snd |> Option.defaultValue root
 
-    let scopeOf root = scope root |> Option.defaultValue root
+        UiLayout.tryFind (fun node -> node.Element.FocusScope) layer
+        |> Option.defaultValue layer
 
     let target key (targets: FocusTarget list) =
         targets |> List.tryFind (fun target -> target.Key = key)

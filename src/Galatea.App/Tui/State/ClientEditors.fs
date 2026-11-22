@@ -55,9 +55,12 @@ module ClientPanelUpdate =
         | PanelOwner.Active ->
             let update (panel: ClientPanel) =
                 match action with
+                | PanelAction.EditSetting(PanelField.Session SettingField.Tools, _) -> panel
                 | PanelAction.EditSetting(field, value) ->
                     match panel.state with
-                    | PanelState.Settings(settings, editing, _) when panel.settingField <> Some field ->
+                    | PanelState.Settings(settings, editing, _) when
+                        not field.isClosedChoice && panel.settingField <> Some field
+                        ->
                         let editors =
                             editing
                             |> Option.map (fst >> panel.editors.Remove)

@@ -81,8 +81,8 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 | Ctrl+D | Leave from an empty, focused conversation composer with no open picker, asking first when Sessions are running. Otherwise, delete the character at the cursor in a focused editor. |
 | Tab, Shift+Tab | autocomplete the selected `/` command or insert the selected `@` path; move between visible controls and reading areas |
 | Up, Down | Select a `/` or omni-palette command when open; inside menus, navigate list items or move vertically between rows (tabs, filter, list, editor, and action buttons); browse history from an empty composer. |
-| Left, Right | Switch submenu tabs directly when focused on the tab bar (`Status · Config · Tools · Budget`), open the focused Session on `Right` in the `Sessions` list, cycle and apply option values (`Config` `Provider`/`Model`/`Reasoning`) directly in place, move between buttons on an action row, or move by a character in an editor. |
-| Alt+Left, Alt+Right (`Alt+[`, `Alt+]`) | Switch between deck tabs (`Status · Config · Tools · Budget`) from any control inside the panel without moving focus to the top tab bar. |
+| Left, Right | Switch submenu tabs directly when focused on the tab bar (`Status · Config`), open the focused Session on `Right` in the `Sessions` list, cycle and apply option values in Config, move between buttons on an action row, or move by a character in an editor. |
+| Alt+Left, Alt+Right (`Alt+[`, `Alt+]`) | Switch between deck tabs (`Status · Config`) from any Inspector control. In the path picker, go Back or Forward in folder history. |
 | Ctrl+Left, Ctrl+Right | move by a word in an editor |
 | Shift+arrows | extend the focused editor or reader selection when the terminal reports the chord; never replace text with a recalled input |
 | Home, End | reach the current logical editor line boundary; Ctrl+Home/End reach the draft boundary |
@@ -118,11 +118,31 @@ Message and Shell histories remain separate.
   list in Help. Omit unavailable hints; the `Ctrl+P` command palette retains unavailable actions with reasons while `/` omits them.
 - Chrome separates a borderless single-row top header (`◇` emblem, Session identity breadcrumb, problems, history sync progress, waiting, closed, or read-only badge, active subagent count, working directory, Git branch, host mode, and `!N` attention count) from a full-width composer horizon gauge showing active progress while scrolled, a segmented context bar whose full width is the point where automatic compaction runs, context percentage, model, active reasoning effort, and charged/budgeted token counts without currency estimates. Routine `Idle` and zero-token states remain silent, and `Answer question` appears in the supporting row when a structured `Question` cannot dock.
 - Question, Rewind, Rename, and Close dock below the transcript so the conversation stays visible. Question approvals require a focused choice and Enter. Rewind highlights the selected prompt, dims later turns, and offers **Fork before prompt**.
-- Inspector and browser panels open in a centered sheet beneath the header. Covering a panel preserves its filters and focus. A dismissed browser starts fresh when reopened. Cycling the Sessions state filter refreshes the host list for All, Running, Waiting, or Idle.
-- Config lists Session and Global settings together. Up and Down move between rows. Left and Right cycle a choice and apply that field immediately. Enter opens the selected field and commits it from the inline editor. Blank working directories are refused. Saved global defaults take effect after restarting the host.
+- Inspector, Tools, Model, path pickers, and browsers open as bottom drawers and replace the composer. Most drawers fit their content up to the available pane height. A full-width rule separates the drawer from any transcript rows above it. Focus traversal and pointer input stay in the drawer while it is open. Covering a panel preserves its filters and focus. A dismissed browser starts fresh when reopened.
+- **Status** opens on the active tab. Use Left and Right to switch tabs and Down to reach status actions. **Config** opens on **Filter**. Use Up to reach the tabs and Down to enter the settings list. Up from the first setting returns to Filter. Alt+Left and Alt+Right switch tabs from anywhere in the Inspector.
+- **Config** groups **Session**, **Global**, and **Avatar** settings. Filter searches visible rows by group, label, key, displayed value, and description. Use Left and Right to apply choices, or Enter to edit a text field or browse for a path. Escape cancels an edit, clears the filter, or closes the drawer. See [configuration scopes](configuration.md#terminal-client-preferences) and [Avatar setup](avatar.md).
+- **Allowed tools** opens a checklist. Enter or Space toggles the highlighted tool for the current Session. **Search tools…** filters loaded names, and Enter in that field searches the host catalog. Use **More capabilities** to load another page. Escape clears a nonempty search first, then returns to the originating row or closes the drawer.
+- **Select model** opens on the model list. Use Up and Down to choose a model, Left and Right to set effort, and Enter to apply both to the current Session or draft. **Custom model…** opens a model ID editor. Ctrl+S saves the selected model and effort to `config.json` for future Sessions after the host restarts.
 - The horizon shows the root's spend whenever it shows a shared token limit. Status labels child charges and root charges separately.
 - Galatea uses the terminal's native background and selects foreground colors from the reported background. It uses ANSI 16 colors when the terminal does not report a background. On wide screens the Live Rack shows child Sessions beside the conversation.
 - The `@` and `/` pickers open above the composer. Dismissing `@` completion or choosing a path restores any gate it covered.
+
+### Settings path picker
+
+Press Enter on a path row in Config to browse the local filesystem. The picker starts at the saved folder or the parent of the saved file. The Motion picker can start beside the Avatar model. The remaining fallbacks are the conversation's working directory and your home folder.
+The picker reserves the available drawer height so loading, filtering, and changes in selection keep the navigation controls anchored.
+
+| action | keyboard and mouse |
+|---|---|
+| Navigate the tree | Up and Down move between rows. Left and Right collapse and expand a folder inline. Space toggles expansion. Click a row to highlight it, then click **Expand** or **Collapse**. |
+| Open a folder or choose a file | Press Enter on the row, or click **Open folder** or **Choose file**. |
+| Go Back or Forward | Press Alt+Left or Alt+Right, or use **Back** and **Forward**. Opening a different folder after going Back replaces the forward history. |
+| Go to the parent or home folder | Use Backspace in the tree or click **Parent**. Use Alt+Home or click **Home** for your home folder. |
+| Filter or jump | Type in **Filter / Path** to match visible names, or paste an absolute path or `~/...` and press Enter to open a folder or choose a file. |
+| Choose a folder or clear a field | Use **Select this folder** for the open folder. Use **Clear** for optional paths, or **Authored (PMX physics)** for authored Avatar motion. |
+
+Folder pickers show files marked with `·` as previews. **Filter / Path** matches both file and folder names.
+File pickers show matching extensions by default. **All files** (Alt+A) reveals other files. File selection still checks the field's extensions. **Show dotfiles** (Alt+H) reveals hidden entries, as does a filter starting with `.`. Large listings show a truncation message. Browsing only reads local filesystem metadata. Confirming or pressing Esc returns to the originating row.
 
 ### Slash and omni-palette commands
 
@@ -135,11 +155,12 @@ Type `/` at the start of the composer (or press `Ctrl+P` to keep an existing dra
 | `Rename session` | open the title editor for the current Session (nonblank single line, at most 80 text elements) |
 | `Status` | inspect current Session, connection, model, and usage details |
 | `Answer question` | open the active structured Question panel |
-| `Tools` (`access`) | inspect selected tools, available capabilities, activation sources, and access scope |
+| `Tools` (`access`) | open the checklist of host tools allowed for the current Session |
 | `Warnings` (`alerts`) | inspect unresolved notices and failures |
 | `Search` | search the current conversation |
-| `Model` | open Config with **Session · Model** selected. The next row edits reasoning effort |
-| `Settings` (`config`) | filter, cycle (`Left`/`Right`), and edit `Session` (including token budget) and `Global` (including provider, credentials, and endpoint) settings on one flat screen |
+| `Model` | open the model and reasoning effort picker |
+| `Avatar` | focus **Avatar · Model** in Config, including while disconnected |
+| `Settings` (`config`) | filter and edit Session, Global, and Avatar settings |
 | `Copy reply` | copy the latest completed agent reply in the current Session |
 | `Shell` / `Message` | switch between local Shell mode and agent messages |
 | `Stop` | interrupt the current model step; background tasks continue |

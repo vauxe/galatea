@@ -125,10 +125,10 @@ let tests =
         "client control panels"
         [ testList
               "unit"
-              [ testCaseTask "child Budget names the shared owner and has no child mutation"
+              [ testCaseTask "child Token budget opens root Config without a child mutation"
                 <| fun () ->
                     task {
-                        let state = initial PanelKind.Budget
+                        let state = initial PanelKind.Settings
                         let child = session "child" (Some "root")
 
                         let state =
@@ -142,18 +142,28 @@ let tests =
                                     ) }
 
                         do!
-                            inspect state (fun presentation token _ _ _ ->
+                            inspect state (fun presentation token _ _ snapshot ->
                                 task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "Budget owner"
-                                            do! shown presentation token "root"
-                                            do! shown presentation token "shared root budget"
-                                            do! shown presentation token "Open root budget"
-                                            return! absent presentation token "Apply new total"
-                                        }
-                                })
+                                    do! shown presentation token "Token budget"
+                                    do! shown presentation token "1000"
+                                    let key = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+                                    do! presentation.TabToMetric(key, token)
+                                    presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B\r"
 
+                                    let! arrived =
+                                        TestWait.Until((fun () -> (fst (snapshot ())).selected = "root"), 2000)
+
+                                    Expect.isTrue arrived "activating the budget row visits its root"
+                                    let current, effects = snapshot ()
+                                    Expect.equal current.panel.Value.name PanelKind.Settings "root Config opens"
+
+                                    Expect.isFalse
+                                        (effects
+                                         |> List.exists (function
+                                             | ClientEffect.Send(Request.Control(_, ControlRequest.Budget _)) -> true
+                                             | _ -> false))
+                                        "visiting the root sends no budget mutation"
+                                })
                     }
 
                 testCaseTask "Tools shows the Session selection"
@@ -190,9 +200,9 @@ let tests =
                                             do! shown presentation token "Allowed tools"
                                             do! shown presentation token "file.read"
 
-                                            do! shown presentation token "✓ selected"
+                                            do! shown presentation token "[✓] file.read"
 
-                                            return! shown presentation token "Host Capabilities"
+                                            return! shown presentation token "Read a file"
                                         }
                                 })
 
@@ -218,10 +228,10 @@ let tests =
                                             do! shown presentation token "Loading"
 
                                             let tabRow () =
-                                                presentation.Bounds "settings:button:tab:tools" |> Option.map _.Y
+                                                presentation.Bounds "settings:button:tab:settings" |> Option.map _.Y
 
                                             let! loadingBounds =
-                                                presentation.WaitForBounds("settings:button:tab:tools", token)
+                                                presentation.WaitForBounds("settings:button:tab:settings", token)
 
                                             let loadingY = Some loadingBounds.Y
                                             replace settled
@@ -302,140 +312,239 @@ let tests =
                                 "Enter saves only the edited field with its displayed version"
                         })
 
-                testCaseTask "model choices keep Session scope after editing defaults"
+                testCaseTask "The Model command applies a listed model without changing effort"
                 <| fun () ->
-                    task {
-                        let settings = initial PanelKind.Settings
+                    let catalog =
+                        { SettingsFixtures.defaults with
+                            model_choices = [ "fixture"; "next" ] }
 
-                        let state =
-                            settings
-                            |> ClientPanels.showConversation
-                            |> ClientEditors.set (EditorKey.Message "draft") (TextEditor "/model")
-                            |> ClientTransition.update (ClientEvent.Act ClientAction.ComposerEnter)
-                            |> fst
+                    let state =
+                        initial PanelKind.Settings
+                        |> ClientPanels.showConversation
+                        |> ClientConversations.change "draft" (fun view ->
+                            { view with
+                                modelChoice = BindingChoice.Inherited(Some "fixture") })
+                        |> ClientEditors.set (EditorKey.Message "draft") (TextEditor "/model")
+                        |> ClientTransition.update (ClientEvent.Act ClientAction.ComposerEnter)
+                        |> fst
+                        |> ClientPanels.update (ClientPanel.acceptSettings catalog)
 
-                        Expect.equal (state.panel |> Option.map _.name) (Some PanelKind.Settings) "/model opens Config"
+                    Expect.equal state.panel.Value.name PanelKind.ModelPicker "/model opens the picker"
 
-                        Expect.equal
-                            (ClientState.listSelections state).[{ panel = PanelKind.Settings
-                                                                  slot = PanelListSlot.SettingsFields }]
-                            "session:model"
-                            "/model selects the Session model row"
+                    inspect state (fun presentation token _ _ snapshot ->
+                        task {
+                            let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                            do! presentation.TabToMetric(key, token)
+                            presentation.Push "\u001b[B\r"
 
-                        do!
-                            inspect state (fun presentation token _ _ snapshot ->
-                                task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "Session · Model"
-                                            do! presentation.TabToMetric("settings:list:settings-fields", token)
-                                            presentation.Push "\r"
-                                            do! focusEditor presentation token "settings:entry:session:model"
-                                            presentation.Push "\u001b[Hnew-"
-                                            do! shown presentation token "new-"
-                                            presentation.Push "\r"
+                            let sent () =
+                                snd (snapshot ())
+                                |> List.tryPick (function
+                                    | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                        Some binding
+                                    | _ -> None)
 
+                            let! submitted = TestWait.Until((fun () -> (sent ()).IsSome), 2000)
+                            Expect.isTrue submitted "Enter sends a Session binding"
 
-                                            let submitted () =
-                                                let _, effects = snapshot ()
+                            Expect.equal
+                                (sent ())
+                                (Some
+                                    { BindingRequest.empty with
+                                        model = Some "next" })
+                                "only the model changes"
+                        })
 
-                                                effects
-                                                |> List.tryPick (function
-                                                    | ClientEffect.Send(Request.Control(_,
-                                                                                        ControlRequest.Bind(_, binding))) ->
-                                                        binding.model
-                                                    | _ -> None)
-
-                                            let! awaited4 =
-                                                Galatea.TestSupport.TestWait.Until(
-                                                    (fun () -> submitted().IsSome),
-                                                    2000
-                                                )
-
-                                            Expect.isTrue (awaited4) "Apply sends the visible edited model"
-
-                                            return
-                                                Expect.isTrue
-                                                    (submitted().Value.StartsWith("new-", StringComparison.Ordinal))
-                                                    "the prior defaults scope cannot hide the candidate"
-                                        }
-                                })
-
-                    }
-
-                testCaseTask "Tools panel edits Allowed tools directly in place without leaving Tools"
+                testCaseTask "Allowed tools opens the checklist and Enter and Space toggle cumulatively"
                 <| fun () ->
-                    task {
-                        let state = initial PanelKind.Tools
+                    let entry name =
+                        { name = name
+                          description = name + " description"
+                          source = "built-in"
+                          selected = false }
 
-                        do!
-                            inspect state (fun presentation token act _ snapshot ->
-                                task {
-                                    return!
-                                        task {
-                                            do! shown presentation token "╭─ Allowed tools ─"
+                    let state =
+                        initial PanelKind.Settings
+                        |> ClientConversations.change "draft" (fun view ->
+                            { view with
+                                capabilities =
+                                    Some
+                                        { query = ""
+                                          entries = [ entry "file.read"; entry "file.write" ]
+                                          cursor = None
+                                          sessionId = "root"
+                                          status = CapabilityStatus.Ready
+                                          notice = None } })
 
-                                            act (
-                                                ClientAction.UpdatePanel(
-                                                    PanelOwner.Conversation("draft"),
-                                                    PanelAction.SetFieldText(
-                                                        PanelField.Session SettingField.Tools,
-                                                        "shell, open"
-                                                    )
-                                                )
-                                            )
+                    inspect state (fun presentation token _ _ snapshot ->
+                        task {
+                            let settingsKey =
+                                PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
 
-                                            do! presentation.TabToMetric("tools:entry:session:tools", token)
-                                            presentation.Push("\r")
+                            let toolsKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+                            do! presentation.TabToMetric(settingsKey, token)
+                            presentation.Push "\u001b[B\u001b[B\u001b[B\r"
+                            do! shown presentation token "Allowed tools · 1 selected"
+                            do! shown presentation token "Search tools…"
+                            do! absent presentation token "◂Config▸"
+                            do! presentation.TabToMetric(toolsKey, token)
+                            presentation.Push "\r\u001b[B "
+                            do! shown presentation token "[✓] file.write"
 
-                                            let! submitted =
-                                                Galatea.TestSupport.TestWait.Until(
-                                                    (fun () ->
-                                                        let _, effects = snapshot ()
+                            let bindings =
+                                snd (snapshot ())
+                                |> List.choose (function
+                                    | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                        binding.tools
+                                    | _ -> None)
 
-                                                        effects
-                                                        |> List.exists (function
-                                                            | ClientEffect.Send(ControlRequest(_, body)) ->
-                                                                ClientJson.text "control" body = "bind"
-                                                            | _ -> false)),
-                                                    TimeSpan.FromSeconds 2.
-                                                )
+                            Expect.equal
+                                bindings
+                                [ []; [ "file.write" ] ]
+                                "a rapid second toggle uses the pending allowlist"
 
-                                            Expect.isTrue
-                                                submitted
-                                                "Enter in Allowed tools dispatches a binding request"
+                            do! click presentation token (PanelControlKey.button PanelKind.Tools PanelButton.Back)
+                            do! shown presentation token "◂Config▸"
+                            let returned, _ = snapshot ()
 
-                                            let afterState, emitted = snapshot ()
+                            Expect.equal
+                                returned.focusOrigin.key
+                                (Some settingsKey)
+                                "focus returns to the settings list"
 
-                                            Expect.equal
-                                                (afterState.panel |> Option.map _.name)
-                                                (Some PanelKind.Tools)
-                                                "editing Allowed tools stays inside Tools without jumping to Config"
+                            let key =
+                                { panel = PanelKind.Settings
+                                  slot = PanelListSlot.SettingsFields }
 
-                                            let binding =
-                                                emitted
-                                                |> List.choose (function
-                                                    | ClientEffect.Send(ControlRequest(_, body)) when
-                                                        ClientJson.text "control" body = "bind"
-                                                        ->
-                                                        Some body
-                                                    | _ -> None)
-                                                |> List.exactlyOne
+                            Expect.equal
+                                (returned.panel.Value.listSelections.TryFind key)
+                                (Some (PanelField.Session SettingField.Tools).key)
+                                "the Allowed tools row stays selected"
+                        })
 
-                                            Expect.equal
-                                                (ClientJson.text "session" binding)
-                                                "root"
-                                                "Allowed tools targets the selected Session"
+                testCase "Tools focuses loaded entries and Escape clears search before returning to the composer"
+                <| fun () ->
+                    let act action =
+                        ClientTransition.update (ClientEvent.Act action)
 
-                                            return
-                                                Expect.equal
-                                                    (ClientJson.array "tools" binding |> List.map _.GetString())
-                                                    [ "shell"; "open" ]
-                                                    "Allowed tools submits the parsed tool list"
-                                        }
-                                })
+                    let state = initial PanelKind.Tools |> ClientPanels.showConversation
+                    let opened, effects = act (ClientAction.OpenPanel PanelKind.Tools) state
+                    let search = PanelControlKey.entry PanelKind.Tools PanelField.CapabilityQuery
+                    let tools = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+                    Expect.equal opened.focusOrigin.key (Some search) "search gets focus while loading"
 
-                    }
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Settings(id, SettingsRequest.Capabilities _)) -> Some id
+                            | _ -> None)
+
+                    let loaded, _ =
+                        ClientTransition.update
+                            (ClientEvent.Received(
+                                Notification.Capabilities(
+                                    id,
+                                    { session_id = "root"
+                                      entries =
+                                        [ { name = "file.read"
+                                            description = "Read"
+                                            source = "built-in"
+                                            selected = true } ]
+                                      cursor = None }
+                                )
+                            ))
+                            opened
+
+                    Expect.equal loaded.focusOrigin.key (Some tools) "the checklist gets focus when results arrive"
+
+                    let filtered, _ =
+                        act
+                            (ClientAction.UpdatePanel(
+                                PanelOwner.Active,
+                                PanelAction.SetFieldText(PanelField.CapabilityQuery, "read")
+                            ))
+                            loaded
+
+                    let cleared, _ = act ClientAction.Escape filtered
+                    Expect.equal cleared.panel.Value.name PanelKind.Tools "first Escape keeps the checklist open"
+
+                    Expect.equal
+                        (ClientState.pageText PanelField.CapabilityQuery "" cleared)
+                        ""
+                        "search clears from the list"
+
+                    let closed, _ = act ClientAction.Escape cleared
+                    Expect.isNone closed.panel "second Escape closes Tools"
+                    Expect.equal closed.focusOrigin.region FocusRegion.Composer "direct Tools returns to the composer"
+
+                testCaseTask "Model picker keys step effort, save defaults, and apply a custom Session model"
+                <| fun () ->
+                    let state =
+                        initial PanelKind.ModelPicker
+                        |> ClientConversations.change "draft" (fun view ->
+                            { view with
+                                modelChoice = BindingChoice.Inherited(Some "fixture") })
+                        |> ClientPanels.update (
+                            ClientPanel.acceptSettings
+                                { SettingsFixtures.defaults with
+                                    model_choices = [ "fixture"; "next" ] }
+                        )
+
+                    inspect state (fun presentation token _ _ snapshot ->
+                        task {
+                            let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                            do! shown presentation token "Select model · Session · fixture"
+                            do! shown presentation token "1. fixture · ✓"
+                            do! presentation.TabToMetric(key, token)
+                            presentation.Push "\u001b[B\u001b[C\u0013"
+                            do! shown presentation token "◂ low ▸"
+
+                            let save () =
+                                snd (snapshot ())
+                                |> List.tryPick (function
+                                    | ClientEffect.Send(Request.Settings(_, SettingsRequest.SetDefaults(version, edits))) ->
+                                        Some(version, edits)
+                                    | _ -> None)
+
+                            let! saved = TestWait.Until((fun () -> (save ()).IsSome), 2000)
+                            Expect.isTrue saved "Ctrl+S saves the selected model"
+
+                            Expect.equal
+                                (save ())
+                                (Some(
+                                    SettingsFixtures.defaults.version,
+                                    [ SettingEdit.Model(Some "next"); SettingEdit.ReasoningEffort(Some "low") ]
+                                ))
+                                "the versioned save includes both defaults"
+
+                            presentation.Push "\u001b[B\r"
+                            let custom = PanelControlKey.entry PanelKind.ModelPicker PanelField.CustomModel
+                            do! shown presentation token "Custom model ID"
+                            do! presentation.TabToMetric(custom, token)
+                            presentation.Push "\u0001\u000bcustom-id\r"
+
+                            let binding () =
+                                snd (snapshot ())
+                                |> List.tryPick (function
+                                    | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", change))) ->
+                                        Some change
+                                    | _ -> None)
+
+                            let! applied = TestWait.Until((fun () -> (binding ()).IsSome), 2000)
+                            Expect.isTrue applied "Enter applies the custom model"
+
+                            Expect.equal
+                                (binding () |> Option.bind _.model)
+                                (Some "custom-id")
+                                "the custom ID is saved"
+
+                            Expect.equal
+                                (binding () |> Option.bind _.reasoning_effort)
+                                (Some(Some "low"))
+                                "the effort is applied atomically"
+
+                            Expect.isNone (fst (snapshot ())).panel "Session apply closes the picker"
+                        })
 
                 testCaseTask "Alerts can copy refused text without replacing a newer draft"
                 <| fun () ->
@@ -538,7 +647,7 @@ let tests =
                     }
 
 
-                testCaseTask "child budget is shared across the Budget panel, Status, and horizon"
+                testCaseTask "child budget is shared across Config, Status, and the horizon"
                 <| fun () ->
                     task {
                         let root = session "root" None
@@ -549,7 +658,7 @@ let tests =
                                 tokens_charged = 100L }
 
                         let state =
-                            let opened = initial PanelKind.Budget
+                            let opened = initial PanelKind.Settings
 
                             { opened with
                                 sessions = opened.sessions.Add(child.session, child) }
@@ -568,8 +677,7 @@ let tests =
                             inspect state (fun presentation token _ replace _ ->
                                 task {
                                     do! shown presentation token "1000"
-                                    do! shown presentation token "400"
-                                    do! absent presentation token "No configured budget"
+                                    do! shown presentation token "Token budget"
 
                                     let status =
                                         ClientTransition.update

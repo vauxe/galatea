@@ -25,7 +25,7 @@ type internal AvatarView
             (fun request token -> renderer.Render(request, token)),
             invalidate,
             invalidate,
-            options.RenderFps
+            60.
         )
 
     let mutable image: TerminalFrame.Image option = None

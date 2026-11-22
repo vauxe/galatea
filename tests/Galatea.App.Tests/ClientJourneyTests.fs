@@ -1312,15 +1312,6 @@ let tests =
 
                                     do!
                                         presentation.WaitForFocusedMetric(
-                                            "settings:list:settings-fields",
-                                            cancellation
-                                        )
-
-                                    // Up once from Row 0 (Scope) reaches Filter input; typing filters live.
-                                    presentation.Push("\u001b[A")
-
-                                    do!
-                                        presentation.WaitForFocusedMetric(
                                             "settings:entry:settings-filter",
                                             cancellation
                                         )
@@ -1348,7 +1339,7 @@ let tests =
                                                 presentation.ScreenContains "Working directory"
                                                 && presentation.FocusedRegion = Some "panel")
 
-                                    // Down once returns to Row 0 (Session · Model) on the flat Scope-free list; contextual description explains the focused option, and Enter opens inline Edit · Model dock without extra Apply/Save buttons.
+                                    // Down returns to the first Session row and its description.
                                     presentation.Push("\u001b[B")
 
                                     do! presentation.WaitFor("takes effect on the next turn", cancellation) |> waitUnit
@@ -1385,8 +1376,9 @@ let tests =
                                     do! presentation.WaitForFocusedMetric("settings:entry:session:model", cancellation)
 
                                     Expect.isTrue
-                                        (presentation.ScreenContains "Global · Provider")
-                                        "Session and Global settings stay on one flat screen without Scope submenu"
+                                        (presentation.ScreenContains "Global · config.json"
+                                         && presentation.ScreenContains "Provider")
+                                        "the Global group remains visible during a Session edit"
 
                                     // Ctrl+C inside inline Edit · Model cancels the inline strip and returns focus to the Config list.
                                     presentation.Push("\u0003")
@@ -1402,19 +1394,38 @@ let tests =
                                         (Some "panel")
                                         "Ctrl+C stepped back 1 level to Config"
 
-                                    // Up twice reaches active tab [◂Config▸]; Right immediately switches submenu to Tools without needing Enter!
-                                    presentation.Push("\u001b[A\u001b[A")
-                                    do! presentation.WaitForFocusedMetric("settings:button:tab:settings", cancellation)
-                                    presentation.Push("\u001b[C")
-                                    do! presentation.WaitForFocusedMetric("tools:button:tab:tools", cancellation)
+                                    presentation.Push("\u001b[B\u001b[B\u001b[B\r")
+                                    do! presentation.WaitForFocusedMetric("tools:entry:capability-query", cancellation)
+                                    do! presentation.WaitFor("Search tools…", cancellation) |> waitUnit
 
-                                    Expect.isTrue
-                                        (presentation.ScreenContains "╭─ Allowed tools ─"
-                                         && presentation.ScreenContains "╭─ Search capabilities ─")
-                                        "Right arrow on submenu tab switches directly to Tools with in-place Allowed tools box"
+                                    Expect.isFalse
+                                        (presentation.ScreenContains "◂Config▸")
+                                        "Tools opens as a sub-panel"
 
-                                    // Left twice switches directly to Status; clicking Copy full status shows ✓ Copied. inside Status!
-                                    presentation.Push("\u001b[D\u001b[D")
+                                    presentation.Push("read")
+                                    do! presentation.WaitForEditorCursor(4, cancellation)
+                                    presentation.Push("\u001b")
+                                    do! presentation.WaitForEditorCursor(0, cancellation)
+
+                                    Expect.equal
+                                        presentation.FocusedRegion
+                                        (Some "panel")
+                                        "Escape first clears tool search"
+
+                                    presentation.Push("\u001b")
+
+                                    do!
+                                        presentation.WaitForFocusedMetric(
+                                            "settings:list:settings-fields",
+                                            cancellation
+                                        )
+
+                                    Expect.stringStarts
+                                        (presentation.FocusedListItem |> Option.defaultValue "")
+                                        "Allowed tools"
+                                        "Escape returns to the originating Config row"
+
+                                    presentation.Push("\u001b[1;3D")
                                     do! presentation.WaitForFocusedMetric("status:button:tab:status", cancellation)
                                     clickText presentation "Copy full status"
                                     do! presentation.WaitFor("✓ Copied.", cancellation) |> waitUnit

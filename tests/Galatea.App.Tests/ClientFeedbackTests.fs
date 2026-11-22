@@ -205,7 +205,8 @@ let tests =
                         initial
                         |> ClientState.validationFailed ClientOperation.Binding "Choose a model"
                         |> fst
-                        |> act ClientAction.SubmitTokenBudget
+                        |> ClientState.validationFailed ClientOperation.Budget "Choose a token budget"
+                        |> fst
 
                     let retried = failed |> act (ClientAction.SetBinding(None, Some "fixture", None))
 

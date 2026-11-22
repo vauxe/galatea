@@ -293,15 +293,23 @@ module ItemInspectionState =
           selectedPartIndex = None }
 
 [<RequireQualifiedAccess>]
+type ModelPickerAction =
+    | StepEffort of int
+    | EditCustom
+    | ApplySession of string
+    | SaveDefault of string
+
+[<RequireQualifiedAccess>]
 type PanelState =
     | Settings of SettingsSnapshot option * editing: (PanelField * string) option * refused: bool
+    | ModelPicker of SettingsSnapshot option * effort: string option
+    | PathPicker of PathPickerState
     | Reference of ReferenceSearch option
     | Search of HistoryPage option
     | Rewind
     | Question of QuestionSnapshot option
     | Sessions of SessionBrowserState
     | Status
-    | Budget
     | Tools
     | Call of string
     | Item of ItemInspectionState
@@ -315,13 +323,14 @@ type PanelState =
     member this.kind =
         match this with
         | PanelState.Settings _ -> PanelKind.Settings
+        | PanelState.ModelPicker _ -> PanelKind.ModelPicker
+        | PanelState.PathPicker _ -> PanelKind.PathPicker
         | PanelState.Reference _ -> PanelKind.Reference
         | PanelState.Search _ -> PanelKind.Search
         | PanelState.Rewind -> PanelKind.Rewind
         | PanelState.Question _ -> PanelKind.Question
         | PanelState.Sessions _ -> PanelKind.Sessions
         | PanelState.Status -> PanelKind.Status
-        | PanelState.Budget -> PanelKind.Budget
         | PanelState.Tools -> PanelKind.Tools
         | PanelState.Call _ -> PanelKind.Call
         | PanelState.Item _ -> PanelKind.Item
@@ -336,13 +345,14 @@ module PanelState =
     let create =
         function
         | PanelKind.Settings -> PanelState.Settings(None, None, false)
+        | PanelKind.ModelPicker -> PanelState.ModelPicker(None, None)
+        | PanelKind.PathPicker -> invalidArg "kind" "A path picker requires a setting target."
         | PanelKind.Reference -> PanelState.Reference None
         | PanelKind.Search -> PanelState.Search None
         | PanelKind.Rewind -> PanelState.Rewind
         | PanelKind.Question -> PanelState.Question None
         | PanelKind.Sessions -> PanelState.Sessions SessionBrowserState.Empty
         | PanelKind.Status -> PanelState.Status
-        | PanelKind.Budget -> PanelState.Budget
         | PanelKind.Tools -> PanelState.Tools
         | PanelKind.Call -> PanelState.Call ""
         | PanelKind.Item -> PanelState.Item ItemInspectionState.empty
@@ -380,12 +390,14 @@ type ClientPanel =
 
     member this.settings =
         match this.state with
-        | PanelState.Settings(settings, _, _) -> settings
+        | PanelState.Settings(settings, _, _)
+        | PanelState.ModelPicker(settings, _) -> settings
         | _ -> None
 
     member this.settingField =
         match this.state with
         | PanelState.Settings(_, editing, _) -> Option.map fst editing
+        | PanelState.ModelPicker _ when this.editors.ContainsKey PanelField.CustomModel -> Some PanelField.CustomModel
         | _ -> None
 
     member this.sessions =
@@ -426,6 +438,9 @@ module ClientPanel =
         | PanelState.Settings(_, editing, refused) ->
             { panel with
                 state = PanelState.Settings(Some settings, editing, refused) }
+        | PanelState.ModelPicker(_, effort) ->
+            { panel with
+                state = PanelState.ModelPicker(Some settings, effort) }
         | _ -> panel
 
     let clearSettingEdit panel =
@@ -434,6 +449,9 @@ module ClientPanel =
             { panel with
                 state = PanelState.Settings(settings, None, false)
                 editors = panel.editors.Remove field }
+        | PanelState.ModelPicker _ ->
+            { panel with
+                editors = panel.editors.Remove PanelField.CustomModel }
         | _ -> panel
 
     let acceptHistory page panel =
@@ -543,6 +561,55 @@ module internal SettingFields =
         | SettingField.MaxTokens -> integer SettingEdit.MaxTokens
         | _ -> Error "This field is a Session binding, not a saved default."
 
+module internal AvatarSettingFields =
+    let defaultsForModel model : AvatarOptions =
+        { Model = model
+          Motion = None
+          Layout = AvatarStageMode.Split
+          Display = AvatarDisplay.Auto }
+
+    let rawValue field (avatar: AvatarOptions option) =
+        match avatar with
+        | None -> ""
+        | Some options ->
+            match field with
+            | AvatarSettingField.Model -> options.Model
+            | AvatarSettingField.Motion -> defaultArg options.Motion ""
+            | AvatarSettingField.Layout -> AvatarOptions.layoutKey options.Layout
+            | AvatarSettingField.Display -> AvatarOptions.displayKey options.Display
+
+    let displayValue field avatar =
+        match avatar, field with
+        | None, AvatarSettingField.Model -> "disabled"
+        | None, _ -> "not set"
+        | Some { Motion = None }, AvatarSettingField.Motion -> "off"
+        | _ -> rawValue field avatar
+
+    let choices field =
+        match field with
+        | AvatarSettingField.Model -> []
+        | AvatarSettingField.Motion -> [ ""; "authored" ]
+        | AvatarSettingField.Layout -> [ "split"; "cinema"; "full" ]
+        | AvatarSettingField.Display -> [ "auto"; "chars"; "braille"; "kitty"; "sixel" ]
+
+    let apply field (draft: string) (preferences: ClientPreferences) =
+        let validate options =
+            AvatarOptions.tryValidate options
+            |> Result.map (fun valid -> { avatar = Some valid })
+
+        match field, preferences.avatar with
+        | AvatarSettingField.Model, _ when draft = "" -> Ok { avatar = None }
+        | AvatarSettingField.Model, None -> validate (defaultsForModel draft)
+        | AvatarSettingField.Model, Some options -> validate { options with Model = draft }
+        | _, None -> Error "Choose a PMX file in the Avatar Model row first."
+        | AvatarSettingField.Motion, Some options -> validate { options with Motion = Some draft }
+        | AvatarSettingField.Layout, Some options ->
+            AvatarOptions.parseLayout draft
+            |> Result.map (fun layout -> { avatar = Some { options with Layout = layout } })
+        | AvatarSettingField.Display, Some options ->
+            AvatarOptions.parseDisplay draft
+            |> Result.map (fun display -> { avatar = Some { options with Display = display } })
+
 [<RequireQualifiedAccess>]
 type PanelAction =
     | SetField of PanelField * TextEditor
@@ -628,7 +695,7 @@ type RequestContext =
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
     | SettingsRead of panel: PanelKind
-    | InlineDefaultSave of field: PanelField * editorVersion: int64
+    | InlineDefaultSave of scope: obj * field: PanelField * editorVersion: int64
     | Configuration
     | SessionMetadata
     | Default
@@ -855,6 +922,13 @@ type ClipboardPending =
       target: string
       selection: (ReaderKey * TranscriptState) option }
 
+type PreferencesPending =
+    { operation: string
+      target: string
+      preferences: ClientPreferences
+      panelScope: obj option
+      inlineEditorVersion: int64 option }
+
 [<RequireQualifiedAccess>]
 type SessionDestination =
     | Panel of PanelKind
@@ -872,9 +946,12 @@ type ClientAction =
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
-    | SubmitTokenBudget
+    | OpenAvatarSettings
+    | ModelPicker of ModelPickerAction
+    | BrowseTools
     | SubmitInlineSetting
-    | SubmitToolsBinding
+    | BrowseSetting of PanelField
+    | PathPicker of PathPickerAction
     | SearchCapabilities
     | ToggleTool of string
     | StepSetting of PanelField * int
@@ -1032,6 +1109,8 @@ type ClientSnapshot =
         recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
         pendingCopy: PendingCopy option
         conversationDefaults: SettingsSnapshot option
+        preferences: ClientPreferences
+        preferencesPending: PreferencesPending option
         panel: ClientPanel option
         coveredPanels: (ClientPanel * ClientFocus) list
         interaction: TerminalInteractionState
@@ -1066,17 +1145,21 @@ type ClientEvent =
     | Reconnected
     /// Local paths found for a reference query, relative to the conversation's working directory.
     | PathsFound of id: string * paths: string list
+    | PathPickerRead of id: string * Result<PathPickerReadResult, string>
     | ClipboardBusy of target: string
     | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
     | ClipboardFinished of operation: string * target: string * result: Result<unit, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
     | GitBranchRead of target: string * id: string * directory: string * branch: string option
+    | PreferencesLoaded of Result<ClientPreferences, string>
+    | PreferencesSaved of operation: string * result: Result<unit, string>
 
 [<RequireQualifiedAccess>]
 type ClientEffect =
     /// Lists local paths under a directory whose relative path contains the query.
     | SearchPaths of id: string * target: string * directory: string * query: string * delayMs: int
+    | ReadPathPicker of id: string * PathPickerRead
     | Send of Request
     | Copy of target: string * text: string
     | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
@@ -1087,6 +1170,8 @@ type ClientEffect =
     | OpenLink of string
     | FocusNext
     | PanAvatar of columns: int * rows: int * dx: int * dy: int
+    | SavePreferences of operation: string * preferences: ClientPreferences
+    | ApplyAvatar of AvatarOptions option
     | Quit
     | QuitAgent
 
@@ -1172,6 +1257,13 @@ module internal ClientPanels =
         match covered with
         | None -> state
         | Some panel ->
+            let panel =
+                match panel.state with
+                | PanelState.PathPicker picker when picker.reading.IsSome ->
+                    { panel with
+                        state = PanelState.PathPicker { picker with reading = None } }
+                | _ -> panel
+
             let focus =
                 FocusReturns.omni state.interaction.focusReturns
                 |> Option.defaultValue state.focusOrigin
@@ -1217,10 +1309,10 @@ module internal ClientPanels =
     let mapConfiguration transform state =
         map
             (fun panel ->
-                if panel.name = PanelKind.Settings then
-                    transform panel
-                else
-                    panel)
+                match panel.state with
+                | PanelState.Settings _
+                | PanelState.ModelPicker _ -> transform panel
+                | _ -> panel)
             state
 
     let exists predicate (state: ClientSnapshot) =
@@ -1258,8 +1350,11 @@ module ClientCommands =
           { name = "Model"
             purpose = "Model & reasoning"
             action = ClientAction.OpenModelSettings }
+          { name = "Avatar"
+            purpose = "3D avatar model & display"
+            action = ClientAction.OpenAvatarSettings }
           { name = "Settings"
-            purpose = "Session & global configuration"
+            purpose = "Session, global & avatar configuration"
             action = ClientAction.OpenPanel PanelKind.Settings }
           { name = "Tools"
             purpose = "Allowed tools & host capabilities"

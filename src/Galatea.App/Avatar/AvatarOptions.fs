@@ -7,9 +7,10 @@ open System.Text.Json.Serialization
 open Galatea.App.Common
 
 [<RequireQualifiedAccess>]
-type AvatarGraphics =
-    | Off
+type AvatarDisplay =
     | Auto
+    | Chars
+    | Braille
     | Kitty
     | Sixel
 
@@ -19,32 +20,17 @@ type AvatarStageMode =
     | Cinema
     | Full
 
-/// Client-local startup options. No model or native library is loaded when absent.
 type AvatarOptions =
     { Model: string
-      Toons: string option
-      Materials: string option
       Motion: string option
-      Font: string option
-      Graphics: AvatarGraphics
-      Glyphs: AvatarGlyphMode
       Layout: AvatarStageMode
-      Gpu: string option
-      RenderFps: float
-      OutputFps: float }
+      Display: AvatarDisplay }
 
 type AvatarDto =
     { model: string
-      toons: string option
-      materials: string option
       motion: string option
-      font: string option
-      graphics: JsonElement option
-      glyphs: string option
       layout: string option
-      gpu: string option
-      render_fps: float option
-      output_fps: float option }
+      display: string option }
 
 module AvatarOptions =
     open ResultWorkflow
@@ -55,107 +41,65 @@ module AvatarOptions =
         value.MakeReadOnly true
         value
 
-    let private assetNames options =
-        [ "model", Some options.Model
-          "toons", options.Toons
-          "materials", options.Materials
-          "font", options.Font ]
+    let private hasExtension extension (path: string) =
+        String.Equals(Path.GetExtension path, extension, StringComparison.OrdinalIgnoreCase)
 
-    let private checkAssetPath (name: string, path: string option) =
-        match path with
-        | Some value when String.IsNullOrWhiteSpace value || not (Path.IsPathFullyQualified value) ->
-            Error(name + ": Avatar asset paths must be absolute.")
-        | _ -> Ok()
+    let private normalizeMotion =
+        function
+        | None -> Ok None
+        | Some value when String.IsNullOrWhiteSpace value -> Ok None
+        | Some value when String.Equals(value.Trim(), "off", StringComparison.OrdinalIgnoreCase) -> Ok None
+        | Some value when String.Equals(value.Trim(), "authored", StringComparison.OrdinalIgnoreCase) ->
+            Ok(Some "authored")
+        | Some value when
+            Path.IsPathFullyQualified value
+            && (hasExtension ".json" value || hasExtension ".vmd" value)
+            ->
+            Ok(Some value)
+        | Some _ -> Error "motion: Use off, authored, or an absolute .vmd or .json path."
 
-    let private checkMotionPath (motion: string option) =
-        match motion with
-        | None
-        | Some "authored" -> Ok()
-        | Some value when not (String.IsNullOrWhiteSpace value) && Path.IsPathFullyQualified value -> Ok()
-        | Some _ -> Error "motion: Motion must be 'authored' or an absolute profile path."
-
-    let private checkRate rate =
-        check
-            (Double.IsFinite rate && rate >= 0. && not (rate > 0. && rate < 1.))
-            "fps: Avatar rates must be zero or at least one FPS."
-
-    /// Checks cross-field and path rules. The error text begins with the offending option name.
     let tryValidate options =
         result {
             do!
                 check
-                    (not (
-                        options.Graphics <> AvatarGraphics.Off
-                        && options.Glyphs = AvatarGlyphMode.Braille
-                    ))
-                    "glyphs: Braille character mode cannot be combined with graphics mode."
+                    (not (String.IsNullOrWhiteSpace options.Model)
+                     && Path.IsPathFullyQualified options.Model
+                     && hasExtension ".pmx" options.Model)
+                    "model: Use an absolute .pmx path."
 
-            do! traverse checkAssetPath (assetNames options) |> Result.map ignore
-            do! checkMotionPath options.Motion
-            do! traverse checkRate [ options.RenderFps; options.OutputFps ] |> Result.map ignore
-
-            do!
-                check
-                    (options.Gpu |> Option.forall (String.IsNullOrWhiteSpace >> not))
-                    "gpu: GPU selection cannot be empty."
-
-            return options
+            let! motion = normalizeMotion options.Motion
+            return { options with Motion = motion }
         }
 
-    let validate options =
-        tryValidate options
-        |> Result.defaultWith (fun reason -> invalidArg "options" reason)
+    let parseLayout (value: string) =
+        match value.ToLowerInvariant() with
+        | "split" -> Ok AvatarStageMode.Split
+        | "cinema" -> Ok AvatarStageMode.Cinema
+        | "full" -> Ok AvatarStageMode.Full
+        | _ -> Error "layout: Use split, cinema, or full."
 
-    let private parseGlyphs =
+    let layoutKey =
         function
-        | None
-        | Some "full" -> Ok AvatarGlyphMode.Full
-        | Some "braille" -> Ok AvatarGlyphMode.Braille
-        | Some _ -> Error "glyphs: Use full or braille."
+        | AvatarStageMode.Split -> "split"
+        | AvatarStageMode.Cinema -> "cinema"
+        | AvatarStageMode.Full -> "full"
 
-    let private parseLayout =
+    let parseDisplay (value: string) =
+        match value.ToLowerInvariant() with
+        | "auto" -> Ok AvatarDisplay.Auto
+        | "chars" -> Ok AvatarDisplay.Chars
+        | "braille" -> Ok AvatarDisplay.Braille
+        | "kitty" -> Ok AvatarDisplay.Kitty
+        | "sixel" -> Ok AvatarDisplay.Sixel
+        | _ -> Error "display: Use auto, chars, braille, kitty, or sixel."
+
+    let displayKey =
         function
-        | None
-        | Some "split" -> Ok AvatarStageMode.Split
-        | Some "cinema" -> Ok AvatarStageMode.Cinema
-        | Some "full" -> Ok AvatarStageMode.Full
-        | Some _ -> Error "layout: Use split, cinema, or full."
-
-    let serializeLayout =
-        function
-        | AvatarStageMode.Split -> None
-        | AvatarStageMode.Cinema -> Some "cinema"
-        | AvatarStageMode.Full -> Some "full"
-
-    let parseGraphicsElement (glyphs: AvatarGlyphMode) (element: JsonElement option) =
-        match element with
-        | None ->
-            if glyphs = AvatarGlyphMode.Braille then
-                Ok AvatarGraphics.Off
-            else
-                Ok AvatarGraphics.Auto
-        | Some el when el.ValueKind = JsonValueKind.False -> Ok AvatarGraphics.Off
-        | Some el when el.ValueKind = JsonValueKind.True -> Ok AvatarGraphics.Auto
-        | Some el when el.ValueKind = JsonValueKind.String ->
-            match el.GetString() with
-            | "off"
-            | "none" -> Ok AvatarGraphics.Off
-            | "auto" -> Ok AvatarGraphics.Auto
-            | "kitty" -> Ok AvatarGraphics.Kitty
-            | "sixel" -> Ok AvatarGraphics.Sixel
-            | _ -> Error "graphics: Use true, false, auto, kitty, or sixel."
-        | Some _ -> Error "graphics: Use true, false, auto, kitty, or sixel."
-
-    let serializeGraphicsElement (glyphs: AvatarGlyphMode) =
-        function
-        | AvatarGraphics.Auto -> None
-        | AvatarGraphics.Off ->
-            if glyphs = AvatarGlyphMode.Braille then
-                None
-            else
-                Some(JsonSerializer.SerializeToElement false)
-        | AvatarGraphics.Kitty -> Some(JsonSerializer.SerializeToElement "kitty")
-        | AvatarGraphics.Sixel -> Some(JsonSerializer.SerializeToElement "sixel")
+        | AvatarDisplay.Auto -> "auto"
+        | AvatarDisplay.Chars -> "chars"
+        | AvatarDisplay.Braille -> "braille"
+        | AvatarDisplay.Kitty -> "kitty"
+        | AvatarDisplay.Sixel -> "sixel"
 
     /// Parses the `avatar` preference. Null means no avatar.
     let tryParse (value: JsonElement) =
@@ -165,23 +109,15 @@ module AvatarOptions =
         | JsonValueKind.Object ->
             result {
                 let! dto = StrictJson.decodeElement<AvatarDto> value
-                let! glyphs = parseGlyphs dto.glyphs
-                let! layout = parseLayout dto.layout
-                let! graphics = parseGraphicsElement glyphs dto.graphics
+                let! layout = parseLayout (defaultArg dto.layout "split")
+                let! display = parseDisplay (defaultArg dto.display "auto")
 
                 let! valid =
                     tryValidate
                         { Model = dto.model
-                          Toons = dto.toons
-                          Materials = dto.materials
                           Motion = dto.motion
-                          Font = dto.font
-                          Graphics = graphics
-                          Glyphs = glyphs
                           Layout = layout
-                          Gpu = dto.gpu
-                          RenderFps = defaultArg dto.render_fps 60.
-                          OutputFps = defaultArg dto.output_fps 60. }
+                          Display = display }
 
                 return Some valid
             }
@@ -196,19 +132,14 @@ module AvatarOptions =
         | Some options ->
             let dto: AvatarDto =
                 { model = options.Model
-                  toons = options.Toons
-                  materials = options.Materials
                   motion = options.Motion
-                  font = options.Font
-                  graphics = serializeGraphicsElement options.Glyphs options.Graphics
-                  glyphs =
-                    if options.Glyphs = AvatarGlyphMode.Braille then
-                        Some "braille"
-                    else
-                        None
-                  layout = serializeLayout options.Layout
-                  gpu = options.Gpu
-                  render_fps = Some options.RenderFps
-                  output_fps = Some options.OutputFps }
+                  layout =
+                    match options.Layout with
+                    | AvatarStageMode.Split -> None
+                    | layout -> Some(layoutKey layout)
+                  display =
+                    match options.Display with
+                    | AvatarDisplay.Auto -> None
+                    | display -> Some(displayKey display) }
 
             JsonSerializer.SerializeToElement(dto, jsonOptions)

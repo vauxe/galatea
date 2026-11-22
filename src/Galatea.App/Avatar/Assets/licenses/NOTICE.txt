@@ -1,5 +1,7 @@
-The default coverage atlas in avatar/shaders/glyphs.bin contains 802 manually
-selected Fairfax HD glyph samples and an empty-space baseline.
+The default coverage atlas in avatar/shaders/glyphs.bin contains 86 templates.
+It includes an empty-space baseline and 85 samples from Fairfax HD: 19 Block
+Elements, eight box-drawing lines and arcs, two diagonal triangles, 30 sextants,
+22 smooth mosaic diagonals, and four triangular three-quarter blocks.
 Fairfax HD is by Kreative Software and contributors, under the SIL Open Font License 1.1.
 The complete notice is in Fairfax-HD-OFL.txt.
 Source: https://www.kreativekorp.com/software/fonts/fairfaxhd/

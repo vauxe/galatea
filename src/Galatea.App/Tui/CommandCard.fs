@@ -15,6 +15,7 @@ module internal CommandCard =
             | ClientAction.SetBinding _
             | ClientAction.OpenPanel PanelKind.Settings
             | ClientAction.OpenModelSettings -> "Config"
+            | ClientAction.OpenAvatarSettings -> "Avatar"
             | ClientAction.NewSession _
             | ClientAction.SelectSession _
             | ClientAction.ForkConversation
@@ -107,15 +108,23 @@ module internal CommandCard =
                     [ kvPreview "Current" modelLabel, palette.Accent
                       kvPreview "Effort" effortLabel, palette.Muted ]
                 | ClientAction.OpenPanel PanelKind.Status ->
-                    [ "Status · Config · Tools · Budget", palette.Muted
+                    [ InspectorDeck.tabs |> Array.map snd |> String.concat " · ", palette.Muted
                       kvPreview "Session" sessionName, palette.Accent
                       match contextSummary with
                       | Some ctx -> kvPreview "Context" ctx, palette.Muted
                       | None -> () ]
-                | ClientAction.OpenPanel PanelKind.Settings
-                | ClientAction.OpenModelSettings ->
-                    [ "Session · Global", palette.Muted
+                | ClientAction.OpenPanel PanelKind.Settings ->
+                    [ "Session · Global · Avatar", palette.Muted
                       kvPreview "Model" (modelLabel + " · " + effortLabel), palette.Accent ]
+                | ClientAction.OpenModelSettings ->
+                    [ kvPreview "Current" (modelLabel + " · " + effortLabel), palette.Accent
+                      "Enter apply · Ctrl+S save default", palette.Muted ]
+                | ClientAction.OpenAvatarSettings ->
+                    let avatarModel =
+                        AvatarSettingFields.displayValue AvatarSettingField.Model snapshot.preferences.avatar
+
+                    [ "Avatar · tui.json", palette.Muted
+                      kvPreview "Model" avatarModel, palette.Accent ]
                 | _ ->
                     [ kvPreview "Session" sessionName, palette.Accent
                       kvPreview "Model" (modelLabel + " · " + effortLabel), palette.Muted

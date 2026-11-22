@@ -1930,10 +1930,10 @@ let tests =
                     let origin, _ = apply (ClientAction.OpenPanel PanelKind.Status) initial
 
                     let visited, _ =
-                        apply (ClientAction.VisitSession("child", SessionDestination.Panel PanelKind.Budget)) origin
+                        apply (ClientAction.VisitSession("child", SessionDestination.Panel PanelKind.Settings)) origin
 
                     Expect.equal visited.selected "child" "child is the explicit target"
-                    Expect.equal visited.panel.Value.name PanelKind.Budget "destination opens on child"
+                    Expect.equal visited.panel.Value.name PanelKind.Settings "destination opens on child"
 
                     let closed, _ = apply ClientAction.ClosePanel visited
                     Expect.equal closed.selected "main" "Back restores the original Session before panel navigation"
@@ -2100,7 +2100,7 @@ let tests =
                     Expect.isEmpty restored.coveredPanels "all return frames were consumed"
 
 
-                testCase "opening settings focuses its interactive list directly instead of Back"
+                testCase "opening Config and fallback prefer the Filter editor"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
                     let opened, _ = apply (ClientAction.OpenPanel PanelKind.Settings) initial
@@ -2118,18 +2118,21 @@ let tests =
                         [ target "settings:button:back" "panel"
                           target "settings:button:tab:status" "panel"
                           target "settings:button:tab:settings" "panel"
-                          target "settings:button:tab:tools" "panel"
+                          target "settings:entry:settings-filter" "panel"
                           target "settings:list:settings-fields" "panel"
                           target "main:message" "composer" ]
 
                     Expect.equal focused.interaction.terminal.FocusedRegion "panel" "panel is the requested region"
 
-                    Expect.equal focused.interaction.terminal.FocusedKey "" "old composer key is cleared"
+                    Expect.equal
+                        focused.interaction.terminal.FocusedKey
+                        "settings:entry:settings-filter"
+                        "Config opens on Filter"
 
                     Expect.equal
                         (ClientNavigation.fallback focused "panel" targets |> Option.map _.Key)
-                        (Some "settings:list:settings-fields")
-                        "Settings opens directly onto its parameter list"
+                        (Some "settings:entry:settings-filter")
+                        "fallback prefers Filter"
 
                 testCase "Git branch refresh coalesces and rejects a stale directory result"
                 <| fun _ ->

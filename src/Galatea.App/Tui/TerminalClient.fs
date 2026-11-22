@@ -1,6 +1,5 @@
 namespace Galatea.Tui
 
-open System
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Protocol
@@ -36,18 +35,12 @@ module TerminalClient =
                     initialConnection,
                     lifetime,
                     reconnect,
-                    pendingChanged
+                    pendingChanged,
+                    createAvatar
                 )
 
             run.Start()
-            let avatar = run.CreateAvatar createAvatar
-
-            use _avatarLifetime =
-                { new IDisposable with
-                    member _.Dispose() =
-                        avatar |> Option.iter (fun value -> (value :> IDisposable).Dispose()) }
-
-            run.EnableAvatar()
+            run.LoadPreferences()
             run.LoadConfiguration()
             let receive = run.Receive()
 

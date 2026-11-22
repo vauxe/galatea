@@ -308,7 +308,14 @@ type UiViewState =
             | true, struct (owner, current) when owner = spec.Selected -> current
             | _ -> spec.Selected
 
-        max 0 (min (spec.Items.Length - 1) current)
+        let index = max 0 (min (spec.Items.Length - 1) current)
+
+        if spec.IsSelectable index then
+            index
+        else
+            [ 0 .. spec.Items.Length - 1 ]
+            |> List.tryFind spec.IsSelectable
+            |> Option.defaultValue index
 
     member this.MoveList(key: string, spec: ListSpec, index: int) =
         let key = spec.StateKey key
@@ -874,6 +881,13 @@ module internal UiLayout =
                 |> Option.map (fun rest -> arranged :: rest)
                 |> Option.orElse (Some [ arranged ])
 
+    let rec hitsHoverTarget column row (arranged: Arranged) =
+        arranged.Clip.Contains(column, row)
+        && (match arranged.Element.Node with
+            | Button _
+            | ListBox _ -> true
+            | _ -> List.exists (hitsHoverTarget column row) arranged.Children)
+
 /// Calculate interaction layout state explicitly before drawing. The input
 /// snapshot and arranged tree remain unchanged and can be rendered repeatedly.
 module internal UiPrepare =
@@ -899,6 +913,13 @@ module internal UiPrepare =
                 if current >= top + height then
                     top <- current - height + 1
 
+                let earliest = max 0 (current - height + 1)
+                let mutable heading = current
+
+                while heading > earliest && spec.SectionHeaders.Contains(heading - 1) do
+                    heading <- heading - 1
+
+                top <- min top heading
                 top <- max 0 (min (max 0 (count - height)) top)
 
                 { state with
@@ -1178,18 +1199,26 @@ module internal UiDraw =
                 let index = top + y
 
                 if index < count then
-                    let selected = index = current
+                    let header = spec.SectionHeaders.Contains index
+                    let selected = not header && index = current
 
                     let rowHovered =
-                        hover
-                        |> ValueOption.exists (fun struct (x, row) ->
-                            arranged.Clip.Contains(x, row) && row = arranged.Bounds.Y + y)
+                        not header
+                        && (hover
+                            |> ValueOption.exists (fun struct (x, row) ->
+                                arranged.Clip.Contains(x, row) && row = arranged.Bounds.Y + y))
 
                     let style =
-                        if selected && isFocused then theme.Selected
-                        elif rowHovered then theme.Hover
-                        elif selected then theme.Accent
-                        else theme.Text
+                        if header then
+                            Style.withAttributes TextAttributes.Bold theme.Accent
+                        elif selected && isFocused then
+                            theme.Selected
+                        elif rowHovered then
+                            theme.Hover
+                        elif selected then
+                            theme.Accent
+                        else
+                            theme.Text
                         |> resolve inherited
 
                     if

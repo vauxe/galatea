@@ -51,23 +51,74 @@ let glyphs =
     |> Array.map (fun g -> uint32 g.Codepoint, g.Coverage)
     |> dict
 
+let toLab (color: Vector3) =
+    let linear channel =
+        let v = channel / 255.f
+
+        if v <= 0.04045f then
+            v / 12.92f
+        else
+            MathF.Pow((v + 0.055f) / 1.055f, 2.4f)
+
+    let rgb = Vector3(linear color.X, linear color.Y, linear color.Z)
+
+    let lms x y z =
+        Vector3.Dot(rgb, Vector3(x, y, z)) |> MathF.Cbrt
+
+    let root =
+        Vector3(
+            lms 0.4122214708f 0.5363325363f 0.0514459929f,
+            lms 0.2119034982f 0.6806995451f 0.1073969566f,
+            lms 0.0883024619f 0.2817188376f 0.6299787005f
+        )
+
+    Vector3(
+        Vector3.Dot(root, Vector3(0.2104542553f, 0.7936177850f, -0.0040720468f)),
+        Vector3.Dot(root, Vector3(1.9779984951f, -2.4285922050f, 0.4505937099f)),
+        Vector3.Dot(root, Vector3(0.0259040371f, 0.7827717662f, -0.8086757660f))
+    )
+
+let lab (word: uint32) =
+    let channel shift = float32 ((word >>> shift) &&& 255u)
+    Vector3(channel 16, channel 8, channel 0) |> toLab
+
+let bayer = [| 0; 8; 2; 10; 12; 4; 14; 6; 3; 11; 1; 9; 15; 7; 13; 5 |]
+
 let error (samples: uint32 array) (cells: uint32 array) c =
     let mask = glyphs[cells[c * 5]]
+    let foreground = lab cells[c * 5 + 1]
+    let background = lab cells[c * 5 + 2]
+    let cellX, cellY = c % 40, c / 40
+    let offset = (float32 bayer[cellY % 4 * 4 + cellX % 4] - 7.5f) * (0.006f / 16.f)
     let mutable sum = 0.
 
     for y in 0..15 do
         for x in 0..7 do
-            let sample = samples[((c / 40 * 16 + y) * 320 + c % 40 * 8 + x) * 2]
-            let a = float mask[y * 8 + x] / 255.
+            let sample = samples[((cellY * 16 + y) * 320 + cellX * 8 + x) * 2]
 
-            for channel in 0..2 do
-                let source = float ((sample >>> (8 * channel)) &&& 255u)
-                let fg = float ((cells[c * 5 + 1] >>> (16 - 8 * channel)) &&& 255u)
-                let bg = float ((cells[c * 5 + 2] >>> (16 - 8 * channel)) &&& 255u)
-                let delta = source - a * fg - (1. - a) * bg
-                sum <- sum + delta * delta
+            let rgb =
+                ((sample &&& 255u) <<< 16)
+                ||| (sample &&& 0xff00u)
+                ||| ((sample >>> 16) &&& 255u)
+
+            let source = lab rgb
+
+            let dithered =
+                if sample >>> 24 = 0u then
+                    source
+                else
+                    Vector3(Math.Clamp(source.X + offset, 0.f, 1.f), source.Y, source.Z)
+
+            let coverage = float32 mask[y * 8 + x] / 255.f
+            let reconstructed = Vector3.Lerp(background, foreground, coverage)
+            sum <- sum + float (Vector3.DistanceSquared(dithered, reconstructed))
 
     sum
+
+let allowance error =
+    Math.Clamp(error * 0.12, 128. * 0.000036, 128. * 0.000144)
+
+let tolerance = 0.00006
 
 let check text success =
     if not success then
@@ -75,7 +126,13 @@ let check text success =
     else
         printfn "PASS: %s" text
 
-let run () =
+let animatedState frame =
+    { Scene.fullView Scene.initial with
+        Time = float frame / 30.
+        Action = Action.Nod
+        ActionStart = 0. }
+
+let checkChars () =
     use renderer = new StageRenderer.Renderer(model)
     use independent = new StageRenderer.Renderer(model)
     let mutable worst = 0.
@@ -88,12 +145,7 @@ let run () =
     let mutable retainedWithinBound = 0
 
     for i in 0..90 do
-        let state =
-            { Scene.fullView Scene.initial with
-                Time = float i / 30.
-                Action = Action.Nod
-                ActionStart = 0. }
-
+        let state = animatedState i
         let frame = renderer.CaptureFrame(state, 40, 20)
         independent.Reset()
         let reference = independent.CaptureFrame(state, 40, 20)
@@ -104,19 +156,19 @@ let run () =
         for cell in 0 .. 40 * 20 - 1 do
             let actual = error frame.Samples frame.Cells cell
             let best = error reference.Samples reference.Cells cell
-            let excess = actual - best - max 1536. (best * 0.25)
+            let excess = actual - best - allowance best
             worst <- max worst excess
 
             if previous.Length > 0 && frame.Cells[cell * 5 + 3] <> 0u then
                 let oldError = error frame.Samples previous cell
-                let bound = best + max 1536. (best * 0.25)
+                let bound = best + allowance best
 
                 // Leave room for the GPU's float residual when testing eligibility.
-                if oldError < bound - 16. then
+                if oldError < bound - tolerance then
                     if frame.Cells[cell * 5 .. cell * 5 + 2] <> previous[cell * 5 .. cell * 5 + 2] then
                         failwith "An eligible previous reconstruction lost priority."
 
-                    if oldError < 1520. then
+                    if oldError < allowance 0. - tolerance then
                         retainedWithinFloor <- retainedWithinFloor + 1
                     else
                         retainedWithinBound <- retainedWithinBound + 1
@@ -138,7 +190,7 @@ let run () =
         if repeated.Cells <> frame.Cells then
             failwith "Repeated pose changed glyphs or colors."
 
-    check "moving contours respect the current-frame error bound" (worst < 16.)
+    check "moving contours respect the current-frame error bound" (worst < tolerance)
     check "previous reconstructions retain priority within the fixed allowance" (retainedWithinFloor > 0)
     check "previous reconstructions retain priority within the fitted bound" (retainedWithinBound > 0)
     check "animation continues to change the displayed contour" (changed > 20)
@@ -161,4 +213,60 @@ let run () =
 
     check "disocclusion changes source samples" (away.Samples <> sourceBefore)
 
-run ()
+let checkBraille () =
+    use renderer =
+        new StageRenderer.Renderer(model, glyphMode = AvatarGlyphMode.Braille)
+
+    use independent =
+        new StageRenderer.Renderer(model, glyphMode = AvatarGlyphMode.Braille)
+
+    let render (renderer: StageRenderer.Renderer) state =
+        use frame = renderer.RenderFrame(state, 40, 20)
+        frame.Words.ToArray()
+
+    let mask codepoint =
+        if codepoint = 32u then 0u else codepoint - 0x2800u
+
+    let dotChanges (previous: uint32 array) (current: uint32 array) =
+        seq { 0..5 .. current.Length - 1 }
+        |> Seq.sumBy (fun i -> BitOperations.PopCount(mask previous[i] ^^^ mask current[i]))
+
+    let mutable previous = render renderer (animatedState 0)
+    let mutable previousIndependent = render independent (animatedState 0)
+    let mutable changed = 0
+    let mutable independentChanged = 0
+
+    for i in 1..90 do
+        let state = animatedState i
+        let cells = render renderer state
+        independent.Reset()
+        let reference = render independent state
+        changed <- changed + dotChanges previous cells
+        independentChanged <- independentChanged + dotChanges previousIndependent reference
+        previous <- cells
+        previousIndependent <- reference
+
+        if render renderer state <> cells then
+            failwith "Repeated pose changed Braille dots or colors."
+
+    printfn "Braille dot changes: temporal %d, independent %d" changed independentChanged
+    check "Braille dots follow the animated surface" (changed > 20)
+    check "Braille hysteresis reduces animated dot changes" (changed < independentChanged)
+    check "repeated poses preserve Braille dots and colors" true
+
+    let state = animatedState 90
+
+    let away =
+        render
+            renderer
+            { state with
+                Pan = Vector3(100.f, 0.f, 0.f) }
+
+    check
+        "a camera jump clears Braille silhouettes"
+        (seq { 0..5 .. away.Length - 1 } |> Seq.forall (fun i -> away[i] = 32u))
+
+    check "a camera jump discards Braille history" (render renderer state = previousIndependent)
+
+checkChars ()
+checkBraille ()

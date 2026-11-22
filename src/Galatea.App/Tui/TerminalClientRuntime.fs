@@ -6,6 +6,7 @@ open System.Diagnostics
 open System.IO
 open System.Threading
 open System.Threading.Tasks
+open System.Threading.Channels
 open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
@@ -45,7 +46,9 @@ module internal TerminalClientRuntime =
             initialConnection: IClientConnection,
             lifetime: CancellationTokenSource,
             reconnect: SemaphoreSlim,
-            pendingChanged: SemaphoreSlim
+            pendingChanged: SemaphoreSlim,
+            createAvatar: AvatarOptions -> (unit -> unit) -> AvatarView,
+            ?readPathPicker: PathPickerRead -> CancellationToken -> Result<PathPickerReadResult, string>
         ) =
         // Workers may finish after the caller disposes the cancellation source.
         let cancellation = lifetime.Token
@@ -114,8 +117,64 @@ module internal TerminalClientRuntime =
 
             backgroundTasks.Add work
 
+        let pathPickerWork =
+            Channel.CreateBounded<string * PathPickerRead>(
+                BoundedChannelOptions(
+                    1,
+                    SingleReader = true,
+                    SingleWriter = true,
+                    FullMode = BoundedChannelFullMode.DropOldest
+                )
+            )
+
+        let pathPickerGate = obj ()
+        let mutable currentPathRead = None
+        let mutable activePathCancellation: CancellationTokenSource option = None
+        let readPathPicker = defaultArg readPathPicker PathPickerIO.read
+
+        let readPathPickerRequest id request =
+            let pending =
+                lock pathPickerGate (fun () ->
+                    if currentPathRead = Some id then
+                        let source = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                        activePathCancellation <- Some source
+                        Some source
+                    else
+                        None)
+
+            match pending with
+            | Some source ->
+                use source = source
+
+                try
+                    try
+                        let result = readPathPicker request source.Token
+                        source.Token.ThrowIfCancellationRequested()
+                        Some result
+                    with
+                    | :? OperationCanceledException when source.IsCancellationRequested -> None
+                    // boundary: A failed filesystem request reports a picker error and leaves the worker available.
+                    | error -> Some(Error error.Message)
+                finally
+                    lock pathPickerGate (fun () -> activePathCancellation <- None)
+            | None -> None
+
+        let runPathPicker =
+            lazy
+                (Task.Run(
+                    Func<Task>(fun () ->
+                        task {
+                            while not cancellation.IsCancellationRequested do
+                                let! id, request = pathPickerWork.Reader.ReadAsync(cancellation)
+
+                                match readPathPickerRequest id request with
+                                | Some result -> do! postAsync (ClientEvent.PathPickerRead(id, result))
+                                | None -> ()
+                        })
+                 )
+                 |> trackBackground)
+
         let referenceSearches = Dictionary<string, CancellationTokenSource * Task>()
-        let mutable publishAvatar: unit -> unit = ignore
         let mutable app: UiApp option = None
 
         let mutable palette = TerminalTheme.createForBackground None
@@ -145,8 +204,22 @@ module internal TerminalClientRuntime =
         let focus name =
             restoreFocus { key = None; region = name }
 
+        let pathReadId (snapshot: ClientSnapshot) =
+            snapshot.panel
+            |> Option.bind (fun panel ->
+                match panel.state with
+                | PanelState.PathPicker picker -> picker.reading |> Option.map (fun (id, _, _) -> id)
+                | _ -> None)
+
         let apply event =
             let next, effects = ClientTransition.update event state
+            let nextPathRead = pathReadId next
+
+            if nextPathRead <> pathReadId state then
+                lock pathPickerGate (fun () ->
+                    currentPathRead <- nextPathRead
+                    activePathCancellation |> Option.iter _.Cancel())
+
             state <- next
             effects
 
@@ -171,9 +244,91 @@ module internal TerminalClientRuntime =
         let mutable sender: OrderedConnectionSender<IClientConnection> option = None
         let mutable copySequence = 0L
 
-        let mutable avatar: AvatarView option = None
+        let mutable avatar: (AvatarView * AvatarOptions) option = None
+        let mutable terminalCapabilities: TerminalCapabilities option = None
         let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
         let mutable failure: exn option = None
+
+        let requiresRendererRestart (previous: AvatarOptions) (next: AvatarOptions) =
+            previous.Model <> next.Model || previous.Motion <> next.Motion
+
+        let takeAvatar () =
+            let current = avatar
+            avatar <- None
+            current |> Option.map (fun (view, _) -> view :> IDisposable)
+
+        let clearAvatar () =
+            let previous = takeAvatar ()
+
+            previous
+            |> Option.iter (fun old ->
+                let running =
+                    Task.Run(
+                        Func<Task>(fun () ->
+                            task {
+                                try
+                                    old.Dispose()
+                                // boundary: Background avatar disposal reports cleanup failures to the UI loop.
+                                with error ->
+                                    do!
+                                        postAsync (
+                                            ClientEvent.Act(
+                                                ClientAction.Notice(
+                                                    "Avatar renderer cleanup failed: " + error.Message
+                                                )
+                                            )
+                                        )
+                            })
+                    )
+
+                trackBackground running)
+
+        let publishAvatar () =
+            match avatar, state.interaction.avatar with
+            | Some(value, _), Some interaction ->
+                let struct (columns, lines) = device.Size
+
+                let stageWidth, stageHeight =
+                    match ClientComposer.avatarLayout columns lines state with
+                    | AvatarLayout.FullStage -> columns, lines
+                    | AvatarLayout.LeftStage stageCols -> stageCols, lines
+                    | AvatarLayout.TopCameo stageRows -> columns, stageRows
+                    | AvatarLayout.Hidden -> columns, 0
+
+                value.Publish(stageWidth, AvatarView.CanvasHeight(stageWidth, stageHeight), interaction, state)
+            | _ -> ()
+
+        let applyAvatar (nextOptions: AvatarOptions option) =
+            match nextOptions with
+            | None -> clearAvatar ()
+            | Some options ->
+                match avatar with
+                | Some(view, current) when not (requiresRendererRestart current options) ->
+                    avatar <- Some(view, options)
+                    act (ClientAction.Avatar(AvatarAction.ApplyOptions(current, options, terminalCapabilities)))
+                | _ ->
+                    clearAvatar ()
+
+                    let created =
+                        try
+                            Some(createAvatar options invalidate)
+                        // boundary: Optional avatar initialization failure disables presentation without ending the client.
+                        with error ->
+                            act (ClientAction.DisableAvatar("Avatar disabled: " + error.Message))
+                            None
+
+                    created
+                    |> Option.iter (fun view ->
+                        let options = view.Options
+                        avatar <- Some(view, options)
+                        terminalCapabilities |> Option.iter view.ConfigureTerminal
+                        act (ClientAction.EnableAvatar options)
+
+                        terminalCapabilities
+                        |> Option.iter (fun caps ->
+                            act (ClientAction.Avatar(AvatarInteraction.configureGraphics options caps)))
+
+                        view.Start())
 
         let copyWithConfirmation target selection text =
             // The committed snapshot owns single-flight clipboard admission.
@@ -361,6 +516,9 @@ module internal TerminalClientRuntime =
 
         let execute effect =
             match effect with
+            | ClientEffect.ReadPathPicker(id, request) ->
+                runPathPicker.Force()
+                pathPickerWork.Writer.TryWrite(id, request) |> ignore
             | ClientEffect.SearchPaths(id, target, directory, query, delayMs) ->
                 match referenceSearches.TryGetValue target with
                 | true, (previousCancel, previousTask) ->
@@ -476,10 +634,26 @@ module internal TerminalClientRuntime =
             | ClientEffect.FocusNext -> app |> Option.iter _.FocusNext()
             | ClientEffect.PanAvatar(width, height, dx, dy) ->
                 match avatar, state.interaction.avatar with
-                | Some view, Some interaction ->
+                | Some(view, _), Some interaction ->
                     let camera = AvatarInteraction.applyToScene interaction Scene.initial
                     act (ClientAction.Avatar(AvatarAction.SetPan(view.Pan(width, height, dx, dy, camera))))
                 | _ -> ()
+            | ClientEffect.SavePreferences(id, updated) ->
+                task {
+                    let! result =
+                        Task.Run(fun () ->
+                            try
+                                match preferencesPath with
+                                | Some path -> ClientPreferences.save path updated
+                                | None -> Error "Preferences file path is unavailable."
+                            // boundary: Preference save failures must complete the pending edit on the UI loop.
+                            with error ->
+                                Error error.Message)
+
+                    do! postAsync (ClientEvent.PreferencesSaved(id, result))
+                }
+                |> trackBackground
+            | ClientEffect.ApplyAvatar target -> applyAvatar target
             | ClientEffect.QuitAgent -> requestQuitAgent ()
             | ClientEffect.Quit ->
                 match state.host |> Option.map _.mode with
@@ -523,49 +697,17 @@ module internal TerminalClientRuntime =
             sender <- Some(createSender connection)
 
 
-        /// `tui.json` is read once at startup; it supplies only avatar options.
-        member _.CreateAvatar(createAvatar) =
-            let options =
-                match preferencesPath |> Option.map ClientPreferences.load with
-                | Some(Ok preferences) -> preferences.avatar
-                | Some(Error problem) ->
-                    act (ClientAction.Notice("Interface preferences were not loaded: " + problem))
-                    None
-                | None -> None
-
-            let created =
-                options
-                |> Option.bind (fun options ->
+        member _.LoadPreferences() =
+            preferencesPath
+            |> Option.iter (fun path ->
+                let loaded =
                     try
-                        Some(createAvatar options invalidate)
-                    // boundary: Optional avatar initialization failure disables presentation without ending the client.
+                        ClientPreferences.load path
+                    // boundary: Optional preference loading can fail while the client continues with defaults.
                     with error ->
-                        act (ClientAction.Notice("Avatar disabled: " + error.Message))
-                        None)
+                        Error error.Message
 
-            avatar <- created
-
-            created
-            |> Option.iter (fun value -> act (ClientAction.EnableAvatar value.Options))
-
-            created
-
-        member _.EnableAvatar() =
-            publishAvatar <-
-                fun () ->
-                    match avatar, state.interaction.avatar with
-                    | Some value, Some interaction ->
-                        let struct (columns, lines) = device.Size
-
-                        let stageWidth, stageHeight =
-                            match ClientComposer.avatarLayout columns lines state with
-                            | AvatarLayout.FullStage -> columns, lines
-                            | AvatarLayout.LeftStage stageCols -> stageCols, lines
-                            | AvatarLayout.TopCameo stageRows -> columns, stageRows
-                            | AvatarLayout.Hidden -> columns, 0
-
-                        value.Publish(stageWidth, AvatarView.CanvasHeight(stageWidth, stageHeight), interaction, state)
-                    | _ -> ()
+                post (ClientEvent.PreferencesLoaded loaded))
 
         member _.LoadConfiguration() = loadConfiguration ()
 
@@ -639,7 +781,7 @@ module internal TerminalClientRuntime =
 
             let renderAvatar =
                 avatar
-                |> Option.map (fun view width height interaction isFullStage subtitle ->
+                |> Option.map (fun (view, _) width height interaction isFullStage subtitle ->
                     view.RenderStage(
                         width,
                         height,
@@ -668,30 +810,25 @@ module internal TerminalClientRuntime =
             render inputs state
 
         member _.CreateUi(view) =
+            let mutable firstFrame = true
+
             let ui =
                 UiApp(
                     device,
                     view,
                     themeFor =
                         (fun capabilities ->
+                            terminalCapabilities <- Some capabilities
                             palette <- TerminalTheme.createForCapabilities capabilities
 
-                            avatar
-                            |> Option.iter (fun value ->
+                            match avatar with
+                            | Some(value, opts) ->
                                 value.ConfigureTerminal capabilities
 
-                                act (
-                                    ClientAction.Avatar(
-                                        AvatarInteraction.configureGraphics value.Options capabilities
-                                    )
-                                ))
+                                act (ClientAction.Avatar(AvatarInteraction.configureGraphics opts capabilities))
+                            | None -> ()
 
                             TerminalTheme.theme palette),
-                    frameInterval =
-                        (match avatar with
-                         | Some value when value.Options.OutputFps = 0. -> TimeSpan.Zero
-                         | Some value -> TimeSpan.FromSeconds(1. / value.Options.OutputFps)
-                         | None -> TimeSpan.FromMilliseconds 16.),
                     interaction = (fun () -> state.interaction.terminal),
                     // Frame preparation and input resolve focus and scroll positions.
                     // These owner-loop messages use the same pure transition without
@@ -704,17 +841,24 @@ module internal TerminalClientRuntime =
                     reconcileSize ()
                     publishAvatar ()
 
-            ui.FrameCompleted <- fun timing -> avatar |> Option.iter (fun value -> value.FrameCompleted timing)
+            ui.FrameCompleted <- fun timing -> avatar |> Option.iter (fun (value, _) -> value.FrameCompleted timing)
 
             ui.BeforeFrame <-
                 fun () ->
+                    if firstFrame then
+                        firstFrame <- false
+                        state.preferences.avatar |> Option.iter (Some >> applyAvatar)
+
                     if Interlocked.Exchange(&pulsePending, 0) = 1 then
                         pulseTick <- pulseTick + 1
 
                     publishAvatar ()
 
                     avatar
-                    |> Option.iter (fun value -> value.BeforeFrame() |> Option.iter (ClientAction.DisableAvatar >> act))
+                    |> Option.bind (fun (value, _) -> value.BeforeFrame())
+                    |> Option.iter (fun problem ->
+                        clearAvatar ()
+                        act (ClientAction.DisableAvatar problem))
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets
@@ -794,7 +938,6 @@ module internal TerminalClientRuntime =
                     focus (focusOrigin state).region
                     let uiRun = ui.RunAsync cancellation
                     ready.TrySetResult ui |> ignore
-                    avatar |> Option.iter (fun value -> value.Start())
                     do! uiRun
                 // boundary: Client runtime captures UI failure so owned background tasks cancel and join before rethrowing.
                 with error ->
@@ -804,6 +947,9 @@ module internal TerminalClientRuntime =
                 sender |> Option.iter _.Close()
 
                 lifetime.Cancel()
+
+                takeAvatar ()
+                |> Option.iter (fun value -> Task.Run(value.Dispose) |> trackBackground)
 
                 for shell in shells.Values do
                     shell.Stop()

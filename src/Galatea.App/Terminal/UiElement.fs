@@ -302,6 +302,9 @@ type ListValueTone =
 type ListSpec =
     {
         Items: string list
+        /// Rows used as section headings are skipped by selection and activation.
+        SectionHeaders: Set<int>
+        ActivateOnClick: bool
         /// Optional `(valueStartIndex, tone)` per item for right-aligned value coloring.
         ValueColumns: (int * ListValueTone) option list
         /// Draw the active selection marker (`▍ ` / `> `) even while focus is elsewhere.
@@ -314,6 +317,12 @@ type ListSpec =
     }
 
     member this.StateKey(key) = this.ViewKey |> Option.defaultValue key
+
+    member this.IsSelectable index =
+        index >= 0
+        && index < this.Items.Length
+        && not (this.SectionHeaders.Contains index)
+
 
 type EditSpec =
     {
@@ -357,6 +366,7 @@ type Element =
         Key: string
         /// A named area for focus navigation, such as "composer".
         Region: string
+        FocusScope: bool
         /// Exclude from `FocusVertical` unless no other target exists in that direction.
         SkipVerticalNavigation: bool
         Width: Size
@@ -399,6 +409,7 @@ module Ui =
         { Node = node
           Key = ""
           Region = ""
+          FocusScope = false
           SkipVerticalNavigation = false
           Width = Size.Fill 1
           Height = Size.Content
@@ -494,6 +505,9 @@ module Ui =
 
     let key value (element: Element) = { element with Key = value }
     let region value (element: Element) = { element with Region = value }
+
+    /// Confine focus traversal and pointer input to this subtree.
+    let focusScope (element: Element) = { element with FocusScope = true }
 
     let skipVertical (element: Element) =
         { element with

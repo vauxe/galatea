@@ -148,6 +148,7 @@ module internal CommandSuggestions =
             match choice.action with
             | ClientAction.NewSession _
             | ClientAction.OpenPanel(PanelKind.Sessions | PanelKind.Settings | PanelKind.Status | PanelKind.Search)
+            | ClientAction.OpenModelSettings
             | ClientAction.SetShellMode _
             | ClientAction.Quit -> true
             | _ -> false

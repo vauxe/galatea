@@ -25,9 +25,6 @@ type TerminalLayout =
       workRows: int }
 
 module TerminalLayout =
-    let isBrowser name =
-        name = PanelKind.Sessions || name = PanelKind.Search
-
     let panelSurface =
         function
         | PanelKind.Question
@@ -40,10 +37,11 @@ module TerminalLayout =
         | PanelKind.Item
         | PanelKind.Diagnostics
         | PanelKind.Settings
+        | PanelKind.ModelPicker
+        | PanelKind.PathPicker
         | PanelKind.Sessions
         | PanelKind.Search
         | PanelKind.Status
-        | PanelKind.Budget
         | PanelKind.Tools
         | PanelKind.Help
         | PanelKind.Notice -> PanelSurface.BottomSheet
@@ -54,7 +52,12 @@ module TerminalLayout =
     let isBottomSheet name =
         panelSurface name = PanelSurface.BottomSheet
 
-    let coversConversation (panelOpt: PanelKind option) = panelOpt |> Option.exists isBottomSheet
+    let hasDrawer (panel: PanelKind option) = panel |> Option.exists isBottomSheet
+
+    let drawerHeight lines headerRows naturalRows =
+        let available = max 0 (lines - headerRows - 1)
+        let maxDrawerRows = max 6 available
+        min available (max 6 (min naturalRows maxDrawerRows))
 
     let avatarStageLayout columns rows conversationRows avatarEnabled =
         if not avatarEnabled then
@@ -70,9 +73,9 @@ module TerminalLayout =
         if not avatarEnabled then
             AvatarLayout.Hidden
         else
-            match panelOpt with
-            | Some name when isBottomSheet name -> AvatarLayout.Hidden
-            | _ -> avatarStageLayout columns rows conversationRows true
+            match avatarStageLayout columns rows conversationRows true with
+            | AvatarLayout.TopCameo _ when hasDrawer panelOpt -> AvatarLayout.Hidden
+            | layout -> layout
 
     let avatarStageLayoutForModeWithDialog
         (mode: AvatarStageMode)
@@ -100,8 +103,10 @@ module TerminalLayout =
                     else
                         avatarStageLayout columns rows conversationRows true
             | AvatarStageMode.Full ->
-                if omniVisible || panelOpt.IsSome then
-                    avatarStageLayoutForPanel columns rows conversationRows true panelOpt
+                if hasDrawer panelOpt then
+                    AvatarLayout.Hidden
+                elif omniVisible || panelOpt.IsSome then
+                    avatarStageLayout columns rows conversationRows true
                 elif fullDialogOpen then
                     let dialogRows = max conversationRows (min 14 (rows * 25 / 100))
 

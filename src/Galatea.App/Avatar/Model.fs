@@ -159,6 +159,65 @@ module Model =
     // Picking stores material + 1 in one byte; zero identifies the background.
     let maximumMaterials = int Byte.MaxValue
 
+    type private TextureSource =
+        | TextureFile of path: string * width: int * height: int
+        | DefaultToon of slot: int
+
+    let private toonHeight = 256
+
+    let private toonShadows =
+        [| 210, 202, 204
+           202, 204, 216
+           211, 194, 184
+           195, 197, 207
+           191, 183, 201
+           192, 178, 173
+           173, 182, 195
+           175, 169, 186
+           167, 158, 155
+           150, 153, 168 |]
+
+    let private defaultToon slot =
+        let red, green, blue = toonShadows[slot]
+        let width = 0.8 - 0.075 * float slot
+        let start = 0.54 - width * 0.5
+
+        let pixels =
+            Array.init toonHeight (fun row ->
+                let position = float row / float (toonHeight - 1)
+                let t = Math.Clamp((position - start) / width, 0.0, 1.0)
+                let shade = t * t * (3.0 - 2.0 * t)
+
+                let channel tint =
+                    byte (Math.Round(255.0 + shade * float (tint - 255)))
+
+                Rgba32(channel red, channel green, channel blue, 255uy))
+
+        { Width = 1
+          Height = toonHeight
+          Pixels = pixels }
+
+    let private findTexture (path: string) =
+        if File.Exists path then
+            Some path
+        else
+            let directory = Path.GetDirectoryName(path.AsSpan()).ToString()
+
+            if Directory.Exists directory then
+                let name = Path.GetFileName path
+
+                match
+                    Directory.EnumerateFiles directory
+                    |> Seq.filter (fun candidate ->
+                        String.Equals(Path.GetFileName candidate, name, StringComparison.OrdinalIgnoreCase))
+                    |> Seq.truncate 2
+                    |> Seq.toList
+                with
+                | [ candidate ] -> Some candidate
+                | _ -> None
+            else
+                None
+
     let private finiteVec3 (v: Vector3) =
         Single.IsFinite v.X && Single.IsFinite v.Y && Single.IsFinite v.Z
 
@@ -176,7 +235,7 @@ module Model =
 
         budget
 
-    let loadWithAssets (path: string) toons =
+    let load (path: string) =
         let fileBytes =
             use input = File.OpenRead path
 
@@ -771,54 +830,18 @@ module Model =
                 then
                     failwith "Texture escapes model directory."
 
-                if File.Exists path then
-                    path
-                else
-                    let directory =
-                        Path.GetDirectoryName path |> Option.ofObj |> Option.defaultValue root
-
-                    let matches =
-                        Directory.GetFiles(directory)
-                        |> Array.filter (fun p ->
-                            String.Equals(
-                                Path.GetFileName p,
-                                Path.GetFileName path,
-                                StringComparison.OrdinalIgnoreCase
-                            ))
-
-                    if matches.Length <> 1 then
-                        failwithf "Missing or ambiguous texture: %s" relative
-
-                    matches[0])
-
-        let sharedPaths =
-            sharedToons
-            |> Seq.map (fun index ->
-                let directory =
-                    toons
-                    |> Option.defaultWith (fun () ->
-                        invalidOp "This model requires shared Toon textures; configure avatar.toons.")
-
-                let path = Path.Combine(directory, sprintf "toon%02d.bmp" (index + 1))
-
-                if not (File.Exists path) then
-                    failwithf
-                        "Missing shared Toon texture: %s. Configure avatar.toons with the MMD Data directory."
-                        path
-
-                path)
-            |> Seq.toArray
-
-        let allPaths = Array.append localPaths sharedPaths
+                findTexture path
+                |> Option.defaultWith (fun () -> failwithf "Missing or ambiguous texture: %s" relative))
 
         let uniquePathIndex =
-            Collections.Generic.Dictionary<string, int>(allPaths.Length, StringComparer.Ordinal)
+            Collections.Generic.Dictionary<string, int>(localPaths.Length, StringComparer.Ordinal)
 
-        let uniqueList = ResizeArray<struct (string * int * int)>(allPaths.Length)
-        let slotToUnique = Array.zeroCreate<int> allPaths.Length
+        let slotCount = localPaths.Length + sharedToons.Count
+        let uniqueList = ResizeArray<TextureSource>(slotCount)
+        let slotToUnique = Array.zeroCreate<int> slotCount
 
-        for i = 0 to allPaths.Length - 1 do
-            let p = allPaths[i]
+        for i = 0 to localPaths.Length - 1 do
+            let p = localPaths[i]
 
             match uniquePathIndex.TryGetValue p with
             | true, uIdx -> slotToUnique[i] <- uIdx
@@ -826,22 +849,29 @@ module Model =
                 let struct (w, h) = TextureImage.inspectAndReserve budget 8192 p
                 let uIdx = uniqueList.Count
                 uniquePathIndex[p] <- uIdx
-                uniqueList.Add(struct (p, w, h))
+                uniqueList.Add(TextureFile(p, w, h))
                 slotToUnique[i] <- uIdx
+
+        for i = 0 to sharedToons.Count - 1 do
+            budget.Reserve(int64 toonHeight)
+            slotToUnique[localPaths.Length + i] <- uniqueList.Count
+            uniqueList.Add(DefaultToon sharedToons[i])
+
+        let decode =
+            function
+            | TextureFile(path, width, height) -> TextureImage.decodeUnchecked width height path
+            | DefaultToon slot -> defaultToon slot
 
         let decodedUnique = Array.zeroCreate<TextureImage> uniqueList.Count
 
         if uniqueList.Count = 1 then
-            let struct (p, w, h) = uniqueList[0]
-            decodedUnique[0] <- TextureImage.decodeUnchecked w h p
+            decodedUnique[0] <- decode uniqueList[0]
         elif uniqueList.Count > 1 then
             try
                 Threading.Tasks.Parallel.For(
                     0,
                     uniqueList.Count,
-                    fun uIdx ->
-                        let struct (p, w, h) = uniqueList[uIdx]
-                        decodedUnique[uIdx] <- TextureImage.decodeUnchecked w h p
+                    fun uIdx -> decodedUnique[uIdx] <- decode uniqueList[uIdx]
                 )
                 |> ignore
             with :? AggregateException as agg ->
@@ -911,5 +941,3 @@ module Model =
           RigidBodies = rigidBodies
           Joints = joints
           Height = height }
-
-    let load path = loadWithAssets path None

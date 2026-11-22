@@ -55,6 +55,7 @@
     <Compile Include="HttpClientConnectionTests.fs" />
     <Compile Include="ScriptClientTests.fs" />
     <Compile Include="TerminalInteractionTests.fs" />
+    <Compile Include="ClientPathPickerTests.fs" />
     <Compile Include="TerminalPtyTests.fs" />
     <Compile Include="TerminalLayoutInteractionTests.fs" />
     <Compile Include="ConversationInteractionTests.fs" />

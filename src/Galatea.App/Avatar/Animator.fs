@@ -236,6 +236,22 @@ module Animator =
             for i = 0 to skin.Length - 1 do
                 skin[i] <- inverseBind[i] * world[i]
 
+        let limitAxisAngles (link: IkLink) angle =
+            let midpoint = link.MinimumAngle + link.MaximumAngle
+
+            let axes =
+                if midpoint = Vector3.Zero then
+                    link.MaximumAngle
+                else
+                    midpoint
+
+            if abs axes.X >= abs axes.Y && abs axes.X >= abs axes.Z then
+                Vector3(MathF.CopySign(angle, axes.X), 0.f, 0.f)
+            elif abs axes.Y >= abs axes.Z then
+                Vector3(0.f, MathF.CopySign(angle, axes.Y), 0.f)
+            else
+                Vector3(0.f, 0.f, MathF.CopySign(angle, axes.Z))
+
         let solveSingleIk ikBone (chain: IkChain) =
             if chain.Target >= 0 && chain.Target < model.Bones.Length then
                 let chainSlice, postSlice = ikSlices[ikBone]
@@ -262,15 +278,7 @@ module Animator =
                             if a > 1e-4f && b > 1e-4f then
                                 let cosBeta = Math.Clamp((c * c - a * a - b * b) / (2.f * a * b), -1.f, 1.f)
                                 let beta = acos cosBeta
-                                let mid = knee.MinimumAngle + knee.MaximumAngle
-
-                                let axisAngles =
-                                    if abs mid.X >= abs mid.Y && abs mid.X >= abs mid.Z then
-                                        Vector3((if mid.X < 0.f then -beta else beta), 0.f, 0.f)
-                                    elif abs mid.Y >= abs mid.Z then
-                                        Vector3(0.f, (if mid.Y < 0.f then -beta else beta), 0.f)
-                                    else
-                                        Vector3(0.f, 0.f, (if mid.Z < 0.f then -beta else beta))
+                                let axisAngles = limitAxisAngles knee beta
 
                                 rotations[knee.Bone] <-
                                     clampEuler
@@ -339,9 +347,10 @@ module Animator =
 
                                                 rotations[link.Bone] <- nextRot
                                                 updateSliceFk chainSlice
-                                        elif link.HasLimits && abs (lenE - lenG) > 1e-3f then
-                                            let mid = (link.MinimumAngle + link.MaximumAngle) * 0.35f
-                                            let nudge = Quaternion.CreateFromYawPitchRoll(mid.Y, mid.X, mid.Z)
+                                        elif link.HasLimits && lenE - lenG > 1e-3f && not (preBent && linkIdx = 0) then
+                                            // A smaller seed can leave the parent inside the CCD alignment threshold.
+                                            let step = limitAxisAngles link (min chain.LimitAngle 0.04f)
+                                            let nudge = Quaternion.CreateFromYawPitchRoll(step.Y, step.X, step.Z)
 
                                             rotations[link.Bone] <-
                                                 clampEuler

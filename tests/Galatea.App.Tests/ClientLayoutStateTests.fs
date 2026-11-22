@@ -3,7 +3,9 @@ module Galatea.App.ClientLayoutStateTests
 open System.Text.Json
 open Expecto
 open Galatea.App.TestPaths
+open Galatea.Avatar
 open Galatea.Protocol
+open Galatea.Terminal
 open Galatea.Tui
 
 let private act action state =
@@ -85,7 +87,112 @@ let tests =
         "client layout state"
         [ testList
               "unit"
-              [ testCase "settings survives a picker and does not steal the view on response"
+              [ testCase "drawers use full pane width and grow upward from the bottom"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "first"
+
+                    let catalog =
+                        { SettingsFixtures.defaults with
+                            model_choices = [ for i in 1..10 -> sprintf "model-%d" i ] }
+
+                    let picker =
+                        initial
+                        |> act ClientAction.OpenModelSettings
+                        |> fst
+                        |> ClientPanels.update (ClientPanel.acceptSettings catalog)
+
+                    let frame width height (state: ClientSnapshot) =
+                        let inputs: TerminalClientView.FrameInputs =
+                            { columns = width
+                              lines = height
+                              palette = TerminalTheme.createForBackground None
+                              pulse = 0
+                              dispatch = ignore
+                              copy = ignore
+                              currentReader = state.interaction.reader
+                              prepareReader = fun _ _ -> ()
+                              renderAvatar =
+                                Some(fun columns rows _ _ _ ->
+                                    Ui.text "stage"
+                                    |> Ui.key "test.stage"
+                                    |> Ui.fixedWidth columns
+                                    |> Ui.fixedHeight rows) }
+
+                        let bounds =
+                            { X = 0
+                              Y = 0
+                              Width = width
+                              Height = height }
+
+                        UiLayout.arrange UiViewState.Empty "" (TerminalClientView.render inputs state) bounds bounds
+
+                    let find key frame =
+                        UiLayout.tryFind (fun node -> node.Element.Key = key) frame
+
+                    let bounds key frame =
+                        find key frame
+                        |> Option.map _.Bounds
+                        |> Option.defaultWith (fun () -> failtestf "Missing %s" key)
+
+                    for width, height in [ 80, 24; 126, 40 ] do
+                        let compact = frame width height picker
+                        let drawer = bounds "inspector.sheet" compact
+                        let rule = bounds "drawer.divider" compact
+                        let transcript = bounds "conversation" compact
+
+                        Expect.equal
+                            (drawer.X, drawer.Width, drawer.Y + drawer.Height)
+                            (0, width, height)
+                            "the drawer fills the pane width and ends on the last row"
+
+                        Expect.isTrue (drawer.Height >= 10 && drawer.Height <= 14) "the populated picker stays compact"
+
+                        Expect.equal
+                            (rule.X, rule.Width, rule.Height, rule.Y)
+                            (0, width, 1, drawer.Y - 1)
+                            "one full-width divider is immediately above the drawer"
+
+                        Expect.isTrue
+                            (transcript.Height > 0 && transcript.Y + transcript.Height <= rule.Y)
+                            "the transcript still has reading rows above the divider"
+
+                        Expect.equal
+                            (bounds (PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main) compact).X
+                            2
+                            "the drawer has two horizontal padding cells"
+
+                        Expect.isNone (find ComposerControl.Editor.key compact) "the composer has no drawer entry point"
+
+                    let config =
+                        initial
+                        |> act (
+                            ClientAction.EnableAvatar(AvatarSettingFields.defaultsForModel (absolutePath "/model.pmx"))
+                        )
+                        |> fst
+                        |> act (ClientAction.OpenPanel PanelKind.Settings)
+                        |> fst
+                        |> ClientPanels.update (ClientPanel.acceptSettings catalog)
+
+                    let wide = frame 126 40 config
+                    let stage = bounds "test.stage" wide
+                    let drawer = bounds "inspector.sheet" wide
+                    Expect.equal (stage.X, stage.Y, stage.Height) (0, 0, 40) "the live stage keeps the left pane"
+
+                    Expect.equal
+                        (drawer.X, drawer.Width, drawer.Y + drawer.Height)
+                        (stage.Width, 126 - stage.Width, 40)
+                        "Config stays inside the right pane"
+
+                    Expect.isTrue
+                        (drawer.Height > (bounds "inspector.sheet" (frame 126 40 picker)).Height)
+                        "Config grows beyond the compact model drawer"
+
+                    let narrow = frame 90 40 config
+                    Expect.isNone (find "test.stage" narrow) "a drawer hides the cameo stage"
+                    let short = frame 80 12 config |> bounds "inspector.sheet"
+                    Expect.equal (short.Y, short.Height) (2, 10) "a tall drawer stops below header and separator"
+
+                testCase "settings survives a picker and does not steal the view on response"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
                     let settings, effects = act (ClientAction.OpenPanel PanelKind.Settings) initial

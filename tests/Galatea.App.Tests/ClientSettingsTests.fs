@@ -7,7 +7,9 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Expecto
 open Galatea.App
+open Galatea.Avatar
 open Galatea.Protocol
+open Galatea.Terminal
 open Galatea.Tui
 open Galatea.App.Transport
 
@@ -453,10 +455,341 @@ let private integrationTests =
                           (Some "Defaults saved. Restart the backend to apply them.")
                           "confirmation survives refresh and navigation") ]
 
+let private filter text =
+    act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(PanelField.SettingsFilter, text)))
+    >> fst
+
+let private tryRenderedList (state: ClientSnapshot) dispatch =
+    let panel = state.panel.Value
+
+    let content =
+        TerminalPanels.render
+            dispatch
+            (TerminalTheme.createForBackground None)
+            state
+            panel
+            100
+            35
+            (fun _ -> failtest "Settings do not read the transcript")
+            (fun _ _ -> failtest "Settings do not prepare the transcript")
+
+    let bounds =
+        { X = 0
+          Y = 0
+          Width = 100
+          Height = 35 }
+
+    let layout = UiLayout.arrange UiViewState.Empty "" content bounds bounds
+    let key = PanelControlKey.list panel.name PanelListSlot.SettingsFields
+
+    match UiLayout.tryFind (fun node -> node.Element.Key = key) layout with
+    | Some { Element = { Node = ListBox spec } } -> Some spec
+    | _ -> None
+
+let private renderedList state dispatch =
+    tryRenderedList state dispatch
+    |> Option.defaultWith (fun () -> failtest "Expected a settings list")
+
+let private activateRow label (state: ClientSnapshot) =
+    let mutable result = state, []
+    let spec = renderedList state (fun action -> result <- act action (fst result))
+
+    let index =
+        spec.Items
+        |> List.findIndex (fun row -> row.StartsWith(label + " ", StringComparison.Ordinal))
+
+    spec.OnActivate index
+    result
+
+let private configurationTab provider =
+    let directory = Path.GetFullPath(Path.GetTempPath())
+    let path = Path.Combine(directory, "inspector.pmx")
+
+    let initial =
+        { ClientState.create directory "main" with
+            preferences =
+                { avatar =
+                    Some
+                        { AvatarSettingFields.defaultsForModel path with
+                            Layout = AvatarStageMode.Full } } }
+
+    let openTab, effects = act (ClientAction.OpenPanel PanelKind.Settings) initial
+    let id, get = sent effects
+    Expect.equal get (SettingsRequest.Get None) "Config loads the current version of Global settings"
+    let defaults = SettingsFixtures.defaults
+
+    receive
+        id
+        { defaults with
+            saved = { defaults.saved with kind = provider } }
+        openTab
+
 let private unitTests =
     testList
         "unit"
-        [ testCase "settings operations and snapshots cross the wire without JSON state"
+        [ testCase "the Inspector has two tabs and commands focus their primary controls"
+          <| fun () ->
+              let initial = ClientState.create "/project" "main"
+
+              Expect.equal
+                  InspectorDeck.tabs
+                  [| PanelKind.Status, "Status"; PanelKind.Settings, "Config" |]
+                  "the Inspector has two tabs"
+
+              let state, _ = act (ClientAction.OpenPanel PanelKind.Status) initial
+
+              Expect.equal
+                  state.focusOrigin.key
+                  (Some(PanelControlKey.button PanelKind.Status (PanelButton.Tab PanelKind.Status)))
+                  "Status opens on its tab"
+
+              let filterKey =
+                  Some(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter)
+
+              let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) initial
+              Expect.equal config.focusOrigin.key filterKey "Config opens on Filter"
+              let switched, _ = act (ClientAction.SwitchPanel PanelKind.Settings) state
+              Expect.equal switched.focusOrigin.key filterKey "switching to Config also focuses Filter"
+
+              let model, _ = act ClientAction.OpenModelSettings initial
+              Expect.equal model.panel.Value.name PanelKind.ModelPicker "Model opens its own picker"
+
+              Expect.equal
+                  model.focusOrigin.key
+                  (Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main))
+                  "Model focuses the list"
+
+          testCase "Config filters all visible scopes and hides fields that do not apply"
+          <| fun () ->
+              let state = configurationTab ProviderKind.ChatGpt
+
+              let rows state query =
+                  tryRenderedList (filter query state) ignore
+                  |> Option.map _.Items
+                  |> Option.defaultValue []
+
+              let contains (part: string) (items: string list) =
+                  items |> List.exists (fun item -> item.Contains(part, StringComparison.Ordinal))
+
+              let models = rows state "MoDeL"
+
+              for heading in [ "Session"; "Global · config.json"; "Avatar · tui.json" ] do
+                  Expect.isTrue (contains heading models) ("model filter matches " + heading)
+
+              for query, label in
+                  [ "workdir", "Working directory"
+                    "config.json", "Provider"
+                    "tui.json", "Display"
+                    "layout", "Layout"
+                    "pmx", "Model"
+                    "OAuth token", "Auth file"
+                    "full", "Layout" ] do
+                  Expect.isTrue (contains label (rows state query)) ("matches " + query)
+
+              for provider, expected in
+                  [ ProviderKind.Stub, []
+                    ProviderKind.ChatGpt, [ "Auth file"; "Base URL" ]
+                    ProviderKind.Responses, [ "API key variable"; "Base URL" ] ] do
+                  let fields = rows (configurationTab provider) ""
+
+                  for field in
+                      [ "Auth file"
+                        "Base URL"
+                        "API key variable"
+                        "Context window"
+                        "Max output tokens"
+                        "Local root" ] do
+                      Expect.equal
+                          (contains field fields)
+                          (List.contains field expected)
+                          (provider.key + " visibility for " + field)
+
+              let disabled =
+                  { state with
+                      preferences = ClientPreferences.defaults }
+
+              let avatarRows = rows disabled "Avatar · tui.json"
+              Expect.isTrue (contains "Model" avatarRows) "model remains available"
+
+              for field in [ "Display"; "Layout"; "Motion" ] do
+                  Expect.isFalse (contains field avatarRows) (field + " requires an avatar model")
+
+          testCase "activation preserves the chosen value for all closed-choice rows"
+          <| fun () ->
+              let state = configurationTab ProviderKind.Stub
+
+              for label in [ "Layout"; "Display"; "Provider" ] do
+                  let filtered = filter label state
+                  let activated, effects = activateRow label filtered
+                  Expect.isNone activated.panel.Value.settingField (label + " has no inline editor")
+                  Expect.isEmpty effects (label + " has no activation effect")
+
+                  Expect.equal
+                      (renderedList activated ignore).Items
+                      (renderedList filtered ignore).Items
+                      (label + " retains its value")
+
+          testCase "Config steps, edits, and browses filtered rows by their owning scope"
+          <| fun () ->
+              let state = configurationTab ProviderKind.ChatGpt
+              let layout = PanelField.Avatar AvatarSettingField.Layout
+
+              let stepped, effects =
+                  act (ClientAction.StepSetting(layout, 1)) (filter "layout" state)
+
+              let id =
+                  match effects with
+                  | [ ClientEffect.SavePreferences(id, saved) ] ->
+                      Expect.equal
+                          saved.avatar.Value.Layout
+                          AvatarStageMode.Split
+                          "the avatar choice applies immediately"
+
+                      id
+                  | _ -> failtestf "Expected an avatar save, got %A" effects
+
+              let state, _ =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) stepped
+
+              let effort = PanelField.Session SettingField.ReasoningEffort
+
+              let stepped, effects =
+                  act (ClientAction.StepSetting(effort, 1)) (filter "effort" state)
+
+              Expect.isEmpty effects "draft Session effort is local"
+              Expect.equal (ClientState.conversation stepped).effort (Some "low") "the Session preset applies"
+
+              let provider = PanelField.Default SettingField.Kind
+
+              let _, effects =
+                  act (ClientAction.StepSetting(provider, 1)) (filter "provider" state)
+
+              Expect.equal
+                  (sent effects |> snd)
+                  (SettingsRequest.SetDefaults(
+                      SettingsFixtures.defaults.version,
+                      [ SettingEdit.Kind(Some ProviderKind.Anthropic) ]
+                  ))
+                  "a Global preset uses the same versioned save route"
+
+              let editAndSubmit query label field value =
+                  let editing, _ = activateRow label (filter query state)
+                  Expect.equal editing.panel.Value.settingField (Some field) ("opens " + label)
+
+                  editing
+                  |> act (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SetFieldText(field, value)))
+                  |> fst
+                  |> act ClientAction.SubmitInlineSetting
+
+              let sessionField = PanelField.Session SettingField.Model
+              let edited, effects = editAndSubmit "Session" "Model" sessionField "session-model"
+              Expect.isEmpty effects "saving a draft Session model is local"
+              Expect.equal (ClientState.conversation edited).model (Some "session-model") "the Session edit applies"
+              Expect.isNone edited.panel.Value.settingField "saving the Session value closes the editor"
+
+              let globalField = PanelField.Default SettingField.Model
+              let saving, effects = editAndSubmit "Global" "Model" globalField "new-default"
+              let id, request = sent effects
+
+              Expect.equal
+                  request
+                  (SettingsRequest.SetDefaults(
+                      SettingsFixtures.defaults.version,
+                      [ SettingEdit.Model(Some "new-default") ]
+                  ))
+                  "a global inline save uses the active tab's version"
+
+              let refused, _ =
+                  ClientTransition.update
+                      (ClientEvent.Received(
+                          Notification.Problem
+                              { id = Some id
+                                session = None
+                                code = ProblemCode.Refused
+                                text = "Global save refused." }
+                      ))
+                      saving
+
+              Expect.equal
+                  refused.panel.Value.notice
+                  (Some "Global save refused.")
+                  "the failure appears in the initiating tab"
+
+              Expect.equal refused.panel.Value.settingField (Some globalField) "the failure keeps the inline draft"
+
+              let saved = receive id SettingsFixtures.defaults saving
+              Expect.isNone saved.panel.Value.settingField "confirmation closes the global editor"
+
+              for query, label, field in
+                  [ "workdir", "Working directory", PanelField.Session SettingField.Workdir
+                    "auth", "Auth file", PanelField.Default SettingField.AuthFile
+                    "pmx", "Model", PanelField.Avatar AvatarSettingField.Model
+                    "motion", "Motion", PanelField.Avatar AvatarSettingField.Motion ] do
+                  let picker, effects = activateRow label (filter query state)
+
+                  match picker.panel.Value.state, effects with
+                  | PanelState.PathPicker path, [ ClientEffect.ReadPathPicker _ ] ->
+                      Expect.equal path.target.field field ("picker opens for " + label)
+                  | _ -> failtestf "Expected a path picker for %s, got %A" label effects
+
+                  let returned, _ = act ClientAction.Escape picker
+
+                  Expect.equal
+                      returned.focusOrigin.key
+                      (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                      "returns to the originating settings list"
+
+                  Expect.equal
+                      (ClientState.pageText PanelField.SettingsFilter "" returned)
+                      query
+                      "the picker preserves the filter"
+
+                  let list =
+                      { panel = PanelKind.Settings
+                        slot = PanelListSlot.SettingsFields }
+
+                  Expect.equal
+                      (returned.panel.Value.listSelections.TryFind list)
+                      (Some field.key)
+                      "the originating row remains selected"
+
+                  let cleared, _ = act ClientAction.Escape returned
+
+                  Expect.equal
+                      (ClientState.pageText PanelField.SettingsFilter "" cleared)
+                      ""
+                      "Escape clears the filter from the row"
+
+                  Expect.equal cleared.panel.Value.name PanelKind.Settings "clearing the filter keeps the tab open"
+
+          testCase "offline Avatar searches local settings and loads Global settings after reconnect"
+          <| fun () ->
+              let initial = ClientState.create "/project" "main"
+
+              let offline, _ =
+                  ClientTransition.update (ClientEvent.Disconnected "offline") initial
+
+              let opened, effects = act ClientAction.OpenAvatarSettings offline
+              Expect.isEmpty effects "local tab requires no backend read"
+
+              Expect.isNone (tryRenderedList (filter "display" opened) ignore) "Display requires a model"
+
+              Expect.equal
+                  opened.focusOrigin.key
+                  (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                  "Avatar focuses Model in Config"
+
+              let reconnected, effects = ClientTransition.update ClientEvent.Reconnected opened
+              let id, request = sent effects
+              Expect.equal request (SettingsRequest.Get None) "reconnect loads a writable Global settings snapshot"
+              let ready = receive id SettingsFixtures.defaults reconnected
+
+              Expect.equal
+                  (panelSettings ready |> Option.map _.version)
+                  (Some SettingsFixtures.defaults.version)
+                  "Config receives a live version"
+
+          testCase "settings operations and snapshots cross the wire without JSON state"
           <| fun () ->
               let requests =
                   [ SettingsRequest.Get(Some "/project")
@@ -1013,6 +1346,291 @@ let private unitTests =
               with
               | Notification.Problem problem ->
                   Expect.equal problem.id (Some "large-settings") "bounded fallback matches the request"
-              | _ -> failtest "expected bounded failure" ]
+              | _ -> failtest "expected bounded failure"
+
+          testCase "inline avatar saves clear the submitted revision and preserve newer edits"
+          <| fun () ->
+              let root = Path.GetTempPath()
+              let model = Path.Combine(root, "avatar.pmx")
+              let field = PanelField.Avatar AvatarSettingField.Model
+
+              let opened, _ =
+                  ClientState.create root "main" |> act ClientAction.OpenAvatarSettings
+
+              let edit action state =
+                  act (ClientAction.UpdatePanel(PanelOwner.Active, action)) state |> fst
+
+              let enter value =
+                  edit (PanelAction.EditSetting(field, value)) opened
+
+              let submit state =
+                  act ClientAction.SubmitInlineSetting state
+
+              let selected (state: ClientSnapshot) =
+                  state.panel |> Option.bind _.settingField
+
+              let invalid, refused = enter "relative.pmx" |> submit
+              Expect.isEmpty refused "validation refuses the save"
+              Expect.equal (selected invalid) (Some field) "validation keeps the editor open"
+
+              let unchanged, effects = enter "" |> submit
+              Expect.isEmpty effects "an unchanged value needs no save"
+              Expect.isNone (selected unchanged) "an accepted unchanged value closes the editor"
+
+              let saving, effects = enter model |> submit
+              Expect.equal (selected saving) (Some field) "the submitted editor stays open while saving"
+
+              let operation, preferences =
+                  match effects with
+                  | [ ClientEffect.SavePreferences(id, preferences) ] -> id, preferences
+                  | _ -> failtestf "Expected one preference save, got %A" effects
+
+              let complete state =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(operation, Ok())) state
+
+              let saved, effects = complete saving
+              Expect.isNone (selected saved) "successful save closes the submitted editor"
+              Expect.equal saved.preferences preferences "successful save commits preferences"
+              Expect.equal effects [ ClientEffect.ApplyAvatar preferences.avatar ] "success applies the avatar"
+
+              let newerModel = Path.Combine(root, "newer.pmx")
+
+              let newer, _ =
+                  saving |> edit (PanelAction.SetFieldText(field, newerModel)) |> complete
+
+              Expect.equal (selected newer) (Some field) "successful save keeps the newer editor open"
+              Expect.equal (ClientState.pageText field "" newer) newerModel "the newer value remains available"
+
+          testCase "avatar settings validate, serialize saves, and preserve other fields"
+          <| fun () ->
+              let root =
+                  Path.GetFullPath(Path.Combine(Path.GetTempPath(), "galatea-avatar-settings"))
+
+              let modelA = Path.Combine(root, "a.pmx")
+              let modelB = Path.Combine(root, "b.pmx")
+              let motion = Path.Combine(root, "motion.vmd")
+
+              let offline, _ =
+                  ClientState.create root "main"
+                  |> ClientTransition.update (ClientEvent.Disconnected "offline")
+
+              Expect.isNone
+                  (CommandAvailability.reason offline ClientAction.OpenAvatarSettings)
+                  "Avatar settings command stays available offline"
+
+              let opened, openingEffects = act ClientAction.OpenAvatarSettings offline
+              Expect.isEmpty openingEffects "opening offline sends no backend read"
+
+              Expect.equal (opened.panel |> Option.map _.name) (Some PanelKind.Settings) "Avatar opens Config"
+
+              Expect.equal
+                  opened.focusOrigin.key
+                  (Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields))
+                  "Avatar focuses its setting in Config"
+
+              let pick field value =
+                  ClientSettingsActions.applyPickedPath (PanelField.Avatar field) "" value
+
+              let relativeEdit, relativeEffects =
+                  pick AvatarSettingField.Model "relative.pmx" opened
+
+              Expect.isEmpty relativeEffects "relative model path emits no save effect"
+
+              let problem =
+                  FeedbackOwner.Local(relativeEdit.selected, ClientOperation.Preferences)
+
+              Expect.equal
+                  (relativeEdit.feedback.conditions.TryFind problem |> Option.map _.text)
+                  (Some "model: Use an absolute .pmx path.")
+                  "model validation reports the reason"
+
+              let saving, saveEffects = pick AvatarSettingField.Model modelA opened
+
+              let saveId, savedPrefs =
+                  saveEffects
+                  |> List.pick (function
+                      | ClientEffect.SavePreferences(id, prefs) -> Some(id, prefs)
+                      | _ -> None)
+
+              Expect.equal (savedPrefs.avatar |> Option.map _.Model) (Some modelA) "save payload carries model path"
+              Expect.isSome saving.preferencesPending "save is tracked as single-flight pending"
+
+              let blocked, blockedEffects =
+                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Layout, 1)) saving
+
+              Expect.isEmpty blockedEffects "concurrent avatar edits wait for the active save"
+
+              Expect.equal
+                  blocked.preferences
+                  ClientPreferences.defaults
+                  "unconfirmed save does not mutate committed prefs"
+
+              let failed, failedEffects =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(saveId, Error "disk full")) saving
+
+              Expect.isEmpty failedEffects "failed save emits no ApplyAvatar effect"
+              Expect.isNone failed.preferencesPending "failed save releases admission"
+              Expect.equal failed.preferences ClientPreferences.defaults "failed save preserves previous preferences"
+              Expect.equal failed.panel.Value.notice (Some "disk full") "failed save reports error"
+
+              let retrySaving, retryEffects = pick AvatarSettingField.Model modelA failed
+
+              let retryId, retryPrefs =
+                  retryEffects
+                  |> List.pick (function
+                      | ClientEffect.SavePreferences(id, prefs) -> Some(id, prefs)
+                      | _ -> None)
+
+              let enabled, applyEffects =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(retryId, Ok())) retrySaving
+
+              Expect.equal enabled.preferences retryPrefs "confirmed save commits preferences"
+
+              Expect.equal
+                  applyEffects
+                  [ ClientEffect.ApplyAvatar retryPrefs.avatar ]
+                  "confirmed save requests live avatar reload"
+
+              let withRunning, _ = act (ClientAction.EnableAvatar retryPrefs.avatar.Value) enabled
+
+              let applySave state effects =
+                  match effects with
+                  | [ ClientEffect.SavePreferences(id, prefs) ] ->
+                      let next, applied =
+                          ClientTransition.update (ClientEvent.PreferencesSaved(id, Ok())) state
+
+                      Expect.equal applied [ ClientEffect.ApplyAvatar prefs.avatar ] "saved preferences apply live"
+                      next, prefs
+                  | _ -> failtestf "Expected an avatar save, got %A" effects
+
+              let withLayout, layoutPrefs =
+                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Layout, 1)) withRunning
+                  ||> applySave
+
+              Expect.equal
+                  layoutPrefs.avatar
+                  (Some
+                      { retryPrefs.avatar.Value with
+                          Layout = AvatarStageMode.Cinema })
+                  "layout changes alone"
+
+              let withDisplay, displayPrefs =
+                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Display, -1)) withLayout
+                  ||> applySave
+
+              Expect.equal
+                  displayPrefs.avatar
+                  (Some
+                      { layoutPrefs.avatar.Value with
+                          Display = AvatarDisplay.Sixel })
+                  "display changes alone"
+
+              let withAuthored, authoredPrefs =
+                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Motion, 1)) withDisplay
+                  ||> applySave
+
+              Expect.equal
+                  authoredPrefs.avatar
+                  (Some
+                      { displayPrefs.avatar.Value with
+                          Motion = Some "authored" })
+                  "Motion steps to authored"
+
+              let _, offPrefs =
+                  act (ClientAction.StepSetting(PanelField.Avatar AvatarSettingField.Motion, -1)) withAuthored
+                  ||> applySave
+
+              Expect.equal offPrefs.avatar displayPrefs.avatar "Motion steps back to off"
+
+              let withMotion, motionPrefs =
+                  pick AvatarSettingField.Motion motion withDisplay ||> applySave
+
+              let expectedMotion =
+                  { displayPrefs.avatar.Value with
+                      Motion = Some motion }
+
+              Expect.equal motionPrefs.avatar (Some expectedMotion) "a motion file preserves layout and display"
+
+              let _, clearedPrefs = pick AvatarSettingField.Motion "" withMotion ||> applySave
+              Expect.equal clearedPrefs.avatar displayPrefs.avatar "clearing Motion preserves other fields"
+
+              let failedRuntime, _ =
+                  act (ClientAction.DisableAvatar "Avatar disabled: missing file") withMotion
+
+              Expect.isNone failedRuntime.interaction.avatar "runtime failure disables active stage"
+              Expect.equal failedRuntime.preferences motionPrefs "runtime failure keeps saved config editable"
+
+              let _, retryingEffects = pick AvatarSettingField.Model modelA failedRuntime
+              Expect.isNonEmpty retryingEffects "resubmitting same model path retries after runtime failure"
+
+              let clearingSaving, clearingEffects = pick AvatarSettingField.Model "" withMotion
+
+              let clearId, clearPrefs =
+                  clearingEffects
+                  |> List.pick (function
+                      | ClientEffect.SavePreferences(id, prefs) -> Some(id, prefs)
+                      | _ -> None)
+
+              Expect.isNone clearPrefs.avatar "clearing model disables avatar"
+
+              let disabled, disableEffects =
+                  ClientTransition.update (ClientEvent.PreferencesSaved(clearId, Ok())) clearingSaving
+
+              Expect.isNone disabled.interaction.avatar "disabling clears active avatar state"
+              Expect.equal disableEffects [ ClientEffect.ApplyAvatar None ] "disabling requests renderer disposal"
+
+              let _, modelBPrefs = pick AvatarSettingField.Model modelB withMotion ||> applySave
+
+              Expect.equal
+                  modelBPrefs.avatar
+                  (Some { expectedMotion with Model = modelB })
+                  "changing the model preserves the other avatar options"
+
+          testCase "equivalent avatar edits clear validation feedback without saving"
+          <| fun () ->
+              let root = Path.GetTempPath()
+              let model = Path.Combine(root, "avatar.pmx")
+
+              use json =
+                  JsonDocument.Parse(
+                      JsonSerializer.Serialize
+                          {| model = model
+                             motion = "  AuThOrEd  " |}
+                  )
+
+              let options = AvatarOptions.parse json.RootElement |> Option.get
+              let preferences: ClientPreferences = { avatar = Some options }
+
+              let configured, _ =
+                  ClientState.create root "main"
+                  |> ClientTransition.update (ClientEvent.PreferencesLoaded(Ok preferences))
+                  |> fst
+                  |> act (ClientAction.EnableAvatar options)
+                  |> fst
+                  |> act ClientAction.OpenAvatarSettings
+
+              let pickMotion =
+                  ClientSettingsActions.applyPickedPath (PanelField.Avatar AvatarSettingField.Motion) ""
+
+              let invalid, effects = pickMotion "relative.vmd" configured
+              Expect.isEmpty effects "relative motion is refused"
+              let problem = FeedbackOwner.Local(invalid.selected, ClientOperation.Preferences)
+              Expect.isTrue (invalid.feedback.conditions.ContainsKey problem) "motion validation reports a problem"
+
+              let corrected, effects = pickMotion " AUTHORED " invalid
+              Expect.isEmpty effects "the equivalent keyword emits no save or reload"
+              Expect.equal corrected.preferences preferences "the committed preferences are unchanged"
+
+              Expect.isFalse
+                  (corrected.feedback.conditions.ContainsKey problem)
+                  "correcting an unchanged value clears validation"
+
+              let changed, effects = pickMotion "  OFF " corrected
+              Expect.isSome changed.preferencesPending "switching off authored motion saves a new value"
+
+              match effects with
+              | [ ClientEffect.SavePreferences(_, saved) ] ->
+                  Expect.isNone saved.avatar.Value.Motion "off clears the motion option"
+              | _ -> failtestf "expected one preference save, got %A" effects ]
 
 let tests = testList "client settings" [ unitTests; integrationTests ]

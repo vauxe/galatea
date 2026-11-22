@@ -63,6 +63,8 @@ let private view (sample: Sample) () =
               Ui.listBox
                   { Items = [ "first"; "second"; "third" ]
                     ValueColumns = []
+                    SectionHeaders = Set.empty
+                    ActivateOnClick = true
                     ActiveWhenUnfocused = false
                     ViewKey = None
                     Selected = sample.Selected
@@ -2680,6 +2682,8 @@ let tests =
                                   Ui.listBox
                                       { Items = [ "kind"; "model" ]
                                         ValueColumns = []
+                                        SectionHeaders = Set.empty
+                                        ActivateOnClick = true
                                         ActiveWhenUnfocused = false
                                         ViewKey = None
                                         Selected = 0
@@ -2722,6 +2726,8 @@ let tests =
                     let spec =
                         { Items = [ "A"; "B" ]
                           ValueColumns = []
+                          SectionHeaders = Set.empty
+                          ActivateOnClick = true
                           ActiveWhenUnfocused = false
                           ViewKey = None
                           Selected = 0
@@ -2896,4 +2902,138 @@ let tests =
                         Expect.isTrue device.Stopped "partial startup is cleaned up"
                         Expect.equal inner.Output "" "no terminal escapes are written after startup fails"
                         Expect.isFalse app.Running "run state is cleared"
+                    } ]
+          testList
+              "unit"
+              [ testCaseTask "canvas motion and empty frames leave the next visible frame due"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(24, 3)
+                        let mutable label = "idle"
+                        let mutable draws = 0
+
+                        let first =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let moved =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let updated =
+                            TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let mutable outputAtEmptyFrame = ""
+                        let mutable emptyAt = 0L
+
+                        let view () =
+                            Ui.canvas
+                                { Draw = fun painter -> painter.Write(0, 0, label, Style.Default) |> ignore
+                                  Measure = fun _ -> 3
+                                  Focusable = false }
+                            |> Ui.fillWidth
+
+                        let interval = TimeSpan.FromSeconds 1.
+                        let app = UiApp(device, view, frameInterval = interval)
+                        app.BeforeFrame <- fun () -> Interlocked.Increment(&draws) |> ignore
+                        app.AfterUpdate <- fun () -> moved.TrySetResult() |> ignore
+
+                        app.FrameCompleted <-
+                            fun timing ->
+                                if timing.OutputCharacters = 0 && emptyAt = 0L then
+                                    outputAtEmptyFrame <- device.Output
+                                    emptyAt <- Diagnostics.Stopwatch.GetTimestamp()
+                                    label <- "new frame"
+                                    app.Invalidate()
+                                elif device.Contains "new frame" then
+                                    updated.TrySetResult(Diagnostics.Stopwatch.GetElapsedTime emptyAt) |> ignore
+                                else
+                                    first.TrySetResult() |> ignore
+
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! first.Task.WaitAsync(cancellation.Token)
+                                        do! Task.Delay(interval, cancellation.Token)
+                                        let before = device.Output
+                                        device.Push "\u001b[<35;2;2M\u001b[<35;10;2M"
+                                        do! moved.Task.WaitAsync(cancellation.Token)
+                                        do! Task.Delay(50, cancellation.Token)
+                                        Expect.equal (Volatile.Read(&draws)) 1 "motion in the canvas schedules no draw"
+                                        Expect.equal device.Output before "motion writes no bytes"
+
+                                        app.Invalidate()
+                                        let! elapsed = updated.Task.WaitAsync(cancellation.Token)
+                                        Expect.equal outputAtEmptyFrame before "an empty draw writes no bytes"
+
+                                        Expect.isLessThan
+                                            elapsed
+                                            (TimeSpan.FromMilliseconds 800.)
+                                            "the next invalidation draws within the old interval"
+                                    })
+                                (fun () ->
+                                    task {
+                                        app.Stop()
+                                        do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                    })
+                    }
+
+                testCaseTask "mouse motion enters, crosses, and leaves button and list hover styling"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(24, 8)
+                        let sample = Sample()
+                        let hover = Indexed 2uy
+
+                        let app =
+                            UiApp(
+                                device,
+                                view sample,
+                                themeFor =
+                                    (fun _ ->
+                                        { Theme.Plain with
+                                            Hover =
+                                                { Style.Default with
+                                                    Foreground = hover } })
+                            )
+
+                        let move column row =
+                            device.Push(sprintf "\u001b[<35;%d;%dM" (column + 1) (row + 1))
+
+                        let hovered column row =
+                            device.Cell(column, row).Style.Foreground = hover
+
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! waitScreen device "third"
+                                        move 0 2
+                                        do! waitUntil "button hover" (fun () -> hovered 0 2)
+                                        move 1 2
+                                        move 0 4
+
+                                        do!
+                                            waitUntil "hover leaves button and enters list" (fun () ->
+                                                not (hovered 0 2) && hovered 0 4)
+
+                                        move 0 5
+
+                                        do!
+                                            waitUntil "hover moves within list" (fun () ->
+                                                not (hovered 0 4) && hovered 0 5)
+
+                                        move 0 0
+                                        do! waitUntil "hover leaves list" (fun () -> not (hovered 0 5))
+                                    })
+                                (fun () ->
+                                    task {
+                                        app.Stop()
+                                        do! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                    })
                     } ] ]

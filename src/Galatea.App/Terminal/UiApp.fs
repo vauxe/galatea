@@ -9,6 +9,7 @@ open System.Threading.Tasks
 
 type private PresentedLayout =
     { Root: Arranged
+      PointerRoot: Arranged
       Targets: FocusTarget list
       View: UiViewState }
 
@@ -48,11 +49,15 @@ type UiApp
         ?onInteractionChange: UiInteractionState -> unit,
         ?frameInterval: TimeSpan
     ) =
-    let frameInterval = defaultArg frameInterval (TimeSpan.FromMilliseconds 16.)
+    static let defaultFrameInterval = TimeSpan.FromMilliseconds 16.
 
-    do
-        if frameInterval < TimeSpan.Zero || frameInterval > TimeSpan.FromSeconds 1. then
+    let validateFrameInterval (interval: TimeSpan) =
+        if interval < TimeSpan.Zero || interval > TimeSpan.FromSeconds 1. then
             invalidArg "frameInterval" "Frame interval must be between zero and one second."
+
+    let frameInterval = defaultArg frameInterval defaultFrameInterval
+
+    do validateFrameInterval frameInterval
 
     let themeFor = defaultArg themeFor (fun _ -> Theme.Plain)
     let gate = defaultArg gate (obj ())
@@ -273,9 +278,12 @@ type UiApp
                 |> Option.map _.Output
                 |> Option.defaultValue OutputOptions.Conservative
 
+            let scope = UiFocus.scopeOf root
+
             let layout =
                 { Root = root
-                  Targets = UiLayout.focusables (UiFocus.scopeOf root) ""
+                  PointerRoot = if scope.Element.FocusScope then scope else root
+                  Targets = UiLayout.focusables scope ""
                   View = state.View }
 
             bindings.Clear()
@@ -395,13 +403,9 @@ type UiApp
         match presentation.Displayed with
         | None -> ()
         | Some displayed ->
-            let root = displayed.Root
+            let root = displayed.PointerRoot
 
             match event.Action, event.Button with
-            | Move, _ ->
-                updateInteraction (fun state ->
-                    { state with
-                        Hover = ValueSome(struct (event.Column, event.Row)) })
             | Drag, _ ->
                 updateInteraction (fun state ->
                     { state with
@@ -438,13 +442,15 @@ type UiApp
                     capture.Click
                     |> Option.iter (fun (args, handler, owner) ->
                         activeOwner current owner |> Option.iter (fun _ -> handler args)))
-            | Release, _ -> ()
+            | Release, _
+            | Move, _ -> ()
             | Press, button ->
                 if button = Left || button = Right || button = Middle then
                     pointerCapture <- None
 
                 let path =
-                    UiLayout.pathAt event.Column event.Row root |> Option.defaultValue [ root ]
+                    UiLayout.pathAt event.Column event.Row root
+                    |> Option.defaultValue (if root.Element.FocusScope then [] else [ root ])
 
                 let deepest = path |> List.rev
 
@@ -566,68 +572,91 @@ type UiApp
                     | None -> click |> Option.iter (fun (handler, node) -> handler (mouseArgs event node 1))
                 | _ -> ()
 
-    let dispatch (event: InputEvent) =
+    let movePointer (mouse: MouseEvent) =
+        let layout = presentation.Displayed
+        let previous = (interaction ()).Hover
+        let hover = ValueSome(struct (mouse.Column, mouse.Row))
+
+        updateInteraction (fun state -> { state with Hover = hover })
+
+        let hitsHoverTarget position =
+            layout
+            |> Option.exists (fun displayed ->
+                position
+                |> ValueOption.exists (fun struct (column, row) ->
+                    UiLayout.hitsHoverTarget column row displayed.PointerRoot))
+
+        previous <> hover && (hitsHoverTarget previous || hitsHoverTarget hover)
+
+    let dispatchInput (event: InputEvent) =
+        match event with
+        | KeyInput press ->
+            prepare () |> ignore
+            keyEvent press
+        | TextInput text -> textEvent text
+        | Paste text ->
+            prepare () |> ignore
+            pasteEvent text
+        | MouseInput mouse ->
+            pointerView <-
+                Some(
+                    presentation.Displayed
+                    |> Option.map _.View
+                    |> Option.defaultValue UiViewState.Empty
+                )
+
+            try
+                mouseEvent mouse
+            finally
+                pointerView <- None
+        | Reply(ColorSchemeChanged _) ->
+            let active =
+                capabilities
+                |> Option.bind _.ColorUpdateMode
+                |> Option.exists (fun setting -> setting = 1 || setting = 2 || setting = 3)
+
+            if active then
+                queryColors <- true
+        | Reply(ModeReport(2031, setting) as reply) ->
+            capabilities <-
+                capabilities
+                |> Option.map (fun current -> TerminalCapabilities.applyReply current reply)
+
+            if setting = 2 && not managesColorUpdates then
+                managesColorUpdates <- true
+                enableColorUpdates <- true
+        | Reply((CellPixelSize _ | DeviceAttributes _ | TerminalName _ | KittyGraphicsSupported) as reply) ->
+            match capabilities with
+            | Some current ->
+                let updated =
+                    TerminalCapabilities.applyReply current reply
+                    |> TerminalCapabilities.resolveOutput environment
+
+                if updated <> current then
+                    capabilities <- Some updated
+                    theme <- themeFor updated
+                    presentation.Reset()
+            | None -> ()
+        | Reply((ColorReport(-1, _, _, _) | ColorReport(-2, _, _, _)) as reply) ->
+            match capabilities with
+            | Some current ->
+                let updated = TerminalCapabilities.applyReply current reply
+
+                if updated <> current then
+                    capabilities <- Some updated
+                    theme <- themeFor updated
+                    presentation.Reset()
+            | None -> ()
+        | FocusChange _
+        | Reply _ -> ()
+
+    let dispatch event =
         lock gate (fun () ->
             match event with
-            | KeyInput press ->
-                prepare () |> ignore
-                keyEvent press
-            | TextInput text -> textEvent text
-            | Paste text ->
-                prepare () |> ignore
-                pasteEvent text
-            | MouseInput mouse ->
-                pointerView <-
-                    Some(
-                        presentation.Displayed
-                        |> Option.map _.View
-                        |> Option.defaultValue UiViewState.Empty
-                    )
-
-                try
-                    mouseEvent mouse
-                finally
-                    pointerView <- None
-            | Reply(ColorSchemeChanged _) ->
-                let active =
-                    capabilities
-                    |> Option.bind _.ColorUpdateMode
-                    |> Option.exists (fun setting -> setting = 1 || setting = 2 || setting = 3)
-
-                if active then
-                    queryColors <- true
-            | Reply(ModeReport(2031, setting) as reply) ->
-                capabilities <-
-                    capabilities
-                    |> Option.map (fun current -> TerminalCapabilities.applyReply current reply)
-
-                if setting = 2 && not managesColorUpdates then
-                    managesColorUpdates <- true
-                    enableColorUpdates <- true
-            | Reply((CellPixelSize _ | DeviceAttributes _ | TerminalName _ | KittyGraphicsSupported) as reply) ->
-                match capabilities with
-                | Some current ->
-                    let updated =
-                        TerminalCapabilities.applyReply current reply
-                        |> TerminalCapabilities.resolveOutput environment
-
-                    if updated <> current then
-                        capabilities <- Some updated
-                        theme <- themeFor updated
-                        presentation.Reset()
-                | None -> ()
-            | Reply((ColorReport(-1, _, _, _) | ColorReport(-2, _, _, _)) as reply) ->
-                match capabilities with
-                | Some current ->
-                    let updated = TerminalCapabilities.applyReply current reply
-
-                    if updated <> current then
-                        capabilities <- Some updated
-                        theme <- themeFor updated
-                        presentation.Reset()
-                | None -> ()
-            | FocusChange _
-            | Reply _ -> ())
+            | MouseInput mouse when mouse.Action = Move -> movePointer mouse
+            | _ ->
+                dispatchInput event
+                true)
 
     /// Runs after each input batch, posted action, or resize, outside the state gate.
     member _.AfterUpdate
@@ -772,6 +801,8 @@ type UiApp
                     lock gate (fun () -> presentation.SubmitFrame(writer, frame, stop.Token, outputReady))
                     |> Option.iter frameCompleted
 
+                    frame.Text <> ""
+
                 let mutable failure: ExceptionDispatchInfo option = None
 
                 try
@@ -853,9 +884,22 @@ type UiApp
 
                         presentation.Reset()
 
+                        let mutable lastFrame = ValueNone
+
+                        let drawFrame () =
+                            let started = Stopwatch.GetTimestamp()
+
+                            if draw () then
+                                lastFrame <- ValueSome started
+
+                        let elapsedSinceFrame () =
+                            match lastFrame with
+                            | ValueSome started -> Stopwatch.GetElapsedTime(started).TotalMilliseconds
+                            | ValueNone -> frameInterval.TotalMilliseconds
+
                         if not finishRequested then
                             activateRun run
-                            draw ()
+                            drawFrame ()
 
                         let mutable finished = finishRequested
                         let mutable dirty = false
@@ -911,8 +955,6 @@ type UiApp
                                 pendingText <- if finish < text.Length then Some(text, finish) else None
                                 TextInput(text.Substring(start, finish - start))
 
-                        let mutable lastFrame = Stopwatch.GetTimestamp()
-
                         while not finished && not stop.IsCancellationRequested do
                             // Control notifications bypass queued input and posted work.
                             let signals = inbox.TakeSignals()
@@ -931,7 +973,7 @@ type UiApp
 
                             lock gate presentation.Poll |> Option.iter frameCompleted
 
-                            let elapsed = Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds
+                            let elapsed = elapsedSinceFrame ()
 
                             if presentation.IsIdle && (queryColors || queryCellPixels || enableColorUpdates) then
                                 let control =
@@ -943,9 +985,7 @@ type UiApp
                                 presentation.SubmitControl(writer, control, stop.Token, outputReady)
 
                             if presentation.IsIdle && dirty && elapsed >= frameInterval.TotalMilliseconds then
-                                // Drawing and output consume the frame interval, rather than extending it.
-                                lastFrame <- Stopwatch.GetTimestamp()
-                                draw ()
+                                drawFrame ()
                                 dirty <- false
 
                             if pendingText.IsSome || not pendingInput.IsEmpty then
@@ -956,10 +996,10 @@ type UiApp
                                       && handled < 64
                                       && Stopwatch.GetElapsedTime(started).TotalMilliseconds < 8.
                                       && not stop.IsCancellationRequested do
-                                    dispatch (nextInput ())
+                                    if dispatch (nextInput ()) then
+                                        dirty <- true
 
                                     handled <- handled + 1
-                                    dirty <- true
 
                                 afterUpdate ()
                             else
@@ -975,11 +1015,7 @@ type UiApp
                                 | Some delivery -> handle delivery
                                 | None ->
                                     if presentation.IsIdle && dirty then
-                                        let remaining =
-                                            max
-                                                0.
-                                                (frameInterval.TotalMilliseconds
-                                                 - Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds)
+                                        let remaining = max 0. (frameInterval.TotalMilliseconds - elapsedSinceFrame ())
 
                                         let! _ =
                                             Task.WhenAny(

@@ -157,7 +157,7 @@ module ClientTransition =
                     match ClientComposer.acceptReference state with
                     | Some action -> act action state
                     | None -> finish actRefreshReferencePaths
-                | panel when TerminalLayout.coversConversation (panel |> Option.map _.name) -> state, []
+                | panel when TerminalLayout.hasDrawer (panel |> Option.map _.name) -> state, []
                 | _ when state.interaction.exiting ->
                     act (ClientAction.Notice "Exit is in progress; the draft has been kept.") state
                 | _ -> finish actSubmitComposer
@@ -310,13 +310,13 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.TypeComposerText part) ->
             if referenceOpen state then
                 setComposer ((composerEditor state).Insert part)
-            elif TerminalLayout.coversConversation (state.panel |> Option.map _.name) then
+            elif TerminalLayout.hasDrawer (state.panel |> Option.map _.name) then
                 state, []
             else
                 act (ClientAction.InsertComposerText part) state
         | ClientEvent.Act(ClientAction.InsertComposerText part) -> finish (actInsertComposerText part)
         | ClientEvent.Act(ClientAction.InsertComposerBatch text) ->
-            if TerminalLayout.coversConversation (state.panel |> Option.map _.name) then
+            if TerminalLayout.hasDrawer (state.panel |> Option.map _.name) then
                 state, []
             else
                 setComposer ((composerEditor state).Insert text)
@@ -353,7 +353,8 @@ module ClientTransition =
                 { state with
                     interaction =
                         { state.interaction with
-                            avatar = Some(AvatarInteraction.create options) } },
+                            avatar = Some(AvatarInteraction.create options) } }
+                |> resolveOperation ClientOperation.Avatar,
                 [])
         | ClientEvent.Act(ClientAction.DisableAvatar problem) -> finish (actDisableAvatar problem)
         | ClientEvent.Act(ClientAction.Avatar action) ->
@@ -410,12 +411,16 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.SubmitSessionTitle -> finish actSubmitSessionTitle
         | ClientEvent.Act(ClientAction.OpenLink target) -> finish (fun state -> state, [ ClientEffect.OpenLink target ])
         | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
-        | ClientEvent.Act ClientAction.SubmitTokenBudget -> finish actSubmitBudget
+        | ClientEvent.Act ClientAction.OpenAvatarSettings -> finish actOpenAvatarSettings
+        | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
+        | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act ClientAction.SubmitInlineSetting -> finish actSubmitInline
+        | ClientEvent.Act(ClientAction.BrowseSetting field) -> finish (ClientPathPicker.openSetting field)
+        | ClientEvent.Act(ClientAction.PathPicker action) -> finish (ClientPathPicker.act action)
         | ClientEvent.Act(ClientAction.StepSetting(field, delta)) -> finish (actStepSetting field delta)
         | ClientEvent.Act ClientAction.SearchCapabilities ->
-            finish (fun state -> actRefreshCapabilities (pageText PanelField.CapabilityQuery "" state) None state)
-        | ClientEvent.Act ClientAction.SubmitToolsBinding -> finish actSubmitToolsBinding
+            finish (fun state ->
+                actRefreshCapabilities ((pageText PanelField.CapabilityQuery "" state).Trim()) None state)
         | ClientEvent.Act(ClientAction.ToggleTool tool) -> finish (actToggleTool tool)
         | ClientEvent.Act ClientAction.CycleSessionState -> finish actCycleSessionState
         | ClientEvent.Act(ClientAction.AnswerQuestion(session, question, text)) ->
@@ -490,6 +495,9 @@ module ClientTransition =
                 | Some previous -> add target (ClientShell.append text previous) state, []
                 | None -> state, [])
         | ClientEvent.ShellFinished(target, id, share, result) -> finish (onShellFinished target id share result)
+        | ClientEvent.PathPickerRead(id, result) -> finish (ClientPathPicker.received id result)
+        | ClientEvent.PreferencesLoaded result -> finish (onPreferencesLoaded result)
+        | ClientEvent.PreferencesSaved(operation, result) -> finish (onPreferencesSaved operation result)
 
     let update event state =
         if not (ClientRequests.accepts event state) then

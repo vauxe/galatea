@@ -195,10 +195,9 @@ module ClientBottomPane =
         let safe = singleLine
         let headerShown = layout.headerRows > 0
 
-        let conversationCovered =
-            TerminalLayout.coversConversation (snapshot.panel |> Option.map _.name)
+        let drawerOpen = TerminalLayout.hasDrawer (snapshot.panel |> Option.map _.name)
 
-        let mainActivityVisible = reader.Follow && not conversationCovered
+        let mainActivityVisible = reader.Follow
 
         let attentionLabel = "!" + string<int> snapshot.attention.Count
 
@@ -274,7 +273,7 @@ module ClientBottomPane =
             |> Ui.fixedHeight 1
 
         let rows =
-            if conversationCovered then
+            if drawerOpen then
                 [ if headerShown then
                       ribbon
                   Ui.vertical [ content ] |> Ui.fillHeight ]

@@ -38,6 +38,8 @@ module internal ReferencePanel =
               (Ui.listBox
                   { Items = candidates
                     ValueColumns = []
+                    SectionHeaders = Set.empty
+                    ActivateOnClick = true
                     ActiveWhenUnfocused = true
                     ViewKey = Some(panel.listViewKey PanelListSlot.Completion)
                     Selected =

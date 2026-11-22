@@ -54,16 +54,38 @@ module ClientNavigation =
 
     let private settingsInlineEntryKey (state: ClientSnapshot) =
         state.panel
-        |> Option.bind _.settingField
-        |> Option.map (PanelControlKey.entry PanelKind.Settings)
+        |> Option.bind (fun panel -> panel.settingField |> Option.map (PanelControlKey.entry panel.name))
 
-    let private activeTabButtonKey (name: PanelKind) =
-        match name with
+    let private panelFocus key =
+        requestFocus
+            { key = Some key
+              region = FocusRegion.Panel }
+
+    let private toolsListKey =
+        PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
+
+    let private toolsSearchKey =
+        PanelControlKey.entry PanelKind.Tools PanelField.CapabilityQuery
+
+    let private initialPanelKey (state: ClientSnapshot) =
+        function
+        | PanelKind.Settings -> Some(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter)
         | PanelKind.Status -> Some(PanelControlKey.button PanelKind.Status (PanelButton.Tab PanelKind.Status))
-        | PanelKind.Settings -> Some(PanelControlKey.button name (PanelButton.Tab PanelKind.Settings))
-        | PanelKind.Tools -> Some(PanelControlKey.button PanelKind.Tools (PanelButton.Tab PanelKind.Tools))
-        | PanelKind.Budget -> Some(PanelControlKey.button name (PanelButton.Tab PanelKind.Budget))
+        | PanelKind.ModelPicker -> Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main)
+        | PanelKind.Rewind -> Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
+        | PanelKind.Tools ->
+            let entries =
+                (ClientState.conversation state).capabilities
+                |> Option.exists (fun view -> not view.entries.IsEmpty)
+
+            Some(if entries then toolsListKey else toolsSearchKey)
         | _ -> None
+
+    let private focusOpenedPanel name state =
+        match initialPanelKey state name with
+        | Some key -> panelFocus key state
+        | None when name = PanelKind.Reference -> region FocusRegion.Composer state
+        | None -> region FocusRegion.Panel state
 
     /// Apply navigation consequences within the same state commit as the triggering event.
     let internal afterPrepared (before: ClientSnapshot) event (next: ClientSnapshot) =
@@ -134,18 +156,21 @@ module ClientNavigation =
             then
                 next |> clearOrigin |> region FocusRegion.Conversation
             else
-                match returning with
-                | Some focus -> setFocus true focus next
-                | None ->
-                    if before.selected <> next.selected then
+                match returning, before.panel, newPanel with
+                | Some _, Some { state = PanelState.PathPicker _ | PanelState.Tools }, Some PanelKind.Settings ->
+                    setFocus
+                        true
+                        { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
+                          region = FocusRegion.Panel }
                         next
-                        |> clearOrigin
-                        |> region (
-                            if newPanel.IsSome then
-                                FocusRegion.Panel
-                            else
-                                FocusRegion.Composer
-                        )
+                | Some focus, _, _ -> setFocus true focus next
+                | None, _, _ ->
+                    if before.selected <> next.selected then
+                        let next = clearOrigin next
+
+                        match newPanel with
+                        | Some name -> focusOpenedPanel name next
+                        | None -> region FocusRegion.Composer next
                     elif oldReader.shellMode <> newReader.shellMode then
                         next
                         |> clearOrigin
@@ -159,25 +184,7 @@ module ClientNavigation =
                         | Some name ->
                             let next = if oldPanel.IsNone then saveOrigin next else next
 
-                            let switchedFromTab =
-                                (match rawAction with
-                                 | Some(ClientAction.SwitchPanel _) -> true
-                                 | _ -> false)
-                                && (oldPanel |> Option.bind activeTabButtonKey) = (origin before).key
-
-                            match (if switchedFromTab then activeTabButtonKey name else None) with
-                            | Some tabKey ->
-                                requestFocus
-                                    { key = Some tabKey
-                                      region = FocusRegion.Panel }
-                                    next
-                            | None when name = PanelKind.Rewind ->
-                                requestFocus
-                                    { key = Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
-                                      region = FocusRegion.Panel }
-                                    next
-                            | None when name = PanelKind.Reference -> region FocusRegion.Composer next
-                            | None -> next |> region FocusRegion.Panel
+                            focusOpenedPanel name next
                         | None ->
                             let focus =
                                 FocusReturns.surface next.interaction.focusReturns
@@ -187,8 +194,7 @@ module ClientNavigation =
 
                             next |> clearOrigin |> requestFocus focus
                     elif
-                        newPanel = Some PanelKind.Settings
-                        && settingsInlineEntryKey before <> settingsInlineEntryKey next
+                        settingsInlineEntryKey before <> settingsInlineEntryKey next
                         && (settingsInlineEntryKey next).IsSome
                     then
                         requestFocus
@@ -196,16 +202,56 @@ module ClientNavigation =
                               region = FocusRegion.Panel }
                             next
                     elif
-                        newPanel = Some PanelKind.Settings
+                        newPanel.IsSome
                         && (settingsInlineEntryKey before).IsSome
                         && (settingsInlineEntryKey next).IsNone
                     then
-                        requestFocus
-                            { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
-                              region = FocusRegion.Panel }
-                            next
+                        let name = newPanel.Value
+
+                        let slot =
+                            if name = PanelKind.ModelPicker then
+                                PanelListSlot.Main
+                            else
+                                PanelListSlot.SettingsFields
+
+                        panelFocus (PanelControlKey.list name slot) next
                     else
                         next
+
+        let pathInputKey = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
+
+        let pathInput panel =
+            ClientEditors.pageText panel PanelField.PathFilter ""
+
+        let result =
+            match event, before.panel, next.panel with
+            | ClientEvent.PathPickerRead _,
+              Some({ state = PanelState.PathPicker previous } as from),
+              Some({ state = PanelState.PathPicker ready } as destination) when
+                previous.reading.IsSome
+                && ready.reading.IsNone
+                && destination.notice.IsNone
+                && (origin before).key = Some pathInputKey
+                && pathInput destination = ""
+                && not (PathPicker.rows "" ready).IsEmpty
+                && (((PathPicker.rows "" previous).IsEmpty && pathInput from = "")
+                    || PathPicker.isPath ((pathInput from).Trim()))
+                ->
+                requestFocus
+                    { key = Some PathPicker.listKey.terminalKey
+                      region = FocusRegion.Panel }
+                    result
+            | ClientEvent.Received(Galatea.Protocol.Notification.Capabilities(id, _)), Some previous, Some panel when
+                panel.name = PanelKind.Tools
+                && previous.request = Some id
+                && (origin before).key = Some toolsSearchKey
+                ->
+                let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
+
+                match (ClientState.conversation next).capabilities with
+                | Some view when view.query = query && not view.entries.IsEmpty -> panelFocus toolsListKey result
+                | _ -> result
+            | _ -> result
 
         let result =
             match rawAction with
@@ -217,9 +263,21 @@ module ClientNavigation =
                 ->
                 region FocusRegion.Composer result
             | Some(ClientAction.FocusRegion target) -> region target result
-            | Some ClientAction.OpenModelSettings ->
+            | Some(ClientAction.OpenPanel name | ClientAction.SwitchPanel name) when
+                newPanel = Some name && (initialPanelKey result name).IsSome
+                ->
+                focusOpenedPanel name result
+            | Some ClientAction.OpenAvatarSettings when newPanel = Some PanelKind.Settings ->
+                panelFocus (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields) result
+            | Some(ClientAction.PathPicker PathPickerAction.SubmitInput) when
+                next.panel
+                |> Option.exists (fun panel ->
+                    match panel.state with
+                    | PanelState.PathPicker picker -> picker.reading.IsNone && picker.root.IsSome
+                    | _ -> false)
+                ->
                 requestFocus
-                    { key = Some(PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields)
+                    { key = Some PathPicker.listKey.terminalKey
                       region = FocusRegion.Panel }
                     result
             | Some ClientAction.JumpToLatest -> result |> clearOrigin |> region FocusRegion.Conversation
@@ -242,7 +300,7 @@ module ClientNavigation =
         let preferredPanelEditor =
             state.panel
             |> Option.exists (fun panel ->
-                List.contains panel.name [ PanelKind.Search; PanelKind.Reference; PanelKind.Budget; PanelKind.Rename ])
+                List.contains panel.name [ PanelKind.Search; PanelKind.Reference; PanelKind.Rename ])
 
         (if region = FocusRegion.Panel then
              match state.panel |> Option.map _.name with
@@ -254,9 +312,16 @@ module ClientNavigation =
                  |> Option.orElseWith (fun () ->
                      targets
                      |> List.tryFind (fun target -> FocusTarget.inRegion FocusRegion.Panel target && target.IsEditor))
-             | Some PanelKind.Settings ->
-                 let listKey = PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
-                 targets |> List.tryFind (fun target -> target.Key = listKey)
+             | Some PanelKind.PathPicker ->
+                 let entry = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
+
+                 targets
+                 |> List.tryFind (fun target -> target.Key = PathPicker.listKey.terminalKey)
+                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = entry))
+             | Some PanelKind.Tools ->
+                 targets
+                 |> List.tryFind (fun target -> target.Key = toolsListKey)
+                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = toolsSearchKey))
              | Some PanelKind.Sessions ->
                  let hasSessions =
                      state.panel
@@ -300,19 +365,6 @@ module ClientNavigation =
                  |> List.tryFind (fun target ->
                      FocusTarget.inRegion FocusRegion.Panel target
                      && target.Key <> PanelControlKey.button panelKind PanelButton.Back)
-             | Some PanelKind.Tools ->
-                 let listKey = PanelControlKey.list PanelKind.Tools PanelListSlot.Capabilities
-
-                 let entryKey =
-                     PanelControlKey.entry PanelKind.Tools (PanelField.Session SettingField.Tools)
-
-                 let tabKey =
-                     PanelControlKey.button PanelKind.Tools (PanelButton.Tab PanelKind.Tools)
-
-                 targets
-                 |> List.tryFind (fun target -> target.Key = listKey)
-                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = entryKey))
-                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = tabKey))
              | _ ->
                  let editorOpt =
                      if preferredPanelEditor then
@@ -326,7 +378,7 @@ module ClientNavigation =
                  |> Option.orElseWith (fun () ->
                      match state.panel |> Option.map _.name with
                      | Some panelName ->
-                         activeTabButtonKey panelName
+                         initialPanelKey state panelName
                          |> Option.bind (fun tabKey -> targets |> List.tryFind (fun target -> target.Key = tabKey))
                      | _ -> None)
          else

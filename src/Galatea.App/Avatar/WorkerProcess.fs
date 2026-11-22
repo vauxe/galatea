@@ -260,7 +260,7 @@ module internal WorkerProcess =
                 pngStream.Dispose()
 
     let private create options =
-        let model = Model.loadWithAssets options.Model options.Toons
+        let model = Model.load options.Model
         let face, bounds = Camera.faceAnchor model, Camera.fullBounds model
         let pngScratch = new PngScratch()
         let sixelEncoder = SixelCodec.Encoder()
@@ -268,11 +268,8 @@ module internal WorkerProcess =
         let renderer =
             new StageRenderer.Renderer(
                 model,
-                ?gpu = options.Gpu,
-                ?materialProfile = options.Materials,
                 ?motionProfile = options.Motion,
-                ?fontPath = options.Font,
-                glyphMode = options.Glyphs,
+                glyphMode = AvatarGlyphMode.Full,
                 bounds = bounds
             )
 

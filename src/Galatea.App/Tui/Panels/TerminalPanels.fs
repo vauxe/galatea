@@ -40,36 +40,54 @@ module internal TerminalPanels =
             | PanelState.Sessions browser -> SessionsPanel.view frame header browser
             | PanelState.Search page -> HistorySearchPanel.view frame page
             | PanelState.Settings(settings, _, _) -> SettingsPanel.view frame settings
+            | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
             | PanelState.Rewind -> RewindPanel.view frame
             | PanelState.Close -> ClosePanel.view frame
             | PanelState.Leave -> LeavePanel.view frame
             | PanelState.Call id -> CallPanel.view frame id
-            | PanelState.Budget -> BudgetPanel.view frame
+            | PanelState.ModelPicker(_, effort) -> ModelPickerPanel.view frame effort
             | PanelState.Tools -> ToolsPanel.view frame
 
         let cycleDeck delta =
-            let deck =
-                match panel.name with
-                | PanelKind.Status
-                | PanelKind.Settings
-                | PanelKind.Tools
-                | PanelKind.Budget -> [| PanelKind.Status; PanelKind.Settings; PanelKind.Tools; PanelKind.Budget |]
-                | _ -> [||]
+            let deck = InspectorDeck.tabs
 
-            if deck.Length > 1 then
-                let idx = Array.findIndex ((=) panel.name) deck
-                let nextTab = deck[(idx + delta + deck.Length) % deck.Length]
-                renderDispatch frame (ClientAction.SwitchPanel nextTab)
+            deck
+            |> Array.tryFindIndex (fun (kind, _) -> kind = panel.name)
+            |> Option.iter (fun index ->
+                let next, _ = deck[(index + delta + deck.Length) % deck.Length]
+                renderDispatch frame (ClientAction.SwitchPanel next))
 
         let content =
             Ui.vertical (header @ body)
             |> Ui.fillWidth
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureNavigation bindings
-                bindings.Bind("Alt+Left", fun () -> cycleDeck -1)
-                bindings.Bind("Alt+Right", fun () -> cycleDeck 1)
-                bindings.Bind("Alt+[", fun () -> cycleDeck -1)
-                bindings.Bind("Alt+]", fun () -> cycleDeck 1))
+
+                let navigate delta =
+                    if panel.name = PanelKind.PathPicker then
+                        let action =
+                            if delta < 0 then
+                                PathPickerAction.Back
+                            else
+                                PathPickerAction.Forward
+
+                        renderDispatch frame (ClientAction.PathPicker action)
+                    else
+                        cycleDeck delta
+
+                bindings.Bind("Alt+Left", fun () -> navigate -1)
+                bindings.Bind("Alt+Right", fun () -> navigate 1)
+                bindings.Bind("Alt+[", fun () -> navigate -1)
+                bindings.Bind("Alt+]", fun () -> navigate 1)
+
+                if panel.name = PanelKind.PathPicker then
+                    let browse (key: string) action =
+                        bindings.Bind(key, fun () -> renderDispatch frame (ClientAction.PathPicker action))
+
+                    browse "Alt+Home" PathPickerAction.Home
+                    browse "Alt+H" PathPickerAction.ToggleHidden
+                    browse "Alt+A" PathPickerAction.ToggleAllFiles)
+
 
         if isSelfScrolling panel.name then
             content

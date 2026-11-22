@@ -91,6 +91,7 @@
     <Compile Include="Tui/TerminalTheme.fs" />
     <Compile Include="Tui/ClientItems.fs" />
     <Compile Include="Tui/ClientIdentity.fs" />
+    <Compile Include="Tui/PathPicker.fs" />
     <Compile Include="Tui/RecordProjection.fs" />
     <Compile Include="Tui/ElementExtensions.fs" />
     <Compile Include="Tui/TerminalLayout.fs" />
@@ -115,6 +116,7 @@
     <Compile Include="Tui/State/ClientDrafts.fs" />
     <Compile Include="Tui/State/ClientNotifications.fs" />
     <Compile Include="Tui/State/ClientSettingsActions.fs" />
+    <Compile Include="Tui/State/ClientPathPicker.fs" />
     <Compile Include="Tui/State/ClientActions.fs" />
     <Compile Include="Tui/State/ClientNavigation.fs" />
     <Compile Include="Tui/State/CommandAvailability.fs" />
@@ -137,11 +139,12 @@
     <Compile Include="Tui/Panels/SessionsPanel.fs" />
     <Compile Include="Tui/Panels/HistorySearchPanel.fs" />
     <Compile Include="Tui/Panels/SettingsPanel.fs" />
+    <Compile Include="Tui/Panels/PathPickerPanel.fs" />
     <Compile Include="Tui/Panels/RewindPanel.fs" />
     <Compile Include="Tui/Panels/ClosePanel.fs" />
     <Compile Include="Tui/Panels/LeavePanel.fs" />
     <Compile Include="Tui/Panels/CallPanel.fs" />
-    <Compile Include="Tui/Panels/BudgetPanel.fs" />
+    <Compile Include="Tui/Panels/ModelPickerPanel.fs" />
     <Compile Include="Tui/Panels/ToolsPanel.fs" />
     <Compile Include="Tui/Panels/TerminalPanels.fs" />
     <Compile Include="Tui/ClientPresentation.fs" />

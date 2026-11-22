@@ -22,7 +22,9 @@ module internal ClientActions =
             { state with
                 interaction = { state.interaction with avatar = None } }
 
-        actNotice problem next
+        { next with
+            feedback = localFeedback ClientOperation.Avatar problem next },
+        []
 
     let actSubmitSessionTitle (state: ClientSnapshot) =
         let fallback =
@@ -149,10 +151,10 @@ module internal ClientActions =
                 let view =
                     { query = queryText
                       entries =
-                        if cursor.IsSome then
-                            previous |> Option.map _.entries |> Option.defaultValue []
-                        else
-                            []
+                        previous
+                        |> Option.filter (fun view -> view.sessionId = session && view.query = queryText)
+                        |> Option.map _.entries
+                        |> Option.defaultValue []
                       cursor = cursor
                       sessionId = session
                       status = CapabilityStatus.Loading
@@ -251,18 +253,32 @@ module internal ClientActions =
             | PanelKind.Sessions ->
                 let query = sessionQuery panel
                 actQuerySessions query next
-            | PanelKind.Settings ->
+            | PanelKind.Settings
+            | PanelKind.ModelPicker when next.connected ->
                 let request = SettingsRequest.Get None
                 querySettings (RequestContext.SettingsRead panel.name) request next
             | PanelKind.Rewind -> history false next.selected None None next
-            | PanelKind.Tools -> actRefreshCapabilities "" None next
+            | PanelKind.Tools ->
+                let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
+                actRefreshCapabilities query None next
             | PanelKind.Reference -> actRefreshReferencePaths next
             | _ -> next, []
 
-    let actOpenPanel = openPanel ClientPanels.openPanel
-    let actSwitchPanel = openPanel ClientPanels.switch
+    let actOpenPanel name state =
+        if name = PanelKind.PathPicker then
+            state, []
+        else
+            openPanel ClientPanels.openPanel name state
 
-    let actOpenModelSettings state =
+    let actSwitchPanel name state =
+        if name = PanelKind.PathPicker then
+            state, []
+        else
+            openPanel ClientPanels.switch name state
+
+    let actOpenModelSettings = actOpenPanel PanelKind.ModelPicker
+
+    let actOpenAvatarSettings state =
         let next, effects = actOpenPanel PanelKind.Settings state
 
         let next =
@@ -275,9 +291,25 @@ module internal ClientActions =
               slot = PanelListSlot.SettingsFields }
 
         ClientPanels.update
-            (PanelInteraction.update (PanelAction.SelectList(key, (PanelField.Session SettingField.Model).key)))
+            (PanelInteraction.update (PanelAction.SelectList(key, (PanelField.Avatar AvatarSettingField.Model).key)))
             next,
         effects
+
+    let actBrowseTools state =
+        match state.panel with
+        | Some { state = PanelState.Settings _ } ->
+            let field = PanelField.Session SettingField.Tools
+
+            state
+            |> ClientPanelUpdate.update
+                PanelOwner.Active
+                (PanelAction.SelectList(
+                    { panel = PanelKind.Settings
+                      slot = PanelListSlot.SettingsFields },
+                    field.key
+                ))
+            |> actOpenPanel PanelKind.Tools
+        | _ -> state, []
 
     let actOpenAttention (state: ClientSnapshot) =
         let next =
@@ -875,7 +907,7 @@ module internal ClientActions =
 
             let filter =
                 match currentPanel.name with
-                | PanelKind.Settings -> [ PanelField.SettingsFilter ]
+                | PanelKind.Settings when currentPanel.settingField.IsNone -> [ PanelField.SettingsFilter ]
                 | PanelKind.Tools -> [ PanelField.CapabilityQuery ]
                 | PanelKind.Search -> [ PanelField.Query ]
                 | PanelKind.Sessions -> [ PanelField.SessionQuery; PanelField.DirectoryFilter ]
@@ -884,8 +916,10 @@ module internal ClientActions =
             let focusedFilter =
                 filter
                 |> List.tryFind (fun field ->
-                    state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)
-                    && ClientEditors.pageText currentPanel field "" <> "")
+                    ClientEditors.pageText currentPanel field "" <> ""
+                    && (state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)
+                        || field = PanelField.SettingsFilter
+                        || field = PanelField.CapabilityQuery))
 
             match focusedFilter with
             | Some field ->

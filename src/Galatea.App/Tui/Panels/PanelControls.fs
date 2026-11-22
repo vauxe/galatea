@@ -108,11 +108,6 @@ module internal PanelControls =
                 ClientState.selectedSession state
                 |> Option.bind _.title
                 |> Option.defaultValue ""
-            | PanelField.TokenBudget ->
-                ClientState.selectedSession state
-                |> Option.bind _.budget_limit
-                |> Option.map string<int64>
-                |> Option.defaultValue ""
             | _ -> ""
 
         ClientEditors.panelText frame.panel.owner field fallback state
@@ -211,7 +206,12 @@ module internal PanelControls =
     let renderPageEntryAccept frame label field value onAccept =
         renderPanelEntry frame label field value (Some onAccept)
 
-    let private renderRows (frame: PanelRenderFrame) slot (values: (string * PanelRowText * (unit -> unit)) list) =
+    let private renderRows
+        (frame: PanelRenderFrame)
+        slot
+        activateOnClick
+        (values: (PanelRowText * (string * (unit -> unit)) option) list)
+        =
         let panel = frame.panel
         let height = frame.height
         let changePage = renderChangePage frame
@@ -220,10 +220,13 @@ module internal PanelControls =
             match panel.name with
             | PanelKind.Sessions -> max 1 (height - 9)
             | PanelKind.Search -> max 1 (height - 6)
+            | PanelKind.PathPicker -> max 2 (height - 11)
             | PanelKind.Settings ->
                 let inlineOpen = panel.settingField.IsSome
                 let reserve = if inlineOpen then 14 else 11
-                max 3 (min 15 (height - reserve))
+                max 3 (height - reserve)
+            | PanelKind.ModelPicker -> max 1 (min 7 (height - (if panel.settingField.IsSome then 8 else 5)))
+            | PanelKind.Tools -> max 1 (min 10 (height - 8))
             | _ -> max 1 (min 10 (height - 6))
 
         let listSelections = panel.listSelections
@@ -234,18 +237,24 @@ module internal PanelControls =
         else
             let key = { panel = panel.name; slot = slot }
 
+            let sectionHeaders =
+                values
+                |> List.indexed
+                |> List.choose (fun (index, (_, action)) -> if action.IsNone then Some index else None)
+                |> Set.ofList
+
+            let first = values |> List.findIndex (snd >> Option.isSome)
+
             let selected =
                 match listSelections.TryFind key with
                 | Some saved ->
                     values
-                    |> List.tryFindIndex (fun (id, _, _) -> id = saved)
-                    |> Option.defaultValue 0
-                | None -> 0
+                    |> List.tryFindIndex (fun (_, action) -> action |> Option.exists (fst >> (=) saved))
+                    |> Option.defaultValue first
+                | None -> first
 
             let displayItems, columns =
-                values
-                |> List.map (fun (_, row, _) -> formatListRow frame.width row)
-                |> List.unzip
+                values |> List.map (fst >> formatListRow frame.width) |> List.unzip
 
             let valueColumns = if List.exists Option.isSome columns then columns else []
 
@@ -253,19 +262,21 @@ module internal PanelControls =
                 Ui.listBox
                     { Items = displayItems
                       ValueColumns = valueColumns
+                      SectionHeaders = sectionHeaders
+                      ActivateOnClick = activateOnClick
                       ActiveWhenUnfocused = false
                       ViewKey = Some(panel.listViewKey slot)
                       Selected = selected
                       OnFocus =
                         fun index ->
-                            if index >= 0 && index < values.Length then
-                                let id, _, _ = values[index]
-                                changePage (PanelAction.SelectList(key, id))
+                            List.tryItem index values
+                            |> Option.bind snd
+                            |> Option.iter (fun (id, _) -> changePage (PanelAction.SelectList(key, id)))
                       OnActivate =
                         fun index ->
-                            if index >= 0 && index < values.Length then
-                                let _, _, activate = values[index]
-                                activate () }
+                            List.tryItem index values
+                            |> Option.bind snd
+                            |> Option.iter (fun (_, activate) -> activate ()) }
                 |> Ui.key key.terminalKey
                 |> Ui.bind (fun bindings ->
                     TerminalKeys.configureControl bindings
@@ -279,16 +290,30 @@ module internal PanelControls =
 
     let renderListNamed frame slot values =
         values
-        |> List.map (fun (id, label, activate) -> id, PanelRowText.Plain label, activate)
-        |> renderRows frame slot
+        |> List.map (fun (id, label, activate) -> PanelRowText.Plain label, Some(id, activate))
+        |> renderRows frame slot true
 
     let renderList frame values =
         renderListNamed frame PanelListSlot.Main values
 
     let renderMenuList frame slot values =
         values
-        |> List.map (fun (id, (label, value), activate) -> id, PanelRowText.WithValue(label, value), activate)
-        |> renderRows frame slot
+        |> List.map (fun (id, (label, value), activate) -> PanelRowText.WithValue(label, value), Some(id, activate))
+        |> renderRows frame slot true
+
+    let renderGroupedMenuList frame slot groups =
+        [ for title, rows in groups do
+              if not (List.isEmpty rows) then
+                  yield PanelRowText.Plain title, None
+
+                  for id, (label, value), activate in rows do
+                      yield PanelRowText.WithValue(label, value), Some(id, activate) ]
+        |> renderRows frame slot true
+
+    let renderPathTree frame values =
+        values
+        |> List.map (fun (id, label, activate) -> PanelRowText.Plain label, Some(id, activate))
+        |> renderRows frame PanelListSlot.Main false
 
     let renderClose (frame: PanelRenderFrame) () =
         renderDispatch frame ClientAction.ClosePanel
@@ -384,7 +409,7 @@ module internal PanelControls =
 
         [ if
               selectedMetadataMissing
-              && List.contains panel.name [ PanelKind.Status; PanelKind.Budget; PanelKind.Tools ]
+              && List.contains panel.name [ PanelKind.Status; PanelKind.Tools ]
           then
               let status =
                   if ClientState.hasPendingMetadata (Some state.selected) state then
@@ -438,6 +463,28 @@ module internal PanelControls =
               let title =
                   match panel.name with
                   | PanelKind.Settings -> "Config"
+                  | PanelKind.Tools ->
+                      let count =
+                          ClientState.selectedSession state
+                          |> Option.map (fun session -> (ClientState.allowedTools session state).Length)
+
+                      match count with
+                      | Some count -> sprintf "Allowed tools · %d selected" count
+                      | None -> "Allowed tools"
+                  | PanelKind.ModelPicker ->
+                      let model, _ = ClientState.modelPickerBinding panel state
+
+                      let scope =
+                          if (ClientState.conversation state).session.IsSome then
+                              "Session"
+                          else
+                              "Draft"
+
+                      "Select model · " + scope + " · " + defaultArg model "Backend default"
+                  | PanelKind.PathPicker ->
+                      match panel.state with
+                      | PanelState.PathPicker picker -> "Choose " + picker.target.label
+                      | _ -> "Choose path"
                   | PanelKind.Notice -> "Alerts"
                   | PanelKind.Close -> "Close session"
                   | PanelKind.Leave -> "Leave"
@@ -473,7 +520,14 @@ module internal PanelControls =
                             Ellipsis
                             [ (emblem :: TerminalTheme.strong palette (safeDisplay title) :: statusSpans) ])
                             .FillWidth()
-                        button PanelButton.Back "Back" close |> Ui.skipVertical ]
+                        button
+                            PanelButton.Back
+                            (if panel.name = PanelKind.PathPicker then
+                                 "Cancel"
+                             else
+                                 "Back")
+                            close
+                        |> Ui.skipVertical ]
                    |> Ui.fixedHeight 1)
 
               yield
@@ -482,12 +536,13 @@ module internal PanelControls =
                       [ [ Ui.span (String.replicate (max 1 frame.width) "─") (TerminalTheme.foreground palette.Hairline) ] ]
                    |> Ui.fixedHeight 1)
 
-              for n in panel.notice |> Option.toList do
-                  let isSuccess = n.StartsWith("Defaults saved", StringComparison.Ordinal)
-                  let color = if isSuccess then palette.Accent else palette.Attention
-                  let prefix = if isSuccess then "✓ " else ""
+              if panel.name <> PanelKind.PathPicker then
+                  for n in panel.notice |> Option.toList do
+                      let isSuccess = n.StartsWith("Defaults saved", StringComparison.Ordinal)
+                      let color = if isSuccess then palette.Accent else palette.Attention
+                      let prefix = if isSuccess then "✓ " else ""
 
-                  yield (Ui.spans Wrap [ [ Ui.span (prefix + safeDisplay n) (TerminalTheme.foreground color) ] ]) ]
+                      yield Ui.spans Wrap [ [ Ui.span (prefix + safeDisplay n) (TerminalTheme.foreground color) ] ] ]
 
     let renderSectionHeader (frame: PanelRenderFrame) (title: string) =
         let palette = frame.palette
@@ -624,42 +679,20 @@ module internal PanelControls =
             tabsFlow
 
     let renderInspectorTabs (frame: PanelRenderFrame) =
-        let panel = frame.panel
         let dispatch = renderDispatch frame
 
-        let isStatus = panel.name = PanelKind.Status
+        InspectorDeck.tabs
+        |> Array.map (fun (kind, label) ->
+            let active = frame.panel.name = kind
 
-        let isConfig = panel.name = PanelKind.Settings
-
-        let isTools = panel.name = PanelKind.Tools
-        let isBudget = panel.name = PanelKind.Budget
-
-        renderTabDeck
-            frame
-            [ PanelKind.Status,
-              "Status",
-              isStatus,
-              (fun () ->
-                  if panel.name <> PanelKind.Status then
-                      dispatch (ClientAction.SwitchPanel PanelKind.Status))
-              PanelKind.Settings,
-              "Config",
-              isConfig,
-              (fun () ->
-                  if panel.name <> PanelKind.Settings then
-                      dispatch (ClientAction.SwitchPanel PanelKind.Settings))
-              PanelKind.Tools,
-              "Tools",
-              isTools,
-              (fun () ->
-                  if panel.name <> PanelKind.Tools then
-                      dispatch (ClientAction.SwitchPanel PanelKind.Tools))
-              PanelKind.Budget,
-              "Budget",
-              isBudget,
-              (fun () ->
-                  if panel.name <> PanelKind.Budget then
-                      dispatch (ClientAction.SwitchPanel PanelKind.Budget)) ]
+            kind,
+            label,
+            active,
+            (fun () ->
+                if not active then
+                    dispatch (ClientAction.SwitchPanel kind)))
+        |> Array.toList
+        |> renderTabDeck frame
 
     let renderMenuHint (frame: PanelRenderFrame) (hint: string) =
         Ui.spans Ellipsis [ [ Ui.span (safeDisplay hint) (TerminalTheme.foreground frame.palette.Muted) ] ]

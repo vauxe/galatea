@@ -65,31 +65,41 @@ module internal UiDefaults =
                 updateInteraction (fun state -> { state with View = next })
                 spec.OnFocus index
 
+            let seek start step =
+                let rec loop index =
+                    if index < 0 || index >= spec.Items.Length then None
+                    elif spec.IsSelectable index then Some index
+                    else loop (index + step)
+
+                loop start
+
+            let move delta =
+                let step = if delta < 0 then -1 else 1
+                let start = max 0 (min (spec.Items.Length - 1) (current () + delta))
+
+                seek start step
+                |> Option.orElseWith (fun () -> seek start -step)
+                |> Option.iter go
+
+            let vertical direction =
+                match seek (current () + direction) direction with
+                | Some index -> go index
+                | None -> target.Focus.FocusVertical direction
+
             let page = max 1 (node.Bounds.Height - 1)
+            target.Bind(KeyPress.Of Key.Up, (fun () -> vertical -1))
+            target.Bind(KeyPress.Of Key.Down, (fun () -> vertical 1))
+            target.Bind(KeyPress.Of Key.PageUp, (fun () -> move -page))
+            target.Bind(KeyPress.Of Key.PageDown, (fun () -> move page))
+            target.Bind(KeyPress.Of Key.Home, (fun () -> seek 0 1 |> Option.iter go))
+            target.Bind(KeyPress.Of Key.End, (fun () -> seek (spec.Items.Length - 1) -1 |> Option.iter go))
 
-            target.Bind(
-                KeyPress.Of Key.Up,
-                fun () ->
-                    if current () > 0 then
-                        go (current () - 1)
-                    else
-                        target.Focus.FocusVertical -1
-            )
+            let activate () =
+                let index = current ()
 
-            target.Bind(
-                KeyPress.Of Key.Down,
-                fun () ->
-                    if current () < spec.Items.Length - 1 then
-                        go (current () + 1)
-                    else
-                        target.Focus.FocusVertical 1
-            )
+                if spec.IsSelectable index then
+                    spec.OnActivate index
 
-            target.Bind(KeyPress.Of Key.PageUp, (fun () -> go (current () - page)))
-            target.Bind(KeyPress.Of Key.PageDown, (fun () -> go (current () + page)))
-            target.Bind(KeyPress.Of Key.Home, (fun () -> go 0))
-            target.Bind(KeyPress.Of Key.End, (fun () -> go (spec.Items.Length - 1)))
-            let activate () = spec.OnActivate(current ())
             target.Bind(KeyPress.Of Key.Enter, activate, BindingRole.Activate)
             target.Bind(KeyPress.Of Key.Space, activate, BindingRole.Activate)
 
@@ -102,11 +112,13 @@ module internal UiDefaults =
 
                     let index = top + args.LocalRow
 
-                    if index >= 0 && index < spec.Items.Length then
+                    if spec.IsSelectable index then
                         go index
-                        spec.OnActivate index)
 
-            target.Wheel <- Some(fun delta _ -> go (current () + delta))
+                        if spec.ActivateOnClick then
+                            spec.OnActivate index)
+
+            target.Wheel <- Some(fun delta _ -> move delta)
         | Edit spec ->
             let editorColumns () =
                 (inputView ()).EditorColumns.TryFind key |> Option.defaultValue 80

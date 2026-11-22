@@ -67,6 +67,16 @@ module internal ClientState =
         { state with
             feedback = ClientFeedback.resolve (localOwner state.selected operation) state.feedback }
 
+    let resolveOperation operation (state: ClientSnapshot) =
+        let feedback =
+            (state.feedback, state.feedback.conditions)
+            ||> Map.fold (fun current owner _ ->
+                match owner with
+                | FeedbackOwner.Local(_, op) when op = operation -> ClientFeedback.resolve owner current
+                | _ -> current)
+
+        { state with feedback = feedback }
+
     let noticeDetails (state: ClientSnapshot) = ClientFeedback.details state.feedback
 
     let listSelections (state: ClientSnapshot) =
@@ -98,6 +108,8 @@ module internal ClientState =
           recordProgress = Map.empty
           pendingCopy = None
           conversationDefaults = None
+          preferences = ClientPreferences.defaults
+          preferencesPending = None
           panel = None
           coveredPanels = []
           interaction = TerminalInteractionState.empty
@@ -135,6 +147,39 @@ module internal ClientState =
             |> Map.toSeq
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
+
+    let allowedTools (session: SessionSnapshot) (state: ClientSnapshot) =
+        state.pending
+        |> Map.toSeq
+        |> Seq.choose (fun (id, pending) ->
+            match pending.request with
+            | Request.Control(_, ControlRequest.Bind(target, { tools = Some tools })) when target = session.session ->
+                // The request ID ends with the client's increasing decimal sequence.
+                Some((id.Length, id), tools)
+            | _ -> None)
+        |> Seq.sortByDescending fst
+        |> Seq.tryHead
+        |> Option.map snd
+        |> Option.defaultValue session.binding.tools
+
+    let modelPickerSettings (panel: ClientPanel) (state: ClientSnapshot) =
+        panel.settings |> Option.orElse state.conversationDefaults
+
+    let modelPickerBinding (panel: ClientPanel) (state: ClientSnapshot) =
+        let view = conversation state
+        let settings = modelPickerSettings panel state
+
+        let model =
+            view.model
+            |> Option.orElseWith (fun () -> settings |> Option.map _.effective.model)
+
+        let effort =
+            if view.session.IsSome || view.model.IsSome then
+                view.effort
+            else
+                settings |> Option.bind _.effective.reasoning_effort
+
+        model, effort
 
     let activeCalls session (state: ClientSnapshot) =
         match state.records.TryFind session with
@@ -812,19 +857,30 @@ module internal ClientState =
     let closePanel (state: ClientSnapshot) =
         let next = if state.panel.IsSome then ClientPanels.pop state else state
 
-        match next.panel with
-        | Some panel when panel.owner <> state.selected ->
-            let selected, effects = selectSession true panel.owner next
+        let next, effects =
+            match next.panel with
+            | Some panel when panel.owner <> state.selected ->
+                let selected, effects = selectSession true panel.owner next
 
-            { selected with
-                panel = next.panel
-                coveredPanels = next.coveredPanels
-                interaction =
-                    { selected.interaction with
-                        terminal = next.interaction.terminal
-                        focusReturns = next.interaction.focusReturns } },
-            effects
-        | _ -> next, []
+                { selected with
+                    panel = next.panel
+                    coveredPanels = next.coveredPanels
+                    interaction =
+                        { selected.interaction with
+                            terminal = next.interaction.terminal
+                            focusReturns = next.interaction.focusReturns } },
+                effects
+            | _ -> next, []
+
+        match next.panel with
+        | Some({ state = PanelState.Settings(None, _, _)
+                 request = None
+                 notice = None } as panel) when next.connected ->
+            let loaded, read =
+                querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
+
+            loaded, effects @ read
+        | _ -> next, effects
 
     let searchPaths delayMs query (state: ClientSnapshot) =
         let id, state = requestId state

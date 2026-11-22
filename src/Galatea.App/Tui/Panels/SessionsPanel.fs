@@ -117,6 +117,8 @@ module internal SessionsPanel =
                 Ui.listBox
                     { Items = displayedValues |> List.map (fun row -> safeDisplay row.label)
                       ValueColumns = []
+                      SectionHeaders = Set.empty
+                      ActivateOnClick = true
                       ActiveWhenUnfocused = false
                       ViewKey = Some(panel.listViewKey PanelListSlot.Main)
                       Selected = focusedIndex

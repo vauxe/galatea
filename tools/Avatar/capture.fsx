@@ -18,14 +18,12 @@ open Galatea.Avatar
 let arguments = fsi.CommandLineArgs |> Array.skip 1 |> Array.filter ((<>) "--")
 
 if arguments.Length % 2 <> 0 then
-    failwith
-        "Use --model PATH --output DIRECTORY with optional --toons, --profile, --gpu, --columns, --rows, --motion-frames."
+    failwith "Use --model PATH --output DIRECTORY with optional --profile, --gpu, --columns, --rows, --motion-frames."
 
 let supported =
     set
         [ "--model"
           "--output"
-          "--toons"
           "--profile"
           "--motion-profile"
           "--motion-action"
@@ -145,7 +143,7 @@ let png path width height (rgb: byte array) =
     chunk "IDAT" (compressed.ToArray())
     chunk "IEND" Array.empty
 
-let model = Model.loadWithAssets modelPath (optional "--toons")
+let model = Model.load modelPath
 
 let renderer =
     new StageRenderer.Renderer(
@@ -158,10 +156,52 @@ let renderer =
 
 let atlasPath = Path.Combine(NativeLibraries.AssetDirectory, "shaders/glyphs.bin")
 
-let glyphs =
-    GlyphAtlas.read atlasPath
-    |> Array.map (fun g -> uint32 g.Codepoint, g.Coverage)
-    |> dict
+let coverageFor =
+    match glyphMode with
+    | AvatarGlyphMode.Full ->
+        let glyphs =
+            GlyphAtlas.read atlasPath
+            |> Array.map (fun g -> uint32 g.Codepoint, g.Coverage)
+            |> dict
+
+        fun codepoint x y -> float (glyphs[codepoint][y * 8 + x]) / 255.
+    | AvatarGlyphMode.Braille ->
+        fun codepoint x y ->
+            let row, column = y / 4, x / 4
+            let bit = if row < 3 then column * 3 + row else 6 + column
+
+            if codepoint = 32u || ((codepoint - 0x2800u) &&& (1u <<< bit)) = 0u then
+                0.
+            else
+                let centerX, centerY = x % 4 = 1 || x % 4 = 2, y % 4 = 1 || y % 4 = 2
+
+                // Four full samples and eight 34% samples give 42% coverage per dot.
+                if centerX && centerY then 1.
+                elif centerX || centerY then 0.34
+                else 0.
+
+let linearRgb =
+    Array.init 256 (fun channel ->
+        let srgb = float channel / 255.
+
+        if srgb <= 0.04045 then
+            srgb / 12.92
+        else
+            ((srgb + 0.055) / 1.055) ** 2.4)
+
+let reconstruct coverage fg bg =
+    if glyphMode = AvatarGlyphMode.Braille && coverage > 0. && coverage < 1. then
+        let linear = linearRgb[bg] + coverage * (linearRgb[fg] - linearRgb[bg])
+
+        let srgb =
+            if linear <= 0.0031308 then
+                linear * 12.92
+            else
+                1.055 * linear ** (1. / 2.4) - 0.055
+
+        int (srgb * 255. + 0.5)
+    else
+        int (float bg + coverage * float (fg - bg) + 0.5)
 
 let width, height = columns * 8, rows * 16
 let sourceRoot = Path.Combine(repository, "src/Galatea.App/Avatar")
@@ -237,7 +277,7 @@ let capture name (state: SceneState) =
             let i = y * width + x
             let sample = frame.Samples[i * 2]
             let cell = ((y / 16) * columns + x / 8) * 5
-            let coverage = int (glyphs[frame.Cells[cell]][(y % 16) * 8 + x % 8])
+            let coverage = coverageFor frame.Cells[cell] (x % 8) (y % 16)
             let onModel = sample >>> 24 <> 0u
 
             if onModel then
@@ -247,7 +287,7 @@ let capture name (state: SceneState) =
                 let actual = int ((sample >>> (channel * 8)) &&& 255u)
                 let fg = int ((frame.Cells[cell + 1] >>> ((2 - channel) * 8)) &&& 255u)
                 let bg = int ((frame.Cells[cell + 2] >>> ((2 - channel) * 8)) &&& 255u)
-                let predicted = (coverage * fg + (255 - coverage) * bg + 127) / 255
+                let predicted = reconstruct coverage fg bg
                 source[i * 3 + channel] <- byte actual
                 reconstructed[i * 3 + channel] <- byte predicted
 

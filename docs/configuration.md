@@ -103,13 +103,13 @@ Receipts and query results go only to the requesting connection. Live notificati
 `config.json` is a UTF-8 JSON object of at most 1 MiB. Duplicate and unknown fields are refused.
 `model` is required; `permissions`, `tools`, `sandbox`, `mcp`, and `plugins` are optional.
 Configuration holds only facts that differ between users and deployments; protective bounds are fixed in code.
-The terminal client's Settings panel edits saved defaults and reports when the backend needs a restart.
+The terminal client's Config tab edits saved defaults and reports when the backend needs a restart.
 
 ```json
 {"model":{"kind":"stub"}}
 ```
 
-The stub repeats user input and chooses no tools. The terminal client marks this demonstration mode and points to Settings.
+The stub repeats user input and chooses no tools. The terminal client marks this demonstration mode and points to Config.
 
 ### Model providers
 
@@ -135,6 +135,8 @@ Select a DeepSeek kind explicitly for a DeepSeek endpoint; changing only `base_u
 [Providers](providers.md) defines each dialect's transport and request rules.
 
 Automatic compaction runs when the estimated request plus `max_tokens` reaches `context_window`. A client can request it at any time.
+
+In Config, **Global** shows **API key variable** for API-key providers and **Auth file** for `openai-chatgpt`. It shows **Base URL** for real providers. Edit `context_window`, `max_tokens`, and the [workspace root](#workspace-root) directly in `config.json`.
 
 ### Permissions
 
@@ -217,6 +219,13 @@ Project defaults use the configured provider and cannot select providers, creden
 ## Terminal client preferences
 
 `tui.json` holds client-local preferences: currently the optional `avatar` object ([Terminal avatar](avatar.md)). It holds no credentials or backend settings.
+The `avatar` object accepts an absolute PMX 2.0 `model` path, optional `motion`, `layout`, and `display`.
+The optional fields default to motion off, split layout, and automatic display selection.
+Omit `avatar` to disable the stage. Unknown fields and explicit nulls fail validation.
+The terminal client reads `tui.json` at startup and atomically saves edits from the **Avatar** group in Config. Changes apply live in that client.
+Config also has a **Session** group whose changes apply from the next turn and a **Global** group whose saves to `config.json` take effect after the host restarts.
+The [Inspector filter](terminal-client.md#contextual-key-hints) searches the visible settings in all three groups.
+The terminal [settings path picker](terminal-client.md#settings-path-picker) browses the client filesystem for path settings. The host still validates Session and Global changes.
 The client reuses the terminal's native background and chooses legible foreground colors automatically; key bindings are fixed.
 
 ## ChatGPT plan

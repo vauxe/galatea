@@ -51,6 +51,8 @@ let tests =
                         Ui.listBox
                             { Items = [ "› … literal" ]
                               ValueColumns = []
+                              SectionHeaders = Set.empty
+                              ActivateOnClick = true
                               ActiveWhenUnfocused = false
                               ViewKey = None
                               Selected = 0
@@ -66,6 +68,8 @@ let tests =
                     let spec page =
                         { Items = [ for index in 0..19 -> string index ]
                           ValueColumns = []
+                          SectionHeaders = Set.empty
+                          ActivateOnClick = true
                           ActiveWhenUnfocused = false
                           ViewKey = Some page
                           Selected = 0
@@ -94,6 +98,51 @@ let tests =
                     let text = Ui.spans Ellipsis [ [ Ui.span "中👍🏽abcd" Style.Default ] ]
 
                     Expect.equal (firstRow Theme.Plain 7 1 "" text) "中👍🏽ab…" "normal marker uses one cell"
+
+                testCase "scrolling up reveals preceding section headers as space permits"
+                <| fun () ->
+                    let spec =
+                        { Items =
+                            [ "Assets"
+                              "Shared settings"
+                              "Model"
+                              "Materials"
+                              "Motion"
+                              "Font"
+                              "Layout" ]
+                          ValueColumns = []
+                          SectionHeaders = set [ 0; 1 ]
+                          ActivateOnClick = true
+                          ActiveWhenUnfocused = false
+                          ViewKey = None
+                          Selected = 2
+                          OnFocus = ignore
+                          OnActivate = ignore }
+
+                    for height in [ 1; 2; 3 ] do
+                        let bounds =
+                            { X = 0
+                              Y = 0
+                              Width = 24
+                              Height = height }
+
+                        let list = Ui.listBox spec |> Ui.key "list"
+
+                        let prepare state =
+                            UiLayout.arrange state "list" list bounds bounds |> UiPrepare.update state
+
+                        let movedDown, _ = UiViewState.Empty.MoveList("list", spec, 6)
+                        let scrolled = prepare movedDown
+                        Expect.isGreaterThan scrolled.Scrolls["list"] 2 "both section headers are offscreen"
+                        let movedUp, _ = scrolled.MoveList("list", spec, 2)
+                        let restored = prepare movedUp
+
+                        Expect.equal
+                            restored.Scrolls["list"]
+                            (3 - height)
+                            "reveal all headers that fit with the selection"
+
+                        Expect.equal (restored.ListIndex("list", spec)) 2 "the setting remains selected"
 
                 testCase "a clipped editor placeholder keeps a contiguous prefix of whole graphemes"
                 <| fun () ->

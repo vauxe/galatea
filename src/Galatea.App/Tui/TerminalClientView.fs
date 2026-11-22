@@ -356,21 +356,20 @@ module internal TerminalClientView =
             | Some panel when TerminalLayout.isBottomSheet panel.name -> Some panel
             | _ -> None
 
-        let sheetRows = max 1 (lines - layout.headerRows)
-        let bottomSheetInnerWidth = min (max 1 (columns - 2)) 74
-        let bottomSheetTopPad = if sheetRows >= 18 then 1 else 0
+        let drawerWidth = max 1 (columns - 4)
+        let drawerLimit = TerminalLayout.drawerHeight lines layout.headerRows lines
 
         let panelWidget (panel: ClientPanel) =
             let width =
                 match TerminalLayout.panelSurface panel.name with
                 | PanelSurface.DockedGate -> columns
-                | PanelSurface.BottomSheet -> bottomSheetInnerWidth
+                | PanelSurface.BottomSheet -> drawerWidth
                 | PanelSurface.ReferencePopup -> max 1 (columns - 6)
 
             let height =
                 match TerminalLayout.panelSurface panel.name with
                 | PanelSurface.DockedGate -> dockedGateRows
-                | PanelSurface.BottomSheet -> max 1 (sheetRows - bottomSheetTopPad)
+                | PanelSurface.BottomSheet -> drawerLimit
                 | PanelSurface.ReferencePopup -> max 1 (min 18 effectiveWorkRows - 2)
 
             TerminalPanels.render
@@ -383,6 +382,24 @@ module internal TerminalClientView =
                 inputs.currentReader
                 inputs.prepareReader
 
+        let drawer =
+            bottomSheetPanel
+            |> Option.map (fun panel ->
+                let content = panelWidget panel
+
+                let rows =
+                    if panel.name = PanelKind.PathPicker then
+                        drawerLimit
+                    else
+                        TerminalLayout.drawerHeight lines layout.headerRows (UiMeasure.height content drawerWidth)
+
+                panel, content, rows)
+
+        let conversationRows =
+            drawer
+            |> Option.map (fun (_, _, rows) -> lines - layout.headerRows - 1 - rows)
+            |> Option.defaultValue effectiveWorkRows
+
         let hasRackSignals = not childSessions.IsEmpty || parentSessionId.IsSome
 
         let liveRackVisible =
@@ -394,11 +411,10 @@ module internal TerminalClientView =
         let subagentStripVisible =
             not liveRackVisible
             && (not childSessions.IsEmpty || parentSessionId.IsSome)
-            && effectiveWorkRows >= 8
-            && not (TerminalLayout.coversConversation (snapshot.panel |> Option.map _.name))
+            && conversationRows >= 8
 
         let conversationView =
-            let padding = if effectiveWorkRows >= 8 then 1 else 0
+            let padding = if conversationRows >= 8 then 1 else 0
             let padded = Ui.pad 1 1 padding padding conversationWidget |> Ui.fill
 
             let withRack =
@@ -418,11 +434,9 @@ module internal TerminalClientView =
             else
                 withRack
 
-        let renderPanel (region: FocusRegion) scrolling (panel: ClientPanel) =
-            let content = panelWidget panel
-
+        let renderPanel (panel: ClientPanel) content =
             let content =
-                if scrolling && not (TerminalPanels.isSelfScrolling panel.name) then
+                if not (TerminalPanels.isSelfScrolling panel.name) then
                     Ui.scroll content
                     |> Ui.key (PanelControlKey.scroll panel.name PanelScroll.Content)
                     |> Ui.fill
@@ -433,7 +447,7 @@ module internal TerminalClientView =
                     content.Fill()
 
             Ui.vertical [ content ]
-            |> Ui.inRegion region
+            |> Ui.inRegion FocusRegion.Panel
             |> Ui.fill
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureNavigation bindings
@@ -466,22 +480,32 @@ module internal TerminalClientView =
                     Ui.vertical
                         [ conversationView |> Ui.fill
                           divider
-                          Ui.pad 1 1 0 0 (renderPanel FocusRegion.Panel true gatePanel)
+                          Ui.pad 1 1 0 0 (renderPanel gatePanel (panelWidget gatePanel))
                           |> Ui.fixedHeight dockedGateRows ]
                     |> Ui.fill
                 else
-                    renderPanel FocusRegion.Panel true gatePanel
+                    renderPanel gatePanel (panelWidget gatePanel)
             | _ ->
-                match bottomSheetPanel with
-                | Some active ->
-                    let scrolling =
-                        active.name = PanelKind.Sessions || (not (TerminalLayout.isBrowser active.name))
+                match drawer with
+                | Some(active, panel, rows) ->
+                    let divider =
+                        Ui.spans
+                            Clip
+                            [ [ Ui.span
+                                    (String.replicate columns "─")
+                                    (TerminalTheme.foreground inputs.palette.Hairline) ] ]
+                        |> Ui.key "drawer.divider"
+                        |> Ui.fixedHeight 1
 
-                    let sidePad = max 1 ((columns - bottomSheetInnerWidth) / 2)
-
-                    renderPanel FocusRegion.Panel scrolling active
-                    |> Ui.pad sidePad sidePad bottomSheetTopPad 0
-                    |> Ui.key "inspector.sheet"
+                    Ui.vertical
+                        [ if conversationRows > 0 then
+                              conversationView
+                          divider
+                          renderPanel active panel
+                          |> Ui.pad 2 2 0 0
+                          |> Ui.key "inspector.sheet"
+                          |> Ui.focusScope
+                          |> Ui.fixedHeight rows ]
                     |> Ui.fill
                 | None -> conversationView
 

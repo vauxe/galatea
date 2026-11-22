@@ -15,6 +15,7 @@ let private run argv =
               AvatarWorkerTests.tests
               SessionListPanelTests.tests
               ClientSettingsTests.tests
+              ClientPathPickerTests.tests
               ClientPreferencesTests.tests
               TerminalInputTests.tests
               TerminalKeysTests.tests

@@ -1,6 +1,7 @@
 module Galatea.App.AvatarTests
 
 open System
+open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
 open System.Numerics
@@ -13,6 +14,7 @@ open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.TerminalInteractionTests
 
 /// Decodes a Sixel DCS payload (`ESC P ... q ... ESC \`) into `(width, height, rgb24)` for verification.
 let private decodeSixel (payload: string) =
@@ -142,16 +144,9 @@ let private decodeSixel (payload: string) =
 
 let private options =
     { Model = Path.Combine(Path.GetTempPath(), "avatar-test.pmx")
-      Toons = None
-      Materials = None
       Motion = None
-      Font = None
-      Graphics = AvatarGraphics.Off
-      Glyphs = AvatarGlyphMode.Full
       Layout = AvatarStageMode.Split
-      Gpu = None
-      RenderFps = 60.
-      OutputFps = 60. }
+      Display = AvatarDisplay.Chars }
 
 let private model =
     let vertex position =
@@ -203,7 +198,8 @@ let private temporary action =
             Directory.Delete(root, true)
     }
 
-let private writePmxWithSdef
+let private writePmxFixture
+    (sharedToons: int list)
     (sdef: Sdef option)
     path
     (ranges: int list)
@@ -260,8 +256,15 @@ let private writePmxWithSdef
         writer.Write textureIndex
         writer.Write -1
         writer.Write 0uy
-        writer.Write 0uy
-        writer.Write textureIndex // Share albedo and Toon.
+
+        match List.tryItem material sharedToons with
+        | Some slot ->
+            writer.Write 1uy
+            writer.Write(byte slot)
+        | None ->
+            writer.Write 0uy
+            writer.Write textureIndex // Share albedo and Toon.
+
         text ""
         writer.Write count
 
@@ -285,6 +288,8 @@ let private writePmxWithSdef
 
     writer.Write 0 // Display frames; also completes sparse Morph data.
 
+let private writePmxWithSdef = writePmxFixture []
+
 let private writePmx path ranges morphs texture =
     writePmxWithSdef None path ranges morphs (Option.toList texture)
 
@@ -297,7 +302,24 @@ let private writeTransparentTga path =
     header[17] <- 8uy
     File.WriteAllBytes(path, Array.append header [| 30uy; 20uy; 10uy; 128uy |])
 
-type private FakeRenderer(?fail: bool, ?graphicsPng: string) =
+let private writeTwoPixelBmp (path: string) =
+    use writer = new BinaryWriter(File.Create path)
+    writer.Write([| byte 'B'; byte 'M' |])
+    writer.Write 62
+    writer.Write 0
+    writer.Write 54
+    writer.Write 40
+    writer.Write 2
+    writer.Write 1
+    writer.Write 1s
+    writer.Write 24s
+
+    for value in [ 0; 8; 0; 0; 0; 0 ] do
+        writer.Write value
+
+    writer.Write([| 0uy; 0uy; 255uy; 255uy; 0uy; 0uy; 0uy; 0uy |])
+
+type private FakeRenderer(?fail: bool, ?disposeFailure: string) =
     let mutable disposed = false
     let mutable speaking = false
     let mutable count = 0
@@ -324,9 +346,7 @@ type private FakeRenderer(?fail: bool, ?graphicsPng: string) =
             let frame =
                 if request.State.Mode = AvatarRenderMode.Graphics then
                     let png =
-                        graphicsPng
-                        |> Option.defaultWith (fun () ->
-                            Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]))
+                        Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |])
 
                     new CellFrame(request.Columns, request.Rows, png, graphicsFormat = GraphicsFormat.KittyPng)
                 elif request.State.Mode = AvatarRenderMode.Sixel then
@@ -375,7 +395,9 @@ type private FakeRenderer(?fail: bool, ?graphicsPng: string) =
             { state with
                 Pan = state.Pan + Vector3(float32 dx, float32 dy, 0.f) }
 
-        member _.Dispose() = Volatile.Write(&disposed, true)
+        member _.Dispose() =
+            Volatile.Write(&disposed, true)
+            disposeFailure |> Option.iter invalidOp
 
 let private withClientTerminalFull kitty sixel cellPixels attach preferences enabled fail check =
     task {
@@ -396,18 +418,10 @@ let private withClientTerminalFull kitty sixel cellPixels attach preferences ena
                             avatar = resolvedAvatar }
                     |> Result.defaultWith failtest
 
-                    let fakePng =
-                        resolvedAvatar
-                        |> Option.bind (fun value ->
-                            if value.Graphics <> AvatarGraphics.Off then
-                                Some(Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |]))
-                            else
-                                None)
-
                     let device =
                         TestTerminalDevice(100, 45, ?kitty = kitty, ?sixel = sixel, ?cellPixels = cellPixels)
 
-                    use renderer = new FakeRenderer(fail = fail, ?graphicsPng = fakePng)
+                    use renderer = new FakeRenderer(fail = fail)
                     let mutable created = 0
 
                     let factory config invalidate =
@@ -720,20 +734,21 @@ let tests =
                     Expect.throws
                         (fun () -> Skinning.rotation (Matrix4x4.CreateScale 2.f) |> ignore)
                         "scaled SDEF transforms are explicit failures"
-                testCase "options reject ambiguous fields paths and rates"
+                testCase "options accept only absolute model and motion paths and defined layout and display values"
                 <| fun () ->
-                    Expect.throws
-                        (fun () -> AvatarOptions.validate { options with Model = "relative.pmx" } |> ignore)
-                        "absolute model"
+                    let root = Path.GetTempPath()
 
-                    for rate in [ -1.; 0.5; Double.NaN; Double.PositiveInfinity ] do
-                        Expect.throws
-                            (fun () -> AvatarOptions.validate { options with RenderFps = rate } |> ignore)
-                            "bounded finite rate"
+                    for model in [ "relative.pmx"; Path.Combine(root, "model.pmd"); "" ] do
+                        Expect.isError (AvatarOptions.tryValidate { options with Model = model }) "invalid model path"
+
+                    for motion in [ "relative.vmd"; Path.Combine(root, "motion.txt") ] do
+                        Expect.isError
+                            (AvatarOptions.tryValidate { options with Motion = Some motion })
+                            "invalid motion path"
 
                     for json in
-                        [ "{\"model\":\"x\",\"model\":\"y\"}"
-                          "{\"unexpected\":1}"
+                        [ """{"model":"x","model":"y"}"""
+                          """{"unexpected":1}"""
                           JsonSerializer.Serialize
                               {| model = options.Model
                                  poses = "ignored" |}
@@ -742,145 +757,94 @@ let tests =
                                  display = "window" |}
                           JsonSerializer.Serialize
                               {| model = options.Model
-                                 display = "terminal" |}
+                                 display = true |}
+                          JsonSerializer.Serialize
+                              {| model = options.Model
+                                 layout = "wide" |}
                           JsonSerializer.Serialize
                               {| model = options.Model
                                  lighting = "authored" |}
-                          JsonSerializer.Serialize
-                              {| model = options.Model
-                                 lighting = "studio" |}
                           "[]" ] do
                         use document = JsonDocument.Parse json
-                        Expect.throws (fun () -> AvatarOptions.parse document.RootElement |> ignore) "strict options"
+                        Expect.isError (AvatarOptions.tryParse document.RootElement) "strict avatar options"
 
-                    let saved = AvatarOptions.toJson (Some options)
-                    Expect.equal (AvatarOptions.parse saved) (Some options) "round trip"
-
-                    use minimal =
-                        JsonDocument.Parse(JsonSerializer.Serialize {| model = options.Model |})
-
-                    let defaults = AvatarOptions.parse minimal.RootElement |> Option.get
-
-                    Expect.equal
-                        (defaults.RenderFps, defaults.OutputFps, defaults.Graphics, defaults.Glyphs)
-                        (60., 60., AvatarGraphics.Auto, AvatarGlyphMode.Full)
-                        "rate graphics and glyph defaults"
-
-                    let braille =
+                    let defaultOptions =
                         { options with
-                            Glyphs = AvatarGlyphMode.Braille }
+                            Display = AvatarDisplay.Auto }
 
-                    Expect.equal
-                        (AvatarOptions.toJson (Some braille) |> AvatarOptions.parse)
-                        (Some braille)
-                        "braille glyph mode round-trips"
+                    let minimal = JsonSerializer.SerializeToElement {| model = options.Model |}
+                    Expect.equal (AvatarOptions.parse minimal) (Some defaultOptions) "omitted fields use defaults"
 
-                    use brailleMinimal =
-                        JsonDocument.Parse(
-                            JsonSerializer.Serialize
-                                {| model = options.Model
-                                   glyphs = "braille" |}
-                        )
-
-                    let parsedBraille = AvatarOptions.parse brailleMinimal.RootElement |> Option.get
-
-                    Expect.equal
-                        (parsedBraille.Graphics, parsedBraille.Glyphs)
-                        (AvatarGraphics.Off, AvatarGlyphMode.Braille)
-                        "braille without graphics defaults graphics off"
-
-                    Expect.throws
-                        (fun () ->
-                            AvatarOptions.validate
-                                { braille with
-                                    Graphics = AvatarGraphics.Auto }
-                            |> ignore)
-                        "braille and graphics modes are mutually exclusive"
-
-                    Expect.throws
-                        (fun () ->
-                            AvatarOptions.validate
-                                { braille with
-                                    Graphics = AvatarGraphics.Sixel }
-                            |> ignore)
-                        "braille and sixel graphics modes are mutually exclusive"
-
-                    let autoConfigured =
-                        { options with
-                            Graphics = AvatarGraphics.Auto }
-
-                    let autoJson = AvatarOptions.toJson (Some autoConfigured)
-                    Expect.isFalse (autoJson.TryGetProperty("graphics") |> fst) "default auto graphics omitted"
-                    Expect.equal (AvatarOptions.parse autoJson) (Some autoConfigured) "auto graphics round-trips"
-
-                    for rawGraphics in [ "true"; "\"auto\"" ] do
-                        use doc =
-                            JsonDocument.Parse(
-                                sprintf
-                                    """{"model":%s,"graphics":%s}"""
-                                    (JsonSerializer.Serialize options.Model)
-                                    rawGraphics
-                            )
-
-                        Expect.equal
-                            (AvatarOptions.parse doc.RootElement |> Option.get).Graphics
-                            AvatarGraphics.Auto
-                            "explicit auto graphics"
-
-                    for gfxMode, expectedJson in
-                        [ AvatarGraphics.Off, "false"
-                          AvatarGraphics.Kitty, "\"kitty\""
-                          AvatarGraphics.Sixel, "\"sixel\"" ] do
-                        let configured = { options with Graphics = gfxMode }
+                    for display, key in
+                        [ AvatarDisplay.Auto, "auto"
+                          AvatarDisplay.Chars, "chars"
+                          AvatarDisplay.Braille, "braille"
+                          AvatarDisplay.Kitty, "kitty"
+                          AvatarDisplay.Sixel, "sixel" ] do
+                        let configured = { options with Display = display }
                         let json = AvatarOptions.toJson (Some configured)
 
-                        Expect.equal
-                            (json.GetProperty("graphics").GetRawText())
-                            expectedJson
-                            "graphics option wire format"
+                        if display = AvatarDisplay.Auto then
+                            Expect.isFalse (json.TryGetProperty("display") |> fst) "default auto is omitted"
+                        else
+                            Expect.equal (json.GetProperty("display").GetString()) key "lowercase wire value"
 
-                        Expect.equal (AvatarOptions.parse json) (Some configured) "graphics option round-trips"
+                        Expect.equal (AvatarOptions.parse json) (Some configured) "display round-trips"
 
-                    use invalidGraphics =
-                        JsonDocument.Parse(
-                            JsonSerializer.Serialize
+                        let upper =
+                            JsonSerializer.SerializeToElement
                                 {| model = options.Model
-                                   graphics = "iterm2" |}
-                        )
+                                   display = key.ToUpperInvariant() |}
 
-                    Expect.throws
-                        (fun () -> AvatarOptions.parse invalidGraphics.RootElement |> ignore)
-                        "unknown graphics protocol rejected"
+                        Expect.equal (AvatarOptions.parse upper) (Some configured) "display accepts uppercase"
 
-                    for stageLayout, expectedWire in
-                        [ AvatarStageMode.Cinema, "\"cinema\""; AvatarStageMode.Full, "\"full\"" ] do
-                        let configured = { options with Layout = stageLayout }
+                    for layout, key in [ AvatarStageMode.Cinema, "cinema"; AvatarStageMode.Full, "full" ] do
+                        let configured = { options with Layout = layout }
                         let json = AvatarOptions.toJson (Some configured)
+                        Expect.equal (json.GetProperty("layout").GetString()) key "layout wire value"
+                        Expect.equal (AvatarOptions.parse json) (Some configured) "layout round-trips"
 
-                        Expect.equal (json.GetProperty("layout").GetRawText()) expectedWire "stage layout wire format"
+                testCase "display resolves explicit modes and auto capabilities with a sensible stage cycle"
+                <| fun () ->
+                    let resolve display kitty sixel =
+                        let opts = { options with Display = display }
 
-                        Expect.equal (AvatarOptions.parse json) (Some configured) "stage layout round-trips"
+                        let caps =
+                            { TerminalCapabilities.Unknown with
+                                KittyGraphics = kitty
+                                Sixel = sixel }
 
-                    use invalidGlyphs =
-                        JsonDocument.Parse(
-                            JsonSerializer.Serialize
-                                {| model = options.Model
-                                   glyphs = "sextant" |}
-                        )
+                        AvatarInteraction.create opts
+                        |> AvatarInteraction.update (AvatarInteraction.configureGraphics opts caps)
 
-                    Expect.throws
-                        (fun () -> AvatarOptions.parse invalidGlyphs.RootElement |> ignore)
-                        "unknown glyph mode rejected"
+                    for kitty, sixel, expected in
+                        [ true, false, AvatarRenderMode.Graphics
+                          true, true, AvatarRenderMode.Graphics
+                          false, true, AvatarRenderMode.Sixel
+                          false, false, AvatarRenderMode.Full ] do
+                        Expect.equal (resolve AvatarDisplay.Auto kitty sixel).mode expected "auto render mode"
 
-                    let uncapped =
-                        { options with
-                            RenderFps = 0.
-                            OutputFps = 0. }
+                        for display, mode in
+                            [ AvatarDisplay.Chars, AvatarRenderMode.Full
+                              AvatarDisplay.Braille, AvatarRenderMode.Braille
+                              AvatarDisplay.Kitty, AvatarRenderMode.Graphics
+                              AvatarDisplay.Sixel, AvatarRenderMode.Sixel ] do
+                            let live = resolve display kitty sixel
+                            Expect.equal live.mode mode "explicit display takes precedence"
 
-                    Expect.equal
-                        (AvatarOptions.toJson (Some uncapped) |> AvatarOptions.parse)
-                        (Some uncapped)
-                        "explicit zero preserves uncapped rates"
+                            let preferred =
+                                if display = AvatarDisplay.Sixel || (sixel && not kitty) then
+                                    AvatarRenderMode.Sixel
+                                else
+                                    AvatarRenderMode.Graphics
+
+                            let cycled =
+                                AvatarInteraction.update
+                                    AvatarAction.CycleRenderMode
+                                    { live with
+                                        mode = AvatarRenderMode.Braille }
+
+                            Expect.equal cycled.mode preferred "stage cycle uses the preferred graphics protocol"
                 testCase "texture budget admits the exact total and rejects additional maps"
                 <| fun () ->
                     let budget = TextureBudget()
@@ -1364,6 +1328,110 @@ let tests =
 
                     let followerWorld = Vector3.Transform(Vector3(1.f, 0.f, 0.f), happyPose.Matrices[4])
                     Expect.isGreaterThan followerWorld.Z 0.1f "translation grant propagates partial displacement"
+                testCase "PMX leg knees stay continuous through a lower-body sway cycle"
+                <| fun () ->
+                    let limitedKnee =
+                        { Bone = 2
+                          HasLimits = true
+                          MinimumAngle = Vector3(-MathF.PI, 0.f, 0.f)
+                          MaximumAngle = Vector3.Zero }
+
+                    for kneeZ in [ 0.f; -0.05f ] do
+                        let hip = Vector3(1.f, 8.f, 0.f)
+                        let knee = Vector3(1.f, 4.f, kneeZ)
+                        let foot = Vector3(1.f, 0.f, 0.f)
+
+                        let chain =
+                            { Target = 3
+                              LoopCount = 40
+                              LimitAngle = 0.5f
+                              Links =
+                                [| limitedKnee
+                                   { limitedKnee with
+                                       Bone = 1
+                                       HasLimits = false } |] }
+
+                        let source =
+                            { model with
+                                Bones =
+                                    [| Bone.simple "下半身" (Vector3(0.f, 8.f, 0.f)) -1
+                                       Bone.simple "左足" hip 0
+                                       Bone.simple "左ひざ" knee 1
+                                       Bone.simple "左足首" foot 2
+                                       { Bone.simple "左足ＩＫ" foot -1 with
+                                           Ik = Some chain } |]
+                                Morphs = [||] }
+
+                        let evaluator = Animator.Evaluator source
+                        let samples = int (ceil (2. * Math.PI / 0.72 * 60.))
+
+                        let knees =
+                            Array.init (samples + 1) (fun sample ->
+                                let pose =
+                                    evaluator.Evaluate
+                                        { Scene.initial with
+                                            Time = float sample / 60. }
+
+                                Vector3.Transform(knee, pose.Matrices[2]))
+
+                        let jump =
+                            knees
+                            |> Array.pairwise
+                            |> Array.map (fun (a, b) -> Vector3.Distance(a, b))
+                            |> Array.max
+
+                        Expect.isLessThan jump 0.1f (sprintf "largest knee displacement with knee Z = %g" kneeZ)
+
+                testCase "a compressed collinear CCD chain bends in the allowed direction and reaches its target"
+                <| fun () ->
+                    let knee = Vector3(0.f, 1.f, 0.f)
+                    let foot = Vector3(0.f, 2.f, 0.f)
+                    let goal = Vector3(0.f, 1.5f, 0.f)
+
+                    let link bone hasLimits minAngle =
+                        { Bone = bone
+                          HasLimits = hasLimits
+                          MinimumAngle = minAngle
+                          MaximumAngle = Vector3.Zero }
+
+                    let chain =
+                        { Target = 3
+                          LoopCount = 160
+                          LimitAngle = 0.5f
+                          Links =
+                            [| link 2 true (Vector3(-MathF.PI, 0.f, 0.f))
+                               link 1 false Vector3.Zero
+                               link 0 true Vector3.Zero |] }
+
+                    let evaluate loops =
+                        let source =
+                            { model with
+                                Bones =
+                                    [| Bone.simple "root" Vector3.Zero -1
+                                       Bone.simple "hip" Vector3.Zero 0
+                                       Bone.simple "knee" knee 1
+                                       Bone.simple "ankle" foot 2
+                                       { Bone.simple "target" goal -1 with
+                                           Ik = Some { chain with LoopCount = loops } } |]
+                                Morphs = [||] }
+
+                        (Animator.Evaluator source).Evaluate Scene.initial
+
+                    let firstKnee = Vector3.Transform(knee, (evaluate 1).Matrices[2])
+                    Expect.isGreaterThan firstKnee.Z 0.f "the initial step is in the allowed direction"
+                    Expect.isLessThan firstKnee.Z 0.05f "the initial step is gentle"
+
+                    let pose = evaluate chain.LoopCount
+                    let kneeWorld = Vector3.Transform(knee, pose.Matrices[2])
+                    let footWorld = Vector3.Transform(foot, pose.Matrices[3])
+                    Expect.isGreaterThan kneeWorld.Z 0.5f "the knee bends forward"
+
+                    Expect.isLessThan
+                        (Vector3.Distance(footWorld, goal))
+                        0.025f
+                        "the foot reaches the compressed target"
+
+
                 testCase "bone morph group weights above one scale the rotation"
                 <| fun () ->
                     let rotation =
@@ -1487,13 +1555,6 @@ let tests =
                         (Some authoredOptions)
                         "authored motion keyword round-trips"
 
-                    Expect.throws
-                        (fun () ->
-                            AvatarOptions.validate
-                                { options with
-                                    Motion = Some "relative-motion.json" }
-                            |> ignore)
-                        "non-authored relative motion path is rejected"
                 testCase "Kitty graphics frames round-trip over worker protocol and clear under modal scrims"
                 <| fun () ->
                     let payload =
@@ -2079,24 +2140,7 @@ let tests =
                             temporary (fun root ->
                                 task {
                                     let path = Path.Combine(root, "two-pixels.bmp")
-                                    use output = File.Create path
-                                    use writer = new BinaryWriter(output)
-                                    writer.Write([| byte 'B'; byte 'M' |])
-                                    writer.Write(62)
-                                    writer.Write(0)
-                                    writer.Write(54)
-                                    writer.Write(40)
-                                    writer.Write(2)
-                                    writer.Write(1)
-                                    writer.Write(1s)
-                                    writer.Write(24s)
-
-                                    for value in [ 0; 8; 0; 0; 0; 0 ] do
-                                        writer.Write(value)
-
-                                    writer.Write([| 0uy; 0uy; 255uy; 255uy; 0uy; 0uy; 0uy; 0uy |])
-                                    writer.Flush()
-                                    output.Dispose()
+                                    writeTwoPixelBmp path
                                     let budget = TextureBudget()
                                     let image = TextureImage.load budget 8192 path
                                     Expect.equal (image.Width, image.Height) (2, 1) "dimensions"
@@ -2132,7 +2176,94 @@ let tests =
                                 })
 
                     }
-                testCaseTask "transparent albedo retains alpha while shared Toon uses a budgeted opaque copy"
+                testCaseTask "all shared Toon slots use distinct budgeted built-in ramps"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let path = Path.Combine(root, "all-slots.pmx")
+                            writeTwoPixelBmp (Path.Combine(root, "Toon01.BMP"))
+                            writePmxFixture ([ 0..9 ] @ [ 0 ]) None path (3 :: List.replicate 10 0) [] [ "toon01.bmp" ]
+                            let model = Model.load path
+                            Expect.equal model.Textures.Length 11 "one local texture and one ramp per shared slot"
+                            Expect.equal model.Materials[0].ToonTexture model.Materials[10].ToonTexture "reused slot"
+
+                            let albedo = model.Textures[model.Materials[0].Texture]
+                            Expect.equal albedo[0, 0] (Rgba32(255uy, 0uy, 0uy, 255uy)) "mixed-case local albedo"
+
+                            let ramps =
+                                model.Materials[0..9]
+                                |> Array.map (fun material -> model.Textures[material.ToonTexture])
+
+                            let white = Rgba32(255uy, 255uy, 255uy, 255uy)
+
+                            let shadows =
+                                ramps
+                                |> Array.map (fun ramp ->
+                                    Expect.equal (ramp.Width, ramp.Height) (1, 256) "built-in ramp dimensions"
+                                    let bottom = ramp[0, ramp.Height - 1]
+                                    Expect.equal ramp[0, 0] white "the top is lit white"
+                                    Expect.notEqual bottom white "the bottom provides the studio shadow tint"
+
+                                    Expect.isTrue
+                                        (ramp.Pixels |> Array.forall (fun pixel -> pixel.A = 255uy))
+                                        "opaque ramp"
+
+                                    Expect.isTrue
+                                        (ramp.Pixels
+                                         |> Array.pairwise
+                                         |> Array.forall (fun (lit, shade) ->
+                                             lit.R >= shade.R && lit.G >= shade.G && lit.B >= shade.B))
+                                        "shading darkens monotonically"
+
+                                    bottom)
+
+                            Expect.equal
+                                (shadows |> Array.distinct |> Array.length)
+                                10
+                                "slots have distinct shadow tints"
+
+                            let transitionWidth slot =
+                                ramps[slot].Pixels
+                                |> Array.filter (fun pixel -> pixel <> white && pixel <> shadows[slot])
+                                |> Array.length
+
+                            Expect.isGreaterThan (transitionWidth 0) (transitionWidth 9) "soft to crisp transitions"
+
+                            let decodedPixels =
+                                model.Textures |> Array.sumBy (fun ramp -> int64 ramp.Pixels.Length)
+
+                            let budget = Model.textureBudget model
+                            budget.Reserve(268435456L - decodedPixels)
+
+                            Expect.throwsT<InvalidOperationException>
+                                (fun () -> budget.Reserve 1L)
+                                "ramps count in the budget"
+                        })
+
+                testCaseTask "shared Toon ramps are reserved before local texture decoding"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            // The PNG advertises 8192 by 8192 pixels and has no image data to decode.
+                            let header =
+                                Convert.FromBase64String "iVBORw0KGgoAAAANSUhEUgAAIAAAACAACAIAAAD9yF0OAAAAAElFTkSuQmCC"
+
+                            let textures = [ "a.png"; "b.png"; "c.png"; "d.png" ]
+
+                            for texture in textures do
+                                File.WriteAllBytes(Path.Combine(root, texture), header)
+
+                            let path = Path.Combine(root, "full-budget.pmx")
+                            writePmxFixture [ 0 ] None path [ 3 ] [] textures
+
+                            Expect.throwsC (fun () -> Model.load path |> ignore) (fun error ->
+                                Expect.stringContains
+                                    error.Message
+                                    "combined 256 Mi-pixel budget"
+                                    "reserve the ramp before decoding")
+                        })
+
+                testCaseTask "transparent albedo retains alpha while its local Toon uses a budgeted opaque copy"
                 <| fun () ->
                     task {
                         do!
@@ -2374,21 +2505,25 @@ let tests =
                                     })
 
                     }
-                testCaseTask "renderer failure leaves the real conversation usable"
+                testCaseTask "async renderer failure disposes the view and leaves the conversation usable"
                 <| fun () ->
                     task {
                         do!
-                            withClient true true (fun device peer _ _ token ->
+                            withClient true true (fun device peer renderer _ token ->
                                 task {
                                     return!
                                         task {
                                             try
                                                 do!
                                                     waitFor "avatar failure" (fun () ->
-                                                        device.Contains "Avatar disabled")
+                                                        device.Contains "Avatar disabled: synthetic GPU failure")
 
                                             with error ->
                                                 failtestf "%s. Screen: %s" error.Message device.Text
+
+                                            do!
+                                                waitFor "failed renderer disposed during the session" (fun () ->
+                                                    renderer.Disposed)
 
                                             do!
                                                 peer.Notify(
@@ -2497,7 +2632,7 @@ let tests =
                                 })
 
                     }
-                testCaseTask "panels use the full terminal"
+                testCaseTask "a drawer hides the cameo and preserves the wide Split stage"
                 <| fun () ->
                     task {
                         do!
@@ -2507,11 +2642,20 @@ let tests =
                                     device.Push "\u0010settings\r"
 
                                     do!
-                                        waitFor "settings replace avatar" (fun () ->
+                                        waitFor "Config hides the cameo" (fun () ->
                                             device.Contains "Config" && not (device.Contains "AAAAAAAA"))
 
+                                    device.Resize(136, 38)
+
+                                    do!
+                                        waitFor "wide Split stage beside Config" (fun () ->
+                                            device.Contains "Config" && device.Contains "AAAAAAAA")
+
                                     device.Push "\u001b"
-                                    return! waitFor "avatar restored" (fun () -> device.Contains "AAAAAAAA")
+
+                                    return!
+                                        waitFor "stage stays visible after closing Config" (fun () ->
+                                            device.Contains "AAAAAAAA" && not (device.Contains "◂Config▸"))
                                 })
 
                     }
@@ -2571,7 +2715,7 @@ let tests =
                                 avatar =
                                     Some
                                         { options with
-                                            Graphics = AvatarGraphics.Auto } }
+                                            Display = AvatarDisplay.Auto } }
 
                         // 1. In a plain/multiplexed terminal with neither Kitty nor Sixel replies, Auto falls back cleanly to Full cells.
                         do!
@@ -2655,7 +2799,7 @@ let tests =
                                 avatar =
                                     Some
                                         { options with
-                                            Graphics = AvatarGraphics.Auto } }
+                                            Display = AvatarDisplay.Auto } }
 
                         do!
                             withClientTerminal
@@ -3412,5 +3556,406 @@ let tests =
                                         Expect.throws
                                             (fun () -> Vmd.load humanoid badVmd |> ignore)
                                             "invalid VMD magic rejected"
+                                })
+                    }
+                testCaseTask "TUI Avatar settings enable, switch layout and display live, and reload model and motion"
+                <| fun () ->
+                    task {
+                        return!
+                            temporary (fun root ->
+                                task {
+                                    let prefPath = Path.Combine(root, "tui.json")
+                                    let assets = Directory.CreateDirectory(Path.Combine(root, "assets")).FullName
+                                    let profiles = Directory.CreateDirectory(Path.Combine(assets, "profiles")).FullName
+                                    let motion = Path.Combine(profiles, "motion.json")
+                                    let modelA = Path.Combine(assets, "model-a.pmx")
+                                    let modelB = Path.Combine(assets, "model-b.pmx")
+                                    writePmxFixture [ 0 ] None modelA [ 3 ] [] []
+                                    writePmxFixture [ 0 ] None modelB [ 3 ] [] []
+                                    let model = Model.load modelA
+
+                                    File.WriteAllText(
+                                        motion,
+                                        JsonSerializer.Serialize
+                                            {| modelSha256 = model.SourceSha256.Value
+                                               springs = Array.empty<int>
+                                               colliders = Array.empty<int> |}
+                                    )
+
+                                    let presentation = TestPresentation(width = 80, height = 24)
+                                    let device = presentation.Device
+                                    let createdRenderers = ConcurrentQueue<AvatarOptions * FakeRenderer>()
+                                    let mutable failModelA = false
+                                    File.WriteAllText(prefPath, "{broken")
+
+                                    let created index = createdRenderers.ToArray()[index]
+
+                                    let factory (config: AvatarOptions) invalidate =
+                                        if Volatile.Read(&failModelA) && config.Model = modelA then
+                                            invalidOp "missing fixture model"
+
+                                        let loaded = Model.load config.Model
+
+                                        config.Motion |> Option.iter (SecondaryMotion.load loaded >> ignore)
+
+                                        let disposeFailure =
+                                            if config.Model = modelB && createdRenderers.Count = 3 then
+                                                Some "fixture cleanup failure"
+                                            else
+                                                None
+
+                                        let renderer = new FakeRenderer(?disposeFailure = disposeFailure)
+                                        createdRenderers.Enqueue(config, renderer)
+                                        new AvatarView(config, renderer, invalidate)
+
+                                    use peer = new ClientConnectionFixture()
+                                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+
+                                    let running =
+                                        TerminalClient.runWithAvatar
+                                            factory
+                                            device
+                                            presentation.Attach
+                                            (fun _ -> Ok())
+                                            (Some prefPath)
+                                            root
+                                            "main"
+                                            peer.Connection
+                                            cancellation.Token
+
+                                    let button control =
+                                        PanelControlKey.button PanelKind.PathPicker control
+
+                                    let tree = PathPicker.listKey.terminalKey
+                                    let pathEntry = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
+
+                                    let avatarList =
+                                        PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields
+
+                                    let enterSettingsList () =
+                                        presentation.WaitForFocusedMetric(avatarList, cancellation.Token)
+
+                                    let shown value =
+                                        presentation.WaitFor(value, cancellation.Token)
+
+                                    let click key =
+                                        task {
+                                            let! bounds = presentation.WaitForBounds(key, cancellation.Token)
+                                            let x, y = bounds.X + 1, bounds.Y + 1
+                                            presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                                        }
+
+                                    let pickerRow name =
+                                        waitFor name (fun () ->
+                                            presentation.FocusedListItem
+                                            |> Option.exists (fun item ->
+                                                item.Contains(name, StringComparison.Ordinal)))
+
+                                    let directPath extension path =
+                                        task {
+                                            do! shown ("Files · " + extension)
+                                            do! click pathEntry
+                                            do! presentation.WaitForFocusedMetric(pathEntry, cancellation.Token)
+                                            presentation.Push("\u001b[200~" + path + "\u001b[201~\r")
+                                        }
+
+                                    do!
+                                        Galatea.TestSupport.withAsyncCleanup
+                                            (fun () ->
+                                                task {
+                                                    do!
+                                                        waitFor "client composer" (fun () ->
+                                                            presentation.ScreenContains "Message Galatea"
+                                                            && presentation.ScreenContains
+                                                                "Interface preferences were not loaded")
+
+                                                    Expect.equal
+                                                        createdRenderers.Count
+                                                        0
+                                                        "no renderer created before configuration"
+
+                                                    presentation.Push "/Avatar\r"
+                                                    do! shown "Disabled · Press Enter on Model"
+
+                                                    do! enterSettingsList ()
+
+                                                    presentation.Push "\r"
+                                                    do! shown "Choose Model"
+                                                    do! presentation.WaitForFocusedMetric(tree, cancellation.Token)
+                                                    do! pickerRow "assets/"
+                                                    presentation.Push "\u001b[C"
+                                                    do! shown "model-a.pmx"
+                                                    do! click (button PanelButton.PathExpand)
+                                                    do! presentation.WaitForAbsent("model-a.pmx", cancellation.Token)
+                                                    do! click (button PanelButton.PathActivate)
+                                                    do! shown "model-a.pmx"
+                                                    do! click (button PanelButton.PathBack)
+                                                    do! presentation.WaitForAbsent("model-a.pmx", cancellation.Token)
+                                                    do! click (button PanelButton.PathForward)
+                                                    do! shown "model-a.pmx"
+                                                    do! presentation.WaitForFocusedMetric(tree, cancellation.Token)
+                                                    presentation.Push "\u001b[1;3D"
+                                                    do! presentation.WaitForAbsent("model-a.pmx", cancellation.Token)
+                                                    presentation.Push "\u001b[1;3C"
+                                                    do! shown "model-a.pmx"
+                                                    do! presentation.WaitForFocusedMetric(tree, cancellation.Token)
+                                                    do! pickerRow "profiles/"
+                                                    presentation.Push "\u001b[B"
+                                                    do! pickerRow "model-a.pmx"
+                                                    presentation.Push "\r"
+
+                                                    do!
+                                                        waitFor "avatar enabled" (fun () ->
+                                                            createdRenderers.Count = 1
+                                                            && presentation.ScreenContains
+                                                                "Active · Characters · model-a.pmx")
+
+                                                    let savedA =
+                                                        ClientPreferences.load prefPath |> Result.defaultWith failtest
+
+                                                    Expect.equal
+                                                        (savedA.avatar |> Option.map _.Model)
+                                                        (Some modelA)
+                                                        "tui.json written on disk"
+
+                                                    Expect.isFalse
+                                                        (presentation.ScreenContains
+                                                            "Interface preferences were not loaded")
+                                                        "saving clears the startup error"
+
+                                                    presentation.Resize(120, 40)
+
+                                                    do!
+                                                        presentation.WaitForFocusedMetric(
+                                                            avatarList,
+                                                            cancellation.Token
+                                                        )
+
+                                                    presentation.Push "\u001b[B\u001b[B\u001b[B\r"
+                                                    do! shown "Choose Motion"
+                                                    do! directPath ".vmd, .json" motion
+
+                                                    let savedAvatar () =
+                                                        ClientPreferences.load prefPath
+                                                        |> Result.defaultWith failtest
+                                                        |> _.avatar
+
+                                                    do!
+                                                        waitFor "motion file reloaded" (fun () ->
+                                                            createdRenderers.Count = 2
+                                                            && (snd (created 0)).Disposed
+                                                            && presentation.ScreenContains "Avatar · tui.json")
+
+                                                    Expect.equal
+                                                        (savedAvatar () |> Option.bind _.Motion)
+                                                        (Some motion)
+                                                        "motion path persisted"
+
+                                                    Expect.equal
+                                                        (fst (created 1)).Motion
+                                                        (Some motion)
+                                                        "motion path reaches the renderer"
+
+                                                    do! pickerRow "Motion"
+                                                    presentation.Push "\r"
+                                                    do! shown "Choose Motion"
+                                                    do! click (button PanelButton.PathClear)
+
+                                                    do!
+                                                        waitFor "cleared motion reloaded" (fun () ->
+                                                            createdRenderers.Count = 3
+                                                            && (snd (created 1)).Disposed
+                                                            && presentation.ScreenContains "Avatar · tui.json")
+
+                                                    Expect.isNone
+                                                        (savedAvatar () |> Option.bind _.Motion)
+                                                        "motion cleared on disk"
+
+                                                    Expect.isNone
+                                                        (fst (created 2)).Motion
+                                                        "replacement renderer starts without motion"
+
+                                                    do! pickerRow "Motion"
+                                                    presentation.Push "\u001b"
+
+                                                    do!
+                                                        presentation.WaitForFocusedRegion(
+                                                            "composer",
+                                                            cancellation.Token
+                                                        )
+
+                                                    let liveRenderer = snd (created 2)
+
+                                                    do!
+                                                        waitFor "hot-enabled avatar renders frame" (fun () ->
+                                                            liveRenderer.Count > 0
+                                                            && presentation.ScreenContains "Drag orbit")
+
+                                                    presentation.Push "/Avatar\r"
+                                                    do! shown "Avatar · tui.json"
+                                                    do! enterSettingsList ()
+                                                    do! shown "Drag orbit"
+                                                    presentation.Push "\u001b[B"
+                                                    do! pickerRow "Display"
+                                                    presentation.Push "\u001b[C"
+                                                    do! shown "◂ chars ▸"
+                                                    presentation.Push "\u001b[C"
+                                                    do! shown "Active · Braille · model-a.pmx"
+
+                                                    do!
+                                                        waitFor
+                                                            "Split stage renders Braille alongside Config"
+                                                            (fun () ->
+                                                                liveRenderer.Request.State.Mode = AvatarRenderMode.Braille
+                                                                && presentation.ScreenContains "Drag orbit"
+                                                                && presentation.ScreenContains "◂Config▸")
+
+                                                    Expect.equal
+                                                        (savedAvatar () |> Option.map _.Display)
+                                                        (Some AvatarDisplay.Braille)
+                                                        "display persisted"
+
+                                                    presentation.Push "\r\u001b[B"
+                                                    do! pickerRow "Layout"
+
+                                                    Expect.isFalse
+                                                        (presentation.ScreenContains "Edit · Display")
+                                                        "Enter keeps Display in the list"
+
+                                                    presentation.Push "\u001b[C"
+                                                    do! shown "◂ cinema ▸"
+                                                    do! presentation.WaitForAbsent("Drag orbit", cancellation.Token)
+
+                                                    Expect.equal
+                                                        (savedAvatar () |> Option.map _.Layout)
+                                                        (Some AvatarStageMode.Cinema)
+                                                        "layout persisted"
+
+                                                    presentation.Push "\r"
+
+                                                    Expect.isFalse
+                                                        (presentation.ScreenContains "Edit · Layout")
+                                                        "Enter keeps Layout in the list"
+
+                                                    presentation.Push "\u001b"
+
+                                                    do!
+                                                        waitFor
+                                                            "existing renderer receives Cinema and Braille"
+                                                            (fun () ->
+                                                                liveRenderer.Request.State.Mode = AvatarRenderMode.Braille
+                                                                && liveRenderer.Request.Columns = 120
+                                                                && presentation.ScreenContains " Cinema ")
+
+                                                    Expect.equal
+                                                        createdRenderers.Count
+                                                        3
+                                                        "Layout and Display reuse the renderer"
+
+                                                    Expect.isFalse
+                                                        liveRenderer.Disposed
+                                                        "renderer stays alive after both edits"
+
+                                                    presentation.Push "/Avatar\r"
+                                                    do! shown "Active · Braille · model-a.pmx"
+                                                    do! enterSettingsList ()
+                                                    do! pickerRow "Model"
+                                                    presentation.Push "\r"
+                                                    do! shown "Choose Model"
+
+                                                    do! directPath ".pmx" modelB
+
+                                                    do!
+                                                        waitFor
+                                                            "replacement renderer created and previous renderer disposed"
+                                                            (fun () ->
+                                                                createdRenderers.Count = 4 && liveRenderer.Disposed)
+
+                                                    Expect.equal
+                                                        (fst (created 3)).Model
+                                                        modelB
+                                                        "replacement renderer loads new model"
+
+                                                    Expect.equal
+                                                        (fst (created 3)).Layout
+                                                        AvatarStageMode.Cinema
+                                                        "replacement renderer retains layout"
+
+                                                    Expect.equal
+                                                        (fst (created 3)).Display
+                                                        AvatarDisplay.Braille
+                                                        "replacement renderer retains display"
+
+                                                    // Clear Model path -> disables avatar and disposes the renderer.
+                                                    do!
+                                                        presentation.WaitForNoBounds(
+                                                            button PanelButton.PathClear,
+                                                            cancellation.Token
+                                                        )
+
+                                                    presentation.Push "\r"
+
+                                                    do!
+                                                        waitFor "model picker for clearing" (fun () ->
+                                                            presentation.ScreenContains "Choose Model")
+
+                                                    do! click (button PanelButton.PathClear)
+
+                                                    do!
+                                                        shown
+                                                            "Avatar renderer cleanup failed: fixture cleanup failure"
+
+                                                    do! shown "Disabled · Press Enter on Model"
+
+                                                    Expect.isTrue
+                                                        (snd (created 3)).Disposed
+                                                        "clearing disposes the renderer"
+
+                                                    let cleared =
+                                                        ClientPreferences.load prefPath |> Result.defaultWith failtest
+
+                                                    Expect.isNone cleared.avatar "tui.json cleared on disable"
+
+                                                    // Failure recovery: failing factory keeps saved model editable so user can fix and recover.
+                                                    Volatile.Write(&failModelA, true)
+                                                    presentation.Push "\r"
+
+                                                    do!
+                                                        waitFor "model picker for failure case" (fun () ->
+                                                            presentation.ScreenContains "Choose Model")
+
+                                                    do! directPath ".pmx" modelA
+
+                                                    do!
+                                                        waitFor
+                                                            "init failure reported while Avatar stays visible"
+                                                            (fun () ->
+                                                                presentation.ScreenContains
+                                                                    "Avatar disabled: missing fixture model"
+                                                                && presentation.ScreenContains "Avatar · tui.json")
+
+                                                    Volatile.Write(&failModelA, false)
+                                                    presentation.Push "\r"
+
+                                                    do!
+                                                        waitFor "model picker for recovery" (fun () ->
+                                                            presentation.ScreenContains "Choose Model")
+
+                                                    do! directPath ".pmx" modelB
+
+                                                    do!
+                                                        waitFor "renderer recovered" (fun () ->
+                                                            createdRenderers.Count = 5)
+                                                })
+                                            (fun () ->
+                                                task {
+                                                    cancellation.Cancel()
+                                                    return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                                })
+
+                                    return
+                                        Expect.isTrue
+                                            (createdRenderers |> Seq.forall (fun (_, r) -> r.Disposed))
+                                            "every created renderer is disposed on shutdown"
                                 })
                     } ] ]

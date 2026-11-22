@@ -3,7 +3,9 @@ module Galatea.App.ClientPreferencesTests
 open System
 open System.Diagnostics
 open System.IO
+open System.Text.Json
 open Expecto
+open Galatea.Avatar
 open Galatea.Terminal
 open Galatea.Tui
 
@@ -115,7 +117,134 @@ let tests =
 
                       match ClientPreferences.load path with
                       | Error reason -> Expect.stringContains reason ("$." + removed + " is not a known field") removed
-                      | Ok _ -> failtestf "Removed preference %s was accepted." removed)
+                      | Ok _ -> failtestf "Removed preference %s was accepted." removed
+
+                  let model = JsonSerializer.Serialize(Path.Combine(root, "character.pmx"))
+
+                  for removed in
+                      [ "toons"
+                        "materials"
+                        "font"
+                        "graphics"
+                        "glyphs"
+                        "gpu"
+                        "render_fps"
+                        "output_fps" ] do
+                      File.WriteAllText(path, sprintf """{"avatar":{"model":%s,"%s":null}}""" model removed)
+
+                      Expect.equal
+                          (ClientPreferences.load path)
+                          (Error(sprintf "$.avatar.%s is not a known field" removed))
+                          ("removed avatar field " + removed))
+          testCase "preferences save writes atomically, round-trips avatar options, and enforces safety limits"
+          <| fun () ->
+              temporary (fun root ->
+                  let nestedDir = Path.Combine(root, "nested")
+                  let nested = Path.Combine(nestedDir, "tui.json")
+
+                  let configured: AvatarOptions =
+                      { Model = Path.Combine(root, "character.pmx")
+                        Motion = Some "authored"
+                        Layout = AvatarStageMode.Cinema
+                        Display = AvatarDisplay.Kitty }
+
+                  let prefs: ClientPreferences = { avatar = Some configured }
+                  ClientPreferences.save nested prefs |> ok
+                  Expect.equal (ClientPreferences.load nested |> ok) prefs "saved avatar options round-trip"
+
+                  let fields () =
+                      use stored = JsonDocument.Parse(File.ReadAllText nested)
+
+                      stored.RootElement.GetProperty("avatar").EnumerateObject()
+                      |> Seq.map _.Name
+                      |> Set.ofSeq
+
+                  Expect.equal (fields ()) (set [ "model"; "motion"; "layout"; "display" ]) "four persisted fields"
+
+                  for motion in
+                      [ " AuThOrEd "
+                        Path.Combine(root, "step.VMD")
+                        Path.Combine(root, "motion.json") ] do
+                      let preferences = { avatar = Some { configured with Motion = Some motion } }
+                      ClientPreferences.save nested preferences |> ok
+                      let normalized = (ClientPreferences.load nested |> ok).avatar.Value
+                      let expected = if motion = " AuThOrEd " then "authored" else motion
+                      Expect.equal normalized.Motion (Some expected) "motion persists in canonical form"
+
+                  let defaults =
+                      { configured with
+                          Motion = None
+                          Layout = AvatarStageMode.Split
+                          Display = AvatarDisplay.Auto }
+
+                  let off = { avatar = Some { defaults with Motion = Some " OFF " } }
+                  ClientPreferences.save nested off |> ok
+                  Expect.equal (fields ()) (set [ "model" ]) "defaults and cleared motion are omitted"
+
+                  Expect.equal
+                      (ClientPreferences.load nested |> ok).avatar
+                      (Some defaults)
+                      "omitted values load defaults"
+
+                  ClientPreferences.save nested prefs |> ok
+
+                  let leftovers = Directory.GetFiles(nestedDir, "*.tmp")
+
+                  Expect.isEmpty leftovers "atomic replace leaves no temporary files"
+
+                  let invalid: AvatarOptions =
+                      { configured with
+                          Model = "relative.pmx" }
+
+                  Expect.isError
+                      (ClientPreferences.save nested { avatar = Some invalid })
+                      "invalid avatar options are rejected before writing"
+
+                  Expect.equal
+                      (ClientPreferences.load nested |> ok)
+                      prefs
+                      "rejected save preserves previous valid file"
+
+                  ClientPreferences.save nested ClientPreferences.defaults |> ok
+
+                  Expect.equal
+                      (ClientPreferences.load nested |> ok)
+                      ClientPreferences.defaults
+                      "saving defaults disables avatar cleanly"
+
+                  Expect.isError (ClientPreferences.save "relative/tui.json" prefs) "relative target path refused"
+
+                  let dirPath = Path.Combine(root, "as-dir")
+                  Directory.CreateDirectory dirPath |> ignore
+
+                  Expect.equal
+                      (ClientPreferences.save dirPath prefs)
+                      (Error "Preferences path is a directory.")
+                      "directory target refused"
+
+                  let oversized: AvatarOptions =
+                      { configured with
+                          Model = Path.Combine(root, String.replicate 70_000 "a" + ".pmx") }
+
+                  Expect.equal
+                      (ClientPreferences.save nested { avatar = Some oversized })
+                      (Error "Preferences exceed 64 KiB.")
+                      "oversized preferences refused"
+
+                  if not (OperatingSystem.IsWindows()) then
+                      let link = Path.Combine(root, "tui-link.json")
+                      let target = Path.Combine(root, "real-target.json")
+                      File.WriteAllText(target, "{}")
+                      File.CreateSymbolicLink(link, target) |> ignore
+
+                      for targetExists in [ true; false ] do
+                          if not targetExists then
+                              File.Delete target
+
+                          Expect.equal
+                              (ClientPreferences.save link prefs)
+                              (Error "Preferences file cannot be a link.")
+                              "saving never follows symbolic links")
           testCase "unknown terminal background uses ANSI 16 semantic colors on the default canvas"
           <| fun () ->
               let palette = TerminalTheme.createForBackground None

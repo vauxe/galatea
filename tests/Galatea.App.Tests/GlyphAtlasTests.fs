@@ -23,17 +23,42 @@ let private rejects bytes =
 let tests =
     testList
         "unit.avatar glyph atlas"
-        [ testCase "shipped atlas loads the selected 802-character repertoire and space"
+        [ testCase "shipped atlas contains the 86 modern-terminal templates"
           <| fun _ ->
               let path = Path.Combine(repo, "src/Galatea.App/Avatar/Assets/shaders/glyphs.bin")
               let glyphs = GlyphAtlas.read path
               Expect.sequenceEqual (GlyphAtlas.encode glyphs) (File.ReadAllBytes path) "lossless file round trip"
-              Expect.equal glyphs.Length 803 "802 selected characters and a blank space"
+
+              let blocks = "▀▁▂▃▅▆▇▉▊▋▌▍▎▏▖▗▘▙▚" |> Seq.map int |> Set.ofSeq
+
+              let expected =
+                  [| 0x20
+                     yield! [ 0x2500..0x2503 ]
+                     yield! [ 0x256d..0x2570 ]
+                     yield! blocks
+                     yield! [ 0x25e2..0x25e3 ]
+                     yield! [ 0x1fb00..0x1fb1d ]
+                     yield! [ 0x1fb3c..0x1fb51 ]
+                     yield! [ 0x1fb68..0x1fb6b ] |]
+
+              Expect.equal glyphs.Length 86 "the default repertoire fits in one 128-lane workgroup"
+              Expect.sequenceEqual (glyphs |> Array.map _.Codepoint) expected "selected codepoints in atlas order"
+
+              let masks = glyphs |> Array.map _.Coverage |> Set.ofArray
+              Expect.equal masks.Count glyphs.Length "masks are unique"
 
               for glyph in glyphs do
                   Expect.equal glyph.Coverage.Length 128 "8x16 coverage"
                   Expect.equal (TextWidth.measure (Char.ConvertFromUtf32 glyph.Codepoint)) 1 "single terminal column"
                   Expect.equal glyph.Imported (glyph.Codepoint <> 32) "only the baseline is synthetic"
+
+                  Expect.equal
+                      (glyph.Coverage |> Array.forall (fun a -> a = 0uy || a = 255uy))
+                      (glyph.Codepoint = 32 || blocks.Contains glyph.Codepoint)
+                      "space and blocks use binary coverage, and the remaining templates retain graded coverage"
+
+                  let complement = glyph.Coverage |> Array.map (fun a -> 255uy - a)
+                  Expect.isFalse (masks.Contains complement) "a foreground/background swap covers the complement"
 
                   if glyph.Codepoint <> 32 then
                       Expect.isTrue (glyph.Coverage |> Array.exists ((<>) 0uy)) "visible selected character"

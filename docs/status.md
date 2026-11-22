@@ -36,11 +36,56 @@ The [client architecture](../src/Galatea.App/Tui/README.md) and [terminal scope]
 
 - The host and terminal client ship together and use strict JSON decoding on both sides. Revisit compatibility when a separately released client is planned. WebUI and separately packaged clients are unimplemented.
 - Attachments without displayable text appear as references. The terminal can load complete retained record text incrementally.
-- A new conversation in the terminal client uses the launch directory; the client has no directory picker. Start the client in the intended directory.
+- A new conversation starts in the launch directory. The Config tab can set its working directory before sending.
 - `@path` completion lists the local working directory, so it assumes the client runs on the host's machine.
 - Ordinary key events carry no reliable paste identity; timing-based paste detection is out of scope.
 - Shell output sharing has a message-size limit below the capture limit; oversized results stay local and the refusal is visible.
 - Glyph width, font fallback, contrast, clipboard interoperability, and accessibility require real-terminal acceptance.
+
+### Settings redesign
+
+Stage 1 was reviewed in the working tree based on `7e507db`. The drawer redesign builds on that work.
+
+| ID | Acceptance criteria | Implementation | Acceptance evidence |
+|---|---|---|---|
+| UI1 | Config separates Session and Global with headings that navigation skips. Avatar shows live status, asset settings, and display settings. Stage 1 used a fifth tab for Avatar. D1 supersedes that placement. | `SettingsPanel`, `InspectorDeck`, and terminal list controls. | Passed keyboard tab traversal, pointer heading selection, and Avatar state checks in `ClientPathPickerTests` and `AvatarTests`. |
+| UI2 | Path settings open a local tree picker with expand and collapse, folder history, filtering, direct paths, and field-specific confirmation. Confirm and cancel restore the originating row. | `ClientPathPicker`, `PathPickerPanel`, and `PathPickerIO`. | Passed transition, filesystem, and virtual terminal tests in `ClientPathPickerTests`. |
+| UI3 | The terminal journey selects a model and a motion file, saves `tui.json`, and reloads the avatar live. The motion file replaces the material profile in this criterion because Stage 1 removes material selection from preferences. | The picker uses the existing preference save and renderer lifecycle. | The keyboard and pointer journey at 80×24 and 120×40 in `AvatarTests` covers PMX and motion fixtures, live presentation changes, and cleanup with a fake renderer. Real-window and native GPU acceptance remain open. |
+| UI4 | Picker navigation, confirmation, and toggle controls keep their positions as the directory loads and the selected row changes. | `PathPickerPanel` puts persistent controls above the tree and reserves a single status row. `TerminalClientView` reserves the available drawer height across picker states. | `ClientOwnerTests` passes control-bound comparisons across loading, error, empty, and populated frames, toggle states, and selection changes. `AvatarTests` clicks Clear immediately after opening a new picker. |
+| UI5 | Folder pickers preview and filter files. Only a folder can be confirmed. | `PathPicker`, `PathPickerPanel`, and `ClientPathPicker`. | `ClientPathPickerTests` filters folders and files and verifies that activating a preview leaves the picker open. |
+| UI6 | New navigation and dismissal cancel an in-flight read. An unexpected read failure leaves subsequent requests usable. | `TerminalClientRuntime` links cancellation to the current request. `ClientPanels` clears the read when covering the picker. | `ClientOwnerTests` blocks reads to verify cancellation on replacement and dismissal, injects a security exception, and completes the next read. |
+| UI7 | Scrolling up reveals preceding section headings when they fit. Navigation from an empty picker with an empty filter restores tree focus when there are entries. | `UiPrepare` and `ClientNavigation`. | `UiLayoutTests` checks multiple consecutive headings in one-, two-, and three-row viewports. `ClientPathPickerTests` covers Back, Forward, Parent, and Home. |
+| UI8 | Global path pickers require a versioned Config snapshot. | `ClientPathPicker.openSetting` shows a notice while settings are unavailable. | `ClientPathPickerTests` verifies the refusal before loading and a versioned edit after loading. |
+| UI9 | Home paths normalize before navigation. Bad entries and dangling links leave the other rows usable. A saved alternate-case path highlights the enumerated path on non-Linux hosts. | `PathPickerIO`. | `ClientPathPickerTests` passes the WSL filesystem cases, including a link that raises an I/O error. The alternate-case highlight fixture still needs execution on a non-Linux host. |
+| UI10 | PMX shared Toon slots always use the built-in ramps within the shared texture budget. | `Model.load` and [Avatar rendering and display](avatar.md#enable-the-avatar). | `AvatarTests` checks all ten ramps, slot reuse, mixed-case local texture lookup, and budget reservation before decoding. `ClientPreferencesTests` checks strict rejection of the removed field. `ClientSettingsTests` checks that edits to Motion and Model preserve the other options. Native GPU appearance remains open. |
+| UI11 | `tui.json` accepts only `model`, `motion`, `layout`, and `display` for Avatar. Saves omit defaults. | `AvatarOptions` and `ClientPreferences`. | `ClientPreferencesTests` checks removed keys, default omission, and motion round-trips. `AvatarTests` checks path validation and display values. |
+| UI12 | Model and Motion use the picker. Motion also steps between off and authored. Layout and Display apply by arrow key on the current renderer. | `SettingsPanel`, `PathPicker`, `AvatarInteraction`, and `TerminalClientRuntime`. | `ClientSettingsTests`, `ClientPathPickerTests`, and the Avatar settings TUI integration journey cover save, input, and renderer lifetimes. |
+| UI13 | The terminal worker uses automatic materials and GPU selection, the packaged glyph atlas, and default render and UI frame pacing. | `WorkerProcess`, `AvatarView`, and `UiApp`. | Unit tests cover frame pacing and the worker protocol. `AvatarWorkerTests` passed the Unix-socket IPC smoke test on WSL. Physical GPU acceptance and native rendering captures remain open. |
+| UI14 | Inline avatar edits remain open for validation or save failures. A successful save clears the submitted edit and preserves newer text. | `ClientEditors` opens the inline edit. `ClientSettingsActions` validates it and matches completion to the originating panel and editor revision. | `ClientOwnerTests` passes retry after an unexpected save failure. `ClientSettingsTests` passes validation, successful completion, and preservation of a newer edit. |
+
+On Linux through WSL, `dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1` completed with zero warnings and zero errors.
+The Fantomas formatting check, `SourceChecks.fsx`, F# analyzers (`AnalyzeFSharpProject`), and NuGet vulnerability audit (`dotnet run --project tools/Build -- --target audit`) all passed.
+The unit suites passed 712 tests and ignored two Windows-only tests.
+`Galatea.Agent.Tests` passed 36, `Galatea.App.Tests` passed 571 and ignored two, `Galatea.Build.Tests` passed 22, and `Galatea.Terminal.Tests` passed 83.
+
+### Inspector and drawers
+
+| ID | Acceptance criteria | Implementation | Acceptance evidence |
+|---|---|---|---|
+| D1 | Status and Config are the two Inspector tabs. Config contains Session, provider-specific Global, and model-dependent Avatar settings. Filter searches visible rows. | `InspectorDeck`, `StatusPanel`, `SettingsPanel`. | `ClientSettingsTests` checks the deck, visibility, filtering, and edit routing. |
+| D2 | Drawers measure content, anchor to the pane bottom at full width, and leave compact transcript space above them. A wide Split stage stays visible. | `TerminalLayout`, `TerminalClientView`. | `ClientLayoutStateTests` checks frame geometry. `AvatarTests` exercises live updates with an injected renderer. |
+| D3 | Tools presents a searchable checklist, toggles with Enter and Space, and returns to the originating row. | `ToolsPanel`, `ClientSettingsActions`, `ClientNavigation`. | `ClientControlPanelTests` and `ClientJourneyTests` check keyboard toggles and return navigation. |
+| D4 | Model opens a compact picker with a catalog, effort shortcuts, custom editing, Session apply, and a versioned default save. | `ModelPickerPanel`, `ClientSettingsActions`. | `ClientControlPanelTests` and `TerminalInteractionTests` cover keyboard input and emitted requests. |
+| D5 | Config focuses Filter, Status focuses the tabs, and Avatar focuses Model. Inspector shortcuts, checklist focus, and picker returns work by keyboard. | `ClientNavigation`, `TerminalPanels`. | `ClientSettingsTests`, `ClientPathPickerTests`, and `ClientJourneyTests` cover focus and return paths. |
+| D6 | Focus traversal stays in the bottom drawer until dismissal. The visible transcript is passive while the drawer is open. | `TerminalClientView` scopes focus and pointer input to the drawer through `UiFocus` and `UiApp`. | `TerminalLayoutInteractionTests` passes the Help traversal and Escape return journey. Real-terminal acceptance remains open. |
+
+The Stage 2 review covered the drawer redesign and the regression fixes for UI4, UI14, and D6 in the working tree based on `7e507db`.
+On WSL, `dotnet run --project tools/Build -- --target full` passed 374 integration and end-to-end tests, with zero skipped and zero failed.
+The integration suites passed 20 Agent, 7 Build, 240 App, and 61 Terminal tests. The end-to-end suites passed 32 Agent and 14 App tests.
+App integration covered Unix-socket IPC in `AvatarWorkerTests` and the real PTY workflow in `TerminalPtyTests`.
+`ClientOwnerTests` and `TerminalLayoutInteractionTests` also passed.
+
+Real-window terminal interaction and IME acceptance, the UI9 alternate-case highlight fixture on non-Linux hosts, physical GPU acceptance, and native rendering captures remain open.
 
 ### Terminal rendering and avatar
 
@@ -52,7 +97,7 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
 - A blocked terminal can prevent escape-based mode restoration, even when operating-system terminal settings are restored.
   Cleanup defaults remain unqualified for terminals without mode reporting or private mode save and restore.
 - Terminals without color-change notifications retain startup colors. IME composition still needs acceptance.
-- Avatar settings are read at client startup.
+- Avatar settings load at client startup and can be edited live in the Avatar group in Config.
 - Avatar presentation is terminal-only; experimental graphical windows and their command and configuration interfaces have been removed.
 - Same-frame source and reconstructed-character captures are implemented, including asset fingerprints and separate pixel timing.
   Material profiles (and deterministic topological studio inference on unprofiled humanoid rigs) supply material roles, procedural HDR studio reflections, lossless PMX `.spa`/`.sph` sphere-map fusion, single-map PCSS soft shadows, paired-sample screen-space contact AO, selective HDR bloom, AgX gamut-compressing tone mapping, interior same-material subpixel luma-contrast anti-aliasing, foreground-protected `Close` portrait bokeh depth-of-field, eight-tap screen-space hair-to-face drop shadows, depth-offset screen-space warm/cool silhouette rim light, occluded eyebrow/eyelash `seeThrough` bangs transmission, eye-centered cranial normal smoothing, real-time 3D analytic facial SDF (with optional external `sdfMap` override) and tangent-space `normalMap` textures, skin terminator subsurface scattering, sawtooth Kajiya-Kay dual-lobe hair highlights, upper-eyelid eye shadow with concave iris parallax and dual cornea catchlights, Charlie cloth sheen, and 4× MSAA inverted-hull geometry outlines (using position-welded smooth normals and PMX per-vertex `EdgeScale`) paired with albedo-tinted internal contours.
@@ -67,11 +112,10 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
   Three optional expression names are absent, and this model has no secondary-motion profile.
 - Adaptive texel-snapped shadow volumes and golden-angle Vogel disk sampling improve portrait shadow density and eliminate grid banding in single-map PCSS soft shadows, though finite samples and depth-map resolution still limit contact precision around tightly layered hair, neck, and collar geometry.
 - Local Windows Terminal 1.24 captures cover 80×24 and 120×36 avatar grids with CaskaydiaMono Nerd Font at 16 points.
-  All 803 candidate characters advance one cell; captured glyphs show no unexpected empty or missing-control matches.
-  An optional `avatar.font` path rasterizes supported glyphs from a user-supplied TTF or OTF font into an exact 8×16 coverage atlas via SkiaSharp at startup, excluding missing glyphs so the fitter never emits `.notdef` boxes; automatic terminal font auto-detection without a configured path remains unsupported.
-  An optional `avatar.glyphs: "braille"` setting renders colored Unicode Braille characters (`U+2801`–`U+28FF` and `U+0020`), a visible 1-row footer strip below the 3D pixel area exposes mouse hints alongside clickable `[Chars]`/`[Braille]`/`[Graphics]`, `[Split]`/`[Cinema]`/`[Full]`, and contextual `[Reset]` pills (also reachable via `Render mode` and `Stage layout` in `/` or `Ctrl+P`), and `Full` mode displays live assistant subtitles while automatically expanding the bottom composer on direct typing (`Type-to-Chat`) and collapsing back to full screen after send without dedicated global shortcut keys.
-  `avatar.graphics` defaults to `"auto"` (falling back to character rendering when neither Kitty PNG nor Sixel is available, or off when `avatar.glyphs` is `"braille"`; explicit `false`, `"kitty"`, or `"sixel"` overrides probing) and emits Kitty graphics protocol PNG placements or adaptive 64-color Sixel DCS bitmaps scaled to reported `CSI 16 t` cell-pixel dimensions outside DEC mode 2026 synchronized text blocks while preserving cell hit-testing and clearing placements under modal scrims; iTerm2 inline image protocol is not implemented, and real-terminal Kitty, Sixel, and Braille acceptance across third-party desktop terminal windows remains open.
-  Temporal fitting bounds current-frame error while penalizing changes in the displayed reconstruction and retaining history across continuous small camera drags.
+  These captures predate the 86-glyph Chars atlas and Oklab halftone Braille. Real-terminal and physical-GPU acceptance for the current fitting remains open.
+  The optional `avatar` preferences contain `model`, `motion`, `layout`, and `display`. The default `auto` display chooses Kitty, Sixel, or Chars according to terminal capabilities. Braille can be selected explicitly.
+  Kitty and Sixel output use reported cell pixel dimensions and preserve cell hit-testing. Real-terminal Kitty, Sixel, and Braille acceptance across third-party desktop terminal windows remains open.
+  Chars penalizes reconstruction changes within a current-frame error bound. Braille retains individual dots near their Bayer thresholds.
   Studio reflection integration runs during the native build; driver initialization and first submission still delay the first frame.
   Other font configurations, physical keyboard translation, and human IME operation remain unqualified.
   Cross-cell optimization and approximate candidate indexing are unimplemented.
@@ -81,6 +125,14 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
 - Supersampled rendering and cell-pixel graphics output are qualified only on a discrete GPU through WSL; integrated GPUs and real-terminal presentation of the larger graphics payloads remain unqualified.
 - GPU submission and readback remain serial. Pipe transfers, selected snapshots, and UI composition still allocate.
   System-wide driver failures and operating-system I/O remain outside the renderer's bounded cleanup waits.
+
+Character fitting was reviewed in the working tree based on `7e507db`.
+
+| ID | Acceptance criterion | Implementation and evidence |
+|---|---|---|
+| CF1 | Braille keeps a dark stage through silhouettes and interiors and stabilizes individual dots as the model moves. | `adaptive.wgsl` uses Oklab halftone fitting. On Vulkan llvmpipe, 15 fixtures cover the stage tint, adjacent Bayer phases, local detail, and hysteresis. In `check-stability.fsx`, Braille dot changes fell from 1,520 to 1,218 across 90 frame transitions. Six offline model views retained a dark background. |
+| CF2 | Chars ships 86 selected geometric glyphs with their original 8×16 coverage. | `curated-font-samples.json` and `glyphs.bin` preserve every selected sample byte. The exporter reproduces the atlas byte-for-byte. The llvmpipe Oklab oracle passed all 2,322 shipped-glyph fits, including graded arcs and diagonals, and 54 synthetic-glyph fits. |
+| CF3 | Managed checks and the character stability regression pass. | The solution build, Fantomas, source boundaries, F# analyzers, and 707 unit cases passed. Two Windows-specific unit cases were skipped on Linux. Vulkan llvmpipe passed 94 renderer cases and 12 stability checks. Integration and e2e acceptance remain open. |
 
 ## Deployment limits
 
@@ -201,7 +253,7 @@ Items B1–B16, R1, R6, and P3 name files of the old Runtime and App as they wer
 | T1 | Slash-command acceptance and Enter routing run through `ClientTransition.update`, not view closures. | implemented in `CommandSuggestions` and `ClientTransition.update`. Suggestions carry typed actions. Composer Enter and Tab, pointer acceptance, and omni-palette acceptance use the current snapshot. Coverage includes pure transitions, the slash and Settings journey, and the PTY command paths. Real-window acceptance remains open. |
 | T2 | Each panel has one state representation; the type-erased panel data union and its silent mismatch path are removed. | implemented in `PanelState` and `ClientPanels`. Typed replies update the active or covered panel that owns the request. Sessions holds its results and filters in that panel. A dismissed browser starts fresh on reopen. Tests cover covered replies, stale gestures, and independent filters and scroll positions in nested browsers. Real-window acceptance remains open. |
 | T3 | Focus return uses one mechanism with typed keys and consistent identifiers. | implemented in `FocusReturn`, `ClientPanels`, `ClientNavigation`, and `PanelControlKey`. The covered panel stack stores focus with each panel, including when `@` completion covers a docked gate. Originating surfaces, the omni palette, and search bookmarks keep their own return information. Buttons and editors use semantic identities. List and key-value rows carry explicit tones. Tests cover nested focus return, row labels with internal spacing, keyboard and pointer navigation, and PTY interaction. Real-window acceptance remains open. |
-| T4 | Preference persistence is proportionate to its single field; runtime mutable state does not duplicate snapshot state. | implemented in `AvatarInteraction`, `ClientTransition.update`, and `ClientComposer.avatarLayout`. Startup reads avatar preferences once. Stage, composer, diagnostics, render mode, pause, and camera controls live in the snapshot. Coverage includes pure transitions and fake-renderer keyboard, pointer, and graphics journeys. Drag tests use the drawable canvas height with and without the footer. Real-window acceptance remains open. |
+| T4 | Preference persistence is proportionate to its single field; runtime mutable state does not duplicate snapshot state. | implemented in `ClientPreferences`, `ClientTransition.update`, and `TerminalClientRuntime`. The client loads avatar preferences from `tui.json` at startup and saves and applies edits from the Avatar group in Config live. Stage, composer, diagnostics, render mode, pause, and camera controls live in the snapshot. Coverage includes pure transitions and fake-renderer keyboard, pointer, and graphics journeys, including live edits and renderer failure recovery. Drag tests use the drawable canvas height with and without the footer. Real-window acceptance remains open. |
 
 ### Concurrent hosts
 
