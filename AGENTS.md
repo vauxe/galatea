@@ -28,73 +28,67 @@ The [source maps](README.md#documentation) identify implementation files.
 
 ## Implementation rules
 
-- Parse external input once; pass typed values inside the boundary.
+- Parse external input once and use typed values internally. Model mutually exclusive states with
+  discriminated unions carrying case-specific data. Avoid option-heavy records, string-encoded
+  state, and type-erased containers for those states.
 - Return `Result` for expected refusals. Use exceptions for bugs and failed I/O.
-- Give each mutable state and resource one owner. Bound queues and I/O.
-- Keep decisions pure and transaction reads and writes together.
-- Use modules for logic and concrete owner types for resource lifetimes.
-- Keep each contract in one place. Add public APIs and configuration only for a concrete consumer.
+- Give mutable state and resources one owner each. Bound queues and I/O.
+- Keep decisions pure and transaction reads and writes together. Build views from explicit snapshots.
+  Keep their closures free of mutable state reads.
+- Use small logic modules that depend on earlier definitions in F# compile order. Limit mutual
+  recursion to small groups. Use concrete owner types for resource lifetimes.
+- Keep one definition per contract and reuse its types in codecs. Avoid shadow DTOs. Add pre-release
+  version fields only for a compatibility baseline.
+- Require measurements to justify caches and custom parsers. Add public APIs and configuration only
+  for a concrete consumer.
 
 ## Complete multi-step changes
 
-Keep the agreed deliverables and acceptance criteria under stable identifiers.
-Read the complete inventory when starting or resuming work. A conversation summary or a successful build does not replace it.
-
-Track implementation and acceptance separately. Record the implementation location, reviewed code revision,
-and relevant structural, automated, and manual evidence before closing an item.
-Keep partial, unreviewed, and untested requirements open. Existing commits do not establish completeness.
-Update the inventory with each affected change; retain the original criteria when recording progress.
-
-Record a proposed scope change against its original requirement, with its reason and consequences.
-Do not silently drop a deliverable or count a deferred item as complete.
-Routine implementation choices remain within the existing authorization.
-
-Before reporting overall completion, compare every original requirement with the final code revision,
-review the complete diff for regressions, and run the required checks for that revision.
-Report any missing acceptance explicitly; describe partial completion at its actual scope.
+- Give agreed deliverables and acceptance criteria stable IDs. Read the full inventory when starting
+  or resuming work, even after a summary or successful build.
+- Track implementation and acceptance separately. Update affected entries with each change and retain
+  original criteria. Close only complete, reviewed, tested items after recording the implementation
+  location, reviewed revision, and relevant structural, automated, and manual evidence. This applies
+  to committed work too.
+- Record scope proposals against original requirements with reasons and consequences. Retain every
+  deliverable and keep deferred items open. Routine implementation choices stay within existing authorization.
+- Before reporting completion, check every original requirement against the final revision, review
+  the full diff for regressions, and run required checks on that revision. Report unmet acceptance
+  criteria and the actual scope completed.
 
 ## Documentation rules
 
-- Give each document one primary job.
-  README owns first launch and navigation; AGENTS owns development workflow; CONTRIBUTING owns contribution procedure; SECURITY owns security policy.
-  Architecture explains design choices. Subsystem documents own exact contracts and procedures.
-- Write plain, direct English with active voice and one topic per paragraph.
-  Prefer short sentences; use a longer one to explain a cause or trade-off clearly.
-  Use sentence-case English headings.
-- Define project terms on first use. Keep real type and field names in code style;
-  explain them in ordinary language and distinguish digests from summaries.
-- State behavior before explaining details or reasons. Use established terms consistently,
-  including in translations; retain English technical terms when clearer.
+- Give each document one job. README owns first launch and navigation. AGENTS owns development
+  workflow, CONTRIBUTING contribution procedure, and SECURITY security policy. Architecture
+  explains design choices. Subsystem documents own exact contracts and procedures.
+- Write plain, active English with sentence-case headings and one topic per paragraph. Prefer short
+  sentences unless a longer one clarifies a cause or trade-off.
+- State behavior first. Define project terms on first use. Distinguish digests from summaries.
+  Format actual type and field names as code and explain them plainly. Use established terms
+  consistently across translations and retain English technical terms when clearer.
 - Give each contract one owning document and link to it. Check root summaries and links when it changes.
-  Architecture and subsystem design documents define intended behavior.
-  README launch instructions, configuration, operations, shell, sandbox, avatar, and security describe running code.
-  Only `docs/status.md` records implementation or acceptance gaps; update it when those gaps change.
-- English documents are the committed source. Optional `*.zh-CN.md`
-  translations stay local and are not required or checked by CI.
-- Keep entry points and policy at the repository root. Put detailed subsystem
-  material under `docs/` or beside the subsystem.
-- `src/Galatea.App/Instructions.md` contains bundled runtime instructions,
-  not contributor documentation.
-- Do not invent retrospective ADRs. Record a new ADR only when an actual,
-  expensive-to-reverse decision is made and after matching an established
+- Architecture and subsystem design documents define intended behavior. README launch instructions,
+  `docs/configuration.md`, `docs/execution.md`, `docs/avatar.md`, and `SECURITY.md` describe running code.
+  Record and update implementation and acceptance gaps only in `docs/status.md`.
+- Commit English source documents. Optional `*.zh-CN.md` translations stay local and CI omits them.
+- Keep entry points and policy at the root and subsystem details in `docs/` or beside the subsystem.
+  Reserve `src/Galatea.App/Instructions.md` for bundled runtime instructions.
+- Record ADRs only as actual, expensive-to-reverse decisions are made, following an established
   repository convention.
 
 ## Store compatibility
 
-A compatibility baseline is a stored format whose data must remain usable, including internal-use data.
-Before changing persisted data, identify the compatibility baseline.
-Increment `schemaVersion` in `src/Galatea.Agent/Store.fs` (SQLite `user_version`) when SQL, stored records, or codecs become incompatible with that baseline.
-Keep the version unchanged for compatible changes.
-
-Within one unpublished change, use one new version while no intermediate format requires continued use.
-Use fresh temporary stores when testing intermediate formats.
-If intermediate data must remain usable, treat its format as another compatibility baseline.
-Do not reuse a version that identifies a compatibility baseline.
-
-Before the first public release, define the supported storage baseline.
-Add migrations only for formats that need continued use with newer builds.
-Keep strict format and record validation instead of guessing missing fields.
-[Store and backup](docs/configuration.md#store-and-backup) defines current compatibility checks and preservation procedures.
+- Before changing persisted data, identify the compatibility baseline, the stored format whose data
+  must stay usable even for internal use. Increment `schemaVersion` in `src/Galatea.Agent/Store.fs`
+  (SQLite `user_version`) for SQL, stored record, or codec changes incompatible with a baseline.
+  Keep the version for compatible changes.
+- Use one new version per unpublished change while intermediate formats need no continued use. Test
+  them in fresh temporary stores. Treat any intermediate format that must stay usable as another
+  baseline. Never reassign a baseline's version.
+- Define the supported storage baseline before the first public release. Add migrations only for
+  formats that must work with newer builds. Validate formats and records strictly. Reject missing
+  required fields.
+- See [Store and backup](docs/configuration.md#store-and-backup) for compatibility checks and preservation.
 
 ## Build, test, and run
 
