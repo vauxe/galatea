@@ -54,6 +54,7 @@ type ToolContext =
 type ToolAdapter =
     {
         spec: ToolSpec
+        source: string
         kind: ToolKind
         /// How long a step waits for the result before the call continues in the background.
         inlineWait: TimeSpan
@@ -78,7 +79,7 @@ type Classifier = ClassifyRequest -> CancellationToken -> Task<Result<Verdict * 
 
 [<RequireQualifiedAccess>]
 type Event =
-    | MessageAppended of Message
+    | MessageAppended of StoredMessage
     | Delta of SessionId * reasoning: bool * text: string
     | TaskChanged of TaskRecord
     | PermissionRequested of TaskRecord

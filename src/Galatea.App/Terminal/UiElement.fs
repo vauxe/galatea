@@ -112,6 +112,7 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
 
     member _.Focus = focus
     member _.Bounds = defaultArg bounds Rect.Empty
+    member val internal SelectedListIndex: unit -> int option = (fun () -> None) with get, set
 
     /// Bind a key, replacing any earlier binding of the same key.
     member this.Bind(press: KeyPress, action: unit -> unit, ?role: BindingRole) =
@@ -200,7 +201,6 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
     member _.Width = bounds.Width
     member _.Height = bounds.Height
     member _.Bounds = bounds
-    member _.Visible = visible
     member _.Buffer = buffer
 
     /// Write text at an element-relative position. Returns the relative column

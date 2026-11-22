@@ -13,6 +13,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
+open Galatea.Agent
 open Galatea.App.Providers
 open Galatea.App.Transport
 open Expecto
@@ -40,9 +41,7 @@ let private text name (value: JsonElement) =
     value.GetProperty(name: string).GetString()
 
 let private hasId id (value: JsonElement) =
-    match value.TryGetProperty "id" with
-    | true, value -> value.GetString() = id
-    | _ -> false
+    Galatea.Tui.ClientJson.notificationId value = Some id
 
 let private alive pid =
     let path = $"/proc/%d{pid}/stat"
@@ -140,6 +139,7 @@ type private Client(data, work) =
 
             return
                 (awaited4).GetProperty("items").GetProperty("entries").EnumerateArray()
+                |> Seq.map (fun entry -> entry.GetProperty "snapshot")
                 |> Seq.toList
         }
 
@@ -510,6 +510,63 @@ let tests =
                                             "diagnostics do not replace broken configuration"
                                 })
 
+                    }
+
+                testCaseTask "the launching client reports errors before background detachment"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let claim = BackendDiscovery.claimSupervisor root |> Result.defaultWith failtest
+                            claim.Dispose()
+                            let log = BackendDiscovery.supervisorLog root
+                            Directory.CreateDirectory log |> ignore
+
+                            let! code, output, errors = command root root [ "list" ]
+                            Expect.equal code 2 "failure to open the supervisor log prevents startup"
+                            Expect.isEmpty output "startup diagnostics go to stderr"
+                            Expect.stringContains errors log "the launch reports the child's startup failure"
+                        })
+
+                testCaseTask "a detached Linux host redirects its native standard descriptors"
+                <| fun () ->
+                    task {
+                        if OperatingSystem.IsLinux() then
+                            do!
+                                withDirectory (fun root ->
+                                    task {
+                                        use child = start root root [ "host"; "--background" ]
+                                        child.StandardInput.Close()
+
+                                        return!
+                                            Galatea.TestSupport.withAsyncCleanup
+                                                (fun () ->
+                                                    task {
+                                                        do!
+                                                            waitUntil "background host ready" (fun () ->
+                                                                Fixtures.hasSharedHost root)
+
+                                                        let descriptor fd =
+                                                            FileInfo($"/proc/%d{child.Id}/fd/%d{fd}").LinkTarget
+
+                                                        let log = BackendDiscovery.supervisorLog root
+
+                                                        Expect.equal
+                                                            (descriptor 0)
+                                                            "/dev/null"
+                                                            "native stdin reaches EOF"
+
+                                                        Expect.equal
+                                                            (descriptor 1)
+                                                            log
+                                                            "native stdout survives the launcher"
+
+                                                        Expect.equal
+                                                            (descriptor 2)
+                                                            log
+                                                            "native stderr survives the launcher"
+                                                    })
+                                                (fun () -> stopHost child)
+                                    })
                     }
 
                 testCaseTask "CLI guidance preserves explicit registration selection and does not expose tokens"
@@ -1334,13 +1391,16 @@ let tests =
                                                     let! observed =
                                                         first.Until(fun item ->
                                                             text "kind" item = "session"
-                                                            && (match item.TryGetProperty "title" with
+                                                            && (match
+                                                                    item.GetProperty("snapshot").TryGetProperty
+                                                                        "title"
+                                                                with
                                                                 | true, title -> title.GetString() = "共同会话"
                                                                 | false, _ -> false))
 
 
                                                     Expect.equal
-                                                        (text "session" observed)
+                                                        (text "session" (observed.GetProperty "snapshot"))
                                                         session
                                                         "other client sees the update"
 
@@ -1434,6 +1494,60 @@ let tests =
                                             command data root [ "stop" ] |> fun work -> work.Wait()
                                 }
                     }
+                testCaseTask "CLI list and stop drain snapshots across multiple Session pages"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Path.Combine(root, "data")
+                            let selectors = [ for index in 1..40 -> sprintf "session-%02d" index ]
+
+                            try
+                                let! code, _, errors = command data root [ "list" ]
+                                Expect.equal code 0 errors
+
+                                do
+                                    use store = Store.Open(Config.storeDirectory data)
+
+                                    let settings =
+                                        { model = "echo"
+                                          effort = None
+                                          directory = root
+                                          tools = Set.empty
+                                          mode = PermissionMode.Default }
+
+                                    for selector in selectors do
+                                        store.CreateSession(
+                                            settings,
+                                            None,
+                                            None,
+                                            DateTimeOffset.UtcNow,
+                                            SessionId selector
+                                        )
+                                        |> Result.defaultWith failtest
+                                        |> ignore
+
+                                let! code, output, errors = command data root [ "list" ]
+                                Expect.equal code 0 errors
+
+                                let listed =
+                                    output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                                    |> Array.map (fun line -> line.Split('\t')[0])
+
+                                Expect.equal (Set.ofArray listed) (Set.ofList selectors) "all pages complete"
+                                Expect.hasLength listed selectors.Length "each Session appears once"
+
+                                let! code, output, errors = command data root [ "stop"; selectors.Head ]
+                                Expect.equal code 0 errors
+                                Expect.stringContains output selectors.Head "the targeted stop receives its receipt"
+
+                                let! code, _, errors = command data root [ "stop" ]
+                                Expect.equal code 0 errors
+                                do! waitUntil "background host stops" (fun () -> not (Fixtures.hasSharedHost data))
+                            finally
+                                if Fixtures.hasSharedHost data then
+                                    command data root [ "stop" ] |> fun work -> work.Wait()
+                        })
+
                 testCaseTask "concurrent launches share one background host"
                 <| fun () ->
                     task {
@@ -1545,7 +1659,7 @@ let tests =
                                                         events |> Array.find (fun item -> text "kind" item = "host")
 
                                                     Expect.equal
-                                                        (text "mode" host)
+                                                        (text "kind" (host.GetProperty("host").GetProperty "mode"))
                                                         "standalone"
                                                         "the owning script receives its explicit lifetime mode"
 

@@ -30,6 +30,7 @@ module JsonFixture =
 namespace Galatea.Tui
 
 open System.Text.Json
+open Galatea.Protocol
 
 module ClientJson =
     let field (name: string) (element: JsonElement) =
@@ -61,22 +62,24 @@ module ClientJson =
         | Some v when v.ValueKind = JsonValueKind.Array -> v.EnumerateArray() |> Seq.toList
         | _ -> []
 
-    /// The Session and text of a raw `message` notification that stores a model turn.
-    let assistantReply (item: System.Text.Json.JsonElement) =
-        match item.TryGetProperty "kind" with
-        | true, kind when kind.GetString() = "message" ->
-            let message = item.GetProperty "message"
-
-            if message.GetProperty("kind").GetString() = "assistant" then
-                let text =
-                    message.GetProperty("parts").EnumerateArray()
-                    |> Seq.choose (fun part ->
-                        match part.TryGetProperty "text" with
-                        | true, value -> value.GetString() |> Option.ofObj
-                        | _ -> None)
-                    |> String.concat ""
-
-                Some(message.GetProperty("session").GetString() |> nonNull, text)
+    let notificationId (item: JsonElement) =
+        let body =
+            if text "kind" item = "problem" then
+                item.GetProperty "problem"
             else
-                None
-        | _ -> None
+                item
+
+        match field "id" body with
+        | Some id -> id.GetString() |> Option.ofObj
+        | None -> None
+
+    /// The Session and text of a raw `message` notification that stores a model turn.
+    let assistantReply (item: JsonElement) =
+        if text "kind" item <> "message" then
+            None
+        else
+            match HostJson.decode<Notification> item with
+            | Ok(Notification.Message { session = session
+                                        body = MessageContent.Assistant(content, _, _) }) ->
+                Some(session, RecordProjection.textOf content.parts)
+            | _ -> None

@@ -21,12 +21,12 @@ let private assistant input text =
         { model = "m"
           parts = [ Part.Text text ]
           calls = []
-          reasoning = None
+          reasoning = Some(String('r', 40_000))
           native = None
           usage =
             { Usage.zero with
                 input = input
-                output = 10L }
+                output = 50_000L }
           stop = StopReason.Natural }
 
 let private settings =
@@ -80,8 +80,15 @@ let tests =
                           message "c" (Some "b") (user (String('y', 400))) ]
 
                     let request = Context.build settings "" [] path
-                    // 1,000 reported input + 10 output + 100 approximated tokens + framing.
-                    Expect.equal (Context.estimate request) (1_000L + 10L + 100L + 8L) "anchored estimate"
+                    Expect.equal (Context.estimate request) (1_000L + 1L + 8L + 100L + 8L) "replayed text and framing"
+
+                    let addedTool =
+                        { name = "tool"
+                          description = ""
+                          schema = String('s', 8_000) }
+
+                    let grown = { request with tools = [ addedTool ] }
+                    Expect.equal (Context.estimate grown) (2_001L + 1L + 8L + 100L + 8L) "larger fixed prefix"
 
                 testCase "without a report the whole request is approximated"
                 <| fun () ->

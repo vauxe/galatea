@@ -6,7 +6,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private apply action state =
-    (ClientTransition.update 120 40) (ClientEvent.Act action) state
+    (ClientTransition.update) (ClientEvent.Act action) state
 
 let private seeded key session =
     let state = ClientState.create "/project" key
@@ -22,7 +22,7 @@ let private sentHistory effects =
         | _ -> None)
 
 let private answer id state =
-    (ClientTransition.update 120 40)
+    (ClientTransition.update)
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
@@ -40,7 +40,7 @@ let private answerWithEntry id state =
               sequence = 1L
               state = "complete" |} |]
 
-    (ClientTransition.update 120 40)
+    (ClientTransition.update)
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
@@ -50,8 +50,7 @@ let private answerWithEntry id state =
         state
 
 let private receive notification state =
-    (ClientTransition.update 120 40) (ClientEvent.Received notification) state
-    |> fst
+    (ClientTransition.update) (ClientEvent.Received notification) state |> fst
 
 let private projectedIds state =
     let presented = ClientPresentationFixture.initialize 100 40 state
@@ -111,28 +110,20 @@ let tests =
 
                     let historyId, _ = sentHistory effects
 
-                    let send id query state =
-                        apply
-                            (ClientAction.SendRequest(
-                                Request.ReadHistory(
-                                    id,
-                                    { session = "session"
-                                      view = HistoryReadView.Conversation query }
-                                )
-                            ))
-                            state
-                        |> fst
+                    let search = apply (ClientAction.OpenPanel PanelKind.Search) loading |> fst
 
-                    let pending =
-                        loading
-                        |> send
-                            "search"
-                            { ConversationQuery.empty with
-                                query = Some "needle" }
+                    let search =
+                        ClientPanelUpdate.update
+                            PanelOwner.Active
+                            (PanelAction.SetFieldText(PanelField.Query, "needle"))
+                            search
+
+                    let pending, effects = apply (ClientAction.SearchHistory None) search
+                    let searchId, _ = sentHistory effects
 
                     Expect.isTrue pending.pending[historyId].current "a search preserves the transcript request"
 
-                    let searched, _ = answer "search" pending
+                    let searched, _ = answer searchId pending
 
                     Expect.equal
                         searched.conversations["main"].historyRequest
@@ -244,7 +235,7 @@ let tests =
                             loading
 
                     let following, effects =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some first
@@ -258,7 +249,7 @@ let tests =
                     Expect.equal around "record" "queued jump runs despite page failure"
 
                     let failed, effects =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some second
@@ -283,8 +274,7 @@ let tests =
                             (ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly (RecordId.create "record"))))
                             loading
 
-                    let cleared, _ =
-                        apply (ClientAction.ClearReveal(HistoryTarget.recordOnly (RecordId.create "record"))) queued
+                    let cleared, _ = apply ClientAction.JumpToLatest queued
 
                     let completed, effects = answer first cleared
                     Expect.isEmpty effects "cleared jump is not sent"
@@ -335,14 +325,14 @@ let tests =
                             loading
 
                     let disconnected, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "lost") queued
+                        (ClientTransition.update) (ClientEvent.Disconnected "lost") queued
 
                     Expect.isNone disconnected.conversations["main"].historyRequest "disconnect clears active request"
                     Expect.isNone disconnected.conversations["main"].desiredHistoryTarget "disconnect clears jump"
                     let afterLate, effects = answer first disconnected
                     Expect.isEmpty effects "stale reply is ignored"
 
-                    let _, effects = (ClientTransition.update 120 40) ClientEvent.Reconnected afterLate
+                    let _, effects = (ClientTransition.update) ClientEvent.Reconnected afterLate
 
                     Expect.isFalse
                         (effects
@@ -496,7 +486,7 @@ let tests =
                             (HistoryResponseFixtures.notification (
                                 request,
                                 HostJson.serializeToElement
-                                    {| entry = "call:a/open"
+                                    {| record = "a/open"
                                        field = "arguments"
                                        range_start = 0L
                                        range_end = byteCount
@@ -540,7 +530,13 @@ let tests =
                         |> historyPage old None
                         |> fun state -> { state with connected = true }
 
-                    let pending, _ = apply (ClientAction.SendMessage("request", "new message")) initial
+                    let pending, _ =
+                        ClientDrafts.beginMessage
+                            initial.selected
+                            "request"
+                            "new message"
+                            MessageOrigin.Composer
+                            initial
 
                     let withLater =
                         receive (HistoryResponseFixtures.reply "session" "later" 30L "later reply") pending
@@ -565,9 +561,16 @@ let tests =
 
                 testCase "late admission preserves a retained input already loaded from history"
                 <| fun _ ->
-                    for inputState in [ "included" ] do
+                    for inputState in [ ItemState.Included ] do
                         let initial = seeded "main" "session"
-                        let pending, _ = apply (ClientAction.SendMessage("request", "local draft")) initial
+
+                        let pending, _ =
+                            ClientDrafts.beginMessage
+                                initial.selected
+                                "request"
+                                "local draft"
+                                MessageOrigin.Composer
+                                initial
 
                         let retained =
                             [| {| id = "input:new"
@@ -576,7 +579,7 @@ let tests =
                                   text = "retained input"
                                   record = "input-record"
                                   sequence = 20L
-                                  state = inputState
+                                  state = inputState.key
                                   availability = "exact" |} |]
 
                         let loaded = historyPage retained None pending
@@ -600,10 +603,7 @@ let tests =
 
                         Expect.equal item.recordPosition (Some 20L) "late admission does not remove the record position"
 
-                        Expect.equal
-                            item.state
-                            ((WireCases.tryFind<ItemState> inputState |> Option.get))
-                            "receipt preserves the retained input state"
+                        Expect.equal item.state inputState "receipt preserves the retained input state"
 
                 testCase "one history page merges unsorted entries without moving live rows"
                 <| fun _ ->

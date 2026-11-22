@@ -2,6 +2,7 @@ module Galatea.Agent.StoreTests
 
 open System
 open System.IO
+open System.Threading.Tasks
 open Expecto
 open Microsoft.Data.Sqlite
 open Galatea.Agent
@@ -15,17 +16,22 @@ let private settings =
       tools = Set.ofList [ "read"; "shell" ]
       mode = PermissionMode.Default }
 
+let private temporaryDirectory () =
+    Path.Combine(Path.GetTempPath(), "galatea-agent-" + Guid.NewGuid().ToString("N"))
+
+let private cleanDirectory directory =
+    SqliteConnection.ClearAllPools()
+
+    if Directory.Exists directory then
+        Directory.Delete(directory, true)
+
 let private withDirectory (body: string -> unit) =
-    let directory =
-        Path.Combine(Path.GetTempPath(), "galatea-agent-" + Guid.NewGuid().ToString("N"))
+    let directory = temporaryDirectory ()
 
     try
         body directory
     finally
-        SqliteConnection.ClearAllPools()
-
-        if Directory.Exists directory then
-            Directory.Delete(directory, true)
+        cleanDirectory directory
 
 let private user text =
     MessageBody.Input(Source.User, [ Part.Text text ])
@@ -90,17 +96,23 @@ let tests =
                         use store = Store.Open directory
                         let session = created store (settings, None, None, now, None)
                         let client = { id = "client-1"; digest = "d1" }
-                        let first = store.Append(session.id, user "once", now, client)
-                        let again = store.Append(session.id, user "once", now, client)
-                        Expect.equal again.id first.id "same message"
+
+                        let first =
+                            store.Queue(session.id, user "once", now, client) |> Result.defaultWith failtest
+
+                        let again =
+                            store.Queue(session.id, user "once", now, client) |> Result.defaultWith failtest
+
+                        Expect.equal again first "same stored message and sequence"
 
                         match store.Received(session.id, "client-1") with
                         | Some(stored, digest) ->
-                            Expect.equal stored.message.id first.id "received by identity"
+                            Expect.equal stored first "received by identity"
                             Expect.equal digest (Some "d1") "digest recorded"
                         | None -> failtest "the request identity was not recorded"
 
                         Expect.isNone (store.Received(session.id, "other")) "unknown identity"
+                        Expect.hasLength (store.AttachQueued session.id) 1 "admitted once"
                         Expect.hasLength (store.Path session.id) 1 "stored once")
 
                 testCase "queued input attaches after the head in arrival order"
@@ -122,7 +134,11 @@ let tests =
                         Expect.hasLength (store.Path session.id) 2 "queued input is not in the path"
 
                         let attached = store.AttachQueued session.id
-                        Expect.equal (bodies attached) [ user "queued 1"; user "queued 2" ] "arrival order"
+
+                        Expect.equal
+                            (bodies (List.map _.message attached))
+                            [ user "queued 1"; user "queued 2" ]
+                            "arrival order"
 
                         Expect.equal
                             (bodies (store.Path session.id))
@@ -138,11 +154,34 @@ let tests =
                         let session = created store (settings, None, None, now, None)
                         let first = store.Append(session.id, user "one", now)
                         store.Append(session.id, user "two", now) |> ignore
-                        store.MoveHead(session.id, Some first.id)
+                        store.MoveHead(session.id, Some first.message.id)
                         store.Append(session.id, user "edited", now) |> ignore
 
                         Expect.equal (bodies (store.Path session.id)) [ user "one"; user "edited" ] "new branch"
                         Expect.equal (store.Messages session.id).Count 3 "old branch retained")
+
+                testCase "branch membership follows the head through parents"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let other = created store (settings, None, None, now, None)
+                        let first = store.Append(session.id, user "one", now).message.id
+                        let abandoned = store.Append(session.id, user "two", now).message.id
+                        store.MoveHead(session.id, Some first)
+                        let head = store.Append(session.id, user "edited", now).message.id
+                        let foreign = store.Append(other.id, user "elsewhere", now).message.id
+
+                        let queued =
+                            store.Queue(session.id, user "later", now) |> Result.defaultWith failtest
+
+                        Expect.isTrue (store.IsOnBranch(session.id, head)) "the head is on the branch"
+                        Expect.isTrue (store.IsOnBranch(session.id, first)) "the head's parent is on the branch"
+                        Expect.isFalse (store.IsOnBranch(session.id, abandoned)) "the abandoned branch is excluded"
+                        Expect.isFalse (store.IsOnBranch(session.id, foreign)) "another Session's message is excluded"
+                        Expect.isFalse (store.IsOnBranch(session.id, queued.message.id)) "queued input is excluded"
+                        store.MoveHead(session.id, None)
+                        Expect.isFalse (store.IsOnBranch(session.id, first)) "an empty branch has no members")
 
                 testCase "a chosen Session ID is kept and the log carries sequences and queued flags"
                 <| fun () ->
@@ -160,17 +199,85 @@ let tests =
                             "a used ID is refused"
 
                         let first = store.Append(session.id, user "one", now)
-                        let queued = store.Queue(session.id, user "later", now)
+
+                        let queued =
+                            store.Queue(session.id, user "later", now) |> Result.defaultWith failtest
+
                         let log = store.Log session.id
 
-                        Expect.equal (log |> List.map _.message.id) [ first.id; queued.id ] "arrival order"
+                        Expect.equal log [ first; queued ] "insertions return the same sequences and flags as the log"
                         Expect.equal (log |> List.map _.queued) [ false; true ] "queued flag"
                         Expect.isTrue (log[0].sequence < log[1].sequence) "sequences increase"
-                        store.AttachQueued session.id |> ignore
+                        let attached = store.AttachQueued session.id |> List.exactlyOne
+                        Expect.equal attached.sequence queued.sequence "attaching input keeps its sequence"
+                        Expect.equal attached.message.parent (Some first.message.id) "input follows the prior head"
+                        Expect.isFalse attached.queued "attached input clears its flag"
+                        Expect.equal (store.Log session.id) [ first; attached ] "the attached record matches the log")
 
-                        Expect.isFalse
-                            (store.Log session.id |> List.exists _.queued)
-                            "attached input keeps its sequence without the flag")
+                testCaseTask "observing a Session keeps the log and tasks consistent while queued input attaches"
+                <| fun () ->
+                    task {
+                        let directory = temporaryDirectory ()
+
+                        try
+                            use writer = Store.Open directory
+                            use reader = Store.Open directory
+                            let session = created writer (settings, None, None, now, None)
+                            let record = writer.CreateTask(session.id, call "pending", TaskState.Pending)
+
+                            let queued =
+                                writer.Queue(session.id, user "first", now) |> Result.defaultWith failtest
+
+                            Expect.isNone (reader.Observe(SessionId "missing")) "a missing Session has no snapshot"
+
+                            Expect.equal
+                                (reader.Observe session.id)
+                                (Some(session, [ queued ], [ record ]))
+                                "the first input is visible before it attaches"
+
+                            let start =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let writing =
+                                task {
+                                    do! start.Task
+                                    writer.AttachQueued session.id |> ignore
+
+                                    for _ in 2..64 do
+                                        writer.Queue(session.id, user "next", now)
+                                        |> Result.defaultWith failtest
+                                        |> ignore
+
+                                        writer.AttachQueued session.id |> ignore
+                                }
+
+                            let observe () =
+                                let current, log, tasks = reader.Observe(session.id) |> Option.get
+
+                                let head =
+                                    log
+                                    |> List.tryFindBack (fun stored -> not stored.queued)
+                                    |> Option.map _.message.id
+
+                                Expect.equal current.head head "the head is the latest attached input in this snapshot"
+                                Expect.equal tasks [ record ] "the Session's task is visible throughout"
+                                log
+
+                            let reading =
+                                task {
+                                    start.SetResult()
+
+                                    for _ in 1..256 do
+                                        observe () |> ignore
+                                }
+
+                            let! _ = Task.WhenAll [| writing; reading |]
+                            let log = observe ()
+                            Expect.hasLength log 64 "the final snapshot includes every input"
+                            Expect.isFalse (List.exists _.queued log) "all inputs are attached"
+                        finally
+                            cleanDirectory directory
+                    }
 
                 testCase "two hosts share a store but only one owns a root at a time"
                 <| fun () ->
@@ -200,6 +307,53 @@ let tests =
                         use taken = (Ownership.TryClaim(hostB, root.id)).Value
                         Expect.equal taken.Root root.id "released ownership can be claimed")
 
+                testCase "read methods see committed data while another connection holds the writer lock"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let root = created store (settings, None, Some "committed", now, None)
+                        let message = store.Append(root.id, user "attached", now)
+                        let client = { id = "receipt"; digest = "digest" }
+
+                        let queued =
+                            store.Queue(root.id, user "queued", now, client) |> Result.defaultWith failtest
+
+                        let record = store.CreateTask(root.id, call "pending", TaskState.Pending)
+
+                        let database = Path.Combine(directory, "agent.sqlite")
+                        use writer = new SqliteConnection($"Data Source=%s{database};Pooling=False")
+                        writer.Open()
+                        use transaction = writer.BeginTransaction(deferred = false)
+                        use change = writer.CreateCommand()
+                        change.Transaction <- transaction
+                        change.CommandText <- "UPDATE sessions SET title = 'uncommitted';"
+                        change.ExecuteNonQuery() |> ignore
+
+                        Expect.equal ((store.Session root.id).Value.title) root.title "session sees committed title"
+
+                        Expect.equal
+                            (store.Sessions() |> List.map _.title)
+                            [ root.title ]
+                            "sessions see committed title"
+
+                        Expect.isTrue (store.HasQueued root.id) "queued message is visible"
+
+                        Expect.equal
+                            (store.Messages root.id)
+                            (Map.ofList [ message.message.id, message.message ])
+                            "messages are visible"
+
+                        Expect.equal (store.Path root.id) [ message.message ] "path is visible"
+                        Expect.equal (store.LatestSequence root.id) queued.sequence "latest sequence is visible"
+                        Expect.equal (store.Log root.id) [ message; queued ] "log is visible"
+                        Expect.equal (store.Task record.id) (Some record) "task is visible"
+                        Expect.equal (store.Tasks root.id) [ record ] "tasks are visible"
+
+                        Expect.equal
+                            (store.Received(root.id, client.id))
+                            (Some(queued, Some client.digest))
+                            "receipt is visible")
+
                 testCase "recovery settles interrupted tasks without replaying them"
                 <| fun () ->
                     withDirectory (fun directory ->
@@ -221,7 +375,9 @@ let tests =
                         |> ignore
 
                         let running = store.CreateTask(session.id, call "running", TaskState.Running)
-                        store.CreateTask(session.id, call "waiting", TaskState.Waiting) |> ignore
+
+                        store.CreateTask(session.id, call "waiting", TaskState.WaitingForPermission settings.directory)
+                        |> ignore
 
                         Recovery.recover store [ session ] now
 
@@ -261,6 +417,237 @@ let tests =
                             (TaskState.Done(Outcome.Unknown "The host stopped before this task finished."))
                             "running task record")
 
+                testCase "recovery keeps completed outcomes and reports only missing background results"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+
+                        let result =
+                            Outcome.Returned [ Part.Text "done"; Part.Saved(FileRef "results/file", "preview") ]
+
+                        let background = store.CreateTask(session.id, call "bg", TaskState.Done result)
+                        let queued = store.CreateTask(session.id, call "queued", TaskState.Done result)
+                        store.Append(session.id, assistant [ call "bg"; call "queued" ], now) |> ignore
+
+                        for task in [ background; queued ] do
+                            store.Append(
+                                session.id,
+                                MessageBody.Result(task.callId, TaskReply.Started(task.id, task.output)),
+                                now
+                            )
+                            |> ignore
+
+                        store.Queue(
+                            session.id,
+                            MessageBody.Input(Source.Task queued.id, [ Part.Text "already queued" ]),
+                            now
+                        )
+                        |> ignore
+
+                        store.Append(session.id, MessageBody.Summary "past background handles", now)
+                        |> ignore
+
+                        store.Append(session.id, assistant [ call "latest" ], now) |> ignore
+                        let inlineTask = store.CreateTask(session.id, call "latest", TaskState.Running)
+                        store.SetTaskState(inlineTask.id, TaskState.Done result, now) |> ignore
+
+                        Recovery.recover store [ session ] now
+                        let path = bodies (store.Path session.id)
+                        Recovery.recover store [ session ] now
+                        Expect.equal (bodies (store.Path session.id)) path "recovery is idempotent"
+
+                        Expect.contains
+                            path
+                            (MessageBody.Result("latest", TaskReply.Finished result))
+                            "real inline result"
+
+                        Expect.contains
+                            path
+                            (MessageBody.Input(Source.Task background.id, Loop.describeOutcome background result))
+                            "real background result including saved references"
+
+                        Expect.isFalse
+                            (path
+                             |> List.exists (function
+                                 | MessageBody.Input(Source.Task id, _) -> id = queued.id
+                                 | _ -> false))
+                            "the already queued notification is not duplicated"
+
+                        Expect.equal
+                            (store.Task inlineTask.id).Value.finishedAt
+                            (Some now)
+                            "finished timestamp is retained")
+
+                testCase "compaction preserves the initiating turn of copied agent input"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let parent = created store (settings, None, None, now, None)
+                        let origin = store.Append(parent.id, assistant [], now).message.id
+
+                        let child =
+                            store.CreateAgentSession(settings, parent.id, origin, "child work", now)
+                            |> Result.defaultWith failtest
+
+                        let input = store.AttachQueued child.id |> List.exactlyOne
+                        store.AppendSummary(child.id, None, "summary", [ input.message ], now) |> ignore
+                        let copied = store.Path child.id |> List.last
+
+                        Expect.notEqual copied.id input.message.id "compaction creates a new message"
+
+                        Expect.equal
+                            copied.body
+                            input.message.body
+                            "The copied input retains the agent source and prompt."
+
+                        Expect.contains
+                            (store.AgentInputs child.id
+                             |> List.map (fun (input, origin) -> input.message.id, origin))
+                            (copied.id, Some origin)
+                            "the copied input still names the parent turn")
+
+                testCase "recovery preserves the right outcome when the provider reuses a call ID"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let reused = call "reused"
+                        let previous = Outcome.Returned [ Part.Text "old result" ]
+                        let current = Outcome.Returned [ Part.Text "new result" ]
+
+                        let first = store.Append(session.id, assistant [ reused ], now).message.id
+
+                        store.CreateTask(session.id, reused, TaskState.Done previous, turn = first)
+                        |> ignore
+
+                        store.CreateTask(session.id, reused, TaskState.Done previous) |> ignore
+
+                        store.Append(session.id, MessageBody.Result(reused.id, TaskReply.Finished previous), now)
+                        |> ignore
+
+                        store.Append(session.id, assistant [ reused ], now) |> ignore
+                        Recovery.recover store [ session ] now
+
+                        Expect.equal
+                            (store.Path session.id |> List.last |> _.body)
+                            (MessageBody.Result(reused.id, TaskReply.Finished Outcome.Cancelled))
+                            "the second call never started"
+
+                        let third = store.Append(session.id, assistant [ reused ], now).message.id
+
+                        store.CreateTask(session.id, reused, TaskState.Done current, turn = third)
+                        |> ignore
+
+                        Recovery.recover store [ session ] now
+
+                        Expect.equal
+                            (store.Path session.id |> List.last |> _.body)
+                            (MessageBody.Result(reused.id, TaskReply.Finished current))
+                            "the third call finished before its result was paired")
+
+                testCase "recovery rolls back task settlement and results when a notice fails to write"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let running = store.CreateTask(session.id, call "running", TaskState.Running)
+                        store.Append(session.id, assistant [ call "running" ], now) |> ignore
+                        let before = store.Path session.id
+
+                        use db =
+                            new SqliteConnection(
+                                SqliteConnectionStringBuilder(
+                                    DataSource = Path.Combine(directory, "agent.sqlite"),
+                                    Pooling = false
+                                )
+                                    .ToString()
+                            )
+
+                        db.Open()
+                        use command = db.CreateCommand()
+
+                        command.CommandText <-
+                            """CREATE TRIGGER refuse_notice BEFORE INSERT ON messages
+                               WHEN instr(NEW.body, 'recovery notice') > 0
+                               BEGIN SELECT RAISE(ABORT, 'recovery write refused'); END;"""
+
+                        command.ExecuteNonQuery() |> ignore
+
+                        let plan =
+                            { settle = [ running.id, Outcome.Unknown Recovery.interrupted ]
+                              results = [ "running", Outcome.Unknown Recovery.interrupted ]
+                              notices = [ running.id, [ Part.Text "recovery notice" ] ] }
+
+                        Expect.throwsT<SqliteException>
+                            (fun () -> Recovery.apply store session.id plan now)
+                            "notice write fails"
+
+                        Expect.equal (store.Task running.id).Value.state TaskState.Running "settlement rolled back"
+                        Expect.equal (store.Path session.id) before "inserted result and head update rolled back"
+                        Expect.hasLength (store.Log session.id) before.Length "no detached result remains"
+
+                        command.CommandText <- "DROP TRIGGER refuse_notice;"
+                        command.ExecuteNonQuery() |> ignore
+                        Recovery.apply store session.id plan now
+                        Expect.hasLength (store.Path session.id) (before.Length + 2) "retry commits both messages"
+
+                        Expect.equal
+                            (store.Task running.id).Value.state
+                            (TaskState.Done(Outcome.Unknown Recovery.interrupted))
+                            "retry settles task")
+
+                testCase "backup rejects overlapping paths and restores only into absent or empty targets"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        let source = Path.Combine(directory, "source")
+
+                        let original =
+                            use store = Store.Open source
+                            let session = created store (settings, None, None, now, None)
+                            store.Append(session.id, user "retained", now) |> ignore
+                            session.id
+
+                        let nested = Path.Combine(source, "sessions", "backup")
+
+                        for destination in [ source; nested; directory ] do
+                            Expect.isError (Backup.create source destination) destination
+
+                        Expect.isFalse (Directory.Exists nested) "overlap is refused before writing"
+
+                        if not (OperatingSystem.IsWindows()) then
+                            let alias = Path.Combine(directory, "alias")
+                            Directory.CreateSymbolicLink(alias, Path.Combine(source, "sessions")) |> ignore
+                            let destination = Path.Combine(alias, "backup")
+                            Expect.isError (Backup.create source destination) "alias enters the source tree"
+                            Expect.isFalse (Directory.Exists destination) "aliased overlap is refused before writing"
+
+                        let backup = Path.Combine(directory, "backup;copy")
+                        Expect.isOk (Backup.create source backup) "a sibling backup succeeds"
+
+                        let occupied = Path.Combine(directory, "occupied")
+                        Directory.CreateDirectory occupied |> ignore
+                        let existing = Path.Combine(occupied, "user-file")
+                        File.WriteAllText(existing, "keep")
+
+                        for destination in [ backup; Path.Combine(backup, "restore"); directory; occupied; existing ] do
+                            Expect.isError (Backup.restore backup destination) destination
+
+                        Expect.equal (File.ReadAllText existing) "keep" "unrelated contents are intact"
+
+                        Expect.isFalse
+                            (File.Exists(Path.Combine(occupied, "store.lock")))
+                            "refusal does not create a lock"
+
+                        let fresh = Path.Combine(directory, "fresh")
+                        let empty = Path.Combine(directory, "empty")
+                        Directory.CreateDirectory empty |> ignore
+
+                        for destination in [ fresh; empty ] do
+                            Expect.isOk (Backup.restore backup destination) "restore succeeds"
+                            use restored = Store.Open destination
+                            Expect.equal (bodies (restored.Path original)) [ user "retained" ] "history was copied")
+
                 testCase "deleting a Session removes its descendants and files"
                 <| fun () ->
                     withDirectory (fun directory ->
@@ -281,20 +668,32 @@ let tests =
                         Expect.isFalse (Directory.Exists files) "files removed"
                         Expect.isSome (store.Session keep.id) "other Sessions remain")
 
-                testCase "a store with another schema version is rejected unchanged"
+                testCase "a version 1 store is refused without changing its database"
                 <| fun () ->
                     withDirectory (fun directory ->
-                        (Store.Open directory :> IDisposable).Dispose()
+                        Directory.CreateDirectory directory |> ignore
+                        let database = Path.Combine(directory, "agent.sqlite")
 
                         do
-                            let database = Path.Combine(directory, "agent.sqlite")
                             use connection = new SqliteConnection("Data Source=" + database + ";Pooling=False")
 
                             connection.Open()
                             use command = connection.CreateCommand()
-                            command.CommandText <- "PRAGMA user_version = 99;"
+                            command.CommandText <- "PRAGMA user_version = 1; CREATE TABLE preserved(value TEXT);"
                             command.ExecuteNonQuery() |> ignore
 
-                        Expect.throwsT<InvalidDataException>
-                            (fun () -> (Store.Open directory :> IDisposable).Dispose())
-                            "rejected") ] ]
+                        let before = File.ReadAllBytes database
+
+                        try
+                            use _store = Store.Open directory
+                            failtest "a version 1 store must be refused"
+                        with :? InvalidDataException as error ->
+                            Expect.stringContains
+                                error.Message
+                                "version 1 does not match this build (2)"
+                                "version refusal"
+
+                        Expect.equal
+                            (File.ReadAllBytes database)
+                            before
+                            "the database and its journal mode are unchanged") ] ]

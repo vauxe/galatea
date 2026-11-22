@@ -10,6 +10,7 @@ open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
+open Galatea.App.ClientPresentationFixture
 open Galatea.App.TerminalInteractionTests
 
 let private ok =
@@ -27,8 +28,7 @@ let private snapshot question =
         selector = "main"
         question = question }
 
-let private update event state =
-    ClientTransition.update 80 24 event state
+let private update event state = ClientTransition.update event state
 
 let private act action state = update (ClientEvent.Act action) state
 
@@ -54,28 +54,24 @@ let private inspect columns lines initial verify =
         let effects = ConcurrentQueue<ClientEffect>()
 
         let dispatch action =
-            let next, output =
-                ClientTransition.update columns lines (ClientEvent.Act action) state
+            let next, output = ClientTransition.update (ClientEvent.Act action) state
 
             state <- next
             output |> List.iter effects.Enqueue
             invalidate ()
 
         let panels =
-            TerminalPanels
-                { target = "main"
-                  current = (fun () -> state)
-                  dispatch = dispatch
-                  palette = (fun () -> TerminalTheme.createForBackground None)
-                  reconnect = ignore
-                  openLink = ignore
-                  revealResult = ignore }
+            { dispatch = dispatch
+              palette = TerminalTheme.createForBackground None }
 
         let presentation = TestPresentation(columns, lines)
         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
         let app, running =
-            startView presentation (fun () -> panels.Render(state, width = columns, height = lines)) timeout.Token
+            startView
+                presentation
+                (fun () -> ClientPresentationFixture.renderPanels panels state columns lines)
+                timeout.Token
 
         invalidate <- app.Invalidate
 
@@ -93,19 +89,20 @@ let tests =
         "question interaction"
         [ testList
               "unit"
-              [ testCase "snapshots round trip full questions and reject malformed choices"
+              [ testCase "snapshots round trip full questions and reject wrongly typed choices"
                 <| fun () ->
                     let node = HostJson.serializeToNode (snapshot (Some question)) |> nonNull
 
                     let decode () =
-                        use doc = JsonDocument.Parse(node.ToJsonString()) in SessionSnapshot.decode doc.RootElement
+                        use doc = JsonDocument.Parse(node.ToJsonString()) in
+                        HostJson.decode<SessionSnapshot> doc.RootElement
 
                     Expect.equal (decode () |> ok).question (Some question) "question survives transport"
                     let current = node["question"] |> nonNull
-                    current["options"] <- HostJson.serializeToNode [ "same"; "same" ]
-                    Expect.isError (decode ()) "duplicate choices rejected"
+                    current["options"] <- HostJson.serializeToNode [ 1; 2 ]
+                    Expect.isError (decode ()) "choices must be text"
                     node.AsObject().Remove "question" |> ignore
-                    Expect.isNone (decode () |> ok).question "legacy snapshot has no question"
+                    Expect.isNone (decode () |> ok).question "the question is optional"
                 testCase "new question opens only without an existing draft or panel"
                 <| fun () ->
                     let state = initial ()
@@ -248,7 +245,9 @@ let tests =
                             do!
                                 inspect 40 12 opened (fun terminal token current ->
                                     task {
-                                        let! awaited1 = terminal.TabToMetric("answer.retry:" + id, token)
+                                        let! awaited1 =
+                                            terminal.TabToMetric("question:button:retry-answer:" + id, token)
+
                                         awaited1
                                         terminal.Push "\r"
 
@@ -381,7 +380,7 @@ let tests =
                         do!
                             inspect 80 24 state (fun terminal token current ->
                                 task {
-                                    do! terminal.TabToMetric("question:entry:Your answer", token)
+                                    do! terminal.TabToMetric("question:entry:answer:question-1", token)
                                     terminal.Push "My own choice\r"
 
                                     let! awaited6 =

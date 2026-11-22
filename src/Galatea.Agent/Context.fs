@@ -48,9 +48,6 @@ module Context =
             (turn.parts |> List.sumBy partChars)
             + (turn.calls
                |> List.sumBy (fun call -> int64 (call.name.Length + call.arguments.Length)))
-            + (turn.reasoning
-               |> Option.map (fun text -> int64 text.Length)
-               |> Option.defaultValue 0L)
         | MessageBody.Result(_, TaskReply.Finished(Outcome.Returned parts)) -> parts |> List.sumBy partChars
         | MessageBody.Result(_, TaskReply.Finished(Outcome.Failed text))
         | MessageBody.Result(_, TaskReply.Finished(Outcome.Denied text))
@@ -66,12 +63,12 @@ module Context =
     let private charsToTokens chars = (chars + 3L) / 4L
 
     /// Estimated input tokens. The latest assistant turn's reported input, when present,
-    /// anchors the estimate; only messages after it are approximated.
-    let estimate (request: ModelRequest) =
+    /// anchors the estimate, with the replayed turn and subsequent messages approximated.
+    let internal estimateInput instructionLength tools messages =
         let fixedTokens =
             charsToTokens (
-                int64 request.instructions.Length
-                + (request.tools
+                int64 instructionLength
+                + (tools
                    |> List.sumBy (fun tool -> int64 (tool.name.Length + tool.description.Length + tool.schema.Length)))
             )
 
@@ -80,7 +77,7 @@ module Context =
             |> List.sumBy (fun message -> charsToTokens (bodyChars message.body) + messageOverhead)
 
         let anchored =
-            request.messages
+            messages
             |> List.mapi (fun index message -> index, message)
             |> List.tryFindBack (fun (_, message) ->
                 match message.body with
@@ -89,10 +86,11 @@ module Context =
 
         match anchored with
         | Some(index, { body = MessageBody.Assistant turn }) ->
-            turn.usage.input
-            + turn.usage.output
-            + approximate (List.skip (index + 1) request.messages)
-        | _ -> fixedTokens + approximate request.messages
+            max turn.usage.input fixedTokens + approximate (List.skip index messages)
+        | _ -> fixedTokens + approximate messages
+
+    let estimate (request: ModelRequest) =
+        estimateInput request.instructions.Length request.tools request.messages
 
     /// Compact when the request plus the reserved output would reach the context window.
     let needsCompaction (window: int64) (reservedOutput: int64) (estimatedInput: int64) =

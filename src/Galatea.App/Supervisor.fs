@@ -1,11 +1,13 @@
 namespace Galatea.App
 
 open System
+open System.ComponentModel
 open System.Diagnostics
 open System.IO
 open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.Win32.SafeHandles
 open Galatea.App.Transport
 
 /// The background host of an application data directory. An interactive launch starts it when no shared host is
@@ -20,6 +22,15 @@ module internal Supervisor =
         [<DllImport("libc", SetLastError = true)>]
         extern int setsid()
 
+        [<DllImport("libc", SetLastError = true)>]
+        extern int dup2(SafeFileHandle source, int destination)
+
+        let redirect source destination =
+            if dup2 (source, destination) = -1 then
+                raise (
+                    Win32Exception(Marshal.GetLastPInvokeError(), $"Cannot redirect file descriptor %d{destination}.")
+                )
+
     let private sharedHost directory =
         BackendDiscovery.list directory
         |> Result.map (
@@ -31,22 +42,31 @@ module internal Supervisor =
     /// Leaves the launching terminal: a new Unix session receives no hangup when the terminal closes, and
     /// diagnostics go to the private log instead of the closed standard streams.
     let detach directory =
-        if not (OperatingSystem.IsWindows()) then
-            Native.setsid () |> ignore
+        let path = BackendDiscovery.supervisorLog directory
 
         let log =
-            new StreamWriter(
-                new FileStream(
-                    BackendDiscovery.supervisorLog directory,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.Read
-                ),
-                AutoFlush = true
-            )
+            if OperatingSystem.IsWindows() then
+                new StreamWriter(
+                    new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read),
+                    AutoFlush = true
+                )
+            else
+                Native.setsid () |> ignore
+                use input = File.OpenHandle("/dev/null", FileMode.Open, FileAccess.Read)
 
-        Console.SetOut log
-        Console.SetError log
+                use output =
+                    File.OpenHandle(path, FileMode.Create, FileAccess.Write, FileShare.Read)
+
+                Native.redirect input 0
+                Native.redirect output 1
+                Native.redirect output 2
+
+                // Managed and native writes share the descriptor's file offset.
+                new StreamWriter(Console.OpenStandardOutput(), AutoFlush = true)
+
+        let writer = TextWriter.Synchronized log
+        Console.SetOut writer
+        Console.SetError writer
 
     let private launch () =
         let executable =
@@ -83,7 +103,7 @@ module internal Supervisor =
         | Ok claim ->
             claim.Dispose()
             false
-        | Error _ -> true
+        | Error detail -> detail = BackendDiscovery.supervisorBusy
 
     /// The running shared host's endpoint, starting the background host when none runs.
     let ensure directory (cancellation: CancellationToken) =
@@ -93,6 +113,9 @@ module internal Supervisor =
             | Ok(Some endpoint) -> return Ok endpoint
             | Ok None ->
                 use child = launch ()
+                use _stdout = child.StandardOutput
+                use stderr = child.StandardError
+                let errors = stderr.ReadToEndAsync cancellation
                 let deadline = DateTimeOffset.UtcNow + startupLimit
                 let mutable outcome = None
 
@@ -104,12 +127,22 @@ module internal Supervisor =
                     | Ok(Some endpoint) -> outcome <- Some(Ok endpoint)
                     | Ok None when DateTimeOffset.UtcNow > deadline ->
                         outcome <- Some(Error "The background host did not start within 60 seconds.")
-                    | Ok None when child.HasExited && not (startingElsewhere directory) ->
-                        let detail =
-                            logTail directory
-                            |> Option.defaultValue $"it exited with code %d{child.ExitCode}"
+                    | Ok None when child.HasExited ->
+                        let! diagnostics = errors
+                        let diagnostics = diagnostics.Trim()
+                        let lostRace = diagnostics = "galatea: " + BackendDiscovery.supervisorBusy
 
-                        outcome <- Some(Error("The background host did not start: " + detail))
+                        if lostRace && startingElsewhere directory then
+                            do! Task.Delay(100, cancellation)
+                        else
+                            let detail =
+                                if diagnostics <> "" && not lostRace then
+                                    diagnostics
+                                else
+                                    logTail directory
+                                    |> Option.defaultValue $"it exited with code %d{child.ExitCode}"
+
+                            outcome <- Some(Error("The background host did not start: " + detail))
                     // A child that lost the supervisor lock to a concurrent launch exits; the winner publishes its
                     // record once it listens, after loading configuration and starting its tools.
                     | Ok None -> do! Task.Delay(100, cancellation)

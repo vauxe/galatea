@@ -1,9 +1,9 @@
 namespace Galatea.App.Providers
 
-open System.Text.Json
 open Galatea.App.Common
+open System.Text.Json
 
-/// Image capability resolution from the bundled OpenAI model catalog and provider kind.
+/// Model choices and image capability resolution from the bundled OpenAI model catalog.
 module internal ModelCapabilities =
     let private catalog =
         lazy
@@ -24,13 +24,24 @@ module internal ModelCapabilities =
                 name, (image, model.GetProperty("supports_image_detail_original").GetBoolean()))
             |> Map.ofSeq
 
+    let private usesCatalog =
+        function
+        | ProviderKind.Responses
+        | ProviderKind.ChatGpt
+        | ProviderKind.Chat -> true
+        | _ -> false
+
+    let modelChoices kind =
+        if usesCatalog kind then
+            catalog.Value |> Map.keys |> List.ofSeq
+        else
+            []
+
     let image (configuration: ProviderConfiguration) model =
         let acceptsImages, supportsOriginal =
             if
                 configuration.baseUrl.TrimEnd('/') = "https://api.openai.com/v1"
-                && (configuration.kind = ProviderKind.Responses
-                    || configuration.kind = ProviderKind.ChatGpt
-                    || configuration.kind = ProviderKind.Chat)
+                && usesCatalog configuration.kind
             then
                 Map.tryFind model catalog.Value |> Option.defaultValue (true, false)
             else
@@ -38,11 +49,5 @@ module internal ModelCapabilities =
 
         acceptsImages,
         acceptsImages
-        && ProviderKind.dialect configuration.kind = ProviderDialect.Responses
+        && ProviderKinds.dialect configuration.kind = Some ProviderDialect.Responses
         && supportsOriginal
-
-    let imageDetailPolicy configuration model =
-        if snd (image configuration model) then
-            ImageDetailPolicy.Original
-        else
-            ImageDetailPolicy.HighOnly

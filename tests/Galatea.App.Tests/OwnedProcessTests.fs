@@ -207,6 +207,49 @@ let tests =
                             finally
                                 transport.dispose ()
                         })
+                ownedTest "MCP stdio disposal closes once with pending sends" (fun _ ->
+                    task {
+                        let transport =
+                            McpStdioTransport.stdioTransport
+                                (1024 * 1024)
+                                "/bin/sh"
+                                [ "-c"; "echo ready; exec sleep 30" ]
+
+                        try
+                            let! line = transport.receive().WaitAsync(TimeSpan.FromSeconds 5.)
+                            Expect.equal line (Some "ready") "server holds stdin open without reading"
+
+                            let blocked = transport.send (String('x', 1024 * 1024))
+                            let queued = transport.send "{}"
+                            Expect.isFalse queued.IsCompleted "the second write is queued"
+
+                            do! Task.WhenAll(Task.Run transport.dispose, Task.Run transport.dispose)
+
+                            for sending in [ blocked; queued ] do
+                                let! stopped =
+                                    task {
+                                        try
+                                            do! sending.WaitAsync(TimeSpan.FromSeconds 5.)
+                                            return false
+                                        with
+                                        | :? IOException -> return true
+                                        | :? ObjectDisposedException as failure ->
+                                            return
+                                                not (
+                                                    String.Equals(
+                                                        failure.ObjectName,
+                                                        typeof<Threading.SemaphoreSlim>.FullName,
+                                                        StringComparison.Ordinal
+                                                    )
+                                                )
+                                    }
+
+                                Expect.isTrue
+                                    stopped
+                                    "closing the connection releases the send without disposing its gate early"
+                        finally
+                            transport.dispose ()
+                    })
                 ownedTest "loss of the process owner reports unknown cleanup" (fun directory ->
                     task {
                         let owner = launch directory "echo $$; IFS= read -r ignored"

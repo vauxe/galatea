@@ -15,7 +15,7 @@ open Galatea.App.Common
 module internal HttpInput =
     let private maximumInput = ClientLimits.maxObjectUtf8Bytes
 
-    type private HttpTransport(directory: string, maximumClients: int, readTimeout: TimeSpan, ready: unit -> unit) =
+    type HttpTransport(directory: string, maximumClients: int, readTimeout: TimeSpan, ready: unit -> unit) =
         let instance = Guid.NewGuid().ToString("N")
         let accessKey = Convert.ToHexString(RandomNumberGenerator.GetBytes 32)
         let credential = SHA256.HashData(Utf8.encode accessKey)
@@ -69,6 +69,14 @@ module internal HttpInput =
                 | :? IOException
                 | :? ObjectDisposedException -> return false
             }
+
+        let finishResponse action =
+            try
+                action ()
+            with
+            | :? HttpListenerException
+            | :? IOException
+            | :? ObjectDisposedException -> ()
 
         let problem code id text =
             Notification.Problem
@@ -245,10 +253,11 @@ module internal HttpInput =
                         else
                             requests <- requests - 1)
 
-                    if isEvent || answered.Value then
-                        context.Response.Close()
-                    else
-                        context.Response.Abort()
+                    finishResponse (fun () ->
+                        if isEvent || answered.Value then
+                            context.Response.Close()
+                        else
+                            context.Response.Abort())
             }
 
         let complete () =
@@ -366,8 +375,9 @@ module internal HttpInput =
                                                         handle handlers context linked.Token id isEvent :> Task)
                                                 )
                                         else
-                                            context.Response.StatusCode <- 503
-                                            context.Response.Close()
+                                            finishResponse (fun () ->
+                                                context.Response.StatusCode <- 503
+                                                context.Response.Close())
 
                                     return None
                                 with
@@ -398,9 +408,6 @@ module internal HttpInput =
 
                 shutdown.Dispose()
 
-    let createWithReadTimeout directory maximumClients readTimeout ready =
-        new HttpTransport(directory, maximumClients, readTimeout, ready) :> ClientTransport
-
     /// Bounds each request body read; handlers are bounded only by host cancellation.
     let create directory maximumClients ready =
-        createWithReadTimeout directory maximumClients (TimeSpan.FromSeconds 10.) ready
+        new HttpTransport(directory, maximumClients, TimeSpan.FromSeconds 10., ready) :> ClientTransport

@@ -27,7 +27,6 @@ let private item id kind sequence state text =
       availability = None
       partCount = None
       fullText = Map.empty
-      contentSlices = Map.empty
       metadata = None }
 
 let tests =
@@ -37,36 +36,25 @@ let tests =
               "unit"
               [ testCase "readable parts keep literal text, duplicate parts and attachments"
                 <| fun _ ->
-                    use first =
-                        JsonDocument.Parse("""{"kind":"text","text":"Retained content part 1"}""")
-
-                    use second =
-                        JsonDocument.Parse("""{"kind":"text","text":"Retained content part 1"}""")
-
-                    use attachment =
-                        JsonDocument.Parse(
-                            """{"kind":"media","media_type":"image/png","byte_length":42,"digest":"sha256:abc"}"""
-                        )
-
                     let value =
                         { item "parts" ItemKind.User 1L ItemState.Complete "" with
                             parts =
-                                [ first.RootElement.Deserialize<HistoryPart>() |> nonNull
-                                  second.RootElement.Deserialize<HistoryPart>() |> nonNull
-                                  attachment.RootElement.Deserialize<HistoryPart>() |> nonNull ] }
+                                [ HistoryPart.Text "Retained content part 1"
+                                  HistoryPart.Text "Retained content part 1"
+                                  HistoryPart.Image("files/example.png", "image/png", Some 42L) ] }
 
                     let shown = ToolPresentation.readableParts (fun _ text -> text) value
 
                     Expect.equal
                         shown
-                        "Retained content part 1\n\nRetained content part 1\n\nAttachment · View full content"
+                        "Retained content part 1\n\nRetained content part 1\n\nImage attachment"
                         "distinct matching parts and literal words remain in order without technical inventory"
 
                     Expect.isFalse (shown.Contains("image/png", StringComparison.Ordinal)) "MIME remains in diagnostics"
 
                     Expect.isFalse
-                        (shown.Contains("sha256:abc", StringComparison.Ordinal))
-                        "digest remains in diagnostics"
+                        (shown.Contains("files/example.png", StringComparison.Ordinal))
+                        "the file reference remains in diagnostics"
                 testCase "objects read as labelled lines with literal multi-line strings and nested JSON"
                 <| fun _ ->
                     let shown =
@@ -127,18 +115,8 @@ let tests =
                     let value =
                         { item "result" ItemKind.Tool 1L ItemState.Returned "" with
                             parts =
-                                [ { kind = ContentPartKind.Text
-                                    text = Some """{"status":"ok","exit_code":0}"""
-                                    digest = None
-                                    media_type = None
-                                    byte_length = None
-                                    preview = None }
-                                  { kind = ContentPartKind.Reference
-                                    text = None
-                                    digest = Some "sha256:out"
-                                    media_type = Some "text/plain"
-                                    byte_length = Some 12L
-                                    preview = Some "hello output" } ] }
+                                [ HistoryPart.Text """{"status":"ok","exit_code":0}"""
+                                  HistoryPart.Saved("saved.txt", "hello output", Some 12L) ] }
 
                     let shown =
                         ToolPresentation.readableParts
@@ -153,71 +131,27 @@ let tests =
                         shown
                         ("Status: `ok`\nExit code: 0" + "\n\nText attachment · hello output")
                         "metadata first, then its retained output preview"
-                testCase "explicit tool diagnostics preserve arguments and ordered source records"
+                testCase "tool diagnostics format retained arguments and the stored outcome"
                 <| fun _ ->
                     let call =
-                        { item "call:call-1" ItemKind.Tool 1L ItemState.Failed "" with
+                        { item
+                              "call:call-1"
+                              ItemKind.Tool
+                              1L
+                              ItemState.Returned
+                              "{\"status\":\"ok\",\"command_state\":\"exited\",\"exit_code\":0}" with
                             arguments = Some "{\"command\":\"git status\"}" }
 
-                    let latest = item "observation:2" ItemKind.Tool 3L ItemState.Failed "latest failure"
-
-                    let diagnostic =
-                        item "diagnostic:1" ItemKind.Notice 2L ItemState.Failed "worker exited"
-
-                    let previous =
-                        item "observation:1" ItemKind.Tool 1L ItemState.Returned "earlier result"
-
-                    let projection =
-                        ToolPresentation.detailProjection call [ latest; diagnostic; previous ]
-
-                    Expect.isSome projection.arguments "formatted arguments remain available to the details view"
-                    contains "git status" projection.arguments.Value "argument value is retained"
-
-                    Expect.equal
-                        (projection.records |> List.map _.id)
-                        [ "observation:1"; "diagnostic:1"; "observation:2" ]
-                        "records are projected in source sequence order"
-
-                    Expect.equal projection.records[0].text "earlier result" "raw observation result remains accessible"
-
-                    Expect.equal
-                        projection.records[1].record
-                        (Some(RecordId.create "record:diagnostic:1"))
-                        "diagnostic identity remains accessible"
-                testCase "details body reflects record loading, progress, and failures"
-                <| fun _ ->
-                    let call = item "call:call-1" ItemKind.Tool 1L ItemState.Running ""
-                    let empty = ToolPresentation.detailProjection call []
-
-                    let loading = ToolPresentation.detailText call empty false None None
-                    contains "loading or have not been retained" loading "missing records are labelled"
-
-                    let loaded =
-                        ToolPresentation.detailText
-                            call
-                            empty
-                            true
-                            (Some "{\"status\":\"ok\",\"command_state\":\"exited\",\"exit_code\":0}")
-                            None
-
-                    contains "No execution records were retained" loaded "loaded empty records are distinct"
-                    contains "Command state: `exited`" loaded "call result is readable"
-                    contains "Exit code: 0" loaded "numbers read without quotes"
-
-                    let waiting = item "observation:1" ItemKind.Tool 2L ItemState.Waiting ""
-                    let pending = ToolPresentation.detailProjection call [ waiting ]
-                    let pendingText = ToolPresentation.detailText call pending true None None
-                    contains "outcome remains unresolved" pendingText "new progress is visible"
+                    let returned = ToolPresentation.detailText call
+                    contains "git status" returned "arguments remain available"
+                    contains "Command state: `exited`" returned "the result is readable"
+                    contains "Exit code: 0" returned "numbers read without quotes"
 
                     let failed =
-                        { waiting with
-                            state = ItemState.Failed
-                            textContent = ClientText.ofString "worker exited" }
+                        ToolPresentation.detailText
+                            { call with
+                                state = ItemState.Failed
+                                textContent = ClientText.ofString "worker exited" }
 
-                    let finished = ToolPresentation.detailProjection call [ failed ]
-
-                    let failedText =
-                        ToolPresentation.detailText call finished true None (Some "lost worker")
-
-                    contains "worker exited" failedText "updated record output is visible"
-                    contains "lost worker" failedText "updated call problem is visible" ] ]
+                    contains "## Failure" failed "the outcome determines the heading"
+                    contains "worker exited" failed "the failure text remains available" ] ]

@@ -2,7 +2,6 @@ namespace Galatea.App.Backend
 
 open System
 open System.IO
-open System.Security.Cryptography
 open System.Text
 open Galatea.Agent
 open Galatea.App.Common
@@ -23,6 +22,7 @@ type internal AttachmentPlan =
 
 module internal BackendContent =
     let maximumAttachments = 32
+    let maximumImageBytes = 20 * 1024 * 1024
     let private inlineChars = 30_000
     let private strict = UTF8Encoding(false, true)
 
@@ -31,9 +31,6 @@ module internal BackendContent =
             Some(strict.GetString bytes)
         with :? DecoderFallbackException ->
             None
-
-    let digest (bytes: byte array) =
-        "sha256:" + Convert.ToHexStringLower(SHA256.HashData bytes)
 
     /// Images stay images and text becomes text; other binary content is refused.
     let plan (contents: SelectedContent list) =
@@ -44,7 +41,19 @@ module internal BackendContent =
                 contents
                 |> traverse (fun content ->
                     if content.media.StartsWith("image/", StringComparison.Ordinal) then
-                        Ok(AttachmentPlan.Image content)
+                        if content.bytes.Length > maximumImageBytes then
+                            Error $"Attachment %s{content.name} exceeds the %d{maximumImageBytes}-byte image limit."
+                        else
+                            (try
+                                ImagePreparation.tryPrepareHigh content.bytes
+                             with :? NotSupportedException as failure ->
+                                 Error failure.Message)
+                            |> Result.mapError (fun reason -> $"Attachment %s{content.name}: %s{reason}")
+                            |> Result.map (fun image ->
+                                AttachmentPlan.Image
+                                    { content with
+                                        bytes = image.bytes
+                                        media = image.mediaType })
                     else
                         match decode content.bytes with
                         | Some text -> Ok(AttachmentPlan.Text(content, text))
@@ -130,9 +139,10 @@ module internal BackendFiles =
                         try
                             Ok(BoundedIO.readDirectFile maximum "attachment" path)
                         with
-                        | :? IOException as failure -> Error failure.Message
-                        | :? InvalidDataException as failure -> Error failure.Message
-                        | :? UnauthorizedAccessException as failure -> Error failure.Message
+                        | :? IOException
+                        | :? InvalidDataException
+                        | :? UnauthorizedAccessException
+                        | :? NotSupportedException as failure -> Error failure.Message
 
                     return
                         { name = Path.GetFileName path |> Option.ofObj |> Option.defaultValue supplied
@@ -181,23 +191,23 @@ module internal BackendFiles =
         }
 
     let length (path: string) =
-        if File.Exists path then
-            Some (FileInfo path).Length
-        else
-            None
+        try
+            let file = FileInfo path
+            if file.Exists then Some file.Length else None
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? NotSupportedException -> None
 
-    /// Up to `maximum` bytes of a file from `offset`, with the file length.
-    let range (path: string) (offset: int64) (maximum: int) =
-        let length = (FileInfo path).Length
-
-        if offset < 0L || offset > length || maximum < 1 then
-            Error "Content read bounds are invalid."
-        else
-            use stream = File.OpenRead path
-            stream.Position <- offset
-            let buffer = Array.zeroCreate<byte> (int (min (int64 maximum) (length - offset)))
-            stream.ReadExactly(buffer, 0, buffer.Length)
-            Ok(buffer, length)
+    let readText (path: string) =
+        try
+            File.ReadAllBytes path
+            |> BackendContent.decode
+            |> ofOption "Saved content is not valid UTF-8."
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? NotSupportedException as failure -> Error failure.Message
 
     let copyFolders (source: string) (target: string) (folders: string list) =
         for folder in folders do

@@ -1,10 +1,10 @@
 namespace Galatea.App.Providers
 
+open Galatea.App.Common
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
 open ProviderJson
-open JsonWrite
 open Galatea.App.Common.ResultWorkflow
 
 /// OpenAI-compatible Chat Completions and DeepSeek Chat requests and streams.
@@ -47,9 +47,9 @@ module internal ChatDialect =
               if isDeepSeek model then
                   match Native.matching model turn.native with
                   | Some(NativeData.ChatReasoning reasoning) -> "reasoning_content", text reasoning
-                  | Some(NativeData.ResponsesItems _)
-                  | Some(NativeData.MessagesContent _)
-                  | None -> () ]
+                  | _ when model.effort <> Some "none" && not turn.calls.IsEmpty ->
+                      "reasoning_content", text (Option.defaultValue "" turn.reasoning)
+                  | _ -> () ]
 
     /// Rendered messages and the tool-result images waiting for the next non-result message (newest first).
     type private Rendering =
@@ -137,6 +137,7 @@ module internal ChatDialect =
                       "parallel_tool_calls", boolean false
               match model.effort with
               | Some "none" when deepSeek -> "thinking", node [ "type", text "disabled" ]
+              | Some _ when deepSeek -> "thinking", node [ "type", text "enabled" ]
               | Some effort -> "reasoning_effort", text effort
               | None -> () ])
             .ToJsonString()
@@ -164,35 +165,34 @@ module internal ChatDialect =
         | "length" -> StopReason.OutputLimit
         | other -> StopReason.Other other
 
-    let private turn (model: RequestModel) (parts: string list) (calls: Calls) (reasoning: string option) finish usage =
-        let accepted = Calls.toList calls
+    let private turn model parts reasoning finish usage acc =
+        let acc = TurnAccumulator.add acc (TurnContribution.Text(parts, None))
 
-        { model = model.model
-          parts = (parts |> List.map Part.Text) @ Calls.notes calls
-          calls = accepted
-          reasoning = reasoning |> Option.bind (fun value -> Presentation.visibleReasoning [ value ])
-          native = reasoning |> Option.map (NativeData.ChatReasoning >> Native.encode model)
-          usage = usage
-          stop = stopReason accepted finish }
+        let acc =
+            TurnAccumulator.add acc (TurnContribution.Reasoning(Option.toList reasoning, None))
 
-    let private messageCall calls (call: JsonElement) =
+        let stop = stopReason (Calls.toList acc.calls) finish
+        let native = reasoning |> Option.map NativeData.ChatReasoning
+        TurnAccumulator.toTurnWithNative model native [] usage stop acc
+
+    let private messageCall (call: JsonElement) =
         result {
             let! kind = Json.optText "type" call
 
             match kind with
-            | Some value when value <> "function" -> return Calls.reject "unsupported Chat tool type." calls
+            | Some value when value <> "function" -> return TurnContribution.Rejected "unsupported Chat tool type."
             | _ ->
                 let! definition = Json.obj "function" call
                 let! id = Json.text "id" call
                 let! name = Json.text "name" definition
                 let! arguments = Json.text "arguments" definition
-                return Calls.add id name arguments calls |> fst
+                return TurnContribution.Call(id, name, arguments, None)
         }
-        |> Result.defaultWith (fun failure -> Calls.reject failure.message calls)
+        |> Result.defaultWith (fun failure -> TurnContribution.Rejected failure.message)
 
     let decode (model: RequestModel) (root: JsonElement) =
         result {
-            do! Failures.check root
+            do! ProviderErrors.check root
             let! choices = Json.items "choices" root
 
             let! choice =
@@ -216,8 +216,11 @@ module internal ChatDialect =
             let parts =
                 (visible |> Option.filter ((<>) "") |> Option.toList) @ Option.toList refusal
 
-            let calls = toolCalls |> List.fold messageCall Calls.empty
-            return turn model parts calls reasoning finish (usage root |> Option.defaultValue Usage.zero)
+            let acc =
+                toolCalls
+                |> List.fold (fun acc call -> TurnAccumulator.add acc (messageCall call)) TurnAccumulator.empty
+
+            return turn model parts reasoning finish (usage root |> Option.defaultValue Usage.zero) acc
         }
 
     /// One streamed tool call. `arguments` holds fragments newest first.
@@ -229,18 +232,16 @@ module internal ChatDialect =
 
     /// Stream state. Text lists hold fragments newest first.
     type State =
-        { visible: string list
+        { turn: TurnAccumulator
           refusal: string list
-          reasoning: string list
           calls: Map<int, ToolParts>
           stop: string option
           usage: Usage
           complete: AssistantTurn option }
 
     let initial =
-        { visible = []
+        { turn = TurnAccumulator.empty
           refusal = []
-          reasoning = []
           calls = Map.empty
           stop = None
           usage = Usage.zero
@@ -348,7 +349,12 @@ module internal ChatDialect =
                             (fun acc item -> acc |> Result.bind (fun calls -> toolFragment calls item))
                             (Ok state.calls)
 
-                    let push value list = Option.toList value @ list
+                    let turn =
+                        TurnContribution.Text(Option.toList visible, None)
+                        |> TurnAccumulator.add state.turn
+
+                    let turn =
+                        TurnAccumulator.add turn (TurnContribution.Reasoning(Option.toList reasoning, None))
 
                     let deltas =
                         [ yield!
@@ -366,9 +372,8 @@ module internal ChatDialect =
 
                     return
                         { state with
-                            visible = push visible state.visible
-                            refusal = push refusal state.refusal
-                            reasoning = push reasoning state.reasoning
+                            turn = turn
+                            refusal = Option.toList refusal @ state.refusal
                             calls = calls
                             stop = finish },
                         deltas
@@ -385,7 +390,7 @@ module internal ChatDialect =
                 return { state with complete = Some complete }, []
             else
                 let observed = usage event |> Option.defaultValue state.usage
-                do! Failures.check event
+                do! ProviderErrors.check event
                 let! choices = Json.optItems "choices" event
 
                 return!
@@ -406,34 +411,32 @@ module internal ChatDialect =
         | None, Some reason ->
             let joined values = values |> List.rev |> String.concat ""
 
-            let parts = [ joined state.visible; joined state.refusal ] |> List.filter ((<>) "")
+            let parts =
+                [ joined state.turn.parts; joined state.refusal ] |> List.filter ((<>) "")
 
-            let calls =
+            let acc =
                 state.calls
                 |> Map.fold
-                    (fun calls index parts ->
-                        if parts.supported then
-                            Calls.add
-                                (Option.defaultValue "" parts.id)
-                                (Option.defaultValue "" parts.name)
-                                (joined parts.arguments)
-                                calls
-                            |> fst
-                        else
-                            Calls.reject
-                                $"Chat tool call %d{index} had an unsupported type or conflicting identity."
-                                calls)
-                    Calls.empty
+                    (fun acc index parts ->
+                        let contribution =
+                            if parts.supported then
+                                TurnContribution.Call(
+                                    Option.defaultValue "" parts.id,
+                                    Option.defaultValue "" parts.name,
+                                    joined parts.arguments,
+                                    None
+                                )
+                            else
+                                TurnContribution.Rejected
+                                    $"Chat tool call %d{index} had an unsupported type or conflicting identity."
 
-            Ok(
-                turn
-                    model
-                    parts
-                    calls
-                    (if isDeepSeek model then
-                         Some(joined state.reasoning)
-                     else
-                         None)
-                    reason
-                    state.usage
-            )
+                        TurnAccumulator.add acc contribution)
+                    TurnAccumulator.empty
+
+            let reasoning =
+                if isDeepSeek model then
+                    Some(joined state.turn.summaries)
+                else
+                    None
+
+            Ok(turn model parts reasoning reason state.usage acc)

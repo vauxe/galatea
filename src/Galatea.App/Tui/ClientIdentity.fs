@@ -4,8 +4,6 @@ namespace Galatea.Tui
 [<RequireQualifiedAccess>]
 type PanelKind =
     | Settings
-    | Model
-    | Setup
     | Reference
     | Sessions
     | Search
@@ -26,8 +24,6 @@ type PanelKind =
     member this.key =
         match this with
         | PanelKind.Settings -> "settings"
-        | PanelKind.Model -> "model"
-        | PanelKind.Setup -> "setup"
         | PanelKind.Reference -> "reference"
         | PanelKind.Sessions -> "sessions"
         | PanelKind.Search -> "search"
@@ -51,8 +47,6 @@ type PanelListSlot =
     | Parts
     | Links
     | BlockedCalls
-    | ModelChoices
-    | ReasoningChoices
     | SettingsFields
     | Capabilities
     | Completion
@@ -63,8 +57,6 @@ type PanelListSlot =
         | PanelListSlot.Parts -> "parts"
         | PanelListSlot.Links -> "links"
         | PanelListSlot.BlockedCalls -> "blocked-calls"
-        | PanelListSlot.ModelChoices -> "model-choices"
-        | PanelListSlot.ReasoningChoices -> "reasoning-choices"
         | PanelListSlot.SettingsFields -> "settings-fields"
         | PanelListSlot.Capabilities -> "capabilities"
         | PanelListSlot.Completion -> "completion"
@@ -80,11 +72,6 @@ type PanelListKey =
             this.panel.key + ":list"
         else
             this.panel.key + ":list:" + this.slot.key
-
-[<RequireQualifiedAccess>]
-type SettingsScope =
-    | Session
-    | Defaults
 
 [<RequireQualifiedAccess>]
 type SettingField =
@@ -146,14 +133,12 @@ type CapabilityStatus =
 type AdmissionState =
     | Unknown
     | NotSent
-    | Accepted
     | Refused
 
     member this.label =
         match this with
         | AdmissionState.Unknown -> "unknown"
         | AdmissionState.NotSent -> "not sent"
-        | AdmissionState.Accepted -> "accepted"
         | AdmissionState.Refused -> "refused"
 
 [<RequireQualifiedAccess>]
@@ -161,25 +146,40 @@ type PanelField =
     | QuestionAnswer of question: string
     | Default of SettingField
     | Session of SettingField
-    | Model
-    | ReasoningEffort
     | CapabilityQuery
     | SessionTitle
     | TokenBudget
-    | ByteOffset of path: string
-    | ReferenceQuery
-    | Line
 
     | Query
     | SettingsFilter
-    | ModelFilter
     | SessionQuery
     | DirectoryFilter
-    | Path
+
+    member this.key =
+        match this with
+        | PanelField.QuestionAnswer id -> "answer:" + id
+        | PanelField.Default field -> "default:" + field.key
+        | PanelField.Session field -> "session:" + field.key
+        | PanelField.CapabilityQuery -> "capability-query"
+        | PanelField.SessionTitle -> "title"
+        | PanelField.TokenBudget -> "budget"
+        | PanelField.Query -> "query"
+        | PanelField.SettingsFilter -> "settings-filter"
+        | PanelField.SessionQuery -> "session-query"
+        | PanelField.DirectoryFilter -> "directory-filter"
+
+    member this.searchLike =
+        match this with
+        | PanelField.Query
+        | PanelField.CapabilityQuery
+        | PanelField.SettingsFilter
+        | PanelField.SessionQuery
+        | PanelField.DirectoryFilter -> true
+        | _ -> false
 
 [<RequireQualifiedAccess>]
 type PanelOwner =
-    | Page of int64
+    | Active
     | Conversation of string
 
 /// Composer state is scoped by conversation and input mode.
@@ -188,7 +188,6 @@ type EditorKey =
     | Message of conversation: string
     | Shell of conversation: string
     | Panel of conversation: string * field: PanelField
-    | Page of viewIdentity: int64 * field: PanelField
 
     static member composer conversation shell =
         if shell then
@@ -204,8 +203,6 @@ type ReaderSlot =
     | Body
     | Summary
     | Help
-    | Reference
-    | Source
     | Call
 
     member this.key =
@@ -216,8 +213,6 @@ type ReaderSlot =
         | ReaderSlot.Body -> "body"
         | ReaderSlot.Summary -> "summary"
         | ReaderSlot.Help -> "help"
-        | ReaderSlot.Reference -> "reference"
-        | ReaderSlot.Source -> "source"
         | ReaderSlot.Call -> "call"
 
 [<RequireQualifiedAccess>]
@@ -241,7 +236,7 @@ type FocusRegion =
     | Composer
     | Conversation
     | Panel
-    | Other of string
+    | Avatar
 
     member this.key =
         match this with
@@ -249,7 +244,7 @@ type FocusRegion =
         | FocusRegion.Composer -> "composer"
         | FocusRegion.Conversation -> "conversation"
         | FocusRegion.Panel -> "panel"
-        | FocusRegion.Other value -> value
+        | FocusRegion.Avatar -> "avatar"
 
     static member ofKey =
         function
@@ -258,7 +253,8 @@ type FocusRegion =
         | "composer" -> FocusRegion.Composer
         | "conversation" -> FocusRegion.Conversation
         | "panel" -> FocusRegion.Panel
-        | value -> FocusRegion.Other value
+        | "avatar" -> FocusRegion.Avatar
+        | _ -> FocusRegion.Composer
 
 [<RequireQualifiedAccess>]
 type AvatarControl =
@@ -298,25 +294,121 @@ type OmniControl =
         | OmniControl.Card -> "omni:card"
 
 [<RequireQualifiedAccess>]
-type PanelControlKey =
-    | Button of panel: PanelKind * label: string
-    | Entry of panel: PanelKind * label: string
-    | List of PanelListKey
-    | Display of panel: PanelKind * slot: ReaderSlot option
-    | Scroll of panel: PanelKind * name: string
+type PanelButton =
+    | Back
+    | RefreshMetadata
+    | OpenRootBudget
+    | ApplyBudget
+    | CloseSession
+    | MoreResults
+    | LoadArguments
+    | CopyArguments
+    | CopyOutput
+    | CopyMarkdown
+    | CopySource
+    | InspectCall
+    | LoadText
+    | CopyNotice
+    | DismissNotice
+    | Reconnect
+    | NextQuestion
+    | Rename
+    | ForkBeforePrompt
+    | LoadOlderTurns
+    | OpenAttentionReason
+    | FollowUpParent
+    | MoreSessions
+    | NewSession
+    | CopyStatus
+    | OpenParent
+    | MoreCapabilities
+    | RefreshCapabilities
+    | KeepWork
+    | StopWork
+    | ToggleChildren
+    | ToggleAttention
+    | CycleSessionState
+    | Tab of PanelKind
+    | LoadPartText of string * int
+    | CopyPartText of string * int
+    | RestoreRecovered of string
+    | CopyRecovered of string
+    | RetryAdmission of string
+    | RetryAnswer of string
+    | ReconnectAnswer of string
 
     member this.key =
         match this with
-        | PanelControlKey.Button(panel, "") -> panel.key + ":button"
-        | PanelControlKey.Button(panel, label) -> panel.key + ":button:" + label
-        | PanelControlKey.Entry(panel, "") -> panel.key + ":entry"
-        | PanelControlKey.Entry(panel, label) -> panel.key + ":entry:" + label
+        | PanelButton.Back -> "back"
+        | PanelButton.RefreshMetadata -> "refresh-metadata"
+        | PanelButton.OpenRootBudget -> "open-root-budget"
+        | PanelButton.ApplyBudget -> "apply-budget"
+        | PanelButton.CloseSession -> "close-session"
+        | PanelButton.MoreResults -> "more-results"
+        | PanelButton.LoadArguments -> "load-arguments"
+        | PanelButton.CopyArguments -> "copy-arguments"
+        | PanelButton.CopyOutput -> "copy-output"
+        | PanelButton.CopyMarkdown -> "copy-markdown"
+        | PanelButton.CopySource -> "copy-source"
+        | PanelButton.InspectCall -> "inspect-call"
+        | PanelButton.LoadText -> "load-text"
+        | PanelButton.CopyNotice -> "copy-notice"
+        | PanelButton.DismissNotice -> "dismiss-notice"
+        | PanelButton.Reconnect -> "reconnect"
+        | PanelButton.NextQuestion -> "next-question"
+        | PanelButton.Rename -> "rename"
+        | PanelButton.ForkBeforePrompt -> "fork-before-prompt"
+        | PanelButton.LoadOlderTurns -> "load-older-turns"
+        | PanelButton.OpenAttentionReason -> "open-attention-reason"
+        | PanelButton.FollowUpParent -> "follow-up-parent"
+        | PanelButton.MoreSessions -> "more-sessions"
+        | PanelButton.NewSession -> "new-session"
+        | PanelButton.CopyStatus -> "copy-status"
+        | PanelButton.OpenParent -> "open-parent"
+        | PanelButton.MoreCapabilities -> "more-capabilities"
+        | PanelButton.RefreshCapabilities -> "refresh-capabilities"
+        | PanelButton.KeepWork -> "keep-work"
+        | PanelButton.StopWork -> "stop-work"
+        | PanelButton.ToggleChildren -> "toggle-children"
+        | PanelButton.ToggleAttention -> "toggle-attention"
+        | PanelButton.CycleSessionState -> "cycle-session-state"
+        | PanelButton.Tab(panel) -> "tab:" + panel.key
+        | PanelButton.LoadPartText(id, index) -> "load-part-text:" + id + ":" + string<int> index
+        | PanelButton.CopyPartText(id, index) -> "copy-part-text:" + id + ":" + string<int> index
+        | PanelButton.RestoreRecovered(id) -> "restore-recovered:" + id
+        | PanelButton.CopyRecovered(id) -> "copy-recovered:" + id
+        | PanelButton.RetryAdmission(id) -> "retry-admission:" + id
+        | PanelButton.RetryAnswer(id) -> "retry-answer:" + id
+        | PanelButton.ReconnectAnswer(id) -> "reconnect-answer:" + id
+
+[<RequireQualifiedAccess>]
+type PanelScroll =
+    | Content
+    | SessionDetails
+
+    member this.key =
+        match this with
+        | PanelScroll.Content -> "content"
+        | PanelScroll.SessionDetails -> "session-details"
+
+[<RequireQualifiedAccess>]
+type PanelControlKey =
+    | Button of panel: PanelKind * control: PanelButton
+    | Entry of panel: PanelKind * field: PanelField
+    | List of PanelListKey
+    | Display of panel: PanelKind * slot: ReaderSlot option
+    | Scroll of panel: PanelKind * slot: PanelScroll
+
+    member this.key =
+        match this with
+        | PanelControlKey.Button(panel, control) -> panel.key + ":button:" + control.key
+        | PanelControlKey.Entry(panel, field) -> panel.key + ":entry:" + field.key
         | PanelControlKey.List listKey -> listKey.terminalKey
         | PanelControlKey.Display(panel, slot) ->
             panel.key
             + (slot |> Option.map (fun s -> ":" + s.key) |> Option.defaultValue "")
             + ":display"
-        | PanelControlKey.Scroll(panel, name) -> panel.key + ":scroll:" + name
+        | PanelControlKey.Scroll(panel, slot) -> panel.key + ":scroll:" + slot.key
 
     static member list panel slot =
         (PanelControlKey.List { panel = panel; slot = slot }).key
@@ -332,9 +424,3 @@ type PanelControlKey =
 
     static member scroll panel name =
         (PanelControlKey.Scroll(panel, name)).key
-
-    static member isBackButton (panel: PanelKind) (key: string) =
-        key = PanelControlKey.button panel "Back"
-
-    static member isFilterEntry(key: string) =
-        key.EndsWith(":entry:Filter", System.StringComparison.Ordinal)

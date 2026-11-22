@@ -1,52 +1,35 @@
 module Galatea.App.HistoryResponseFixtures
 
 open System.Text.Json
-open System.Text.Json.Nodes
 open Galatea.Protocol
 
 // Record builders: the host sends stored messages and tasks; the client derives display items from them.
 
-let message session id parent sequence kind : MessageSnapshot =
+let private message session id parent sequence body : MessageSnapshot =
     { session = session
       id = id
       parent = parent
       sequence = sequence
-      at_ms = 0L
-      queued = false
-      kind = kind
-      source = None
-      parts = []
-      part_count = 0
-      text = None
-      reasoning = None
-      tool_calls = []
-      model = None
-      call_id = None
-      outcome = None
-      task = None
+      body = body }
+
+let textPart = HistoryPart.Text
+
+let private textParts text =
+    let parts = if text = "" then [] else [ textPart text ]
+
+    { parts = parts
+      part_count = parts.Length
       complete = true }
 
-let textPart text : HistoryPart =
-    { kind = ContentPartKind.Text
-      text = Some text
-      digest = None
-      media_type = None
-      byte_length = None
-      preview = None }
-
-let private withText (text: string) (record: MessageSnapshot) =
-    if text = "" then
-        record
-    else
-        { record with
-            parts = [ textPart text ]
-            part_count = 1 }
+let private input session id parent sequence source text =
+    message session id parent sequence (MessageContent.Input(source, textParts text, false))
 
 /// User input; its display item is `input:<id>`.
 let user session id parent sequence text =
-    { message session id parent sequence MessageKind.Input with
-        source = Some "user" }
-    |> withText text
+    input session id parent sequence InputSource.User text
+
+let queuedUser session id sequence text =
+    message session id None sequence (MessageContent.Input(InputSource.User, textParts text, true))
 
 let call id name arguments : CallRecord =
     { id = id
@@ -57,47 +40,39 @@ let call id name arguments : CallRecord =
 
 /// A model turn after message `after`; its text item is `stream:<after>` and each call item is `call:<id>/<call>`.
 let assistant session id (after: string option) sequence text (calls: CallRecord list) =
-    { message session id after sequence MessageKind.Assistant with
-        model = Some "fake"
-        tool_calls = calls }
-    |> withText text
+    message session id after sequence (MessageContent.Assistant(textParts text, None, calls))
 
 let outcome kind text : OutcomeRecord =
     { kind = kind
       text = text
-      parts = []
       complete = true }
 
 let finished session id parent sequence callId (result: OutcomeRecord) =
-    { message session id parent sequence MessageKind.Result with
-        call_id = Some callId
-        outcome = Some result }
+    message session id parent sequence (MessageContent.Result(callId, ToolReply.Finished result))
 
 let started session id parent sequence callId task =
-    { message session id parent sequence MessageKind.Result with
-        call_id = Some callId
-        task = Some task }
+    message session id parent sequence (MessageContent.Result(callId, ToolReply.Started task))
 
 let notice session id parent sequence text =
-    { message session id parent sequence MessageKind.Notice with
-        text = Some text }
+    message session id parent sequence (MessageContent.Notice { text = text; complete = true })
 
-let task session id callId name state (result: OutcomeRecord option) : TaskSnapshot =
+let task session id callId name state : TaskSnapshot =
+    let result =
+        match state with
+        | TaskRunState.Done outcome -> Some outcome.text
+        | _ -> None
+
     { session = session
       id = id
       call_id = callId
       name = name
       arguments = "{}"
       state = state
-      outcome = result
-      output = "tasks/" + id + ".out"
       started_at_ms = Some 0L
-      finished_at_ms = None
       summary =
         { action = name
           subject = None
-          outcome = result |> Option.map _.text
-          detail = None } }
+          outcome = result } }
 
 /// The stored reply of the model step after `after`, as a live notification.
 let reply session after sequence text =
@@ -131,34 +106,48 @@ let rec private recordsOf session (item: JsonElement) =
         | true, value when value.ValueKind = JsonValueKind.Array ->
             value.EnumerateArray()
             |> Seq.map (fun part ->
-                let node = (JsonNode.Parse(part.GetRawText()) |> nonNull).AsObject()
+                let bytes = int64Member part "byte_length" |> Option.filter ((<>) 0L)
 
-                for name in [ "text"; "digest"; "media_type"; "preview" ] do
-                    match node[name] with
-                    | :? JsonValue as text when text.ToString() = "" -> node.Remove name |> ignore
-                    | _ -> ()
-
-                match node["byte_length"] with
-                | :? JsonValue as length when length.ToString() = "0" -> node.Remove "byte_length" |> ignore
-                | _ -> ()
-
-                JsonSerializer.Deserialize<HistoryPart>(node, HostJson.options) |> nonNull)
+                match stringMember part "kind" with
+                | Some "text" -> HistoryPart.Text(defaultArg (stringMember part "text") "")
+                | Some "reference" ->
+                    HistoryPart.Saved(
+                        defaultArg (stringMember part "digest") "",
+                        defaultArg (stringMember part "preview") "",
+                        bytes
+                    )
+                | Some "media" ->
+                    HistoryPart.Image(
+                        defaultArg (stringMember part "digest") "",
+                        defaultArg (stringMember part "media_type") "",
+                        bytes
+                    )
+                | _ -> failwith "Unknown display fixture part.")
             |> Seq.toList
             |> Some
         | _ -> None
 
     let messages, tasks = recordsOfItem session item
 
-    messages
-    |> List.map (fun (message: MessageSnapshot) ->
-        let message = { message with complete = complete }
-
+    let preview (content: PartsPreview) =
         match parts with
-        | Some parts when message.kind <> MessageKind.Result ->
-            { message with
-                parts = parts
-                part_count = parts.Length }
-        | _ -> message),
+        | Some values ->
+            { parts = values
+              part_count = values.Length
+              complete = complete }
+        | None -> { content with complete = complete }
+
+    messages
+    |> List.map (fun message ->
+        let body =
+            match message.body with
+            | MessageContent.Input(source, content, queued) -> MessageContent.Input(source, preview content, queued)
+            | MessageContent.Assistant(content, reasoning, calls) ->
+                MessageContent.Assistant(preview content, reasoning, calls)
+            | MessageContent.Notice text -> MessageContent.Notice { text with complete = complete }
+            | body -> body
+
+        { message with body = body }),
     tasks
 
 and private recordsOfItem session (item: JsonElement) =
@@ -172,21 +161,14 @@ and private recordsOfItem session (item: JsonElement) =
 
         match kind with
         | "notice" -> [ notice session messageId None sequence text ], []
-        | "message" ->
-            [ { user session messageId None sequence text with
-                  source = Some "agent:child" } ],
-            []
-        | "context" ->
-            [ { user session messageId None sequence text with
-                  source = Some "harness:context" } ],
-            []
+        | "message" -> [ input session messageId None sequence (InputSource.Agent "child") text ], []
+        | "context" -> [ input session messageId None sequence (InputSource.Harness "context") text ], []
         | _ -> [ user session messageId None sequence text ], []
     elif id.StartsWith "stream:" && id.EndsWith ":reasoning" then
         let after =
             id.Substring("stream:".Length, id.Length - "stream:".Length - ":reasoning".Length)
 
-        [ { assistant session ("m-" + after) (Some after) sequence "" [] with
-              reasoning = Some text } ],
+        [ message session ("m-" + after) (Some after) sequence (MessageContent.Assistant(textParts "", Some text, [])) ],
         []
     elif id.StartsWith "stream:" then
         let after = id.Substring "stream:".Length
@@ -213,8 +195,7 @@ and private recordsOfItem session (item: JsonElement) =
     else
         failwithf "Fixture item %s has no record form; build its records directly." id
 
-/// Compact fixture bodies pass through the production response decoder. Conversation fixtures name display items,
-/// which convert to the records that derive them.
+/// Compact conversation fixtures name display items, which convert to the records that derive them.
 let notification (id, data: JsonElement) =
     if data.TryGetProperty "entries" |> fst then
         let session = "s"
@@ -232,11 +213,20 @@ let notification (id, data: JsonElement) =
             |> List.map (fun (_, group) ->
                 group
                 |> List.reduce (fun first next ->
-                    { first with
-                        parts = if next.parts.IsEmpty then first.parts else next.parts
-                        part_count = max first.part_count next.part_count
-                        reasoning = next.reasoning |> Option.orElse first.reasoning
-                        sequence = max first.sequence next.sequence }))
+                    match first.body, next.body with
+                    | MessageContent.Assistant(earlier, earlierReasoning, _),
+                      MessageContent.Assistant(later, laterReasoning, calls) ->
+                        let content = if later.parts.IsEmpty then earlier else later
+
+                        { first with
+                            body =
+                                MessageContent.Assistant(
+                                    content,
+                                    Option.orElse earlierReasoning laterReasoning,
+                                    calls
+                                )
+                            sequence = max first.sequence next.sequence }
+                    | _ -> next))
 
         let cursor = stringMember data "cursor"
 
@@ -251,12 +241,13 @@ let notification (id, data: JsonElement) =
                   cursor = cursor }
         )
     else
-        let view =
-            if data.TryGetProperty "digest" |> fst then "content_bytes"
-            elif data.TryGetProperty "field" |> fst then "record_text"
-            else "conversation"
+        let reply =
+            if data.TryGetProperty "field" |> fst then
+                HostJson.decode<RecordTextSlice> data |> Result.map HistoryReply.RecordText
+            else
+                HostJson.decode<ConversationPage> data |> Result.map HistoryReply.Conversation
 
-        match HistoryReply.decode view data with
+        match reply with
         | Ok reply -> Notification.History(id, reply)
         | Error error ->
             Notification.Problem

@@ -9,206 +9,109 @@ open Galatea.Protocol
 open PanelControls
 
 module internal ItemPanel =
-    let renderToolDiagnostics (frame: PanelRenderFrame) (toolDetails: (ClientItem * ClientItem list * bool) option) =
-        let readableToolDetails =
-            (fun item call records loaded -> frame.details.Read(item, call, records, loaded))
-
-        let diagnostics = frame.panel.name <> PanelKind.Item
-        let state = frame.state
-        let rows = frame.rows
+    let renderToolDiagnostics (frame: PanelRenderFrame) (toolItem: ClientItem option) =
         let dispatch = renderDispatch frame
         let button = renderButton frame
         let display = renderDisplay frame
 
-        toolDetails
-        |> Option.filter (fun _ -> diagnostics)
-        |> Option.iter (fun (callItem, sourceRecords, recordsLoaded) ->
-            let call = callItem.call |> Option.bind state.calls.TryFind
+        [ if frame.panel.name <> PanelKind.Item then
+              for item in Option.toList toolItem do
+                  yield (display ReaderSlot.Diagnostics "Diagnostics" (ToolPresentation.detailText item))
 
-            let projection, formatted =
-                readableToolDetails callItem call sourceRecords recordsLoaded
+                  if item.arguments.IsSome || item.fullText.ContainsKey RecordField.Arguments then
+                      yield
+                          (buttons
+                              [ if not (item.fullText.ContainsKey RecordField.Arguments) then
+                                    button PanelButton.LoadArguments "Load exact arguments" (fun () ->
+                                        dispatch (ClientAction.LoadRecordText(item.id, RecordField.Arguments)))
+                                button PanelButton.CopyArguments "Copy exact arguments" (fun () ->
+                                    dispatch (ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Arguments))) ]) ]
 
-            let records =
-                projection.records |> List.filter (fun record -> record.id <> callItem.id)
-
-            rows.Add(display ReaderSlot.Diagnostics "Diagnostics" formatted)
-
-            let argumentSource =
-                callItem :: projection.records
-                |> List.tryFind (fun item -> item.arguments.IsSome || item.fullText.ContainsKey RecordField.Arguments)
-
-            argumentSource
-            |> Option.iter (fun source ->
-                rows.Add(
-                    buttons
-                        [ if source.fullText.TryFind RecordField.Arguments |> Option.isNone then
-                              button "Load exact arguments" (fun () ->
-                                  dispatch (ClientAction.LoadRecordText(source.id, RecordField.Arguments)))
-                          button "Copy exact arguments" (fun () ->
-                              dispatch (ClientAction.CopyItem(source.id, CopyContent.Record RecordField.Arguments))) ]
-                ))
-
-            for record in records do
-                let outputField = RecordField.Text
-
-                if
-                    record.availability = Some ContentAvailability.Chunked
-                    && record.fullText.TryFind outputField |> Option.isNone
-                then
-                    rows.Add(
-                        button ("Load exact output · " + record.id) (fun () ->
-                            dispatch (ClientAction.LoadRecordText(record.id, outputField)))
-                    )
-
-                if record.availability <> Some ContentAvailability.Unavailable then
-                    rows.Add(
-                        button ("Copy exact output · " + record.id) (fun () ->
-                            dispatch (ClientAction.CopyItem(record.id, CopyContent.Record outputField)))
-                    )
-
-                for index, part in List.indexed record.parts do
-                    let kind = part.kind
-
-                    if kind = ContentPartKind.Text then
-                        let field = RecordField.Part index
-
-                        if record.availability <> Some ContentAvailability.Unavailable then
-                            rows.Add(
-                                buttons
-                                    [ if record.fullText.TryFind field |> Option.isNone then
-                                          button (sprintf "Load exact part %d · %s" (index + 1) record.id) (fun () ->
-                                              dispatch (ClientAction.LoadRecordText(record.id, field)))
-                                      button (sprintf "Copy exact part %d · %s" (index + 1) record.id) (fun () ->
-                                          dispatch (ClientAction.CopyItem(record.id, CopyContent.Record field))) ]
-                            )
-                    elif (part.digest |> Option.defaultValue "") <> "" then
-                        let complete = record.contentSlices.TryFind index |> Option.exists _.complete
-
-                        if not complete then
-                            rows.Add(
-                                button (sprintf "Load content part %d · %s" (index + 1) record.id) (fun () ->
-                                    dispatch (ClientAction.LoadContentPart(record.id, index)))
-                            ))
-
-    let renderRecordMetadata
-        (frame: PanelRenderFrame)
-        (retained: ClientItem option)
-        (toolDetails: (ClientItem * ClientItem list * bool) option)
-        =
+    let renderRecordMetadata (frame: PanelRenderFrame) (retained: ClientItem option) (toolDetails: ClientItem option) =
         let diagnostics = frame.panel.name <> PanelKind.Item
-        let rows = frame.rows
         let display = renderDisplay frame
 
-        if diagnostics && toolDetails.IsNone then
-            retained
-            |> Option.iter (fun item ->
-                let diagnostic =
-                    [ "Record: "
-                      + (item.record |> Option.map _.value |> Option.defaultValue "unavailable")
-                      "Kind: " + item.kind.key
-                      "State: "
-                      + (if item.state = ItemState.None then
-                             "unknown"
-                         else
-                             item.state.key)
-                      "Availability: "
-                      + (item.availability |> Option.map _.key |> Option.defaultValue "unspecified")
-                      match item.metadata with
-                      | Some metadata ->
-                          "Metadata:\n"
-                          + JsonSerializer.Serialize(
-                              metadata,
-                              JsonSerializerOptions(WriteIndented = true, NewLine = "\n")
-                          )
-                      | None -> ()
-                      for index, part in List.indexed item.parts do
-                          "Part "
-                          + string<int> (index + 1)
-                          + ":\n"
-                          + JsonSerializer.Serialize(part, JsonSerializerOptions(WriteIndented = true, NewLine = "\n")) ]
-                    |> String.concat "\n\n"
+        [ if diagnostics && toolDetails.IsNone then
+              for item in retained |> Option.toList do
+                  let diagnostic =
+                      [ "Record: "
+                        + (item.record |> Option.map _.value |> Option.defaultValue "unavailable")
+                        "Kind: " + item.kind.key
+                        "State: "
+                        + (if item.state = ItemState.None then
+                               "unknown"
+                           else
+                               item.state.key)
+                        "Availability: "
+                        + (item.availability |> Option.map _.key |> Option.defaultValue "unspecified")
+                        match item.metadata with
+                        | Some metadata ->
+                            "Metadata:\n"
+                            + JsonSerializer.Serialize(
+                                metadata,
+                                JsonSerializerOptions(WriteIndented = true, NewLine = "\n")
+                            )
+                        | None -> ()
+                        for index, part in List.indexed item.parts do
+                            "Part " + string<int> (index + 1) + ":\n" + HostJson.serialize part ]
+                      |> String.concat "\n\n"
 
-                rows.Add(display ReaderSlot.Diagnostics "Diagnostics" diagnostic))
+                  yield (display ReaderSlot.Diagnostics "Diagnostics" diagnostic) ]
 
     let renderRetainedSource
         (frame: PanelRenderFrame)
         (retained: ClientItem option)
         (sourceItem: ClientItem option)
         sourceText
-        (toolDetails: (ClientItem * ClientItem list * bool) option)
+        (toolDetails: ClientItem option)
         =
         let diagnostics = frame.panel.name <> PanelKind.Item
-        let rows = frame.rows
         let dispatch = renderDispatch frame
         let button = renderButton frame
         let display = renderDisplay frame
 
-        if diagnostics && toolDetails.IsNone then
-            let sourceTitle =
-                match retained with
-                | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant -> "Retained Markdown"
-                | Some item when ClientItem.isShell item -> "Literal output"
-                | Some item when item.kind = ItemKind.Tool -> "Tool output"
-                | _ -> "Retained source"
+        [ if diagnostics && toolDetails.IsNone then
+              let sourceTitle =
+                  match retained with
+                  | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant -> "Retained Markdown"
+                  | Some item when ClientItem.isShell item -> "Literal output"
+                  | Some item when item.kind = ItemKind.Tool -> "Tool output"
+                  | _ -> "Retained source"
 
-            rows.Add(
-                buttons
-                    [ match sourceItem with
-                      | Some item when ClientItem.isShell item ->
-                          button "Copy output" (fun () ->
-                              dispatch (ClientAction.CopyItem(item.id, CopyContent.ShellOutput)))
-                      | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant ->
-                          button "Copy retained Markdown" (fun () ->
-                              dispatch (ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Text)))
-                      | Some item ->
-                          button "Copy source" (fun () ->
-                              dispatch (ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Text)))
-                      | None -> () ]
-            )
+              yield
+                  (buttons
+                      [ match sourceItem with
+                        | Some item when ClientItem.isShell item ->
+                            button PanelButton.CopyOutput "Copy output" (fun () ->
+                                dispatch (ClientAction.CopyItem(item.id, CopyContent.ShellOutput)))
+                        | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant ->
+                            button PanelButton.CopyMarkdown "Copy retained Markdown" (fun () ->
+                                dispatch (
+                                    ClientAction.CopyItem(item.id, CopyContent.Record(ClientItem.textField item))
+                                ))
+                        | Some item ->
+                            button PanelButton.CopySource "Copy source" (fun () ->
+                                dispatch (
+                                    ClientAction.CopyItem(item.id, CopyContent.Record(ClientItem.textField item))
+                                ))
+                        | None -> () ])
 
-            let readable =
-                match sourceItem with
-                | Some item when not item.parts.IsEmpty -> ToolPresentation.readableParts (fun _ value -> value) item
-                | _ -> sourceText
+              let readable =
+                  match sourceItem with
+                  | Some item when not item.parts.IsEmpty -> ToolPresentation.readableParts (fun _ value -> value) item
+                  | _ -> sourceText
 
-            if readable <> "" then
-                rows.Add(display ReaderSlot.Body sourceTitle readable)
-            elif
-                (retained
-                 |> Option.exists (fun item -> item.availability = Some ContentAvailability.Unavailable))
-            then
-                rows.Add(text "Retained content is unavailable.")
+              if readable <> "" then
+                  yield (display ReaderSlot.Body sourceTitle readable)
 
-            sourceItem
-            |> Option.iter (fun item ->
-                for index, part in List.indexed item.parts do
-                    let field = RecordField.Part index
-                    let kind = part.kind
-
-                    let name =
-                        if kind = ContentPartKind.Text then
-                            "Text attachment"
-                        else
-                            "Attachment"
-
-                    if kind = ContentPartKind.Text && (part.digest |> Option.defaultValue "") <> "" then
-                        rows.Add(
-                            button ("View full content · " + name) (fun () ->
-                                dispatch (ClientAction.LoadRecordText(item.id, field)))
-                        )
-                    elif kind <> ContentPartKind.Text && (part.digest |> Option.defaultValue "") <> "" then
-                        let slice = item.contentSlices.TryFind index
-
-                        if not (slice |> Option.exists _.complete) then
-                            rows.Add(
-                                button
-                                    ((if slice.IsSome then
-                                          "More content · "
-                                      else
-                                          "View attachment · ")
-                                     + name)
-                                    (fun () -> dispatch (ClientAction.LoadContentPart(item.id, index)))
-                            ))
+              for item in sourceItem |> Option.toList do
+                  for index, part in List.indexed item.parts do
+                      match part with
+                      | HistoryPart.Saved _ when not (item.fullText.ContainsKey(RecordField.Part index)) ->
+                          yield
+                              (button (PanelButton.LoadPartText(item.id, index)) "View full text attachment" (fun () ->
+                                  dispatch (ClientAction.LoadRecordText(item.id, RecordField.Part index))))
+                      | _ -> () ]
 
     let renderItemActions
         (frame: PanelRenderFrame)
@@ -222,235 +125,158 @@ module internal ItemPanel =
 
         let state = frame.state
         let panel = frame.panel
-        let rows = frame.rows
         let dispatchMany = renderDispatchMany frame
         let dispatch = renderDispatch frame
-        let panelState = ClientState.panelState state
+        let inspection = frame.panel.inspection
 
-        let contextText = panelState.item.text
-        let contextId = panelState.item.itemId
-        let contextSelected = panelState.item.fromSelection
+        let contextText = inspection.text
+        let contextId = inspection.itemId
+        let contextSelected = inspection.fromSelection
 
-        let contextCode = panelState.item.codeBlock
+        let contextCode = inspection.codeBlock
 
         let list = renderList frame
-        let control = renderControl frame
         let closeAction = ClientAction.ClosePanel
 
         let openDiagnostics () =
             dispatchMany [ ClientAction.OpenPanel PanelKind.Diagnostics ]
 
-        if panel.name = PanelKind.Item then
-            let copy action () = dispatchMany [ closeAction; action ]
+        [ if panel.name = PanelKind.Item then
+              let copy action () = dispatchMany [ closeAction; action ]
 
-            let copyAction =
-                if contextSelected then
-                    ClientAction.Copy contextText
-                else
-                    match sourceItem with
-                    | Some item when ClientItem.isShell item -> ClientAction.CopyItem(item.id, CopyContent.ShellOutput)
-                    | Some item when not toolItem -> ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Text)
-                    | _ -> ClientAction.Copy contextText
+              let copyAction =
+                  if contextSelected then
+                      ClientAction.Copy contextText
+                  else
+                      match sourceItem with
+                      | Some item when ClientItem.isShell item ->
+                          ClientAction.CopyItem(item.id, CopyContent.ShellOutput)
+                      | Some item when not toolItem ->
+                          ClientAction.CopyItem(item.id, CopyContent.Record(ClientItem.textField item))
+                      | _ -> ClientAction.Copy contextText
 
-            let actionsList =
-                [ "copy",
-                  (if contextSelected then "Copy selection"
-                   elif toolItem then "Copy displayed output"
-                   else "Copy message"),
-                  copy copyAction
-                  match retained with
-                  | Some({ kind = ItemKind.User
-                           record = Some identity } as item) when
-                      ClientState.rewindCandidates state
-                      |> List.exists (fun candidate -> candidate.id = item.id)
-                      ->
-                      "rewind",
-                      "Rewind before this turn",
-                      (fun () -> dispatch (ClientAction.RewindPrompt identity.value))
+              let actionsList =
+                  [ "copy",
+                    (if contextSelected then "Copy selection"
+                     elif toolItem then "Copy displayed output"
+                     else "Copy message"),
+                    copy copyAction
+                    match retained with
+                    | Some({ kind = ItemKind.User
+                             record = Some identity } as item) when
+                        ClientState.rewindCandidates state
+                        |> List.exists (fun candidate -> candidate.id = item.id)
+                        ->
+                        "rewind",
+                        "Rewind before this turn",
+                        (fun () -> dispatch (ClientAction.RewindPrompt identity.value))
 
-                      "fork",
-                      "Fork before this turn",
-                      (fun () ->
-                          let selector = "fork-" + Guid.NewGuid().ToString("N")
+                        "fork",
+                        "Fork before this turn",
+                        (fun () -> dispatch (ClientAction.ForkBeforePrompt identity.value))
+                    | _ -> ()
+                    if not contextSelected then
+                        match contextCode with
+                        | Some code -> "copy-code", "Copy code", copy (ClientAction.Copy code)
+                        | None -> ()
+                    "add-selection",
+                    "Add to message",
+                    (fun () ->
+                        if chunked && wholeItem then
+                            dispatch (ClientAction.Notice "Open Details to load the full text before adding it.")
+                        elif selectedText <> "" then
+                            // The excerpt joins the draft as quoted text; nothing is captured separately.
+                            let quoted =
+                                selectedText.Replace("\r\n", "\n").Split('\n')
+                                |> Array.map (fun line -> "> " + line)
+                                |> String.concat "\n"
 
-                          control (fun session -> ControlRequest.Fork(session, selector, Some identity.value)))
-                  | _ -> ()
-                  if not contextSelected then
-                      match contextCode with
-                      | Some code -> "copy-code", "Copy code", copy (ClientAction.Copy code)
-                      | None -> ()
-                  "add-selection",
-                  "Add to message",
-                  (fun () ->
-                      if chunked && wholeItem then
-                          dispatch (
-                              ClientAction.ValidationFailed(
-                                  ClientOperation.References,
-                                  "Open Details to load the full text before adding it."
-                              )
-                          )
-                      elif selectedText <> "" then
-                          // The excerpt joins the draft as quoted text; nothing is captured separately.
-                          let quoted =
-                              selectedText.Replace("\r\n", "\n").Split('\n')
-                              |> Array.map (fun line -> "> " + line)
-                              |> String.concat "\n"
+                            dispatchMany [ closeAction; ClientAction.InsertComposerText(quoted + "\n") ]
+                        else
+                            dispatch (ClientAction.Notice "Select text before adding it."))
+                    if not contextSelected then
+                        if
+                            retained
+                            |> Option.exists (fun item ->
+                                List.contains item.kind [ ItemKind.Tool; ItemKind.Reasoning; ItemKind.Shell ])
+                        then
+                            "toggle-details",
+                            "Expand or collapse",
+                            (fun () -> dispatchMany [ closeAction; ClientAction.ToggleDetails contextId ])
 
-                          dispatchMany [ closeAction; ClientAction.InsertComposerText(quoted + "\n") ]
-                      else
-                          dispatch (
-                              ClientAction.ValidationFailed(
-                                  ClientOperation.References,
-                                  "Select text before adding it."
-                              )
-                          ))
-                  if not contextSelected then
-                      if
-                          retained
-                          |> Option.exists (fun item ->
-                              List.contains item.kind [ ItemKind.Tool; ItemKind.Reasoning; ItemKind.Shell ])
-                      then
-                          "toggle-details",
-                          "Expand or collapse",
-                          (fun () -> dispatchMany [ closeAction; ClientAction.ToggleDetails contextId ])
+                        "details", "Details", openDiagnostics ]
 
-                      "details", "Details", openDiagnostics ]
-
-            rows.Add((list actionsList).FixedHeight(actionsList.Length))
+              yield ((list actionsList).FixedHeight(actionsList.Length)) ]
 
     let renderItemParts (frame: PanelRenderFrame) (retained: ClientItem option) toolItem =
         let diagnostics = frame.panel.name <> PanelKind.Item
-        let state = frame.state
-        let rows = frame.rows
         let dispatch = renderDispatch frame
-        let change = renderChange frame
-        let panelState = ClientState.panelState state
+        let change = renderChangePage frame
+        let inspection = frame.panel.inspection
 
-        let contextId = panelState.item.itemId
-        let selectedPartIndex = panelState.item.selectedPartIndex
+        let contextId = inspection.itemId
+        let selectedPartIndex = inspection.selectedPartIndex
         let button = renderButton frame
         let listNamed = renderListNamed frame
         let display = renderDisplay frame
 
-        retained
-        |> Option.filter (fun _ -> diagnostics)
-        |> Option.iter (fun item ->
-            if not toolItem then
-                item.arguments
-                |> Option.iter (fun value ->
-                    rows.Add(text (sprintf "Arguments · %d characters" value.Length))
+        [ for item in retained |> Option.filter (fun _ -> diagnostics) |> Option.toList do
+              if not toolItem then
+                  for value in item.arguments |> Option.toList do
+                      yield (text (sprintf "Arguments · %d characters" value.Length))
 
-                    rows.Add(
-                        buttons
-                            [ button "Load exact arguments" (fun () ->
-                                  dispatch (ClientAction.LoadRecordText(contextId, RecordField.Arguments)))
-                              button "Copy exact arguments" (fun () ->
-                                  dispatch (
-                                      ClientAction.CopyItem(contextId, CopyContent.Record RecordField.Arguments)
-                                  )) ]
-                    ))
+                      yield
+                          (buttons
+                              [ button PanelButton.LoadArguments "Load exact arguments" (fun () ->
+                                    dispatch (ClientAction.LoadRecordText(contextId, RecordField.Arguments)))
+                                button PanelButton.CopyArguments "Copy exact arguments" (fun () ->
+                                    dispatch (
+                                        ClientAction.CopyItem(contextId, CopyContent.Record RecordField.Arguments)
+                                    )) ])
 
-            if not item.parts.IsEmpty then
-                rows.Add(
-                    text (
-                        sprintf
-                            "Content parts · %d shown / %d total"
-                            item.parts.Length
-                            (item.partCount |> Option.defaultValue (int64 item.parts.Length))
-                    )
-                )
+              if not item.parts.IsEmpty then
+                  yield
+                      (text (
+                          sprintf
+                              "Content parts · %d shown / %d total"
+                              item.parts.Length
+                              (item.partCount |> Option.defaultValue (int64 item.parts.Length))
+                      ))
 
-                rows.Add(
-                    (listNamed
-                        PanelListSlot.Parts
-                        (item.parts
-                         |> List.mapi (fun index part ->
-                             let kind = part.kind
-                             let media = part.media_type |> Option.defaultValue ""
-                             let size = part.byte_length |> Option.defaultValue 0L
+                  yield
+                      ((listNamed
+                          PanelListSlot.Parts
+                          (item.parts
+                           |> List.mapi (fun index part ->
+                               let label =
+                                   match part with
+                                   | HistoryPart.Text _ -> sprintf "%d · text" (index + 1)
+                                   | HistoryPart.Image(_, media, size) ->
+                                       sprintf "%d · image · %s · %d bytes" (index + 1) media (defaultArg size 0L)
+                                   | HistoryPart.Saved(_, _, size) ->
+                                       sprintf "%d · saved text · %d bytes" (index + 1) (defaultArg size 0L)
 
-                             let label =
-                                 if kind = ContentPartKind.Text then
-                                     sprintf "%d · text" (index + 1)
-                                 else
-                                     sprintf "%d · %s · %s · %d bytes" (index + 1) kind.key media size
+                               string<int> index, label, fun () -> change (PanelAction.SetPart(Some index)))))
+                          .FixedHeight(min 6 (max 2 item.parts.Length)))
 
-                             string<int> index, label, fun () -> change (PanelAction.SetPart(Some index)))))
-                        .FixedHeight(min 6 (max 2 item.parts.Length))
-                )
+              match selectedPartIndex with
+              | Some index when index >= 0 && index < item.parts.Length ->
+                  match item.parts[index] with
+                  | HistoryPart.Text preview
+                  | HistoryPart.Saved(_, preview, _) ->
+                      let field = RecordField.Part index
 
-            match selectedPartIndex with
-            | Some index when index >= 0 && index < item.parts.Length ->
-                let part = item.parts[index]
-                let kind = part.kind
-                let digest = part.digest |> Option.defaultValue ""
+                      yield
+                          (buttons
+                              [ button (PanelButton.LoadPartText(item.id, index)) "Load exact part text" (fun () ->
+                                    dispatch (ClientAction.LoadRecordText(contextId, field)))
+                                button (PanelButton.CopyPartText(item.id, index)) "Copy exact part text" (fun () ->
+                                    dispatch (ClientAction.CopyItem(contextId, CopyContent.Record field))) ])
 
-                if kind = ContentPartKind.Text then
-                    let field = RecordField.Part index
-
-                    rows.Add(
-                        buttons
-                            [ button "Load exact part text" (fun () ->
-                                  dispatch (ClientAction.LoadRecordText(contextId, field)))
-                              button "Copy exact part text" (fun () ->
-                                  dispatch (ClientAction.CopyItem(contextId, CopyContent.Record field))) ]
-                    )
-
-                    let content =
-                        item.fullText.TryFind field
-                        |> Option.defaultValue ((part.text |> Option.defaultValue ""))
-
-                    rows.Add(display (ReaderSlot.Part index) (sprintf "Part %d" (index + 1)) content)
-                elif digest <> "" then
-                    rows.Add(text ("Retained digest · " + digest))
-                    let slice = item.contentSlices.TryFind index
-
-                    if slice |> Option.exists _.complete |> not then
-                        rows.Add(
-                            button (if slice.IsSome then "More content" else "Load content") (fun () ->
-                                dispatch (ClientAction.LoadContentPart(contextId, index)))
-                        )
-
-                    match slice with
-                    | Some value ->
-                        let start = value.range_start
-                        let finish = value.range_end
-                        let total = value.byte_length
-
-                        rows.Add(
-                            text (
-                                sprintf
-                                    "Exact retained bytes %d–%d / %d%s"
-                                    start
-                                    finish
-                                    total
-                                    (if value.complete then
-                                         " · complete"
-                                     else
-                                         " · more available")
-                            )
-                        )
-
-                        match value.text with
-                        | Some chunk ->
-                            rows.Add(
-                                display (ReaderSlot.Part index) (sprintf "Retained bytes %d–%d" start finish) chunk
-                            )
-                        | None ->
-                            rows.Add(
-                                display
-                                    (ReaderSlot.Part index)
-                                    (sprintf "Base64 bytes %d–%d" start finish)
-                                    value.base64
-                            )
-                    | None ->
-                        let preview = part.preview |> Option.defaultValue ""
-
-                        if preview <> "" then
-                            rows.Add(display (ReaderSlot.Part index) "Reference preview" preview)
-                else
-                    rows.Add(text "This part has no retained content digest.")
-            | _ -> ())
+                      let content = item.fullText.TryFind field |> Option.defaultValue preview
+                      yield (display (ReaderSlot.Part index) (sprintf "Part %d" (index + 1)) content)
+                  | HistoryPart.Image(reference, _, _) -> yield (text ("Retained file · " + reference))
+              | _ -> () ]
 
     let itemLinks (selectedText: string) =
         Regex.Matches(selectedText, @"https?://[^\s<>()]+", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds 50.)
@@ -469,104 +295,85 @@ module internal ItemPanel =
 
     let renderItemLinks (frame: PanelRenderFrame) (links: string list) =
         let diagnostics = frame.panel.name <> PanelKind.Item
-        let rows = frame.rows
-        let actions = renderActions frame
         let listNamed = renderListNamed frame
 
-        if diagnostics && not links.IsEmpty then
-            rows.Add(
-                (listNamed
-                    PanelListSlot.Links
-                    (links
-                     |> List.map (fun url -> url, "Open " + url, fun () -> actions.openLink url)))
-                    .FixedHeight(min 3 links.Length)
-            )
+        [ if diagnostics && not links.IsEmpty then
+              yield
+                  ((listNamed
+                      PanelListSlot.Links
+                      (links
+                       |> List.map (fun url ->
+                           url, "Open " + url, fun () -> renderDispatch frame (ClientAction.OpenLink url))))
+                      .FixedHeight(min 3 links.Length)) ]
 
     let view (frame: PanelRenderFrame) =
         let state = frame.state
         let panel = frame.panel
-        let rows = frame.rows
         let dispatch = renderDispatch frame
         let view = ClientState.conversation state
-        let panelState = ClientState.panelState state
+        let inspection = frame.panel.inspection
 
-        let contextText = panelState.item.text
-        let contextId = panelState.item.itemId
-        let contextSelected = panelState.item.fromSelection
+        let contextText = inspection.text
+        let contextId = inspection.itemId
+        let contextSelected = inspection.fromSelection
 
         let button = renderButton frame
 
         let diagnostics = panel.name <> PanelKind.Item
 
-        if diagnostics then
-            rows.Add(text contextId)
+        [ if diagnostics then
+              yield (text contextId)
 
-        let retained = ClientConversations.tryItem contextId view
-        let wholeItem = retained.IsSome && not contextSelected
-        let toolItem = retained |> Option.exists (fun item -> item.kind = ItemKind.Tool)
+          let retained = ClientConversations.tryItem contextId view
+          let wholeItem = retained.IsSome && not contextSelected
+          let toolItem = retained |> Option.exists (fun item -> item.kind = ItemKind.Tool)
 
-        retained
-        |> Option.filter (fun _ -> diagnostics)
-        |> Option.bind _.call
-        |> Option.iter (fun callId ->
-            rows.Add(button "Inspect Call" (fun () -> dispatch (ClientAction.OpenCall callId))))
+          for callId in
+              retained
+              |> Option.filter (fun _ -> diagnostics)
+              |> Option.bind _.call
+              |> Option.toList do
+              yield (button PanelButton.InspectCall "Inspect Call" (fun () -> dispatch (ClientAction.OpenCall callId)))
 
-        let sourceItem =
-            retained
-            |> Option.map (fun item -> if item.kind = ItemKind.Tool then item else item)
+          let sourceItem = retained
 
-        let sourceText =
-            sourceItem
-            |> Option.map (ClientItem.displayText "Output preview unavailable. Load the retained text to inspect it.")
-            |> Option.defaultValue contextText
+          let sourceText =
+              sourceItem
+              |> Option.map (ClientItem.displayText "Output preview unavailable. Load the retained text to inspect it.")
+              |> Option.defaultValue contextText
 
-        let toolDetails =
-            retained
-            |> Option.filter (fun item -> item.kind = ItemKind.Tool)
-            // A call's diagnostics are its own record: the arguments and result the host stored.
-            |> Option.map (fun item -> item, [ item ], true)
+          let toolDetails = retained |> Option.filter (fun item -> item.kind = ItemKind.Tool)
 
-        if diagnostics && toolDetails.IsNone then
-            frame.details.Clear()
+          yield! renderToolDiagnostics frame toolDetails
 
-        renderToolDiagnostics frame toolDetails
+          yield! renderRecordMetadata frame retained toolDetails
 
-        renderRecordMetadata frame retained toolDetails
+          let selectedText =
+              if wholeItem && not toolItem then
+                  sourceText
+              else
+                  contextText
 
-        let selectedText =
-            if wholeItem && not toolItem then
-                sourceText
-            else
-                contextText
+          let chunked =
+              sourceItem
+              |> Option.exists (fun item ->
+                  item.availability = Some ContentAvailability.Chunked
+                  && not (item.fullText.ContainsKey(ClientItem.textField item)))
 
-        let chunked =
-            sourceItem
-            |> Option.exists (fun item ->
-                (item.availability = Some ContentAvailability.Chunked
-                 || item.availability = Some ContentAvailability.Provisional)
-                && not (item.fullText.ContainsKey RecordField.Text))
+          if diagnostics && chunked then
+              yield (text "Preview shown. Copy loads the complete retained text.")
 
-        if diagnostics && chunked then
-            rows.Add(text "Preview shown. Copy loads the complete retained text.")
+              for item in sourceItem |> Option.toList do
+                  yield
+                      (button PanelButton.LoadText "View full content" (fun () ->
+                          dispatch (ClientAction.LoadRecordText(item.id, ClientItem.textField item))))
 
-            sourceItem
-            |> Option.iter (fun item ->
-                rows.Add(
-                    button "View full content" (fun () ->
-                        dispatch (ClientAction.LoadRecordText(item.id, RecordField.Text)))
-                ))
+          yield! renderRetainedSource frame retained sourceItem sourceText toolDetails
 
-        renderRetainedSource
-            frame
-            retained
-            sourceItem
-            sourceText
-            (toolDetails: (ClientItem * ClientItem list * bool) option)
+          let links = itemLinks selectedText
 
-        let links = itemLinks selectedText
+          yield! renderItemActions frame retained sourceItem selectedText chunked wholeItem toolItem
 
-        renderItemActions frame retained sourceItem selectedText chunked wholeItem toolItem
+          yield! renderItemParts frame retained toolItem
 
-        renderItemParts frame retained toolItem
-
-        renderItemLinks frame links
+          yield! renderItemLinks frame links ]

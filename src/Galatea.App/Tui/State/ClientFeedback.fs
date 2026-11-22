@@ -14,14 +14,11 @@ type ClientOperation =
     | Configuration
     | SessionMetadata
     | Search
-    | QuitAgent
     | RecordText
-    | ContentBytes
     | Copy
     | Budget
     | Binding
     | Shell
-    | References
     | Retry
     | Recovery
     | Notice
@@ -31,7 +28,6 @@ type ClientOperation =
         match request.view with
         | HistoryReadView.InputDraft _ -> ClientOperation.Control
         | HistoryReadView.RecordText _ -> ClientOperation.RecordText
-        | HistoryReadView.ContentBytes _ -> ClientOperation.ContentBytes
         | HistoryReadView.Conversation query when query.query.IsSome -> ClientOperation.Search
         | HistoryReadView.Conversation _ -> ClientOperation.History
 
@@ -44,20 +40,20 @@ type ClientOperation =
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
-        | Request.QuitAgent _ -> ClientOperation.QuitAgent
+        | Request.QuitAgent _ -> ClientOperation.Control
 
 [<RequireQualifiedAccess>]
 type RequestSource =
     | Answer of question: string
     | Operation
     | SettingsPanel of PanelKind
-    | RecordText of record: RecordId * entry: string option * field: RecordField
-    | Content of digest: string
+    | RecordText of record: RecordId * entry: string * field: RecordField
 
 [<RequireQualifiedAccess>]
 type FeedbackOwner =
     | Connection
     | Server of session: string option
+    | StartupNotice of instance: string * index: int
     | Local of target: string * action: ClientOperation
     | Message of target: string * id: string
     | Request of target: string * operation: ClientOperation * source: RequestSource

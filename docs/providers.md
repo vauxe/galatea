@@ -1,7 +1,7 @@
 # Providers
 
 A model adapter turns one model request into one assistant turn and streams text as it arrives.
-`ProviderAdapters.create` builds the adapter for the configured provider; each Session's settings select the model and reasoning effort.
+`ProviderScope` creates adapters for the configured provider. Each Session's settings select the model and reasoning effort.
 [Configuration](configuration.md#model-providers) defines the model fields; [Agent core](agent.md#loop) defines how the host uses turns and failures.
 
 ## Adapter contract
@@ -93,6 +93,8 @@ A tool that exceeds a remaining limit stays non-strict with its original schema.
 See the [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
 
 DeepSeek Chat uses `system` instructions, `max_tokens`, and the `reasoning_content` field.
+With thinking enabled, assistant history with tool calls always includes `reasoning_content`.
+Replay uses matching native reasoning when available, then the turn's visible reasoning, then an empty string.
 DeepSeek Responses uses top-level `instructions` because that API treats `developer` messages as user input.
 It retains plaintext reasoning content and streams `response.reasoning_text.delta`.
 It omits OpenAI storage, encrypted-content, and cache-key controls.
@@ -187,12 +189,13 @@ The [stop-reason contract](https://platform.claude.com/docs/en/build-with-claude
 One Responses connection pool serves every adapter of a configured provider and closes with it.
 WebSocket connections belong to the endpoint, credential selector, and durable Session identity; subscription and DeepSeek Responses requests use HTTP streaming directly.
 Concurrent requests lease separate connections. They cannot interleave frames on one socket.
-Idle connections are retained up to the host's task concurrency (16), with the least recently used connection evicted first.
+The pool keeps up to 16 idle connections per host.
+It evicts the least recently used connection first and expires idle connections after about 90 seconds.
 An ended Session releases its cached connection and fallback decision.
 A released active lease cannot return to the idle cache.
 Host shutdown aborts active and idle connections.
 
-Each connection retains only its last complete request and confirmed response for continuation.
+Each connection retains the last completed response ID and SHA-256 digests of the request properties and the input followed by accepted output.
 An incremental request requires unchanged request properties and an exact prefix match against previous input followed by accepted output.
 It sends `previous_response_id` and only the remaining input items.
 Equal input permits an empty delta.
@@ -201,6 +204,9 @@ Stored replay data remains sufficient to construct that full request without the
 
 Credential changes, cancellation, protocol failures, eviction, and reconnect discard the connection's continuation state.
 Completed item events provide the baseline when terminal metadata omits the output array.
+Before output, `previous_response_not_found` or `websocket_connection_limit_reached` triggers one reconnect and full request.
+A transport failure on a reused connection triggers one reconnect and full request only if the client has yet to start sending the request.
+Three consecutive transient WebSocket failures select HTTP for later requests in the same Session.
 HTTP 426 selects HTTP for later requests in that Session, even after idle-cache eviction.
 Public endpoints can also reject an upgrade with HTTP 404 or 405.
 Those rejections select HTTP before sending model input.

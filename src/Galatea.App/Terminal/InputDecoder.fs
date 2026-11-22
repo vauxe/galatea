@@ -606,9 +606,6 @@ type InputDecoder() =
         parse events false
         List.ofSeq events
 
-    /// Whether undecoded input is waiting, such as a lone Escape.
-    member _.HasPending = pending.Count > 0 && not pasting
-
     /// Whether the waiting input is a key that may also begin a sequence: a lone
     /// Escape, or Alt+[, Alt+O, and Alt+_, which share the CSI, SS3, and APC
     /// introducers. A short quiet period resolves these. Longer partial

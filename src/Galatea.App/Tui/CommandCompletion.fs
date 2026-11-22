@@ -2,17 +2,32 @@ namespace Galatea.Tui
 
 open System
 
-type CommandSuggestion =
+type CommandSuggestion<'Action> =
     { name: string
       description: string
       disabledReason: string option
-      run: unit -> unit }
+      action: 'Action }
 
 /// Immutable omni-palette completion state; matching is derived for each query.
-type CommandCompletion private (query: string option, selected: int, matches: CommandSuggestion array) =
-    new() = CommandCompletion(None, 0, [||])
+type CommandCompletion<'Action> =
+    private
+        { query: string option
+          index: int
+          matches: CommandSuggestion<'Action> list }
 
-    static member private Aliases(name: string) =
+module CommandCompletion =
+    let empty =
+        { query = None
+          index = 0
+          matches = [] }
+
+    let index completion = completion.index
+    let matches completion = completion.matches
+
+    let selected completion =
+        completion.matches |> List.tryItem completion.index
+
+    let private aliases name =
         match name with
         | "Settings" -> [ "config"; "defaults" ]
         | "Warnings" -> [ "alerts"; "notices" ]
@@ -20,20 +35,20 @@ type CommandCompletion private (query: string option, selected: int, matches: Co
         | "Quit" -> [ "exit" ]
         | _ -> []
 
-    static member private ScoreMatch(query: string, item: CommandSuggestion) =
+    let private scoreMatch (query: string) item =
         if String.IsNullOrEmpty query then
             Some 0
         elif item.name.Equals(query, StringComparison.OrdinalIgnoreCase) then
             Some 0
         elif
-            CommandCompletion.Aliases item.name
+            aliases item.name
             |> List.exists (fun alias -> alias.Equals(query, StringComparison.OrdinalIgnoreCase))
         then
             Some 0
         elif item.name.StartsWith(query, StringComparison.OrdinalIgnoreCase) then
             Some 1
         elif
-            CommandCompletion.Aliases item.name
+            aliases item.name
             |> List.exists (fun alias -> alias.StartsWith(query, StringComparison.OrdinalIgnoreCase))
         then
             Some 1
@@ -65,50 +80,46 @@ type CommandCompletion private (query: string option, selected: int, matches: Co
 
             if qi = q.Length then Some(4 + gaps) else None
 
-    static member FilterChoices(query: string, choices: CommandSuggestion list) =
-        let normalized = query.Trim()
-
+    let private rankChoices query choices =
         choices
         |> List.indexed
-        |> List.choose (fun (idx, item) ->
-            CommandCompletion.ScoreMatch(normalized, item)
-            |> Option.map (fun score -> (score, idx), item))
+        |> List.choose (fun (idx, item) -> scoreMatch query item |> Option.map (fun score -> (score, idx), item))
         |> List.sortBy fst
         |> List.map snd
-        |> List.toArray
 
-    member _.UpdateQuery(rawQuery: string, choices: CommandSuggestion list) =
+    let filterChoices (query: string) choices = rankChoices (query.Trim()) choices
+
+    let updateQuery (rawQuery: string) choices completion =
         let normalized = rawQuery.Trim()
 
         let previous =
-            if Some normalized = query && selected < matches.Length then
-                Some(matches[selected].name, matches[selected].description)
+            if Some normalized = completion.query then
+                selected completion |> Option.map _.action
             else
                 None
 
-        let found = CommandCompletion.FilterChoices(normalized, choices)
+        let found = rankChoices normalized choices
 
         let index =
             previous
-            |> Option.bind (fun identity ->
-                found
-                |> Array.tryFindIndex (fun item -> (item.name, item.description) = identity))
+            |> Option.bind (fun identity -> found |> List.tryFindIndex (fun item -> item.action = identity))
             |> Option.defaultValue 0
 
-        CommandCompletion(Some normalized, index, found)
+        { query = Some normalized
+          index = index
+          matches = found }
 
-    member _.Matches = Array.copy matches
-    member _.Index = selected
-    member _.Selected = if matches.Length = 0 then None else Some matches[selected]
+    let move direction completion =
+        let count = List.length completion.matches
 
-    member this.Move(direction) =
-        if matches.Length > 0 then
-            CommandCompletion(query, (selected + direction + matches.Length) % matches.Length, matches)
+        if count = 0 then
+            completion
         else
-            this
+            let next = (completion.index + direction % count + count) % count
+            { completion with index = next }
 
-    member this.Select(index) =
-        if index >= 0 && index < matches.Length then
-            CommandCompletion(query, index, matches)
+    let select index completion =
+        if index >= 0 && index < List.length completion.matches then
+            { completion with index = index }
         else
-            this
+            completion

@@ -5,51 +5,28 @@ open System.IO
 open System.Reflection
 open System.Text.Json
 open System.Text.Json.Nodes
-open System.Text.Json.Schema
-open System.Text.Json.Serialization.Metadata
 open Expecto
 open Microsoft.FSharp.Reflection
 open Galatea.Protocol
 
-/// The committed contract for clients in other languages.
 let private schemaPath =
-    Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "src", "Galatea.App", "Protocol", "protocol.schema.json")
-    |> Path.GetFullPath
+    Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../src/Galatea.App/Protocol/protocol.schema.json"))
 
-/// Modules whose records are the shapes decoders accept; together they define the wire contract.
-let private wireModules =
-    set
-        [ "RequestWire"
-          "ControlWire"
-          "SessionsWire"
-          "HistoryWire"
-          "SettingsWire"
-          "NotificationWire"
-          "SnapshotWire"
-          "HistoryReplyWire" ]
-
-/// Records the protocol carries whole, outside a wire module: the core's messages and tasks and their parts.
-let private records =
-    [ typeof<MessageSnapshot>
-      typeof<TaskSnapshot>
-      typeof<CallRecord>
-      typeof<OutcomeRecord>
-      typeof<HistoryPart>
-      typeof<ToolSummary>
-      typeof<ConversationPage> ]
+let private requestModules =
+    set [ "RequestWire"; "ControlWire"; "SessionsWire"; "HistoryWire"; "SettingsWire" ]
 
 let private flags = BindingFlags.Public ||| BindingFlags.NonPublic
 
-let private strings (values: string seq) =
+let private strings values =
     let array = JsonArray()
-    values |> Seq.iter (fun value -> array.Add value)
+    values |> Seq.iter (fun (value: string) -> array.Add value)
     array
 
-let private isWireValue (target: Type) =
-    target.GetInterfaces()
-    |> Array.exists (fun item -> item.IsGenericType && item.GetGenericTypeDefinition().Name = "IWireValue`1")
+let private valueSchema (kind: string) =
+    let schema = JsonObject()
+    schema["type"] <- JsonValue.Create kind
+    schema
 
-/// The wire names of a value type such as `SessionRunState`.
 let private keys (target: Type) =
     FSharpType.GetUnionCases(target, flags)
     |> Array.filter (fun case -> case.GetFields().Length = 0)
@@ -58,95 +35,100 @@ let private keys (target: Type) =
 
         match (nonNull (target.GetProperty "key")).GetValue value with
         | :? string as key -> key
-        | _ -> failtest "a wire value has a text key")
+        | _ -> failtest "expected a string wire key")
 
-let private isOption (target: Type) =
-    target.IsGenericType && target.GetGenericTypeDefinition() = typedefof<option<_>>
+let private isGeneric (target: Type) definition =
+    target.IsGenericType && target.GetGenericTypeDefinition() = definition
 
-let private exporterOptions =
-    JsonSchemaExporterOptions(
-        TreatNullObliviousAsNonNullable = true,
-        TransformSchemaNode =
-            fun context node ->
-                let target =
-                    if isOption context.TypeInfo.Type then
-                        context.TypeInfo.Type.GetGenericArguments()[0]
-                    else
-                        context.TypeInfo.Type
-
-                if isWireValue target then
-                    let schema = JsonObject()
-                    schema["type"] <- JsonValue.Create "string"
-                    schema["enum"] <- strings (keys target)
-                    schema :> JsonNode
-                else
-                    node
-    )
-
-/// Strict decoding: every non-option member is required, options are absent rather than null, and unknown members
-/// are refused. `JsonElement` members are free-form or tri-state, so they are optional.
-let private recordSchema (serializer: JsonSerializerOptions) (target: Type) =
-    let node =
-        JsonSchemaExporter.GetJsonSchemaAsNode(serializer, target, exporterOptions)
-
-    match node with
-    | :? JsonObject as schema ->
-        let fields = FSharpType.GetRecordFields(target, flags)
-
-        let required =
-            fields
-            |> Array.filter (fun field ->
-                not (isOption field.PropertyType) && field.PropertyType <> typeof<JsonElement>)
-            |> Array.map _.Name
-
-        schema["required"] <- strings required
-        schema["additionalProperties"] <- JsonValue.Create false
-
-        match schema["properties"] with
-        | :? JsonObject as properties ->
-            for field in fields |> Array.filter (fun field -> isOption field.PropertyType) do
-                match properties[field.Name] with
-                | :? JsonObject as property ->
-                    match property["type"] with
-                    | :? JsonArray as types ->
-                        let kept =
-                            types
-                            |> Seq.choose Option.ofObj
-                            |> Seq.map _.GetValue<string>()
-                            |> Seq.filter ((<>) "null")
-                            |> Array.ofSeq
-
-                        property["type"] <-
-                            if kept.Length = 1 then
-                                JsonValue.Create(kept[0]: string) |> nonNull :> JsonNode
-                            else
-                                strings kept
-                    | _ -> ()
-                | _ -> ()
-        | _ -> ()
-
-        schema :> JsonNode
-    | other -> other
+let private isOption target = isGeneric target typedefof<option<_>>
 
 let private generate () =
-    let serializer =
-        JsonSerializerOptions(TypeInfoResolver = DefaultJsonTypeInfoResolver())
-
-    serializer.MakeReadOnly()
-
     let definitions = JsonObject()
+
+    let rec shape (target: Type) : JsonNode =
+        if target = typeof<JsonElement> then
+            JsonValue.Create true
+        elif target = typeof<RecordId> || target = typeof<string> then
+            valueSchema "string"
+        elif target = typeof<int64> || target = typeof<int> then
+            valueSchema "integer"
+        elif target = typeof<bool> then
+            valueSchema "boolean"
+        elif isOption target then
+            shape (target.GetGenericArguments()[0])
+        elif isGeneric target typedefof<list<_>> then
+            let array = valueSchema "array"
+            array["items"] <- shape (target.GetGenericArguments()[0])
+            array
+        elif
+            target.GetInterfaces()
+            |> Array.exists (fun iface -> iface.IsGenericType && iface.GetGenericTypeDefinition().Name = "IWireValue`1")
+        then
+            let schema = valueSchema "string"
+            schema["enum"] <- strings (keys target)
+
+            if target = typeof<RecordField> then
+                let part = valueSchema "string"
+                part["pattern"] <- JsonValue.Create "^part:[0-9]+$"
+                let union = JsonObject()
+                union["anyOf"] <- JsonArray(schema, part)
+                union
+            else
+                schema
+        else
+            if not (definitions.ContainsKey target.Name) then
+                definitions[target.Name] <- null
+
+                definitions[target.Name] <-
+                    if FSharpType.IsRecord(target, flags) then
+                        objectShape (FSharpType.GetRecordFields(target, flags)) None
+                    else
+                        let union = JsonObject()
+                        let cases = JsonArray()
+
+                        for case in FSharpType.GetUnionCases(target, flags) do
+                            cases.Add(objectShape (case.GetFields()) (Some(HostJson.caseName case.Name)))
+
+                        union["oneOf"] <- cases
+                        union
+
+            let reference = JsonObject()
+            reference["$ref"] <- JsonValue.Create("#/$defs/" + target.Name)
+            reference
+
+    and objectShape (fields: PropertyInfo array) tag =
+        let schema = valueSchema "object"
+        let properties = JsonObject()
+        let required = ResizeArray<string>()
+
+        for name in Option.toList tag do
+            let constant = valueSchema "string"
+            constant["const"] <- JsonValue.Create name
+            properties[HostJson.tag] <- constant
+            required.Add HostJson.tag
+
+        for field in fields do
+            properties[field.Name] <- shape field.PropertyType
+
+            if not (isOption field.PropertyType) && field.PropertyType <> typeof<JsonElement> then
+                required.Add field.Name
+
+        schema["properties"] <- properties
+        schema["required"] <- strings required
+        schema["additionalProperties"] <- JsonValue.Create false
+        schema
 
     typeof<ProtocolProblem>.Assembly.GetTypes()
     |> Array.filter (fun target ->
         not (isNull target.DeclaringType)
-        && wireModules.Contains (nonNull target.DeclaringType).Name
+        && requestModules.Contains (nonNull target.DeclaringType).Name
         && FSharpType.IsRecord(target, flags))
     |> Array.sortBy (fun target -> (nonNull target.DeclaringType).Name + "." + target.Name)
     |> Array.iter (fun target ->
-        definitions[(nonNull target.DeclaringType).Name + "." + target.Name] <- recordSchema serializer target)
+        let name = (nonNull target.DeclaringType).Name + "." + target.Name
+        definitions[name] <- objectShape (FSharpType.GetRecordFields(target, flags)) None)
 
-    for target in records do
-        definitions[target.Name] <- recordSchema serializer target
+    shape typeof<Notification> |> ignore
 
     let root = JsonObject()
     root["$schema"] <- JsonValue.Create "https://json-schema.org/draft/2020-12/schema"
@@ -154,9 +136,8 @@ let private generate () =
 
     root["description"] <-
         JsonValue.Create
-            "Shapes of the JSON objects clients send and receive, generated from the protocol's wire records. docs/client.md defines their meaning. Members typed `true` are JSON values: reply `items` whose shape depends on `view` (ConversationPage for `conversation`; see also the HistoryReplyWire definitions), the `message` and `task` members of those notifications (MessageSnapshot and TaskSnapshot), or settings edits where absent keeps a value and null clears it. Do not edit; run the protocol schema test with GALATEA_UPDATE_SCHEMA=1 to regenerate."
+            "Request objects and the Notification union. See docs/client.md for semantic constraints. Do not edit. Regenerate with GALATEA_UPDATE_SCHEMA=1."
 
-    root["x-protocol-version"] <- JsonValue.Create(WireProtocol.version: int64)
     root["x-problem-codes"] <- strings (keys typeof<ProblemCode>)
     root["$defs"] <- definitions
 
@@ -166,7 +147,7 @@ let private generate () =
 let tests =
     testList
         "protocol schema/unit"
-        [ testCase "the committed schema matches the protocol's wire records"
+        [ testCase "the committed schema matches the protocol types"
           <| fun () ->
               let generated = generate ()
 
@@ -179,23 +160,27 @@ let tests =
                   else
                       ""
 
-              Expect.equal
-                  committed
-                  generated
-                  "the protocol changed; review it and regenerate with GALATEA_UPDATE_SCHEMA=1"
+              Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
 
-          testCase "the schema lists every wire value and problem code"
+          testCase "notification variants and problem codes are closed"
           <| fun () ->
               use document = JsonDocument.Parse(generate ())
-              let root = document.RootElement
-              let definitions = root.GetProperty "$defs"
-              Expect.isTrue (definitions.TryGetProperty "NotificationWire.Problem" |> fst) "problem shape"
+              let definitions = document.RootElement.GetProperty "$defs"
 
-              let problem = definitions.GetProperty "NotificationWire.Problem"
+              let cases =
+                  definitions.GetProperty("Notification").GetProperty("oneOf").EnumerateArray()
+                  |> Seq.map (fun case ->
+                      Expect.isFalse
+                          (case.GetProperty("additionalProperties").GetBoolean())
+                          "unknown members are refused"
 
-              Expect.equal
-                  (problem.GetProperty("properties").GetProperty("code").GetProperty("enum").GetArrayLength())
-                  5
-                  "problem codes are an enumeration"
+                      case.GetProperty("properties").GetProperty("kind").GetProperty("const").GetString())
+                  |> Set.ofSeq
 
-              Expect.isFalse (problem.GetProperty("additionalProperties").GetBoolean()) "unknown members are refused" ]
+              Expect.contains cases "startup_notice" "startup notices have a typed shape"
+              Expect.contains cases "capabilities" "capabilities have a distinct reply shape"
+
+              let codes =
+                  definitions.GetProperty("ProtocolProblem").GetProperty("properties").GetProperty("code")
+
+              Expect.equal (codes.GetProperty("enum").GetArrayLength()) 5 "problem codes are an enumeration" ]

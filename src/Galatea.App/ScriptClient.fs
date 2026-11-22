@@ -6,6 +6,7 @@ open System.Threading
 open System.Threading.Tasks
 open System.Runtime.ExceptionServices
 open Galatea.Protocol
+open Galatea.App.Common
 
 /// Relays script input to a backend connection and writes every notification as one output line.
 /// One loop owns the relay state. It waits for the next notification and for its current step.
@@ -39,10 +40,9 @@ module internal ScriptClient =
                   target = MessageTarget.Selector(selector, directory, None, None)
                   text = line
                   attachments = []
-                  context_only = false
-                  capture = None }
+                  context_only = false }
 
-    let private readInput (reader: LineReader) cancellation =
+    let private readInput (reader: BoundedLineReader) cancellation =
         task {
             let! packet = reader.Read cancellation
             return packet |> Option.map decodeInput
@@ -181,7 +181,7 @@ module internal ScriptClient =
         =
         task {
             use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
-            let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
+            let reader = BoundedLineReader(input, ClientLimits.maxObjectUtf8Bytes)
             let selector = Guid.NewGuid().ToString("N")
             let read () = readInput reader stop.Token
             let receive () = connection.Read stop.Token

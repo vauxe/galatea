@@ -6,11 +6,15 @@ open Galatea.Terminal
 open Galatea.Tui
 
 let private apply action state =
-    (ClientTransition.update 120 40) (ClientEvent.Act action) state
+    (ClientTransition.update) (ClientEvent.Act action) state
 
 let private fill state =
     [ 1 .. ClientState.messageAdmissionLimit ]
-    |> List.fold (fun state index -> apply (ClientAction.SendMessage(string index, "queued text")) state |> fst) state
+    |> List.fold
+        (fun state index ->
+            ClientDrafts.beginMessage state.selected (string index) "queued text" MessageOrigin.Composer state
+            |> fst)
+        state
 
 let private unconfirmed state =
     let sent =
@@ -22,7 +26,8 @@ let private unconfirmed state =
             | _ -> false)
         |> Seq.length
 
-    sent + (state.queued |> Map.toSeq |> Seq.sumBy (snd >> List.length))
+    sent
+    + (state.conversations |> Map.values |> Seq.sumBy (fun view -> view.queued.Length))
 
 let tests =
     testList
@@ -47,26 +52,25 @@ let tests =
                     let initial = ClientState.create "/project" "main"
 
                     let creating, _ =
-                        apply (ClientAction.SendMessage("shell-looking-id", "user text")) initial
+                        ClientDrafts.beginMessage
+                            initial.selected
+                            "shell-looking-id"
+                            "user text"
+                            MessageOrigin.Composer
+                            initial
 
                     let queued, effects =
-                        ClientTransition.update
-                            120
-                            40
-                            (ClientEvent.ShellFinished("main", "local", true, result))
-                            creating
+                        ClientTransition.update (ClientEvent.ShellFinished("main", "local", true, result)) creating
 
                     Expect.isEmpty effects "shell output waits for Session creation"
 
                     Expect.equal
-                        queued.queued["main"].Head.origin
+                        queued.conversations["main"].queued.Head.origin
                         (MessageOrigin.Shell "shell:local")
                         "queue retains explicit origin"
 
                     let admitted, _ =
                         ClientTransition.update
-                            120
-                            40
                             (ClientEvent.Received(Notification.Accepted("shell-looking-id", "session", "input:raw", 1L)))
                             queued
 
@@ -82,8 +86,6 @@ let tests =
 
                     let rejected, _ =
                         ClientTransition.update
-                            120
-                            40
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "shell-looking-id"
@@ -98,10 +100,15 @@ let tests =
                         ItemState.NotShared
                         "rejected unsent shell has known delivery state"
 
-                    Expect.equal rejected.recoveredDrafts.Count 1 "only composer text becomes a recovered draft"
+                    Expect.equal
+                        (ClientState.composerEditor rejected).Text
+                        "user text"
+                        "only the composer text is restored"
+
+                    Expect.isEmpty rejected.recoveredDrafts "the empty composer receives the restored text directly"
 
                     let disconnected, _ =
-                        ClientTransition.update 120 40 (ClientEvent.Disconnected "offline") queued
+                        ClientTransition.update (ClientEvent.Disconnected "offline") queued
 
                     Expect.equal
                         disconnected.conversations["main"].items["shell:local"].state
@@ -114,8 +121,8 @@ let tests =
                     let edited, _ =
                         apply (ClientAction.SetEditor((EditorKey.Message "main"), TextEditor("hello"))) initial
 
-                    let accepted, effects = apply ClientAction.SubmitComposer edited
-                    let replayed, replayEffects = apply ClientAction.SubmitComposer edited
+                    let accepted, effects = apply ClientAction.ComposerEnter edited
+                    let replayed, replayEffects = apply ClientAction.ComposerEnter edited
 
                     Expect.equal
                         accepted.requestSequence
@@ -136,7 +143,7 @@ let tests =
                         "acceptance clears the captured draft"
 
                     let refused, effects =
-                        apply ClientAction.SubmitComposer { edited with connected = false }
+                        apply ClientAction.ComposerEnter { edited with connected = false }
 
                     Expect.isEmpty effects "disconnection refuses admission"
 
@@ -145,50 +152,35 @@ let tests =
                         "hello"
                         "refusal preserves the draft"
 
-                testCase "reference search debounce cannot act on a newer editor revision"
+                testCase "late local search results cannot replace a repeated query or reopen a picker"
                 <| fun () ->
                     let initial = ClientState.create "/project" "main"
-                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Reference) initial
+                    let opened, _ = apply (ClientAction.TypeComposerText "@") initial
+                    let key = EditorKey.Message "main"
 
-                    let opened =
-                        { opened with
-                            interaction =
-                                { opened.interaction with
-                                    referenceOrigin = Some("main", 0) } }
+                    let edit text state =
+                        apply (ClientAction.SetEditor(key, TextEditor text)) state
 
-                    let first, effects =
-                        apply (ClientAction.SetEditor((EditorKey.Message "main"), TextEditor("@old"))) opened
+                    let first, firstEffects = edit "@old" opened
+                    let changed, _ = edit "@new" first
+                    let repeated, _ = edit "@old" changed
 
-                    let due =
-                        effects
+                    let id =
+                        firstEffects
                         |> List.pick (function
-                            | ClientEffect.DelayReferenceSearch(target, key, version, query) ->
-                                Some(ClientEvent.ReferenceSearchDue(target, key, version, query))
+                            | ClientEffect.SearchPaths(id, "main", _, "old", 120) -> Some id
                             | _ -> None)
 
-                    let changed, _ =
-                        apply
-                            (ClientAction.SetEditor(
-                                (EditorKey.Message "main"),
-                                first.interaction.editors[(EditorKey.Message "main")].Replace "@new"
-                            ))
-                            first
+                    let result = ClientEvent.PathsFound(id, [ "old.txt" ])
+                    let unchanged, staleEffects = ClientTransition.update result repeated
+                    Expect.isEmpty staleEffects "a late result starts no work"
 
-                    let unchanged, staleEffects = (ClientTransition.update 120 40) due changed
-                    Expect.isEmpty staleEffects "old timer cannot start a request"
+                    Expect.isEmpty
+                        (ClientComposer.referenceCandidates unchanged)
+                        "the newer search still owns the query"
 
-                    Expect.equal
-                        (ClientState.panelText PanelField.ReferenceQuery "" unchanged)
-                        "new"
-                        "old query cannot replace new input"
-
-                    let dismissed, _ =
-                        apply
-                            (ClientAction.SetEditor(
-                                (EditorKey.Message "main"),
-                                changed.interaction.editors[(EditorKey.Message "main")].Replace "plain text"
-                            ))
-                            changed
+                    let dismissed, _ = edit "plain text" repeated
+                    let dismissed, _ = ClientTransition.update result dismissed
 
                     Expect.isNone dismissed.panel "removing the reference token closes its picker"
                     Expect.isNone dismissed.interaction.referenceOrigin "the reference origin ends with the token"
@@ -203,7 +195,11 @@ let tests =
 
                     for text, expectedAdmission in cases do
                         let initial = ClientState.create "/project" "main"
-                        let updated, effects = apply (ClientAction.SendMessage("message", text)) initial
+
+                        let updated, effects =
+                            initial
+                            |> ClientEditors.set (EditorKey.Message "main") (TextEditor text)
+                            |> apply ClientAction.ComposerEnter
 
                         Expect.equal
                             (unconfirmed updated = 1)
@@ -237,27 +233,18 @@ let tests =
                                 { initial.interaction with
                                     editors = initial.interaction.editors.Add((EditorKey.Message "main"), editor) } }
 
-                    let refused, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "oversized",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version
-                            ))
-                            initial
+                    let refused, effects = apply ClientAction.ComposerEnter initial
 
                     Expect.isEmpty effects "no request is sent"
                     Expect.equal (unconfirmed refused) 0 "no admission slot is taken"
                     Expect.equal refused.conversations initial.conversations "the timeline remains unchanged"
-                    Expect.equal refused.submittedDrafts initial.submittedDrafts "no submitted snapshot is recorded"
+                    Expect.equal refused.drafts initial.drafts "no submitted snapshot is recorded"
 
                     let kept = refused.interaction.editors[(EditorKey.Message "main")]
 
                     Expect.equal
-                        (kept.Text, kept.Cursor, kept.Version, kept.CanUndo)
-                        (editor.Text, editor.Cursor, editor.Version, editor.CanUndo)
+                        (kept.Text, kept.Cursor, kept.Version)
+                        (editor.Text, editor.Cursor, editor.Version)
                         "the complete edited draft remains available"
 
                     Expect.stringContains refused.notice.Value "@path" "the notice offers a smaller input path"
@@ -273,19 +260,10 @@ let tests =
                                 { full.interaction with
                                     editors = full.interaction.editors.Add((EditorKey.Message "main"), editor) } }
 
-                    let refused, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "overflow",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version
-                            ))
-                            full
+                    let refused, effects = apply ClientAction.ComposerEnter full
 
                     Expect.equal
-                        full.queued["main"].Length
+                        full.conversations["main"].queued.Length
                         (ClientState.messageAdmissionLimit - 1)
                         "deferred messages share the limit with the first send"
 
@@ -316,7 +294,7 @@ let tests =
                                 ) }
 
                     let full = fill existing
-                    Expect.isEmpty full.queued "existing Session writes go directly to the sender"
+                    Expect.isEmpty full.conversations["main"].queued "existing Session writes go directly to the sender"
                     let retrying, retryEffects = apply (ClientAction.RetryPending "1") full
                     Expect.equal (unconfirmed retrying) (unconfirmed full) "explicit retry reuses its original slot"
 
@@ -330,7 +308,7 @@ let tests =
                     let other, _ = apply (ClientAction.NewSession "other") full
 
                     let refused, effects =
-                        apply (ClientAction.SendMessage("overflow", "other draft")) other
+                        ClientDrafts.beginMessage other.selected "overflow" "other draft" MessageOrigin.Composer other
 
                     Expect.isEmpty effects "opening another Session cannot bypass the client-wide bound"
 
@@ -340,12 +318,17 @@ let tests =
                         "sent but unacknowledged messages count"
 
                     let confirmed, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(Notification.Accepted("1", "session", "input", 1L)))
                             refused
 
                     let admitted, effects =
-                        apply (ClientAction.SendMessage("replacement", "other draft")) confirmed
+                        ClientDrafts.beginMessage
+                            confirmed.selected
+                            "replacement"
+                            "other draft"
+                            MessageOrigin.Composer
+                            confirmed
 
                     Expect.isTrue
                         (effects
@@ -361,7 +344,7 @@ let tests =
                     let full = ClientState.create "/project" "main" |> fill
 
                     let rejected, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "1"
@@ -374,11 +357,11 @@ let tests =
                     Expect.equal (unconfirmed rejected) 0 "the failed creation releases its entire unsent queue"
 
                     Expect.equal
-                        rejected.recoveredDrafts.Count
-                        ClientState.messageAdmissionLimit
-                        "each rejected request retains its own recovery"
+                        rejected.recoveredDrafts.Length
+                        (ClientState.messageAdmissionLimit - 1)
+                        "the newest prompt returns to the composer and other prompts remain in Alerts"
 
-                    let restored, _ = apply (ClientAction.RestoreRecovered "1") rejected
+                    let restored = rejected
                     let editor = restored.interaction.editors[(EditorKey.Message "main")]
 
                     Expect.equal
@@ -387,14 +370,12 @@ let tests =
                         "recovery restores one request without merging unrelated messages"
 
                     let retried, effects =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "retry",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version
-                            ))
+                        ClientDrafts.submitDraft
+                            "retry"
+                            "main"
+                            (EditorKey.Message "main")
+                            editor.Text
+                            editor.Version
                             restored
 
                     Expect.equal (unconfirmed retried) 1 "explicit retry can proceed"
@@ -405,47 +386,71 @@ let tests =
                              | ClientEffect.Send(Request.Message _) -> true
                              | _ -> false))
                         "retry is transmitted"
-                testCase "recovery swaps full editor histories and keeps request identity separate"
+                testCase "refusal leaves a newer editor intact and recovers the original editor through Alerts"
                 <| fun () ->
-                    let submittedEditor = TextEditor("failed").SetCursor(3).Insert("-").SetCursor(2)
+                    let key = EditorKey.Message "main"
+                    let original = TextEditor("failed").SetCursor(3).Insert("-").SetCursor(2)
 
-                    let newerEditor =
+                    let newer =
                         TextEditor("newer").SetCursor(2).Insert("!").SetCursor(1).SetCursor(4, true)
 
-                    let initial = ClientState.create "/project" "main"
-
-                    let initial =
-                        { initial with
-                            conversations =
-                                initial.conversations.Add(
-                                    "main",
-                                    { initial.conversations["main"] with
-                                        session = Some "session" }
-                                )
-                            interaction =
-                                { initial.interaction with
-                                    editors =
-                                        initial.interaction.editors.Add((EditorKey.Message "main"), submittedEditor) } }
+                    let initial = ClientState.create "/project" "main" |> ClientEditors.set key original
 
                     let submitted, _ =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "request",
-                                "main",
-                                (EditorKey.Message "main"),
-                                submittedEditor.Text,
-                                submittedEditor.Version
-                            ))
-                            initial
+                        ClientDrafts.submitDraft "request" "main" key original.Text original.Version initial
 
-                    let typed =
-                        { submitted with
-                            interaction =
-                                { submitted.interaction with
-                                    editors = submitted.interaction.editors.Add((EditorKey.Message "main"), newerEditor) } }
+                    let refused, _ =
+                        submitted
+                        |> ClientEditors.set key newer
+                        |> ClientTransition.update (
+                            ClientEvent.Received(
+                                Notification.Problem
+                                    { id = Some "request"
+                                      session = None
+                                      code = ProblemCode.Refused
+                                      text = "refused" }
+                            )
+                        )
 
-                    let rejected, _ =
-                        (ClientTransition.update 120 40)
+                    let kept, _ = apply (ClientAction.RestoreRecovered "request") refused
+                    Expect.equal (kept.interaction.editor key) newer "restoring does not replace newer typing"
+                    let _, copies = apply (ClientAction.CopyRecovered "request") kept
+
+                    Expect.equal
+                        copies
+                        [ ClientEffect.Copy("main", original.Text) ]
+                        "the full refused text is available to copy"
+
+                    let restored, _ =
+                        kept
+                        |> ClientEditors.set key (TextEditor())
+                        |> apply (ClientAction.RestoreRecovered "request")
+
+                    let recovered = restored.interaction.editor key
+
+                    Expect.equal
+                        (recovered.Text, recovered.Cursor)
+                        (original.Text, original.Cursor)
+                        "text and cursor survive"
+
+                    Expect.equal (recovered.Undo()).Text "failed" "the original undo history survives"
+                    Expect.isEmpty restored.recoveredDrafts "restored draft is consumed"
+
+                testCase "refusal preserves Undo for a newer draft that was typed and cleared"
+                <| fun () ->
+                    let key = EditorKey.Message "main"
+                    let original = TextEditor("first").Insert " draft"
+                    let initial = ClientState.create "/project" "main" |> ClientEditors.set key original
+
+                    let submitted, _ =
+                        ClientDrafts.submitDraft "request" "main" key original.Text original.Version initial
+
+                    let typed = submitted.interaction.editor(key).Insert "second draft"
+                    let cleared = typed.Replace ""
+                    let edited, _ = apply (ClientAction.SetEditor(key, cleared)) submitted
+
+                    let refused, _ =
+                        ClientTransition.update
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
@@ -453,154 +458,46 @@ let tests =
                                       code = ProblemCode.Refused
                                       text = "refused" }
                             ))
-                            typed
+                            edited
 
-                    let restored, _ = apply (ClientAction.RestoreRecovered "request") rejected
-                    let active = restored.interaction.editors[(EditorKey.Message "main")]
-
-                    Expect.equal
-                        (active.Text, active.Cursor, active.Anchor)
-                        (submittedEditor.Text, submittedEditor.Cursor, submittedEditor.Anchor)
-                        "submitted editor and selection return"
-
-                    Expect.equal (active.Undo().Text) (submittedEditor.Undo().Text) "submitted undo history returns"
+                    let editor = refused.interaction.editor key
+                    Expect.equal editor.Text "" "the refused prompt does not replace the cleared composer"
+                    Expect.equal (editor.Undo()).Text "second draft" "Undo restores the newer draft"
 
                     Expect.equal
-                        restored.retainedNewerDrafts["request"].editor.Text
-                        newerEditor.Text
-                        "newer editor retained"
+                        (refused.recoveredDrafts |> List.map (snd >> _.editor))
+                        [ original ]
+                        "Alerts retain the refused editor"
 
-                    let returned, _ = apply (ClientAction.ReturnNewerDraft "request") restored
-                    let active = returned.interaction.editors[(EditorKey.Message "main")]
-
-                    Expect.equal
-                        (active.Text, active.Cursor, active.Anchor)
-                        (newerEditor.Text, newerEditor.Cursor, newerEditor.Anchor)
-                        "newer editor and selection return"
-
-                    Expect.equal (active.Undo().Text) (newerEditor.Undo().Text) "newer undo history returns"
-
-                    Expect.equal
-                        returned.recoveredDrafts["request"].admission
-                        AdmissionState.Refused
-                        "request identity remains with recovery"
-
-                    let again, _ = apply (ClientAction.RestoreRecovered "request") returned
-
-                    Expect.equal
-                        again.interaction.editors[(EditorKey.Message "main")].Text
-                        submittedEditor.Text
-                        "the same request can be reviewed again"
-
-                    let second =
-                        { again.retainedNewerDrafts["request"].recovered with
-                            text = "other failed message"
-                            editor = TextEditor("other failed message") }
-
-                    let withSecond =
-                        { again with
-                            drafts =
-                                { again.drafts with
-                                    recovered = again.drafts.recovered.Add("second-request", second) } }
-
-                    let refusedSecond, effects =
-                        apply (ClientAction.RestoreRecovered "second-request") withSecond
-
-                    Expect.isEmpty effects "second recovery does not send"
-
-                    Expect.isTrue
-                        (refusedSecond.recoveredDrafts.ContainsKey "second-request")
-                        "other recovery remains separate"
-
-                    Expect.equal
-                        refusedSecond.interaction.editors[(EditorKey.Message "main")].Text
-                        submittedEditor.Text
-                        "active recovery is unchanged"
-                testCase "late admission receipt updates a restored request before returning newer typing"
+                testCase "a late receipt removes an uncertain prompt from Alerts"
                 <| fun () ->
-                    let editor = TextEditor("uncertain")
-                    let initial = ClientState.create "/project" "main"
-
-                    let initial =
-                        { initial with
-                            interaction =
-                                { initial.interaction with
-                                    editors = initial.interaction.editors.Add((EditorKey.Message "main"), editor) } }
+                    let key = EditorKey.Message "main"
+                    let original = TextEditor "uncertain"
+                    let newer = TextEditor "newer"
+                    let initial = ClientState.create "/project" "main" |> ClientEditors.set key original
 
                     let submitted, _ =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "request",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version
-                            ))
-                            initial
-
-                    let typed =
-                        { submitted with
-                            interaction =
-                                { submitted.interaction with
-                                    editors =
-                                        submitted.interaction.editors.Add(
-                                            (EditorKey.Message "main"),
-                                            TextEditor("newer")
-                                        ) } }
+                        ClientDrafts.submitDraft "request" "main" key original.Text original.Version initial
 
                     let disconnected, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "lost") typed
+                        submitted
+                        |> ClientEditors.set key newer
+                        |> ClientTransition.update (ClientEvent.Disconnected "lost")
 
-                    let restored, _ = apply (ClientAction.RestoreRecovered "request") disconnected
+                    Expect.isTrue
+                        (ClientState.admissionUnknown "request" disconnected)
+                        "the same request can be retried"
+
+                    Expect.equal disconnected.recoveredDrafts.Length 1 "uncertain text is separate"
 
                     let accepted, _ =
-                        (ClientTransition.update 120 40)
+                        ClientTransition.update
                             (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
-                            restored
+                            disconnected
 
-                    Expect.equal
-                        accepted.retainedNewerDrafts["request"].recovered.admission
-                        AdmissionState.Accepted
-                        "receipt updates retained request"
+                    Expect.isEmpty accepted.recoveredDrafts "accepted prompts no longer need recovery"
+                    Expect.equal (accepted.interaction.editor key) newer "newer typing survives admission"
 
-                    let returned, _ = apply (ClientAction.ReturnNewerDraft "request") accepted
-
-                    Expect.equal
-                        returned.recoveredDrafts["request"].admission
-                        AdmissionState.Accepted
-                        "return cannot revive uncertain admission"
-
-                    let refused, effects = apply (ClientAction.RestoreRecovered "request") returned
-                    Expect.isEmpty effects "confirmed request cannot be submitted by recovery"
-
-                    Expect.equal
-                        refused.interaction.editors[(EditorKey.Message "main")].Text
-                        "newer"
-                        "newer typing stays active"
-
-                    let rejected, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Problem
-                                    { id = Some "request"
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = "refused" }
-                            ))
-                            restored
-
-                    let returnedAfterRejection, _ =
-                        apply (ClientAction.ReturnNewerDraft "request") rejected
-
-                    Expect.equal
-                        returnedAfterRejection.recoveredDrafts["request"].admission
-                        AdmissionState.Refused
-                        "late rejection replaces unknown admission"
-
-                    let _, retryEffects =
-                        apply (ClientAction.RetryPending "request") returnedAfterRejection
-
-                    Expect.isEmpty retryEffects "rejected request has no pending admission to retry"
                 testCase "repeated disconnect does not duplicate an automatically restored draft"
                 <| fun () ->
                     let editor = TextEditor("uncertain").SetCursor(3)
@@ -621,23 +518,20 @@ let tests =
                                     editors = initial.interaction.editors.Add((EditorKey.Message "main"), editor) } }
 
                     let submitted, _ =
-                        apply
-                            (ClientAction.SubmitDraft(
-                                "request",
-                                "main",
-                                (EditorKey.Message "main"),
-                                editor.Text,
-                                editor.Version
-                            ))
+                        ClientDrafts.submitDraft
+                            "request"
+                            "main"
+                            (EditorKey.Message "main")
+                            editor.Text
+                            editor.Version
                             initial
 
-                    let first, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "lost") submitted
+                    let first, _ = (ClientTransition.update) (ClientEvent.Disconnected "lost") submitted
 
-                    let online, _ = (ClientTransition.update 120 40) ClientEvent.Reconnected first
+                    let online, _ = (ClientTransition.update) ClientEvent.Reconnected first
 
                     let again, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "lost again") online
+                        (ClientTransition.update) (ClientEvent.Disconnected "lost again") online
 
                     Expect.equal
                         again.interaction.editors[(EditorKey.Message "main")].Text
@@ -649,10 +543,10 @@ let tests =
                         editor.Version
                         "undo history survives"
 
-                    Expect.isTrue (ClientState.isRestored "request" again) "uncertain request remains retryable"
+                    Expect.isTrue (ClientState.admissionUnknown "request" again) "uncertain request remains retryable"
 
                     let accepted, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(Notification.Accepted("request", "session", "input", 1L)))
                             again
 
@@ -661,10 +555,10 @@ let tests =
                         editor.Text
                         "late receipt preserves restored draft"
 
-                    Expect.isFalse (ClientState.isRestored "request" accepted) "receipt ends retry state"
+                    Expect.isFalse (ClientState.admissionUnknown "request" accepted) "receipt ends retry state"
 
                     let refused, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some "request"
@@ -674,7 +568,7 @@ let tests =
                             ))
                             again
 
-                    Expect.isFalse (ClientState.isRestored "request" refused) "rejection ends retry state"
+                    Expect.isFalse (ClientState.admissionUnknown "request" refused) "rejection ends retry state"
                     let _, retryEffects = apply (ClientAction.RetryPending "request") refused
                     Expect.isEmpty retryEffects "resolved rejection has no request to resend"
                 testCase "capacity refusal keeps completed shell output local and labels it unshared"
@@ -695,7 +589,7 @@ let tests =
                           problem = None }
 
                     let refused, effects =
-                        (ClientTransition.update 120 40) (ClientEvent.ShellFinished("main", "local", true, result)) full
+                        (ClientTransition.update) (ClientEvent.ShellFinished("main", "local", true, result)) full
 
                     Expect.isEmpty effects "a completed shell does not bypass capacity"
                     Expect.equal (unconfirmed refused) ClientState.messageAdmissionLimit "no new pending message"

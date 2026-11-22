@@ -14,6 +14,7 @@ type ToolSetOptions =
         shell: ShellBackend option
         /// The `read` adapter with the host's image support.
         fileRead: ToolAdapter
+        prepareImage: byte array -> Result<string * byte array, string>
         mcp: McpMountOptions list
         /// Directories whose subdirectories hold `SKILL.md` files.
         skillDirectories: string list
@@ -48,7 +49,7 @@ module ToolSet =
             }
             :> Task
 
-    let private mountAll (options: McpMountOptions list) (cancellation: CancellationToken) =
+    let private mountAll prepareImage (options: McpMountOptions list) (cancellation: CancellationToken) =
         let rec collect mounted notices remaining =
             task {
                 match remaining with
@@ -57,7 +58,7 @@ module ToolSet =
                     let! result =
                         task {
                             try
-                                return! McpToolAdapters.mount mount cancellation
+                                return! McpToolAdapters.mount prepareImage mount cancellation
                             with :? OperationCanceledException as failure ->
                                 // Release the servers already mounted, then stop.
                                 do! closeAll mounted ()
@@ -78,23 +79,12 @@ module ToolSet =
     /// A required MCP server that fails, or an invalid plugin or Skills directory, is an `Error`.
     let create (options: ToolSetOptions) (cancellation: CancellationToken) : Task<Result<ToolSet, string>> =
         task {
-            let linux = OperatingSystem.IsLinux() || OperatingSystem.IsAndroid()
+            let shell = options.shell |> Option.map ShellTool.create |> Option.toList
 
-            let shell =
-                match options.shell with
-                | Some _ when linux && not (File.Exists "/usr/bin/setsid") ->
-                    Error "The shell command launcher /usr/bin/setsid is unavailable."
-                | Some backend -> Ok [ ShellTool.create backend ]
-                | None -> Ok []
-
-            let skills =
-                SkillTool.create options.skillDirectories options.pluginsDirectory options.plugins
-
-            match shell, skills with
-            | Error reason, _
-            | _, Error reason -> return Error reason
-            | Ok shell, Ok(skill, skillNotices) ->
-                let! mounted = mountAll options.mcp cancellation
+            match SkillTool.create options.skillDirectories options.pluginsDirectory options.plugins with
+            | Error reason -> return Error reason
+            | Ok(skill, skillNotices) ->
+                let! mounted = mountAll options.prepareImage options.mcp cancellation
 
                 match mounted with
                 | Error reason -> return Error reason

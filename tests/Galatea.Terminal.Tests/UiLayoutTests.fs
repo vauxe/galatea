@@ -95,6 +95,22 @@ let tests =
 
                     Expect.equal (firstRow Theme.Plain 7 1 "" text) "中👍🏽ab…" "normal marker uses one cell"
 
+                testCase "a clipped editor placeholder keeps a contiguous prefix of whole graphemes"
+                <| fun () ->
+                    let editor =
+                        Ui.editor
+                            { Editor = TextEditor()
+                              OnChange = ignore
+                              Prompt = ">"
+                              PromptStyle = Style.Default
+                              Placeholder = "e\u0301👍🏽Z"
+                              Wrap = false
+                              Multiline = false
+                              MaximumRows = 1 }
+
+                    Expect.equal (firstRow Theme.Plain 4 1 "" editor) "> e\u0301 " "a wide cluster cannot fit"
+                    Expect.equal (firstRow Theme.Plain 5 1 "" editor) "> e\u0301👍🏽" "the full wide cluster fits"
+
                 testCase "a long border title keeps the right border and whole graphemes"
                 <| fun () ->
                     let border =

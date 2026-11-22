@@ -13,7 +13,6 @@ module internal ClientConversations =
           modelChoice = BindingChoice.Inherited None
           effortChoice = BindingChoice.Inherited None
           items = Map.empty
-          includedInputs = Set.empty
           displayOrder = []
           cursor = None
           historyLoaded = false
@@ -25,7 +24,11 @@ module internal ClientConversations =
           shellMode = false
           shareShell = true
           shellRunning = None
-          shellPending = false }
+          shellPending = false
+          shellHistory = []
+          shellInputs = Map.empty
+          queued = []
+          capabilities = None }
 
     let change target (transform: Conversation -> Conversation) state =
         let current =
@@ -79,7 +82,6 @@ module internal ClientConversations =
           availability = None
           partCount = None
           fullText = Map.empty
-          contentSlices = Map.empty
           metadata = None }
 
     let shellDelivery target origin delivery state =
@@ -95,8 +97,8 @@ module internal ClientConversations =
                             |> Map.change displayId (Option.map (fun item -> { item with state = delivery })) })
                 state
 
-    let sharedShell (state: ClientSnapshot) (view: Conversation) (entry: ClientItem) =
-        match state.shellInputs.TryFind entry.id with
+    let sharedShell (view: Conversation) (entry: ClientItem) =
+        match view.shellInputs.TryFind entry.id with
         | Some displayId ->
             match view.items.TryFind displayId with
             | Some existing ->
@@ -119,7 +121,6 @@ module internal ClientConversations =
                 match prior.source, entry.source with
                 | ClientItemSource.Record before, ClientItemSource.Record after -> before > after
                 | ClientItemSource.Record _, _ -> true
-                | ClientItemSource.Reply _, ClientItemSource.Local -> true
                 | _ -> false
 
             if stale then
@@ -139,12 +140,11 @@ module internal ClientConversations =
                     if sameRecord then
                         { entry with
                             fullText = prior.fullText
-                            contentSlices = prior.contentSlices
                             arguments = prior.fullText.TryFind RecordField.Arguments |> Option.orElse entry.arguments }
                     else
                         entry
 
-                if sameRecord && prior.fullText.ContainsKey RecordField.Text then
+                if sameRecord && prior.fullText.ContainsKey(ClientItem.textField prior) then
                     { entry with
                         textContent = prior.textContent
                         availability = Some ContentAvailability.Exact }
@@ -153,18 +153,9 @@ module internal ClientConversations =
                     && prior.state = ItemState.Complete
                     && (prior.availability = Some ContentAvailability.Exact
                         || entry.availability.IsNone
-                        || entry.availability = Some ContentAvailability.Chunked
-                        || entry.availability = Some ContentAvailability.Unavailable)
+                        || entry.availability = Some ContentAvailability.Chunked)
                 then
                     prior
-                elif
-                    sameRecord
-                    && prior.availability = Some ContentAvailability.Provisional
-                    && entry.availability = Some ContentAvailability.Chunked
-                then
-                    { entry with
-                        textContent = prior.textContent
-                        availability = Some ContentAvailability.Provisional }
                 else
                     entry
 
@@ -172,36 +163,6 @@ module internal ClientConversations =
         change
             target
             (fun view ->
-                let entry = sharedShell state view entry
+                let entry = sharedShell view entry
                 ConversationItems.put (mergeItem (view.items.TryFind entry.id) entry) view)
             state
-
-    let ofHistoryItem (entry: HistoryItem) =
-        let nonempty value =
-            if String.IsNullOrEmpty value then None else Some value
-
-
-        { id = entry.id
-          kind = entry.kind
-          label = entry.label
-          tool = entry.tool
-          textContent = entry.text |> Option.defaultValue "" |> ClientText.ofString
-          source = ClientItemSource.Record entry.sequence
-          state = entry.state |> Option.defaultValue ItemState.None
-          call = entry.call |> Option.bind nonempty
-          turn = entry.turn |> Option.bind nonempty
-
-          record = entry.record
-          arguments = entry.arguments |> Option.bind nonempty
-          summary = entry.summary
-          parts = entry.parts
-          availability = Some entry.availability
-          partCount = Some(int64 entry.part_count)
-          fullText = Map.empty
-          contentSlices = Map.empty
-          metadata = entry.metadata }
-        |> fun item ->
-            if ClientItem.isShell item then
-                { item with state = ItemState.Shared }
-            else
-                item

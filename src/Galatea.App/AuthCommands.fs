@@ -41,10 +41,10 @@ module internal AuthCommands =
             else
                 Config.load directory
                 |> Result.map (fun config ->
-                    if config.model.kind = ProviderKind.ChatGpt then
-                        config.model.authFile.Value
-                    else
-                        ChatGptCredentials.defaultAuthPath ())
+                    match config.model.auth with
+                    | ProviderAuth.ChatGptAuthFile path -> path
+                    | ProviderAuth.NoAuth
+                    | ProviderAuth.ApiKeyEnv _ -> ChatGptCredentials.defaultAuthPath ())
 
     let private nextCommand action path =
         printfn "Run galatea auth %s with this absolute registration-file path: %s" action path

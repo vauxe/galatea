@@ -39,10 +39,7 @@ let private kind (item: JsonElement) =
     | Some _ -> "reply"
     | None -> item.GetProperty("kind").GetString() |> nonNull
 
-let private requestId (item: JsonElement) =
-    match item.TryGetProperty "id" with
-    | true, value -> value.GetString() |> Option.ofObj
-    | _ -> None
+let private requestId = ClientJson.notificationId
 
 // Preserve the server contract scenarios while using the production HTTP client.
 type private ClientStream(connection: IClientConnection) =
@@ -143,7 +140,7 @@ let private send (stream: Stream) text =
         return stream.Flush()
     }
 
-let private receive (reader: LineReader) until =
+let private receive (reader: BoundedLineReader) until =
     task {
         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
         let items = ResizeArray<JsonElement>()
@@ -182,39 +179,6 @@ let private waitBackend (server: Task<Result<unit, string>>) path =
 
         return Expect.isTrue (Fixtures.hasSharedHost path) "server became available"
     }
-
-/// Models stdin that ignores cancellation until its handle is closed.
-type private UncancellableInput() =
-    inherit Stream()
-
-    let entered =
-        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-    let blocked =
-        TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-    member _.Entered = entered.Task
-    override _.CanRead = true
-    override _.CanSeek = false
-    override _.CanWrite = false
-    override _.Length = raise (NotSupportedException())
-
-    override _.Position
-        with get () = raise (NotSupportedException())
-        and set _ = raise (NotSupportedException())
-
-    override _.Seek(_, _) = raise (NotSupportedException())
-    override _.SetLength _ = raise (NotSupportedException())
-    override _.Flush() = ()
-    override _.Read(_, _, _) = raise (NotSupportedException())
-    override _.Write(_, _, _) = raise (NotSupportedException())
-
-    override _.ReadAsync(_: Memory<byte>, _: CancellationToken) =
-        entered.TrySetResult() |> ignore
-        ValueTask<int>(blocked.Task)
-
-    override _.Dispose _ =
-        blocked.TrySetException(ObjectDisposedException "stdin") |> ignore
 
 let tests =
     testList
@@ -259,7 +223,7 @@ let tests =
                                    yield! Encoding.UTF8.GetBytes "last" |]
                             )
 
-                        let reader = LineReader(input, 4)
+                        let reader = BoundedLineReader(input, 4)
 
                         let read () =
                             task { return! reader.Read(CancellationToken.None) }
@@ -289,16 +253,10 @@ let tests =
 
                     for view in
                         [ HistoryReadView.InputDraft identity
-                          HistoryReadView.RecordText(
-                              identity,
-                              Some "unrelated:display",
-                              RecordField.Text,
-                              { offset = 0L; maximumBytes = 32 }
-                          )
+                          HistoryReadView.RecordText(identity, RecordField.Text, { offset = 0L; maximumBytes = 32 })
                           HistoryReadView.Conversation
                               { ConversationQuery.empty with
-                                  around = Some identity
-                                  record = Some identity } ] do
+                                  around = Some identity } ] do
                         let request = Request.ReadHistory("read", { session = "main"; view = view })
 
                         Expect.equal
@@ -323,35 +281,14 @@ let tests =
 
                         Expect.isError (Protocol.decode 4096 packet) "invalid source cannot enter backend handling"
 
-                        use page =
-                            JsonDocument.Parse(
-                                "{\"messages\":["
-                                + HostJson.serialize (HistoryResponseFixtures.user "main" value None 1L "text")
-                                + "],\"tasks\":[]}"
-                            )
-
-                        Expect.isError
-                            (HistoryReply.decode "conversation" page.RootElement)
-                            "invalid source cannot enter client state"
-
-                testCase "capability kinds and activation states retain their wire values"
+                testCase "tool entries require a source and an explicit selection"
                 <| fun () ->
-                    for kind, activation in
-                        [ CapabilityKind.Tool, None
-                          CapabilityKind.Skill, Some ActivationState.Activated
-                          CapabilityKind.Mcp, Some ActivationState.Unavailable ] do
+                    for selected in [ true; false ] do
                         let entry: CapabilityEntry =
-                            { id = "opaque"
-                              kind = kind
-                              name = "name"
-                              description = "description"
-                              source = None
-                              contract_key = None
-                              selected = None
-                              available = None
-                              activation = activation
-                              reason = None
-                              shortened = false }
+                            { name = "name"
+                              description = "Description"
+                              source = "MCP: test"
+                              selected = selected }
 
                         let page =
                             { QueryResponseFixtures.capabilities "main" with
@@ -360,15 +297,31 @@ let tests =
                         let json = HostJson.serializeToElement page
 
                         Expect.equal
-                            ((json.GetProperty("entries")[0]).GetProperty("kind").GetString())
-                            kind.key
-                            "wire still uses strings"
+                            ((json.GetProperty("entries")[0]).GetProperty("selected").GetBoolean())
+                            selected
+                            "wire uses a boolean"
 
-                        Expect.equal (CapabilityPage.decode json |> ok) page "response values survive decoding"
+                        Expect.equal (HostJson.decode<CapabilityPage> json |> ok) page "tool entry survives decoding"
+
+                    let decodeEntries entries =
+                        use json =
+                            JsonDocument.Parse("""{"session_id":"main","entries":[""" + entries + "]}")
+
+                        HostJson.decode<CapabilityPage> json.RootElement
+
+                    for entry in
+                        [ """{"name":"name","description":"Description","source":"Galatea"}"""
+                          """{"name":"name","description":"Description","selected":true}"""
+                          """{"name":"name","description":"Description","source":"Galatea","selected":null}"""
+                          """{"name":"name","description":"Description","source":"Galatea","selected":true,"kind":"tool"}"""
+                          """{"name":"name","description":"Description","source":"Galatea","selected":true,"id":"tool:name"}""" ] do
+                        Expect.isError (decodeEntries entry) "rejects the invalid tool entry"
+
                 testCase "history part selectors round trip and reject invalid fields"
                 <| fun () ->
                     for field in
                         [ RecordField.Text
+                          RecordField.Reasoning
                           RecordField.Arguments
                           RecordField.Part 0
                           RecordField.Part 27 ] do
@@ -379,7 +332,6 @@ let tests =
                                   view =
                                     HistoryReadView.RecordText(
                                         RecordId.create "record",
-                                        Some "entry",
                                         field,
                                         { offset = 0L; maximumBytes = 128 }
                                     ) }
@@ -416,17 +368,17 @@ let tests =
                 testCase "history read contracts retain large offsets and reject malformed ranges"
                 <| fun () ->
                     let wire =
-                        """{"kind":"history","id":"read","view":"content_bytes","session_id":"session","digest":"digest","offset":4294967296,"maximum_bytes":4096}"""
+                        """{"kind":"history","id":"read","view":"record_text","session_id":"session","record":"item","field":"text","offset":4294967296,"maximum_bytes":4096}"""
 
                     let decoded = Protocol.decode 4096 wire |> ok
 
                     match decoded with
                     | Request.ReadHistory(_,
                                           { session = session
-                                            view = HistoryReadView.ContentBytes(digest, range) }) ->
+                                            view = HistoryReadView.RecordText(record, field, range) }) ->
                         Expect.equal
-                            (session, digest, range.offset, range.maximumBytes)
-                            ("session", "digest", 4294967296L, 4096)
+                            (session, record.value, field, range.offset, range.maximumBytes)
+                            ("session", "item", RecordField.Text, 4294967296L, 4096)
                             "typed values preserve the request"
                     | _ -> failtest "expected a typed history read"
 
@@ -450,10 +402,8 @@ let tests =
                             HistoryReadView.Conversation
                                 { query = Some "中文"
                                   around = None
-                                  record = None
                                   cursor = None
-                                  after = None
-                                  through = Some 9L
+                                  after = Some 9L
                                   pageSize = 8 } }
 
                     let request = Request.ReadHistory("current", query)
@@ -464,6 +414,7 @@ let tests =
                         [ """{"kind":"recall","id":"old","session":"main"}"""
                           """{"kind":"history","id":"old","session_id":"s"}"""
                           """{"kind":"history","id":"old","session_id":"s","view":"conversation","max_bytes":12}"""
+                          """{"kind":"history","id":"old","session_id":"s","view":"conversation","record":"m"}"""
                           """{"kind":"history","id":"old","session_id":"s","view":"conversation","page_size":33}"""
                           """{"kind":"history","id":"old","session_id":"s","session":"main","view":"conversation"}""" ] do
                         match Protocol.decode 4096 invalid with
@@ -477,12 +428,12 @@ let tests =
                         |> Array.map (fun case -> FSharpValue.MakeUnion(case, [||]) |> nonNull)
 
                     let providerKeys =
-                        cases typeof<Galatea.App.Providers.ProviderKind>
+                        cases typeof<Galatea.App.Common.ProviderKind>
                         |> Array.map (fun value ->
-                            let kind = value :?> Galatea.App.Providers.ProviderKind
+                            let kind = value :?> Galatea.App.Common.ProviderKind
 
                             Expect.equal
-                                (Galatea.App.Providers.ProviderKind.tryParse kind.key)
+                                (Galatea.App.Common.ProviderKind.tryParse kind.key)
                                 (Ok kind)
                                 $"provider kind {kind.key} round trips"
 
@@ -490,29 +441,24 @@ let tests =
                         |> Set.ofArray
 
                     let protocolKeys =
-                        cases typeof<Galatea.Protocol.ProviderKind>
-                        |> Array.map (fun value -> (value :?> Galatea.Protocol.ProviderKind).key)
+                        cases typeof<Galatea.App.Common.ProviderKind>
+                        |> Array.map (fun value -> (value :?> Galatea.App.Common.ProviderKind).key)
                         |> Set.ofArray
 
                     Expect.equal providerKeys protocolKeys "the provider and protocol unions expose the same keys"
 
                 testCase "provider kind failures agree across parser configuration editor and wire"
                 <| fun () ->
-                    let draft: ConfigurationDraft =
-                        { version = "version"
-                          fields = Set.singleton SettingField.Kind
-                          selectedField = None }
-
                     for value in [ "unknown"; "STUB" ] do
                         let error = "Unknown model dialect."
 
                         Expect.equal
-                            (Galatea.App.Providers.ProviderKind.tryParse value)
+                            (Galatea.App.Common.ProviderKind.tryParse value)
                             (Error error)
                             "provider parser returns a refusal"
 
                         Expect.equal
-                            (Galatea.Protocol.ProviderKind.tryParse value)
+                            (Galatea.App.Common.ProviderKind.tryParse value)
                             (Error error)
                             "protocol parser returns a refusal"
 
@@ -523,7 +469,7 @@ let tests =
                             "configuration names the member and the requirement"
 
                         Expect.equal
-                            (ConfigurationDraft.request (Map.ofList [ SettingField.Kind, value ]) draft)
+                            (SettingFields.defaultEdit SettingField.Kind value)
                             (Error error)
                             "editor retains the diagnostic"
 
@@ -546,8 +492,8 @@ let tests =
                         | Ok _ -> failtest "Unknown provider was accepted"
 
                     Expect.equal
-                        (ConfigurationDraft.request (Map.ofList [ SettingField.Kind, "" ]) draft)
-                        (Ok(SettingsRequest.SetDefaults("version", [ SettingEdit.Kind None ])))
+                        (SettingFields.defaultEdit SettingField.Kind "")
+                        (Ok(SettingEdit.Kind None))
                         "empty editor still clears the setting"
 
                 testCase "fixed operations decode to the same types used by handlers"
@@ -626,58 +572,10 @@ let tests =
 
                         Expect.isError (Protocol.decode 4096 wire) "invalid wire fields are rejected at the boundary"
 
-                testCaseTask "stopping stdio wakes an uncancellable read and retains final output"
-                <| fun () ->
-                    task {
-                        use input = new UncancellableInput()
-                        use output = new StringWriter()
-                        use stop = new CancellationTokenSource()
-                        use transport = BackendFixture.stdio input output CancellationToken.None
-
-                        let running =
-                            transport.Run(
-                                { failed = ignore
-                                  waitForCompletion = fun _ _ -> Task.FromResult(Ok())
-                                  snapshots = fun () -> []
-                                  request = fun _ -> failtest "No complete input is supplied." },
-                                stop.Token
-                            )
-
-                        do! input.Entered.WaitAsync(TimeSpan.FromSeconds 2.)
-                        stop.Cancel()
-
-                        try
-                            let! _ = running.WaitAsync(TimeSpan.FromSeconds 2.)
-                            failtest "stdio should observe its Run cancellation"
-                        with :? OperationCanceledException as failure ->
-                            Expect.equal
-                                failure.CancellationToken
-                                stop.Token
-                                "read cancellation is attributed to this transport Run"
-
-                        transport.Publish(
-                            Notification.Problem
-                                { id = None
-                                  session = None
-                                  code = ProblemCode.Refused
-                                  text = "final drainage notice" }
-                        )
-
-                        do! transport.Complete().WaitAsync(TimeSpan.FromSeconds 2.)
-
-                        match ClientProtocol.decode 4096 (output.ToString().Trim()) with
-                        | Ok(Notification.Problem problem) ->
-                            Expect.equal
-                                problem.text
-                                "final drainage notice"
-                                "final scheduler notifications still drain"
-                        | other -> failtestf "expected final output after input stop: %A" other
-                    }
-
                 testCase "message targets and first binding survive client codec round-trip"
                 <| fun () ->
                     let raw =
-                        """{"kind":"message","id":"one","session_id":"session-123","text":"context","context_only":true,"capture":{"command":"printf hi","exit_code":0}}"""
+                        """{"kind":"message","id":"one","session_id":"session-123","text":"context","context_only":true}"""
 
                     let request = Protocol.decode 1_048_576 raw |> ok
                     let again = ClientProtocol.encode request |> Protocol.decode 1_048_576 |> ok
@@ -695,7 +593,7 @@ let tests =
                             """{"kind":"message","id":"two","session":"root","session_id":"child","text":"x"}""")
                         "mutually exclusive targets are enforced"
 
-                testCase "host launch mode is explicit and strictly decoded"
+                testCase "host instance and launch mode are explicit and strictly decoded"
                 <| fun () ->
                     for mode in [ HostMode.Standalone; HostMode.Shared ] do
                         let value =
@@ -708,15 +606,14 @@ let tests =
                         Expect.isNone (Response.key decoded) "host metadata cannot acknowledge a request"
 
                     for raw in
-                        [ """{"kind":"host","instance":"a","mode":"shared","protocol_version":1}"""
-                          """{"kind":"host","instance":"a","mode":"shared","protocol_version":2}"""
-                          """{"kind":"host","instance":"a","mode":"shared","protocol_version":99}"""
-                          """{"kind":"host","instance":"a"}"""
-                          """{"kind":"host","instance":"a","mode":"other","protocol_version":6}"""
-                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":6}"""
-                          """{"kind":"host","instance":"a","mode":"shared","mode":"standalone","protocol_version":1}"""
-                          """{"kind":"host","instance":"a","mode":"shared","extra":true,"protocol_version":1}""" ] do
-                        Expect.isError (ClientProtocol.decode 4096 raw) "invalid mode metadata is not guessed"
+                        [ """{"kind":"host","host":{"instance":"a"}}"""
+                          """{"kind":"host","host":{"mode":{"kind":"shared"}}}"""
+                          """{"kind":"host","host":{"instance":"a","mode":{"kind":"other"}}}"""
+                          """{"kind":"host","host":{"instance":1,"mode":{"kind":"shared"}}}"""
+                          """{"kind":"host","host":{"instance":"a","mode":false}}"""
+                          """{"kind":"host","host":{"instance":"a","mode":{"kind":"shared"},"mode":{"kind":"standalone"}}}"""
+                          """{"kind":"host","host":{"instance":"a","mode":{"kind":"shared"},"extra":true}}""" ] do
+                        Expect.isError (ClientProtocol.decode 4096 raw) "rejects invalid host metadata"
 
                 testCase "quit agent is a strict host request with a correlated shutdown receipt"
                 <| fun () ->
@@ -787,26 +684,17 @@ let tests =
                           last_activity = 0L }
 
                     let page entries =
-                        (SessionPage.encode { entries = entries; cursor = None }).ToJsonString()
+                        (HostJson.serialize ({ entries = entries; cursor = None }: SessionPage))
 
                     let payload = page [ entry ]
 
-                    let cycle =
-                        { entry with
-                            snapshot =
-                                { entry.snapshot with
-                                    parent = Some "s" } }
-
                     for kind, body in
-                        [ "sessions", page [ entry; entry ]
-                          "sessions", page [ cycle ]
-                          "sessions", page [ { entry with priority = -1L } ]
+                        [ "sessions", payload.Replace("\"stepping\":false,", "")
                           "sessions", payload.Replace("\"root\":\"s\",", "")
                           "sessions", payload.Replace("\"window_tokens\":1000", "\"window_tokens\":null")
                           "sessions", "{\"entries\":null}"
                           "settings", "{\"entries\":[]}"
-                          "renamed", "{\"session\":null}"
-                          "renamed", "{\"session\":\"s\",\"session\":\"other\"}" ] do
+                          "capabilities", "{\"entries\":[]}" ] do
                         let wire =
                             "{\"kind\":\"" + kind + "\",\"id\":\"request-id\",\"items\":" + body + "}"
 
@@ -911,7 +799,9 @@ let tests =
                                     let directory = Path.Combine(root, "data")
                                     let path = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentBackend.serve Composition.services directory stop.Token
+
+                                    let server =
+                                        AgentBackend.start Composition.services directory None ignore stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -920,7 +810,7 @@ let tests =
                                                     do! waitBackend server path
                                                     let! awaited23 = connect path
                                                     use stream = awaited23
-                                                    let reader = LineReader(stream, 16_777_216)
+                                                    let reader = BoundedLineReader(stream, 16_777_216)
 
                                                     let sendAndReceive id payload expectedKind =
                                                         task {
@@ -1008,7 +898,7 @@ let tests =
                                                         (fst (result.TryGetProperty "cursor"))
                                                         "no extra page"
 
-                                                    let snapshot = entries[0]
+                                                    let snapshot = (entries[0]).GetProperty "snapshot"
 
                                                     Expect.equal
                                                         (snapshot.GetProperty("session").GetString())
@@ -1074,7 +964,10 @@ let tests =
                                 task {
                                     let directory = Path.Combine(root, "data")
                                     use stop = new CancellationTokenSource()
-                                    let first = AgentBackend.serve Composition.services directory stop.Token
+
+                                    let first =
+                                        AgentBackend.start Composition.services directory None ignore stop.Token
+
                                     let mutable second = None
 
                                     do!
@@ -1088,7 +981,7 @@ let tests =
                                                         task {
                                                             let! stream = connect directory
                                                             use stream = stream
-                                                            let reader = LineReader(stream, 16_777_216)
+                                                            let reader = BoundedLineReader(stream, 16_777_216)
 
                                                             do!
                                                                 send
@@ -1103,9 +996,11 @@ let tests =
 
                                                     second <-
                                                         Some(
-                                                            AgentBackend.serve
+                                                            AgentBackend.start
                                                                 Composition.services
                                                                 directory
+                                                                None
+                                                                ignore
                                                                 stop.Token
                                                         )
 
@@ -1132,7 +1027,7 @@ let tests =
 
                                                     let! stream = connectTo directory (Some other)
                                                     use stream = stream
-                                                    let reader = LineReader(stream, 16_777_216)
+                                                    let reader = BoundedLineReader(stream, 16_777_216)
 
                                                     let! snapshots =
                                                         receive
@@ -1140,7 +1035,9 @@ let tests =
                                                             (List.exists (fun item -> kind item = "session"))
 
                                                     let snapshot =
-                                                        snapshots |> List.find (fun item -> kind item = "session")
+                                                        snapshots
+                                                        |> List.find (fun item -> kind item = "session")
+                                                        |> fun item -> item.GetProperty "snapshot"
 
                                                     Expect.equal
                                                         (snapshot.GetProperty("owner_host").GetString())
@@ -1159,7 +1056,10 @@ let tests =
                                                     let problem =
                                                         answers |> List.find (fun item -> kind item = "problem")
 
-                                                    let text = problem.GetProperty("text").GetString() |> nonNull
+                                                    let text =
+                                                        problem.GetProperty("problem").GetProperty("text").GetString()
+                                                        |> nonNull
+
                                                     Expect.stringContains text owner "the refusal names the owner"
 
                                                     Expect.stringContains
@@ -1190,7 +1090,9 @@ let tests =
                                     let directory = Path.Combine(root, "data")
                                     let path = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentBackend.serve Composition.services directory stop.Token
+
+                                    let server =
+                                        AgentBackend.start Composition.services directory None ignore stop.Token
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -1215,8 +1117,8 @@ let tests =
                                                             use first = awaited38
                                                             let! awaited39 = connect path
                                                             use second = awaited39
-                                                            let readerA = LineReader(first, 16_777_216)
-                                                            let readerB = LineReader(second, 16_777_216)
+                                                            let readerA = BoundedLineReader(first, 16_777_216)
+                                                            let readerB = BoundedLineReader(second, 16_777_216)
                                                             do! send first message
 
                                                             let! receivedA =
@@ -1242,7 +1144,7 @@ let tests =
 
                                                             let _, effects =
                                                                 ClientState.create root "draft"
-                                                                |> (ClientTransition.update 120 40) (
+                                                                |> (ClientTransition.update) (
                                                                     ClientEvent.Act(
                                                                         ClientAction.OpenPanel PanelKind.Sessions
                                                                     )
@@ -1329,12 +1231,13 @@ let tests =
 
                                                     let! awaited47 = connect path
                                                     use reopened = awaited47
-                                                    let reader = LineReader(reopened, 16_777_216)
+                                                    let reader = BoundedLineReader(reopened, 16_777_216)
 
                                                     let! initial = receive reader (fun items -> saw "session" items)
 
                                                     Expect.equal
                                                         ((initial |> List.find (fun item -> kind item = "session"))
+                                                            .GetProperty("snapshot")
                                                             .GetProperty("selector")
                                                             .GetString())
                                                         "main"
@@ -1385,7 +1288,9 @@ let tests =
                                     let directory = Path.Combine(root, "data")
                                     let path = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentBackend.serve Composition.services directory stop.Token
+
+                                    let server =
+                                        AgentBackend.start Composition.services directory None ignore stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -1394,7 +1299,7 @@ let tests =
                                                     do! waitBackend server path
                                                     let! awaited54 = connect path
                                                     use client = awaited54
-                                                    let reader = LineReader(client, 16_777_216)
+                                                    let reader = BoundedLineReader(client, 16_777_216)
 
                                                     do!
                                                         send
@@ -1405,9 +1310,6 @@ let tests =
                                                                    session = "one"
                                                                    text = "shell output"
                                                                    context_only = true
-                                                                   capture =
-                                                                    {| command = "printf hi"
-                                                                       exit_code = 0 |}
                                                                    workdir = root |})
 
                                                     let! awaited56 = receive reader (saw "accepted")
@@ -1429,6 +1331,7 @@ let tests =
                                                                 .GetProperty("items")
                                                                 .GetProperty("entries")
                                                                 .EnumerateArray()
+                                                            |> Seq.map (fun entry -> entry.GetProperty "snapshot")
                                                             |> Seq.toList
 
                                                     let state =
@@ -1534,7 +1437,9 @@ let tests =
                                     let directory = Path.Combine(root, "data")
                                     let discovery = directory
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentBackend.serve Composition.services directory stop.Token
+
+                                    let server =
+                                        AgentBackend.start Composition.services directory None ignore stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -1543,7 +1448,7 @@ let tests =
                                                     do! waitBackend server discovery
                                                     let! awaited65 = connect discovery
                                                     use client = awaited65
-                                                    let reader = LineReader(client, 16_777_216)
+                                                    let reader = BoundedLineReader(client, 16_777_216)
                                                     let body = String.replicate 18_000 "界"
 
                                                     let message id target =
@@ -1653,7 +1558,7 @@ let tests =
                                                             1_048_576
                                                             "notification fits client line limit"
 
-                                                        let payload = reply.GetProperty "items"
+                                                        let payload = reply.GetProperty("items").GetProperty "page"
 
                                                         for item in payload.GetProperty("messages").EnumerateArray() do
                                                             let entryId =
@@ -1704,7 +1609,7 @@ let tests =
                                                     let anchored =
                                                         awaited73
                                                         |> List.find (fun item -> requestId item = Some "anchored")
-                                                        |> fun item -> item.GetProperty "items"
+                                                        |> fun item -> item.GetProperty("items").GetProperty "page"
 
                                                     Expect.isTrue
                                                         (ClientJson.array "messages" anchored
@@ -1741,7 +1646,7 @@ let tests =
                                                         awaited75
                                                         |> List.find (fun item ->
                                                             kind item = "history" && requestId item = Some "chunk")
-                                                        |> fun item -> item.GetProperty "items"
+                                                        |> fun item -> item.GetProperty("items").GetProperty "slice"
 
                                                     Expect.equal
                                                         (chunk.GetProperty("range_end").GetInt32())
@@ -1788,7 +1693,9 @@ let tests =
                                     File.WriteAllBytes(record, bytes)
 
                                     use stop = new CancellationTokenSource()
-                                    let server = AgentBackend.serve Composition.services directory stop.Token
+
+                                    let server =
+                                        AgentBackend.start Composition.services directory None ignore stop.Token
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup

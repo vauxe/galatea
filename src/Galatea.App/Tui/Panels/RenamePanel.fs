@@ -8,22 +8,20 @@ open PanelControls
 module internal RenamePanel =
     let view (frame: PanelRenderFrame) =
         let state = frame.state
-        let rows = frame.rows
         let dispatch = renderDispatch frame
-        let liveDraft = renderLiveDraft frame
+        let draft = renderDraftFor frame PanelField.SessionTitle
         let button = renderButton frame
 
         let renameSession () =
-            dispatch (ClientAction.RenameSession(liveDraft ()))
+            dispatch (ClientAction.SubmitSessionTitle)
 
-        rows.Add(
-            text (
-                "Current Session: "
-                + (ClientState.selectedSession state
-                   |> Option.map SessionDisplay.snapshot
-                   |> Option.defaultValue "New session")
-            )
-        )
+        [ yield
+              (text (
+                  "Current Session: "
+                  + (ClientState.selectedSession state
+                     |> Option.map SessionDisplay.snapshot
+                     |> Option.defaultValue "New session")
+              ))
 
-        rows.Add(renderEntryAccept frame "Title" PanelField.SessionTitle (liveDraft ()) renameSession)
-        rows.Add(button "Rename" renameSession)
+          yield (renderEntryAccept frame "Title" PanelField.SessionTitle draft renameSession)
+          yield (button PanelButton.Rename "Rename" renameSession) ]

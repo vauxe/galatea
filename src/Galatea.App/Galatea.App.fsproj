@@ -7,6 +7,8 @@
 
   <ItemGroup>
     <Compile Include="Common/StrictJson.fs" />
+    <Compile Include="Common/WireValue.fs" />
+    <Compile Include="Common/ProviderKind.fs" />
     <Compile Include="Common/Text.fs" />
     <Compile Include="Common/LinuxChildProcesses.fs" />
     <Compile Include="Common/HelperProcess.fs" />
@@ -16,8 +18,6 @@
     <Compile Include="Common/ResultWorkflow.fs" />
     <Compile Include="Common/UnicodeText.fs" />
     <Compile Include="Common/BoundedIO.fs" />
-    <Compile Include="Common/CommandProcessContracts.fs" />
-    <Compile Include="Common/LinuxCommandProcess.fs" />
     <Compile Include="Common/WindowsCommandProcess.fs" />
     <Compile Include="Common/CommandProcess.fs" />
     <Compile Include="Common/HostFilePath.fs" />
@@ -28,11 +28,9 @@
     <Compile Include="Media/ImageColorProfile.fs" />
     <Compile Include="Media/ImagePreparation.fs" />
 
-    <Compile Include="Protocol/WireValue.fs" />
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
     <Compile Include="Protocol/ConversationRecords.fs" />
-    <Compile Include="Protocol/HistorySlices.fs" />
     <Compile Include="Protocol/SettingsContracts.fs" />
     <Compile Include="Protocol/HistoryResponse.fs" />
     <Compile Include="Protocol/SessionSnapshots.fs" />
@@ -50,9 +48,12 @@
     <Compile Include="Terminal/TextEditor.fs" />
     <Compile Include="Terminal/UiElement.fs" />
     <Compile Include="Terminal/UiLayout.fs" />
+    <Compile Include="Terminal/UiFocus.fs" />
+    <Compile Include="Terminal/UiDefaults.fs" />
     <Compile Include="Terminal/TerminalWriter.fs" />
     <Compile Include="Terminal/TerminalPresentation.fs" />
     <Compile Include="Terminal/UiMailbox.fs" />
+    <Compile Include="Terminal/TerminalCapabilities.fs" />
     <Compile Include="Terminal/UiApp.fs" />
     <Compile Include="Terminal/TerminalDevice.fs" />
 
@@ -103,15 +104,17 @@
     <Compile Include="Tui/Transcript/Transcript.fs" />
     <Compile Include="Tui/State/ClientFeedback.fs" />
     <Compile Include="Tui/State/ClientGit.fs" />
+    <Compile Include="Tui/State/AvatarInteraction.fs" />
     <Compile Include="Tui/State/ClientModel.fs" />
-    <Compile Include="Tui/State/ClientEditors.fs" />
     <Compile Include="Tui/State/ClientConversations.fs" />
+    <Compile Include="Tui/State/ClientEditors.fs" />
     <Compile Include="Tui/State/ClientShell.fs" />
     <Compile Include="Tui/State/ClientRequests.fs" />
     <Compile Include="Tui/State/ClientReads.fs" />
     <Compile Include="Tui/State/ClientState.fs" />
     <Compile Include="Tui/State/ClientDrafts.fs" />
     <Compile Include="Tui/State/ClientNotifications.fs" />
+    <Compile Include="Tui/State/ClientSettingsActions.fs" />
     <Compile Include="Tui/State/ClientActions.fs" />
     <Compile Include="Tui/State/ClientNavigation.fs" />
     <Compile Include="Tui/State/CommandAvailability.fs" />
@@ -133,9 +136,7 @@
     <Compile Include="Tui/Panels/RenamePanel.fs" />
     <Compile Include="Tui/Panels/SessionsPanel.fs" />
     <Compile Include="Tui/Panels/HistorySearchPanel.fs" />
-    <Compile Include="Tui/Panels/ModelPanel.fs" />
     <Compile Include="Tui/Panels/SettingsPanel.fs" />
-    <Compile Include="Tui/Panels/SetupPanel.fs" />
     <Compile Include="Tui/Panels/RewindPanel.fs" />
     <Compile Include="Tui/Panels/ClosePanel.fs" />
     <Compile Include="Tui/Panels/LeavePanel.fs" />
@@ -144,17 +145,18 @@
     <Compile Include="Tui/Panels/ToolsPanel.fs" />
     <Compile Include="Tui/Panels/TerminalPanels.fs" />
     <Compile Include="Tui/ClientPresentation.fs" />
+    <Compile Include="Tui/State/CommandSuggestions.fs" />
     <Compile Include="Tui/ClientTransition.fs" />
     <Compile Include="Tui/AvatarView.fs" />
     <Compile Include="Tui/LocalPaths.fs" />
-    <Compile Include="Tui/TerminalClientRuntime.fs" />
+    <Compile Include="Tui/CommandCard.fs" />
     <Compile Include="Tui/TerminalClientView.fs" />
+    <Compile Include="Tui/TerminalClientRuntime.fs" />
     <Compile Include="Tui/TerminalClient.fs" />
 
     <Compile Include="Providers/ProviderTypes.fs" />
     <Compile Include="Providers/ModelCapabilities.fs" />
     <Compile Include="Providers/ProviderErrors.fs" />
-    <Compile Include="Providers/ProviderHttp.fs" />
     <Compile Include="Providers/ChatGptOAuth.fs" />
     <Compile Include="Providers/ChatGptCredentials.fs" />
     <Compile Include="Providers/ChatGptAuth.fs" />
@@ -164,14 +166,13 @@
     <Compile Include="Providers/MessagesDialect.fs" />
     <Compile Include="Providers/ChatDialect.fs" />
     <Compile Include="Providers/ProviderTransport.fs" />
-    <Compile Include="Providers/ProviderAdapters.fs" />
+    <Compile Include="Providers/ProviderScope.fs" />
 
     <Compile Include="Tools/McpContracts.fs" />
     <Compile Include="Tools/McpStdioTransport.fs" />
     <Compile Include="Tools/McpJsonRpcClient.fs" />
-    <Compile Include="Tools/McpHandshake.fs" />
-    <Compile Include="Tools/McpHttpClient.fs" />
     <Compile Include="Tools/McpDiscovery.fs" />
+    <Compile Include="Tools/McpHttpClient.fs" />
     <Compile Include="Tools/DockerSandbox.fs" />
     <Compile Include="Tools/ExecutionEnvironment.fs" />
     <Compile Include="Tools/ShellProcess.fs" />

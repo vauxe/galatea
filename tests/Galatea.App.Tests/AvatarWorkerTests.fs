@@ -1,6 +1,7 @@
 module Galatea.App.AvatarWorkerTests
 
 open System
+open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
 open System.Numerics
@@ -107,11 +108,12 @@ let private fake mode marker _ =
             if mode = "crash" then
                 Environment.Exit 7
 
-            let frame = new CellFrame(columns, rows)
+            let width = if mode = "invalid" then columns + 1 else columns
+            let frame = new CellFrame(width, rows)
 
-            for index in 0 .. columns * rows - 1 do
+            for index in 0 .. width * rows - 1 do
                 let offset = index * 5
-                frame.Buffer[offset] <- if mode = "invalid" then UInt32.MaxValue else 0x2580u
+                frame.Buffer[offset] <- 0x2580u
                 frame.Buffer[offset + 1] <- 0xffffffu
                 frame.Buffer[offset + 2] <- 0u
                 frame.Buffer[offset + 3] <- 1u
@@ -211,6 +213,43 @@ let tests =
                     Expect.throwsT<InvalidDataException>
                         (fun () -> WorkerProtocol.decodeRequest invalid |> ignore)
                         "nonfinite time"
+                testCase "packed frames require a visible single-column glyph in every cell"
+                <| fun () ->
+                    let bytes = Array.zeroCreate<byte> (WorkerProtocol.dimensions 2 1)
+                    BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), 0x1d11eu)
+                    BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), 0x28ffu)
+                    use valid = WorkerProtocol.decodeFrame 2 1 bytes
+                    Expect.equal valid.Words[0] 0x1d11eu "supplementary scalar preserved"
+                    Expect.equal valid.Words[5] 0x28ffu "Braille scalar preserved"
+
+                    for scalar in [ 0x1bu; 0x301u; 0xd800u; 0x1f600u; 0x110000u; UInt32.MaxValue ] do
+                        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(20, 4), scalar)
+
+                        Expect.throwsT<InvalidDataException>
+                            (fun () -> use _frame = WorkerProtocol.decodeFrame 2 1 bytes in ())
+                            "invalid glyph in the second cell is rejected"
+                testCase "graphics frames reject invalid PNG signatures and unsafe terminal framing"
+                <| fun () ->
+                    let rejects kind (payload: byte array) =
+                        let cellBytes = WorkerProtocol.dimensions 1 1
+                        let body = Array.zeroCreate<byte> (cellBytes + 4 + payload.Length)
+                        BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(0, 4), uint32 ' ')
+                        BinaryPrimitives.WriteInt32LittleEndian(body.AsSpan(cellBytes, 4), payload.Length)
+                        payload.CopyTo(body, cellBytes + 4)
+
+                        Expect.throwsT<InvalidDataException>
+                            (fun () -> use _frame = WorkerProtocol.decodeFrameWithKind kind 1 1 body in ())
+                            "the malformed payload is rejected during decoding"
+
+                    rejects WorkerProtocol.graphicsFrame "bm90IGEgcG5n"B
+                    rejects WorkerProtocol.graphicsFrame "iVBORw0KGgoA\u001b\\AA"B
+                    rejects WorkerProtocol.sixelFrame "\u001bP0;1;0q\"\u001b\\"B
+
+                    for control in [ 0x1buy; 0x9buy; 0x9cuy ] do
+                        let payload = "\u001bP0;1;0q\"1;1;1;1?\u001b\\"B |> Array.copy
+                        payload[payload.Length - 3] <- control
+                        rejects WorkerProtocol.sixelFrame payload
+
                 testCaseTask "message length is checked before body allocation"
                 <| fun () ->
                     task {
@@ -263,6 +302,51 @@ let tests =
                                 })
 
                     }
+                testCaseTask "disposing during launch prevents the worker from starting"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let marker = Path.Combine(root, "worker")
+
+                            let started =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let continueLaunch =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            use renderer =
+                                new WorkerRenderer(
+                                    options,
+                                    launch =
+                                        (fun pipe ->
+                                            started.TrySetResult() |> ignore
+
+                                            continueLaunch.Task
+                                                .WaitAsync(TimeSpan.FromSeconds 5.)
+                                                .GetAwaiter()
+                                                .GetResult()
+
+                                            launch "normal" marker pipe),
+                                    deadlines = deadlines
+                                )
+
+                            let running =
+                                Task.Run(fun () -> use _frame = renderer.Render(request, CancellationToken.None) in ())
+
+                            try
+                                do! started.Task.WaitAsync(TimeSpan.FromSeconds 3.)
+                                (renderer :> IDisposable).Dispose()
+                            finally
+                                continueLaunch.TrySetResult() |> ignore
+
+                            do!
+                                Galatea.TestSupport.throwsTask<ObjectDisposedException>
+                                    (fun () -> task { do! running.WaitAsync(TimeSpan.FromSeconds 3.) })
+                                    "disposal wins startup"
+
+                            Expect.isFalse (File.Exists marker) "no child starts after disposal"
+                        })
+
                 testCaseTask "startup and render hangs time out and release the worker"
                 <| fun () ->
                     task {
@@ -378,7 +462,7 @@ let tests =
                                 })
 
                     }
-                testCaseTask "crashes and invalid cells fail before presentation"
+                testCaseTask "crashes and mismatched frame dimensions fail before presentation"
                 <| fun () ->
                     task {
                         for mode in [ "crash"; "invalid" ] do

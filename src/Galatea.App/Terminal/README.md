@@ -16,7 +16,9 @@ They use no agent core types and define no client-protocol or conversation polic
 | [TextEditor.fs](TextEditor.fs) | Edit immutable text with selection and undo. Move and delete at grapheme boundaries. |
 | [UiElement.fs](UiElement.fs), [UiLayout.fs](UiLayout.fs) | Describe, arrange, and draw controls, scrolling regions, `Painter.PlaceGraphics`, `Ui.scrimModal` overlays, and focus targets. |
 | [UiMailbox.fs](UiMailbox.fs), [TerminalPresentation.fs](TerminalPresentation.fs), [TerminalWriter.fs](TerminalWriter.fs) | Bound admission, pair writes with displayed layouts, and serialize cancellable output. |
-| [UiApp.fs](UiApp.fs) | Dispatch events, prepare and render invalidated frames, query capabilities, and restore terminal modes. |
+| [UiFocus.fs](UiFocus.fs), [UiDefaults.fs](UiDefaults.fs) | Resolve focus within modal scopes, navigate focus targets, and bind default widget input. |
+| [UiApp.fs](UiApp.fs) | Own the run lifecycle, route input, and present frames. |
+| [TerminalCapabilities.fs](TerminalCapabilities.fs) | Probe terminal capabilities, resolve output features, and save, enter, and restore terminal modes. |
 | [TerminalDevice.fs](TerminalDevice.fs) | Provide Unix terminal and Windows console input and output devices. |
 | [TerminalOutputCapture.fs](TerminalOutputCapture.fs) | Convert output into bounded readable text and report omitted or partial capture. |
 

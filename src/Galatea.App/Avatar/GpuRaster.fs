@@ -43,7 +43,7 @@ module GpuRaster =
         let Library = "galatea-avatar-gpu"
 
         [<DllImport(Library, CharSet = CharSet.Ansi)>]
-        extern nativeint avatar_gpu_create_v2(
+        extern nativeint avatar_gpu_create(
             [<MarshalAs(UnmanagedType.LPUTF8Str)>] string directory,
             int textures,
             int materials,
@@ -74,7 +74,7 @@ module GpuRaster =
         extern int avatar_gpu_mesh(nativeint renderer, int vertices, int[] indices, int count)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_skinning_v2(
+        extern int avatar_gpu_skinning(
             nativeint renderer,
             uint32[] rest,
             int vertices,
@@ -107,7 +107,7 @@ module GpuRaster =
         extern int avatar_gpu_pmx(nativeint renderer, int index, int sphere, int mode, int toon, float32[] values)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_lighting_v2(nativeint renderer, float32[] settings)
+        extern int avatar_gpu_lighting(nativeint renderer, float32[] settings)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_post(nativeint renderer, float32[] settings)
@@ -226,7 +226,7 @@ module GpuRaster =
 
         let pointer =
             try
-                Native.avatar_gpu_create_v2 (
+                Native.avatar_gpu_create (
                     Path.Combine(NativeLibraries.AssetDirectory, "shaders"),
                     model.Textures.Length,
                     model.Materials.Length,
@@ -611,7 +611,7 @@ module GpuRaster =
                     )
                     |> ignore
 
-                Native.avatar_gpu_skinning_v2 (
+                Native.avatar_gpu_skinning (
                     handle.Pointer,
                     rest,
                     model.Vertices.Length,
@@ -624,7 +624,7 @@ module GpuRaster =
 
                 poseData[0] <- float32 model.Bones.Length
 
-                Native.avatar_gpu_lighting_v2 (handle.Pointer, profile.Lighting) |> check
+                Native.avatar_gpu_lighting (handle.Pointer, profile.Lighting) |> check
                 Native.avatar_gpu_post (handle.Pointer, profile.Post) |> check
 
                 for material in profile.Materials do
@@ -893,7 +893,7 @@ module GpuRaster =
 
         /// Pooled capture and inline payload encoding for Kitty or Sixel graphics frames.
         /// Pixels arrive at `graphicsOutputSize`; cells still use the 8×16 fitting grid for hit-testing.
-        member _.RenderGraphicsFrame
+        member internal _.RenderGraphicsFrame
             (
                 state: SceneState,
                 pose: Pose,
@@ -908,23 +908,15 @@ module GpuRaster =
             lock gate (fun () ->
                 ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
 
-                if
-                    columns < 1
-                    || rows < 1
-                    || columns > 1024
-                    || rows > 1024
-                    || int64 columns * int64 rows > 262144L
-                then
-                    invalidArg "columns" "Terminal grids require positive dimensions and at most 262144 cells."
-
                 token.ThrowIfCancellationRequested()
                 let parameters = prepare state pose (columns * 8) (rows * 16) 1.f
                 let width, height = graphicsOutputSize columns rows cellPixelWidth cellPixelHeight
                 let sampleLen = width * height * 2
                 let rented = ArrayPool<uint32>.Shared.Rent sampleLen
-                let mutable resultFrame: CellFrame option = None
 
                 try
+                    let frame = new CellFrame(columns, rows, ?graphicsFormat = graphicsFormat)
+
                     try
                         Native.avatar_gpu_submit_graphics (handle.Pointer, columns, rows, width, height, parameters)
                         |> check
@@ -940,39 +932,22 @@ module GpuRaster =
                             token
                             (TimeSpan.FromSeconds 10.)
 
-                        let bytes = unativeint (columns * rows * 20)
-                        let tempCells = ArrayPool<uint32>.Shared.Rent(columns * rows * 5)
+                        Native.avatar_gpu_collect_capture (
+                            handle.Pointer,
+                            frame.Buffer,
+                            unativeint (columns * rows * 20),
+                            rented,
+                            unativeint (sampleLen * 4)
+                        )
+                        |> check
 
-                        try
-                            Native.avatar_gpu_collect_capture (
-                                handle.Pointer,
-                                tempCells,
-                                bytes,
-                                rented,
-                                unativeint (sampleLen * 4)
-                            )
-                            |> check
-
-                            GC.KeepAlive(handle)
-                            let struct (utf8Buf, utf8Len) = encodeUtf8 width height rented
-
-                            let frame =
-                                new CellFrame(
-                                    columns,
-                                    rows,
-                                    pooledPngBase64Utf8 = utf8Buf,
-                                    pooledPngBase64Utf8Length = utf8Len,
-                                    ?graphicsFormat = graphicsFormat
-                                )
-
-                            tempCells.AsSpan(0, columns * rows * 5).CopyTo(frame.Buffer)
-                            resultFrame <- Some frame
-                            frame
-                        finally
-                            ArrayPool<uint32>.Shared.Return tempCells
+                        GC.KeepAlive(handle)
+                        let struct (utf8Buf, utf8Len) = encodeUtf8 width height rented
+                        frame.SetGraphicsUtf8(utf8Buf, utf8Len)
+                        frame
                     with _ ->
                         Native.avatar_gpu_cancel_cells handle.Pointer
-                        resultFrame |> Option.iter (fun f -> (f :> IDisposable).Dispose())
+                        (frame :> IDisposable).Dispose()
                         reraise ()
                 finally
                     ArrayPool<uint32>.Shared.Return rented)

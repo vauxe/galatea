@@ -22,11 +22,7 @@ type BottomPaneActions =
 
 /// Pure bottom-pane policy and composition. The host supplies actions, never resources.
 module ClientBottomPane =
-    let private singleLine (text: string) =
-        text
-        |> Seq.map (fun c -> if Char.IsControl c then ' ' else c)
-        |> Seq.toArray
-        |> String
+    let private singleLine = ClientChrome.singleLine
 
     let private hint action label =
         ClientKeys.keysFor action
@@ -105,7 +101,10 @@ module ClientBottomPane =
             && state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
             ->
             if (ClientComposer.referenceCandidates state).IsEmpty then
-                fit None [ hint KeyActionId.ComposerSend "Search"; hint KeyActionId.PanelDismiss "back" ]
+                fit
+                    None
+                    [ hint KeyActionId.ComposerSend "refresh"
+                      hint KeyActionId.PanelDismiss "back" ]
             else
                 fit
                     None

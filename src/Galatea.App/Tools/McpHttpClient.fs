@@ -13,7 +13,7 @@ open Galatea.App.Common
 
 module internal McpHttpClient =
 
-    open McpHandshake
+    open McpDiscovery
     open McpJsonRpcClient
 
     // Each initialization owns a distinct object, even if the server reuses its session ID.
@@ -31,9 +31,9 @@ module internal McpHttpClient =
             Error "MCP bearer credential must be bounded visible ASCII."
         | token -> Ok token
 
-    let private validateOutboundMessage (strictUtf8: Encoding) maxResponseBytes (message: string) =
+    let private validateOutboundMessage maxResponseBytes message =
         try
-            if strictUtf8.GetByteCount message > maxResponseBytes then
+            if Utf8.byteCount message > maxResponseBytes then
                 raise (
                     InvalidDataException(sprintf "mcp HTTP message exceeds the configured %d bytes" maxResponseBytes)
                 )
@@ -215,14 +215,21 @@ module internal McpHttpClient =
         let gate = new SemaphoreSlim(1, 1)
         let mutable nextId = 0
         let mutable session = { id = None; expired = false }
-        let mutable initializeParams: obj option = None
-        let mutable disposed = 0
-        let strictUtf8 = UTF8Encoding(false, true)
+
+        let activity =
+            McpLifetime(
+                "MCP HTTP client",
+                fun () ->
+                    gate.Dispose()
+                    lifetime.Dispose()
+            )
 
         let closeHttp () =
-            if Interlocked.Exchange(&disposed, 1) = 0 then
-                lifetime.Cancel()
-                http.Dispose()
+            activity.Close(fun () ->
+                try
+                    lifetime.Cancel()
+                finally
+                    http.Dispose())
 
         let nextRequestId () =
             let id = Interlocked.Increment(&nextId)
@@ -241,10 +248,10 @@ module internal McpHttpClient =
             (ct: CancellationToken)
             =
             task {
-                if Volatile.Read(&disposed) <> 0 then
+                if activity.IsClosed then
                     raise (ObjectDisposedException "MCP HTTP client")
 
-                validateOutboundMessage strictUtf8 maxResponseBytes message
+                validateOutboundMessage maxResponseBytes message
 
                 use request = new HttpRequestMessage(HttpMethod.Post, url)
                 let content = new ByteArrayContent(Utf8.encode message)
@@ -344,6 +351,19 @@ module internal McpHttpClient =
                             )
             }
 
+        let request id method parameters =
+            JsonSerializer.Serialize
+                {| jsonrpc = "2.0"
+                   id = id
+                   method = method
+                   ``params`` = parameters |}
+
+        let notification method parameters =
+            JsonSerializer.Serialize
+                {| jsonrpc = "2.0"
+                   method = method
+                   ``params`` = parameters |}
+
         let execute
             (method: string)
             (expectedId: int option)
@@ -351,6 +371,8 @@ module internal McpHttpClient =
             (cancellation: CancellationToken)
             : Task<JsonElement option> =
             task {
+                use _active = activity.Enter()
+
                 use deadline =
                     CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, cancellation)
 
@@ -366,37 +388,26 @@ module internal McpHttpClient =
                     // later Runtime-owned call, start the new session required by Streamable HTTP and keep the mounted
                     // catalog frozen; the subsequent exact tool name remains the owner-authorized contract.
                     if Volatile.Read(&session.expired) && method <> "initialize" then
-                        match initializeParams with
-                        | None -> invalidOp "mcp HTTP session expired before initialization was recorded"
-                        | Some parameters ->
-                            session <- { id = None; expired = true }
-                            let initializing = session
+                        let initializing = { id = None; expired = true }
+                        session <- initializing
 
-                            // Failed setup leaves this generation expired for the next caller.
-                            let id = nextRequestId ()
+                        let notify method parameters ct =
+                            task {
+                                let! _ = sendRequest initializing None false (notification method parameters) ct
+                                return ()
+                            }
 
-                            let initializeMessage =
-                                JsonSerializer.Serialize
-                                    {| jsonrpc = "2.0"
-                                       id = id
-                                       method = "initialize"
-                                       ``params`` = parameters |}
+                        let call method parameters ct =
+                            task {
+                                let id = nextRequestId ()
 
-                            match! sendRequest initializing (Some id) true initializeMessage deadline.Token with
-                            | Some result ->
-                                validateInitializeResult result
-                                |> Result.defaultWith (InvalidDataException >> raise)
-                                |> ignore
-                            | None -> raise (InvalidDataException "mcp initialize produced no response")
+                                match! sendRequest initializing (Some id) true (request id method parameters) ct with
+                                | Some result -> return result
+                                | None -> return raise (InvalidDataException "mcp initialize produced no response")
+                            }
 
-                            let initializedMessage =
-                                JsonSerializer.Serialize
-                                    {| jsonrpc = "2.0"
-                                       method = "notifications/initialized"
-                                       ``params`` = emptyObj |}
-
-                            let! _ = sendRequest initializing None false initializedMessage deadline.Token
-                            Volatile.Write(&initializing.expired, false)
+                        let! _ = handshake call notify deadline.Token
+                        Volatile.Write(&initializing.expired, false)
 
                     let selected = session
                     dispatched <- Some selected
@@ -436,6 +447,8 @@ module internal McpHttpClient =
                         ->
                         // Cancellation belongs to the original request's session; it must not initialize another one.
                         (task {
+                            use _active = activity.Enter()
+
                             use cancellationDeadline =
                                 CancellationTokenSource.CreateLinkedTokenSource lifetime.Token
 
@@ -465,13 +478,7 @@ module internal McpHttpClient =
 
         let notify method params' =
             task {
-                let message =
-                    JsonSerializer.Serialize
-                        {| jsonrpc = "2.0"
-                           method = method
-                           ``params`` = params' |}
-
-                let! _ = execute method None message CancellationToken.None
+                let! _ = execute method None (notification method params') CancellationToken.None
                 return ()
             }
 
@@ -479,31 +486,16 @@ module internal McpHttpClient =
             task {
                 let id = nextRequestId ()
 
-                let message =
-                    JsonSerializer.Serialize
-                        {| jsonrpc = "2.0"
-                           id = id
-                           method = method
-                           ``params`` = params' |}
-
-                match! execute method (Some id) message cancellation with
-                | Some result ->
-                    if method = "initialize" then
-                        initializeParams <- Some params'
-
-                    return result
+                match! execute method (Some id) (request id method params') cancellation with
+                | Some result -> return result
                 | None -> return raise (InvalidDataException "mcp call produced no response")
             }
-
-        let dispose () =
-            closeHttp ()
-            lifetime.Dispose()
 
         member _.Client =
             { call = call
               notify = notify
-              isClosed = fun () -> Volatile.Read(&disposed) = 1
-              dispose = dispose }
+              isClosed = fun () -> activity.IsClosed
+              dispose = closeHttp }
 
     // Each call owns one response; only initialization is serialized by the connection owner.
     let internal connectHttp callTimeout maxResponseBytes url authorize : McpClient =

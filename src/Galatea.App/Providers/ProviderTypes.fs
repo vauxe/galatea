@@ -1,77 +1,36 @@
 namespace Galatea.App.Providers
 
 open System
-open System.Collections.Generic
+open System.Net.Http
 open System.Text.Json
 open System.Text.Json.Nodes
-open Microsoft.FSharp.Reflection
 open Galatea.App.Common
 
 [<RequireQualifiedAccess>]
-type ProviderKind =
-    | Stub
-    | Responses
-    | Chat
-    | Anthropic
-    | ChatGpt
-    | DeepSeekChat
-    | DeepSeekResponses
-
-    static let byKey =
-        let entries =
-            FSharpType.GetUnionCases typeof<ProviderKind>
-            |> Seq.map (fun case ->
-                let kind = (FSharpValue.MakeUnion(case, [||]) |> nonNull) :?> ProviderKind
-                KeyValuePair(kind.key, kind))
-
-        Dictionary<string, ProviderKind>(entries, StringComparer.Ordinal)
-
-    member this.key =
-        match this with
-        | ProviderKind.Stub -> "stub"
-        | ProviderKind.Responses -> "openai-responses"
-        | ProviderKind.Chat -> "openai-chat"
-        | ProviderKind.Anthropic -> "anthropic"
-        | ProviderKind.ChatGpt -> "openai-chatgpt"
-        | ProviderKind.DeepSeekChat -> "deepseek-chat"
-        | ProviderKind.DeepSeekResponses -> "deepseek-responses"
-
-    static member tryParse value =
-        match byKey.TryGetValue value with
-        | true, kind -> Ok kind
-        | false, _ -> Error "Unknown model dialect."
-
-[<RequireQualifiedAccess>]
 type ProviderDialect =
-    | Stub
     | Responses
     | Chat
     | Messages
 
-    /// The stored and wire name, used by native envelopes and Session bindings.
-    member this.key =
-        match this with
-        | Stub -> "stub"
-        | Responses -> "responses"
-        | Chat -> "chat"
-        | Messages -> "messages"
+module internal ProviderDialect =
+    let path =
+        function
+        | ProviderDialect.Responses -> "/responses"
+        | ProviderDialect.Messages -> "/messages"
+        | ProviderDialect.Chat -> "/chat/completions"
 
-module internal ProviderKind =
-    let name (kind: ProviderKind) = kind.key
+module internal ProviderKinds =
     let isSubscription kind = kind = ProviderKind.ChatGpt
-
-    let isDeepSeek kind =
-        kind = ProviderKind.DeepSeekChat || kind = ProviderKind.DeepSeekResponses
 
     let dialect =
         function
-        | ProviderKind.Stub -> ProviderDialect.Stub
+        | ProviderKind.Stub -> None
         | ProviderKind.Responses
         | ProviderKind.ChatGpt
-        | ProviderKind.DeepSeekResponses -> ProviderDialect.Responses
-        | ProviderKind.Anthropic -> ProviderDialect.Messages
+        | ProviderKind.DeepSeekResponses -> Some ProviderDialect.Responses
+        | ProviderKind.Anthropic -> Some ProviderDialect.Messages
         | ProviderKind.Chat
-        | ProviderKind.DeepSeekChat -> ProviderDialect.Chat
+        | ProviderKind.DeepSeekChat -> Some ProviderDialect.Chat
 
     let defaultBaseUrl =
         function
@@ -83,77 +42,45 @@ module internal ProviderKind =
         | ProviderKind.ChatGpt
         | ProviderKind.Chat -> "https://api.openai.com/v1"
 
+[<RequireQualifiedAccess>]
+type ProviderAuth =
+    | NoAuth
+    | ApiKeyEnv of string
+    | ChatGptAuthFile of string
+
 type ProviderConfiguration =
     { kind: ProviderKind
       model: string
       baseUrl: string
-      keyEnvironment: string option
-      authFile: string option
+      auth: ProviderAuth
       maxOutputTokens: int64
       contextWindow: int64
       reasoningEffort: string option
       maxResponseBytes: int }
 
+    member this.keyEnvironment =
+        match this.auth with
+        | ProviderAuth.ApiKeyEnv name -> Some name
+        | ProviderAuth.NoAuth
+        | ProviderAuth.ChatGptAuthFile _ -> None
+
+    member this.authFile =
+        match this.auth with
+        | ProviderAuth.ChatGptAuthFile path -> Some path
+        | ProviderAuth.NoAuth
+        | ProviderAuth.ApiKeyEnv _ -> None
+
 module internal ProviderJson =
-    /// Raised by the strict provider JSON readers below. Each message names what was expected.
-    exception InvalidJson of string
+    let field (name: string) (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.Object then
+            match value.TryGetProperty name with
+            | true, found -> Some found
+            | _ -> None
+        else
+            None
 
-    let asObject (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Object then
-            raise (InvalidJson "Expected a JSON object.")
-
-        value
-
-    let field value name =
-        match (asObject value).TryGetProperty(name: string) with
-        | true, found -> Some found
-        | _ -> None
-
-    let requiredField value name =
-        field value name
-        |> Option.defaultWith (fun () -> raise (InvalidJson("Missing " + name)))
-
-    let optionalObject value name =
-        field value name
-        |> Option.bind (fun value ->
-            if value.ValueKind = JsonValueKind.Null then
-                None
-            else
-                Some(asObject value))
-
-    let asInt32 (value: JsonElement) =
-        let mutable number = 0
-
-        if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt32(&number)) then
-            raise (InvalidJson "Expected a 32-bit JSON integer.")
-
-        number
-
-    let asString (value: JsonElement) =
-        StrictJson.text value
-        |> Option.defaultWith (fun () -> raise (InvalidJson "Expected a JSON string."))
-
-    let stringField value name =
-        match requiredField value name |> StrictJson.text with
-        | Some text -> text
-        | None -> raise (InvalidJson(name + " must be a JSON string."))
-
-    let optionalString value name =
-        field value name
-        |> Option.bind (fun value ->
-            if value.ValueKind = JsonValueKind.Null then
-                None
-            else
-                Some(asString value))
-
-    let items (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Array then
-            raise (InvalidJson "Expected a JSON array.")
-
-        value.EnumerateArray() |> Seq.toList
-
-    let require (result: Result<'value, string>) =
-        result |> Result.defaultWith (InvalidJson >> raise)
+    let peekText name value =
+        field name value |> Option.bind StrictJson.text
 
     let node (fields: (string * (JsonNode | null)) list) =
         let value = JsonObject()
@@ -169,7 +96,7 @@ module internal ProviderJson =
     let number value : JsonNode = JsonValue.Create(value: int64)
     let boolean value : JsonNode = JsonValue.Create(value: bool)
 
-    let array (values: seq<JsonNode | null>) =
+    let array (values: JsonNode list) : JsonNode =
         let array = JsonArray()
 
         for value in values do
@@ -177,40 +104,13 @@ module internal ProviderJson =
 
         array
 
-    let objectNode value =
-        (JsonSerializer.SerializeToNode(asObject value) |> nonNull).AsObject()
+    let objectNode (value: JsonElement) = JsonObject.Create value |> nonNull
 
-    let count value name =
-        match field value name with
-        | Some field when field.ValueKind = JsonValueKind.Number ->
-            match field.TryGetInt64() with
-            | true, count when count >= 0L -> Some count
-            | _ -> None
-        | _ -> None
-
-    let parse (value: string) =
-        StrictJson.parseObject "Provider JSON" value |> require
-
-    let groupByIndex entries =
-        let grouped =
-            entries
-            |> Seq.groupBy fst
-            |> Seq.map (fun (index, items) -> index, items |> Seq.map snd |> Seq.toList)
-            |> Map.ofSeq
-
-        fun index -> Map.tryFind index grouped |> Option.defaultValue []
-
-    let visibleReasoning values =
-        let value = String.concat "" values
-        let n = min 65_536 value.Length
-
-        let n =
-            if n > 0 && Char.IsHighSurrogate value[n - 1] then
-                n - 1
-            else
-                n
-
-        if n = 0 then None else Some(value.Substring(0, n))
+    let valueNode (value: JsonElement) : JsonNode | null =
+        match value.ValueKind with
+        | JsonValueKind.Object -> objectNode value
+        | JsonValueKind.Array -> JsonArray.Create value
+        | _ -> JsonValue.Create value
 
     let private strictKeywords =
         set
@@ -375,8 +275,17 @@ module internal ProviderJson =
             && (dialect = ProviderDialect.Messages || withinOpenAiLimits root)
         | _ -> false
 
-    let dialect configuration =
-        (ProviderKind.dialect configuration.kind).key
-
-    let digest (value: string) =
-        value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
+module internal ProviderClient =
+    // Provider POSTs do not legitimately redirect. Following a 3xx could forward the request body and custom
+    // authorization headers to another origin. Automatic response decompression matches ordinary HTTP clients.
+    let http =
+        new HttpClient(
+            new SocketsHttpHandler(
+                PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
+                ConnectTimeout = TimeSpan.FromSeconds 10.0,
+                AllowAutoRedirect = false,
+                UseCookies = false,
+                AutomaticDecompression = Net.DecompressionMethods.All
+            ),
+            Timeout = Threading.Timeout.InfiniteTimeSpan
+        )

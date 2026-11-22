@@ -9,6 +9,7 @@ open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
+open Galatea.App.ClientPresentationFixture
 open Galatea.Terminal
 
 let private item id kind text availability =
@@ -29,7 +30,6 @@ let private item id kind text availability =
       availability = availability
       partCount = None
       fullText = Map.empty
-      contentSlices = Map.empty
       metadata = None }
 
 let private waitUntil (presentation: TestPresentation) (cancellation: CancellationToken) description condition =
@@ -69,30 +69,19 @@ let private withItemMenu source selected contextText code check =
                 session = Some "session" }
 
         let panel =
-            { saveOnClose = true
-              view = PanelViewState.Empty
-              viewIdentity = 0L
-              owner = "draft"
-              state = PanelState.create PanelKind.Item |> PanelState.withData (None)
-              request = None
-              notice = None }
-
-        let model =
-            { ConversationPanelState.empty with
-                item =
+            ClientPanel.create
+                initial.selected
+                (PanelState.Item
                     { ItemInspectionState.empty with
                         itemId = source.id
                         text = contextText
                         fromSelection = selected
-                        codeBlock = code } }
+                        codeBlock = code })
 
         let mutable state =
             { initial with
                 conversations = initial.conversations.Add("draft", conversation)
-                activePanel = Some 1L
-                viewSequence = 1L
-                panels = initial.panels.Add(1L, panel)
-                panelStates = initial.panelStates.Add("draft", model) }
+                panel = Some panel }
 
         let gate = obj ()
         let current () = lock gate (fun () -> state)
@@ -104,7 +93,7 @@ let private withItemMenu source selected contextText code check =
             seen.Enqueue action
 
             lock gate (fun () ->
-                let next, emitted = ClientTransition.update 100 24 (ClientEvent.Act action) state
+                let next, emitted = ClientTransition.update (ClientEvent.Act action) state
                 state <- next
 
                 for effect in emitted do
@@ -113,14 +102,8 @@ let private withItemMenu source selected contextText code check =
             invalidate ()
 
         let panels =
-            TerminalPanels
-                { target = "draft"
-                  current = current
-                  dispatch = dispatch
-                  palette = (fun () -> TerminalTheme.createForBackground None)
-                  openLink = ignore
-                  reconnect = ignore
-                  revealResult = ignore }
+            { dispatch = dispatch
+              palette = TerminalTheme.createForBackground None }
 
         let presentation = TestPresentation(80, 18)
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
@@ -132,7 +115,7 @@ let private withItemMenu source selected contextText code check =
                     let snapshot = current ()
 
                     if snapshot.panel.IsSome then
-                        panels.Render(snapshot)
+                        ClientPresentationFixture.renderPanels panels snapshot 68 18
                     else
                         Ui.empty)
                 cancellation.Token
@@ -163,7 +146,7 @@ let private activateAction (presentation: TestPresentation) cancellation index =
 let private copied effects =
     effects
     |> Seq.choose (function
-        | ClientEffect.Copy text -> Some text
+        | ClientEffect.Copy(_, text) -> Some text
         | _ -> None)
     |> Seq.toArray
 

@@ -5,6 +5,7 @@ open System.Security.Cryptography
 open System.Text
 open Galatea.Protocol
 open Galatea.Agent
+open Galatea.App
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
@@ -25,6 +26,7 @@ type internal Observed =
     {
         view: SessionView
         state: SessionState
+        stepping: bool
         /// Another live host that runs the Session, when this host does not.
         owner: string option
     }
@@ -45,7 +47,7 @@ module internal Presentation =
         | Event.Delta(id, _, _)
         | Event.Retry(id, _, _, _)
         | Event.SessionChanged id -> id
-        | Event.MessageAppended message -> message.session
+        | Event.MessageAppended stored -> stored.message.session
         | Event.TaskChanged task
         | Event.PermissionRequested task -> task.session
 
@@ -67,6 +69,7 @@ module internal Presentation =
             context
             (presentation.selectors.TryFind id)
             observed.state
+            observed.stepping
             observed.owner
             observed.view
 
@@ -91,22 +94,8 @@ module internal Presentation =
         { presentation with
             steps = presentation.steps.Remove id }
 
-    /// The stored form of an appended message, with its sequence from the observed log.
-    let private stored (observed: Observed option) (message: Message) =
-        observed
-        |> Option.bind (fun observed ->
-            observed.view.chain
-            |> List.tryFind (fun stored -> stored.message.id = message.id))
-        |> Option.defaultValue
-            { sequence = observed |> Option.map _.view.historyPosition |> Option.defaultValue 0L
-              queued = false
-              message = message }
-
-    let private files (observed: Observed option) =
-        observed |> Option.map _.view.files |> Option.defaultValue Map.empty
-
     /// The notifications for one core event, given the Session facts the shell observed after it.
-    let event context (event: Event) (observed: Observed option) presentation =
+    let event context fileLength (event: Event) (observed: Observed option) presentation =
         match event with
         | Event.Delta(id, reasoning, text) ->
             let after, presentation =
@@ -126,9 +115,11 @@ module internal Presentation =
                   text
               ) ],
             presentation
-        | Event.MessageAppended message ->
+        | Event.MessageAppended stored ->
             let record =
-                Notification.Message(BackendProjection.messageRecord context (files observed) (stored observed message))
+                Notification.Message(BackendProjection.messageRecord context fileLength stored)
+
+            let message = stored.message
 
             let presentation =
                 match message.body with
@@ -144,9 +135,7 @@ module internal Presentation =
         | Event.PermissionRequested task ->
             let snapshot, presentation = snapshotOf context observed presentation
 
-            Notification.Task(BackendProjection.taskRecord context (files observed) task)
-            :: snapshot,
-            presentation
+            Notification.Task(BackendProjection.taskRecord context task) :: snapshot, presentation
         | Event.Retry(id, attempt, delay, reason) ->
             [ Notification.Problem
                   { id = None
@@ -174,7 +163,7 @@ module internal Selectors =
 /// A client control on the core.
 [<RequireQualifiedAccess>]
 type internal ControlAction =
-    /// Interrupt the step and stop every task.
+    /// Interrupt the current model step.
     | Stop
     | Close
     | Compact
@@ -197,22 +186,26 @@ module internal Controls =
             Ok(session, ControlAction.Budget(if tokens = 0L then None else Some tokens))
         | ControlRequest.Bind(_, change) when change = BindingRequest.empty ->
             Error "bind requires an execution setting to change."
-        | ControlRequest.Bind(session, change) -> Ok(session, ControlAction.Bind change)
+        | ControlRequest.Bind(session, change) ->
+            RequestChecks.modelOptions change.model (Option.flatten change.reasoning_effort)
+            |> Result.map (fun () -> session, ControlAction.Bind change)
 
     let private isUserInput (stored: StoredMessage) =
         match stored.message.body with
         | MessageBody.Input(Source.User, _) -> true
         | _ -> false
 
-    /// The head a rewind before a user input moves to. A running Session must stop first.
-    let rewindHead (view: SessionView) (state: SessionState) (before: string) =
+    /// The head a rewind before a user input moves to. An active model step must stop first.
+    let rewindHead (view: SessionView) isStepping (before: string) =
         result {
-            do! check (state <> SessionState.Running) "Stop the Session before rewinding it."
+            do! check (not isStepping) "Stop the Session before rewinding it."
 
             let! input =
                 view.chain
                 |> List.tryFind (fun stored ->
-                    BackendProjection.messageText stored.message.id = before && isUserInput stored)
+                    not stored.queued
+                    && BackendProjection.messageText stored.message.id = before
+                    && isUserInput stored)
                 |> ofOption "The input is not on the active conversation path."
 
             return input.message.parent
@@ -231,32 +224,27 @@ module internal Controls =
             |> ofOption "The input is not on the active conversation path."
 
     /// Settings after a binding change. `directory` is the resolved working directory of a changed workdir.
-    let bind (toolNames: Set<string>) (settings: Settings) (change: BindingRequest) (directory: string option) =
+    let bind (toolNames: Set<string>) (change: BindingRequest) (directory: string option) =
         result {
-            do!
-                check
-                    (change.model
-                     |> Option.forall (fun model -> not (String.IsNullOrWhiteSpace model)))
-                    "The model must not be blank."
-
             let! tools =
                 match change.tools with
-                | None -> Ok settings.tools
+                | None -> Ok None
                 | Some names ->
                     match names |> List.tryFind (fun name -> not (toolNames.Contains name)) with
                     | Some name -> Error("Unknown tool: " + name)
-                    | None -> Ok(Set.ofList names)
+                    | None -> Ok(Some(Set.ofList names))
 
             return
-                { settings with
-                    model = change.model |> Option.defaultValue settings.model
-                    effort = change.reasoning_effort |> Option.defaultValue settings.effort
-                    directory = directory |> Option.defaultValue settings.directory
-                    tools = tools
-                    mode =
-                        change.permission_mode
-                        |> Option.map PermissionModes.toCore
-                        |> Option.defaultValue settings.mode }
+                fun (settings: Settings) ->
+                    { settings with
+                        model = change.model |> Option.defaultValue settings.model
+                        effort = change.reasoning_effort |> Option.defaultValue settings.effort
+                        directory = directory |> Option.defaultValue settings.directory
+                        tools = tools |> Option.defaultValue settings.tools
+                        mode =
+                            change.permission_mode
+                            |> Option.map PermissionModes.toCore
+                            |> Option.defaultValue settings.mode }
         }
 
 /// How a permission answer settles a prompt.
@@ -270,36 +258,34 @@ type internal Approval =
     | Reply of text: string
 
 module internal Answers =
-    /// Whether an answer text approves a permission prompt.
-    let approves (reply: string) =
-        let reply = reply.Trim()
-
-        reply.StartsWith("Approve", StringComparison.OrdinalIgnoreCase)
-        || String.Equals(reply, "yes", StringComparison.OrdinalIgnoreCase)
-
     /// The waiting task a question names and how the answer settles it.
     let decide (context: ProjectionContext) (view: SessionView) (question: string) (reply: string) =
         result {
             let! task =
                 view.tasks
                 |> List.tryFind (fun task ->
-                    task.state = TaskState.Waiting
+                    TaskState.isWaiting task.state
                     && BackendProjection.questionId view task = question)
                 |> ofOption "This question is no longer awaiting an answer."
 
-            if task.name = "ask_user" then
+            let reply = reply.Trim()
+
+            let equals value =
+                String.Equals(reply, value, StringComparison.OrdinalIgnoreCase)
+
+            match task.state with
+            | TaskState.WaitingForAnswer ->
                 do! check (not (String.IsNullOrWhiteSpace reply)) "The answer must not be empty."
-                return task.id, Approval.Reply(reply.Trim())
-            elif String.Equals(reply.Trim(), BackendProjection.alwaysAnswer, StringComparison.OrdinalIgnoreCase) then
+                return task.id, Approval.Reply reply
+            | TaskState.WaitingForPermission directory when equals BackendProjection.alwaysAnswer ->
                 let! rules =
-                    context.suggest view.session task.name task.arguments
+                    context.suggest (task.session, directory) task.name task.arguments
                     |> ofOption "This call cannot be saved as a rule; approve it once instead."
 
                 return task.id, Approval.Always rules
-            elif approves reply then
-                return task.id, Approval.Once
-            else
-                return task.id, Approval.Deny
+            | _ when equals BackendProjection.approveAnswer || equals "yes" -> return task.id, Approval.Once
+            | _ when equals BackendProjection.denyAnswer || equals "no" -> return task.id, Approval.Deny
+            | _ -> return! Error "Unrecognized permission answer."
         }
 
 /// One Session in a listing, with the facts its filters read.
@@ -375,32 +361,19 @@ module internal Listing =
 
 module internal Capabilities =
     /// The tools a Session can select, with its selection.
-    let page (toolNames: Set<string>) (session: Session) (binding: BindingSnapshot) (query: CapabilityQuery) =
+    let page (tools: Map<string, ToolSpec * string>) (session: Session) (query: CapabilityQuery) =
         result {
             do! check (query.query.Length <= 256) "Capability search is too long."
 
             do! check (query.page_size >= 1 && query.page_size <= 100) "Capability page size must be between 1 and 100."
 
             let entries =
-                [ for name in toolNames do
-                      let selected = session.settings.tools.Contains name
-
-                      { id = "tool:" + name
-                        kind = CapabilityKind.Tool
-                        name = name
-                        description = ""
-                        source = Some "Galatea"
-                        contract_key = Some name
-                        selected = Some selected
-                        available = Some true
-                        activation = None
-                        reason =
-                          if selected then
-                              None
-                          else
-                              Some "Not selected by this Session binding."
-                        shortened = false } ]
-                |> List.filter (fun entry -> entry.name.Contains(query.query, StringComparison.OrdinalIgnoreCase))
+                [ for KeyValue(name, (spec, source)) in tools do
+                      if name.Contains(query.query, StringComparison.OrdinalIgnoreCase) then
+                          { name = name
+                            description = UnicodeText.prefixUtf8Bytes 1_024L spec.description
+                            source = source
+                            selected = session.settings.tools.Contains name } ]
 
             let! offset =
                 match query.cursor with
@@ -414,8 +387,6 @@ module internal Capabilities =
 
             return
                 { session_id = BackendProjection.sessionText session.id
-                  version = String.concat "," (Set.toList toolNames)
-                  binding = binding
                   entries = page
                   cursor =
                     if offset + page.Length < entries.Length then

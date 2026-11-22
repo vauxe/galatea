@@ -195,7 +195,7 @@ Activation runs no package content, and loading a Skill grants no permission. A 
 ```
 
 Each mount uses exactly one `command` (with optional `args`) or `url`. URLs cannot embed credentials or fragments.
-Prefixes are unique, 1–32 ASCII letters, digits, or underscores. Tools are named `<prefix>_<server tool name>`. At most 32 mounts activate.
+Prefixes are unique, 1–32 ASCII letters, digits, or underscores. Tools are named `mcp__<prefix>__<server tool name>`. At most 32 mounts activate.
 HTTP mounts accept one `auth` source, `{"env": NAME}` or `{"file": "/absolute/path"}`, read for each request; tokens are 1–16,384 visible ASCII characters.
 Stdio mounts reject `auth` and inherit the host environment.
 Discovery negotiates MCP revision `2025-11-25`, allows 30 seconds, and publishes server tools. A failed optional mount stays unavailable with its reason; `required: true` makes a failure stop startup.

@@ -3,131 +3,158 @@ namespace Galatea.App.Providers
 open System
 open System.IO
 open System.Threading
+open System.Threading.Tasks
+open Galatea.Agent
+open Galatea.App.Common.ResultWorkflow
 open ChatGptOAuth
 
 module internal ChatGptAuth =
     type Source =
-        { authorize: ProviderHttp.RequestAuthorizer }
+        { authorize: CancellationToken -> Task<Result<(string * string) list, ProviderError * string option>> }
 
     type RefreshResult =
         | Refreshed of Tokens
-        | Rejected of error: Galatea.Agent.ProviderError * code: string option
+        | Rejected of error: ProviderError * code: string option
+        | Uncertain of error: ProviderError * code: string option
         /// The refresh token never left this process, so the server cannot have consumed the grant.
-        | NotSent of exn
+        | NotSent of ProviderError
 
     let private refresh (registration: Registration) (current: Tokens) cancellation =
         task {
-            let refreshToken =
-                current.refreshToken
-                |> Option.defaultWith (fun () -> fail "ChatGPT sign-in cannot be renewed. Run galatea auth login.")
-
-            let! result =
+            let! response =
                 grant
                     [ "grant_type", "refresh_token"
                       "client_id", registration.clientId
-                      "refresh_token", refreshToken
+                      "refresh_token", current.refreshToken.Value
                       "resource", resource ]
                     cancellation
 
-            match result with
+            match response with
             | ChatGptOAuth.Rejected(error, code) -> return Rejected(error, code)
             | ChatGptOAuth.NotSent failure -> return NotSent failure
+            | InvalidReply reason -> return Uncertain(localError reason)
             | Granted root ->
-                let next = tokens DateTimeOffset.UtcNow (Some current) root
-
-                if next.idToken <> current.idToken then
+                match tokens DateTimeOffset.UtcNow (Some current) root with
+                | Error reason -> return Uncertain(localError reason)
+                | Ok next when next.idToken = current.idToken -> return Refreshed next
+                | Ok next ->
                     let! keys = signingKeys cancellation
 
-                    let identity =
-                        verifyIdentity keys registration.clientId None DateTimeOffset.UtcNow next.idToken
+                    return
+                        match keys with
+                        | Error error -> Uncertain error
+                        | Ok keys ->
+                            match verifyIdentity keys registration.clientId None DateTimeOffset.UtcNow next.idToken with
+                            | Ok identity when identity.subject = registration.subject -> Refreshed next
+                            | Ok _ -> Uncertain(localError "ChatGPT refresh changed identity. Sign in again.")
+                            | Error reason -> Uncertain(localError reason)
+        }
 
-                    ensure (identity.subject = registration.subject) "ChatGPT refresh changed identity. Sign in again."
+    let private currentRegistration path marker (pinned: Registration) =
+        result {
+            let! registration =
+                ChatGptCredentials.tryRead path
+                |> Result.bind (ofOption (localError "ChatGPT credentials are missing. Run galatea auth login."))
 
-                return Refreshed next
+            do!
+                check
+                    ((registration.clientId, registration.subject) = (pinned.clientId, pinned.subject))
+                    (localError "The selected ChatGPT account changed. Restart Galatea.")
+
+            do!
+                check
+                    (not (File.Exists marker))
+                    (localError "A ChatGPT refresh did not finish saving. Run galatea auth login to recover.")
+
+            let! current =
+                registration.tokens
+                |> ofOption (localError "ChatGPT is signed out. Run galatea auth login.")
+
+            do!
+                check
+                    (List.contains permission current.scopes)
+                    (localError
+                        "ChatGPT plan usage is disabled. Run galatea auth consent or configure an API-key provider.")
+
+            return registration, current
+        }
+
+    let private renew refreshFn path marker registration current (cancellation: CancellationToken) =
+        task {
+            if current.refreshToken.IsNone then
+                return Error(localError "ChatGPT sign-in expired. Run galatea auth login.")
+            else
+                cancellation.ThrowIfCancellationRequested()
+                // A rotating grant and its save finish under the lock, even after caller cancellation.
+                ChatGptCredentials.writeText marker "Refresh in progress; sign in again if this file remains."
+
+                use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
+
+                match! refreshFn registration current deadline.Token with
+                | Refreshed next ->
+                    ChatGptCredentials.write path { registration with tokens = Some next }
+                    File.Delete marker
+
+                    cancellation.ThrowIfCancellationRequested()
+
+                    if List.contains permission next.scopes then
+                        return Ok next
+                    else
+                        return
+                            Error(localError "ChatGPT plan permission is no longer granted. Run galatea auth consent.")
+                | Rejected(error, code) ->
+                    let revoked = Option.exists ProviderErrors.isInvalidGrant code
+
+                    if revoked then
+                        ChatGptCredentials.write path { registration with tokens = None }
+
+                    File.Delete marker
+
+                    let detail =
+                        if revoked then
+                            "ChatGPT sign-in was revoked or expired. Run galatea auth login."
+                        else
+                            "ChatGPT token refresh was rejected."
+
+                    return
+                        Error(
+                            { error with
+                                started = false
+                                message = detail + " " + error.message },
+                            code
+                        )
+                | Uncertain(error, code) -> return Error(error, code)
+                | NotSent error ->
+                    File.Delete marker
+                    return Error(error, None)
+        }
+
+    let private authorize refreshFn path pinned cancellation =
+        task {
+            match! ChatGptCredentials.tryAcquire path cancellation with
+            | Error error -> return Error error
+            | Ok held ->
+                use _held = held
+                let marker = path + ".refreshing"
+
+                match currentRegistration path marker pinned with
+                | Error error -> return Error error
+                | Ok(registration, current) ->
+                    let! tokens =
+                        if current.expiresAt <= DateTimeOffset.UtcNow.AddSeconds 30.0 then
+                            renew refreshFn path marker registration current cancellation
+                        else
+                            Task.FromResult(Ok current)
+
+                    return
+                        tokens
+                        |> Result.map (fun current ->
+                            cancellation.ThrowIfCancellationRequested()
+                            [ "Authorization", "Bearer " + current.accessToken ])
         }
 
     let createSourceWith refreshFn path =
-        // The binding cannot silently switch to another account while a host is running.
-        ChatGptCredentials.read path
-        |> Option.map (fun pinned ->
-            { authorize =
-                fun (cancellation: CancellationToken) ->
-                    task {
-                        use! _held = ChatGptCredentials.acquire path cancellation
-
-                        let registration =
-                            ChatGptCredentials.read path
-                            |> Option.defaultWith (fun () ->
-                                fail "ChatGPT credentials are missing. Run galatea auth login.")
-
-                        ensure
-                            ((registration.clientId, registration.subject) = (pinned.clientId, pinned.subject))
-                            "The selected ChatGPT account changed. Restart Galatea."
-
-                        let marker = path + ".refreshing"
-
-                        ensure
-                            (not (File.Exists marker))
-                            "A ChatGPT refresh did not finish saving. Run galatea auth login to recover."
-
-                        let mutable current =
-                            registration.tokens
-                            |> Option.defaultWith (fun () -> fail "ChatGPT is signed out. Run galatea auth login.")
-
-                        ensure
-                            (List.contains permission current.scopes)
-                            "ChatGPT plan usage is disabled. Run galatea auth consent or configure an API-key provider."
-
-                        if current.expiresAt <= DateTimeOffset.UtcNow.AddSeconds 30.0 then
-                            ensure current.refreshToken.IsSome "ChatGPT sign-in expired. Run galatea auth login."
-                            cancellation.ThrowIfCancellationRequested()
-                            // A rotating grant can succeed after caller cancellation. Finish and persist under this lock.
-                            // The marker prevents reuse of a grant whose outcome is uncertain after a crash or failure.
-                            // It is removed when the outcome is known, including a failure before the request was sent.
-                            ChatGptCredentials.writeText
-                                marker
-                                "Refresh in progress; sign in again if this file remains."
-
-                            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
-
-                            match! refreshFn registration current deadline.Token with
-                            | Refreshed next ->
-                                ChatGptCredentials.write path { registration with tokens = Some next }
-                                File.Delete marker
-                                current <- next
-                            | Rejected(error, code) ->
-                                let revoked = Option.exists ProviderErrors.isInvalidGrant code
-
-                                if revoked then
-                                    ChatGptCredentials.write path { registration with tokens = None }
-
-                                File.Delete marker
-
-                                let detail =
-                                    if revoked then
-                                        "ChatGPT sign-in was revoked or expired. Run galatea auth login."
-                                    else
-                                        "ChatGPT token refresh was rejected."
-
-                                raise (
-                                    ProviderErrors.Failure(
-                                        { error with
-                                            started = false
-                                            message = detail + " " + error.message },
-                                        code
-                                    )
-                                )
-                            | NotSent failure ->
-                                File.Delete marker
-                                raise failure
-
-                        cancellation.ThrowIfCancellationRequested()
-
-                        ensure
-                            (List.contains permission current.scopes)
-                            "ChatGPT plan permission is no longer granted. Run galatea auth consent."
-
-                        return [ "Authorization", "Bearer " + current.accessToken ]
-                    } })
+        ChatGptCredentials.tryRead path
+        |> Result.map (Option.map (fun pinned -> { authorize = authorize refreshFn path pinned }))
 
     let createSource path = createSourceWith refresh path

@@ -9,12 +9,12 @@
     <Compile Include="Context.fs" />
     <Compile Include="Permissions.fs" />
     <Compile Include="Store.fs" />
-    <Compile Include="Ownership.fs" />
     <Compile Include="Backup.fs" />
     <Compile Include="Adapters.fs" />
     <Compile Include="Classifier.fs" />
     <Compile Include="HostState.fs" />
     <Compile Include="Loop.fs" />
+    <Compile Include="Ownership.fs" />
     <Compile Include="Host.fs" />
   </ItemGroup>
 

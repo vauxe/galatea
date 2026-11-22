@@ -1,36 +1,506 @@
 namespace Galatea.Tui
 
+open System
+open Galatea.Protocol
+open Galatea.Terminal
+
 /// The complete client transition, shared by hosts and interaction scenarios.
-/// Size is supplied by the host; this function owns no terminal or I/O resources.
+/// The transition owns no terminal or I/O resources.
 module ClientTransition =
-    let rec update columns lines event (state: ClientSnapshot) =
+    open ClientActions
+    open ClientConversations
+    open ClientDrafts
+    open ClientNotifications
+    open ClientRequests
+    open ClientSettingsActions
+    open ClientState
+
+    let private setFullComposer openComposer (state: ClientSnapshot) =
+        { state with
+            interaction =
+                { state.interaction with
+                    avatar =
+                        state.interaction.avatar
+                        |> Option.map (AvatarInteraction.setComposer openComposer) } }
+
+    let private closeEmptyFullComposer (state: ClientSnapshot) =
+        (state.interaction.avatar
+         |> Option.exists (fun avatar -> avatar.stage = AvatarStage.Full true))
+        && state.panel.IsNone
+        && not (ClientState.omniPaletteVisible state)
+        && (ClientState.composerEditor state).Length = 0
+        && not (ClientState.conversation state).shellMode
+
+    let private referenceOpen (state: ClientSnapshot) =
+        state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
+
+    let private choice target (completion: CommandCompletion<ClientAction>) =
+        match target with
+        | None -> CommandCompletion.selected completion
+        | Some action ->
+            CommandCompletion.matches completion
+            |> List.tryFind (fun item -> item.action = action)
+
+    let private finalize event (state: ClientSnapshot) changed effects =
+        let gitTarget snapshot =
+            let view = ClientState.conversation snapshot
+            snapshot.selected, view.session, view.workdir
+
+        let changed, effects = ClientActions.finish state changed effects
+        let navigated = ClientNavigation.afterPrepared state event changed
+
+        let next, effects =
+            if gitTarget state = gitTarget navigated then
+                navigated, effects
+            else
+                let refreshed, gitEffects = ClientState.refreshGitBranch navigated
+
+                refreshed, effects @ gitEffects
+
+        let next =
+            match state.interaction.avatar, next.interaction.avatar with
+            | Some { stage = AvatarStage.Full _ }, Some { stage = AvatarStage.Full openComposer } ->
+                let hasDraft = (ClientState.composerEditor next).Length > 0
+
+                match event with
+                | ClientEvent.Act ClientAction.ComposerEnter when
+                    not hasDraft && openComposer && (composerEditor state).Length > 0
+                    ->
+                    setFullComposer false next
+                | _ when hasDraft && not openComposer -> setFullComposer true next
+                | _ -> next
+            | _ -> next
+
+        ClientPresentation.present next.presentationUpdates (Some state) next, effects
+
+    let rec private dispatch routed event (state: ClientSnapshot) =
+        let act action snapshot =
+            dispatch routed (ClientEvent.Act action) snapshot
+
+        let thenAct action (next, effects) =
+            let finished, added = act action next
+            finished, effects @ added
+
+        let setComposer editor =
+            act (ClientAction.SetEditor(ClientState.composerKey state, editor)) state
+
+        let runChoice suggestion start =
+            match suggestion.disabledReason with
+            | Some reason -> thenAct (ClientAction.Notice reason) start
+            | None -> thenAct suggestion.action start
+
+        let acceptSlash suggestion =
+            runChoice suggestion (setComposer (TextEditor()))
+
+
+        let changeOmni change (state: ClientSnapshot) =
+            { state with
+                interaction =
+                    { state.interaction with
+                        omniPalette = state.interaction.omniPalette |> Option.map change } },
+            []
+
+        let finish transition =
+            routed event
+            transition (prepareEvent event state)
+
+        let dismissSlash text (state: ClientSnapshot) =
+            { state with
+                interaction =
+                    { state.interaction with
+                        slashIndex = 0
+                        slashDismissed = Some text } },
+            []
+
         match event with
-        | ClientEvent.Act(ClientAction.FromPage(id, actions)) ->
-            if ClientPanels.isActive id state then
+        | ClientEvent.Act(ClientAction.PanelGesture(scope, actions)) ->
+            if
+                state.panel
+                |> Option.exists (fun panel -> obj.ReferenceEquals(panel.scope, scope))
+            then
                 ((state, []), actions)
-                ||> List.fold (fun (current, effects) action ->
-                    let next, added = update columns lines (ClientEvent.Act action) current
-                    next, effects @ added)
+                ||> List.fold (fun current action -> thenAct action current)
             else
                 state, []
-        | _ when not (ClientRequests.accepts event state) -> state, []
-        | _ ->
-            let gitTarget snapshot =
-                let view = ClientState.conversation snapshot
-                snapshot.selected, view.session, view.workdir
+        | ClientEvent.Act(ClientAction.OpenBrowserSession(displayed, initial)) ->
+            match state.panel |> Option.bind _.sessions with
+            | Some browser ->
+                match browser.focusedSessionId |> Option.orElse initial with
+                | Some id when
+                    displayed |> Option.forall ((=) id)
+                    && (browser.page
+                        |> Option.exists (fun page ->
+                            page.entries |> List.exists (fun entry -> entry.snapshot.session = id)))
+                    ->
+                    act (ClientAction.SelectSession id) state
+                | _ -> state, []
+            | None -> state, []
+        | ClientEvent.Act(ClientAction.AcceptOmni target) ->
+            state.interaction.omniPalette
+            |> Option.bind (fun palette -> choice target (CommandSuggestions.omni palette state))
+            |> Option.map (fun suggestion -> runChoice suggestion (act ClientAction.CloseOmniPalette state))
+            |> Option.defaultValue (state, [])
+        | ClientEvent.Act(ClientAction.AcceptSlash action) ->
+            CommandSuggestions.slash state
+            |> Option.bind (choice (Some action))
+            |> Option.map acceptSlash
+            |> Option.defaultValue (state, [])
+        | ClientEvent.Act ClientAction.ComposerEnter ->
+            match CommandSuggestions.slash state with
+            | Some completion ->
+                match CommandCompletion.selected completion with
+                | Some suggestion -> acceptSlash suggestion
+                | None -> act (ClientAction.Notice "No matching command. Press Esc to send literal text.") state
+            | None ->
+                match state.panel with
+                | Some panel when panel.name = PanelKind.Reference ->
+                    match ClientComposer.acceptReference state with
+                    | Some action -> act action state
+                    | None -> finish actRefreshReferencePaths
+                | panel when TerminalLayout.coversConversation (panel |> Option.map _.name) -> state, []
+                | _ when state.interaction.exiting ->
+                    act (ClientAction.Notice "Exit is in progress; the draft has been kept.") state
+                | _ -> finish actSubmitComposer
+        | ClientEvent.Act ClientAction.ComposerTab ->
+            match CommandSuggestions.slash state with
+            | Some completion ->
+                match CommandCompletion.selected completion with
+                | Some suggestion ->
+                    let completed = "/" + suggestion.name
 
-            let changed, effects = ClientActions.reduce event state
-            let navigated = ClientNavigation.afterPrepared state event changed
+                    if (ClientState.composerEditor state).Text = completed then
+                        acceptSlash suggestion
+                    else
+                        setComposer ((TextEditor completed).MoveDocumentEnd())
+                | None -> state, []
+            | None ->
+                match state.panel with
+                | Some panel when panel.name = PanelKind.Reference ->
+                    match ClientComposer.acceptReference state with
+                    | Some action -> act action state
+                    | None -> state, []
+                | _ -> state, [ ClientEffect.FocusNext ]
+        | ClientEvent.Act ClientAction.ComposerDismiss ->
+            if (CommandSuggestions.slash state).IsNone then
+                act ClientAction.Escape state
+            else
+                let text = (ClientState.composerEditor state).Text
 
-            let next, effects =
-                if gitTarget state = gitTarget navigated then
-                    navigated, effects
+                if text = "/" then
+                    setComposer (TextEditor())
                 else
-                    let refreshed, gitEffects = ClientState.refreshGitBranch navigated
+                    finish (dismissSlash text)
+        | ClientEvent.Act(ClientAction.Escape | ClientAction.DismissOrInterrupt | ClientAction.HandleInterrupt) when
+            closeEmptyFullComposer state
+            ->
+            setFullComposer false state, []
+        | ClientEvent.Act(ClientAction.SetOmniEditor editor) ->
+            finish (
+                changeOmni (fun palette ->
+                    { editor = editor
+                      selectedAction =
+                        if editor.Text = palette.editor.Text then
+                            palette.selectedAction
+                        else
+                            None })
+            )
+        | ClientEvent.Act(ClientAction.MoveOmni delta) ->
+            finish (
+                changeOmni (fun palette ->
+                    { palette with
+                        selectedAction =
+                            CommandSuggestions.omni palette state
+                            |> CommandCompletion.move delta
+                            |> CommandCompletion.selected
+                            |> Option.map _.action })
+            )
+        | ClientEvent.Act ClientAction.ToggleOmniPalette ->
+            act
+                (if omniPaletteVisible state then
+                     ClientAction.CloseOmniPalette
+                 else
+                     ClientAction.OpenOmniPalette)
+                state
+        | ClientEvent.Act ClientAction.OpenOmniPalette ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            omniPalette = Some(OmniPaletteState.create ())
+                            focusReturns =
+                                if omniPaletteVisible state then
+                                    state.interaction.focusReturns
+                                else
+                                    FocusReturns.setOmni (Some state.focusOrigin) state.interaction.focusReturns } },
+                [])
+        | ClientEvent.Act(ClientAction.OpenConversationLink(session, target)) ->
+            state,
+            [ if session = state.selected then
+                  ClientEffect.OpenLink target ]
+        | ClientEvent.Act ClientAction.CopyComposerSelection ->
+            let editor = composerEditor state
 
-                    refreshed, effects @ gitEffects
+            state,
+            [ if editor.HasSelection then
+                  ClientEffect.Copy(state.selected, editor.SelectedText) ]
+        | ClientEvent.Act(ClientAction.PasteComposerText text) ->
+            if text.Length > 262144 then
+                act
+                    (ClientAction.Notice
+                        "Paste exceeds 262,144 characters. Nothing was inserted; add a file reference or paste a smaller excerpt.")
+                    state
+            else
+                let next, effects =
+                    if referenceOpen state then
+                        act ClientAction.ClosePanel state
+                    else
+                        state, []
 
-            ClientPresentation.present next.presentationUpdates (Some state) next, effects
+                let editor =
+                    (composerEditor next).Insert(text.Replace("\r\n", "\n").Replace("\r", "\n"))
+
+                let start =
+                    if editor.Text.StartsWith("/", StringComparison.Ordinal) then
+                        dismissSlash editor.Text next |> fst, effects
+                    else
+                        next, effects
+
+                thenAct (ClientAction.SetEditor(composerKey (fst start), editor)) start
+        | ClientEvent.Act ClientAction.ComposerBackspace ->
+            let editor = composerEditor state
+
+            if (conversation state).shellMode && editor.Length = 0 then
+                act (ClientAction.SetShellMode false) state
+            else
+                setComposer (editor.DeleteBackward())
+        | ClientEvent.Act ClientAction.ComposerDelete ->
+            let editor = composerEditor state
+
+            if editor.Length = 0 && state.panel.IsNone then
+                finish actExitEmptyComposer
+            else
+                setComposer (editor.DeleteForward())
+        | ClientEvent.Act(ClientAction.ComposerVertical(delta, textColumns)) ->
+            match CommandSuggestions.slash state with
+            | Some _ -> act (ClientAction.MoveSlash delta) state
+            | None when referenceOpen state ->
+                let candidates = ClientComposer.referenceCandidates state
+
+                match candidates with
+                | _ :: _ ->
+                    let selected = ClientComposer.referenceSelected state
+
+                    let index =
+                        candidates
+                        |> List.tryFindIndex (fun path -> Some path = selected)
+                        |> Option.defaultValue 0
+
+                    let next = (index + delta + candidates.Length) % candidates.Length
+
+                    let slot =
+                        { panel = PanelKind.Reference
+                          slot = PanelListSlot.Completion }
+
+                    act
+                        (ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.SelectList(slot, candidates[next])))
+                        state
+                | _ -> state, []
+            | None when canBrowseInput (-delta) state -> finish (actBrowseInput (-delta))
+            | None -> setComposer (EditorLayout.moveVertical textColumns true delta false (composerEditor state))
+        | ClientEvent.Act(ClientAction.TypeComposerText part) ->
+            if referenceOpen state then
+                setComposer ((composerEditor state).Insert part)
+            elif TerminalLayout.coversConversation (state.panel |> Option.map _.name) then
+                state, []
+            else
+                act (ClientAction.InsertComposerText part) state
+        | ClientEvent.Act(ClientAction.InsertComposerText part) -> finish (actInsertComposerText part)
+        | ClientEvent.Act(ClientAction.InsertComposerBatch text) ->
+            if TerminalLayout.coversConversation (state.panel |> Option.map _.name) then
+                state, []
+            else
+                setComposer ((composerEditor state).Insert text)
+        | ClientEvent.Act(ClientAction.NewSession id) -> finish (actNewSession id)
+        | ClientEvent.Act(ClientAction.SelectSession id) -> finish (actSelectSession id)
+        | ClientEvent.Act ClientAction.RefreshSelectedSessionMetadata -> finish actRefreshSelectedSessionMetadata
+        | ClientEvent.Act ClientAction.RefreshGitBranch -> finish refreshGitBranch
+        | ClientEvent.Act(ClientAction.VisitSession(session, destination)) ->
+            finish (actVisitSession session destination)
+        | ClientEvent.Act(ClientAction.OpenPanel name) -> finish (actOpenPanel name)
+        | ClientEvent.Act(ClientAction.SwitchPanel name) -> finish (actSwitchPanel name)
+        | ClientEvent.Act ClientAction.OpenAttention -> finish actOpenAttention
+        | ClientEvent.Act(ClientAction.OpenCall callId) -> finish (actOpenCall callId)
+        | ClientEvent.Act(ClientAction.InspectConversationItem id) -> finish (actInspectConversationItem id)
+        | ClientEvent.Act ClientAction.ForkConversation -> finish actForkConversation
+        | ClientEvent.Act(ClientAction.ForkBeforePrompt input) -> finish (actForkBeforePrompt input)
+        | ClientEvent.Act ClientAction.ConfirmCloseSession -> finish (actSessionControl ControlRequest.Close)
+        | ClientEvent.Act(ClientAction.RewindPrompt input) -> finish (actRewindPrompt input)
+        | ClientEvent.Act(ClientAction.SetEditor(key, editor)) -> finish (actSetEditor key editor)
+        | ClientEvent.Act(ClientAction.SetExiting exiting) ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            exiting = exiting } },
+                [])
+        | ClientEvent.Act ClientAction.Reconnect ->
+            finish (fun state ->
+                state,
+                [ if not state.connected then
+                      ClientEffect.Reconnect ])
+        | ClientEvent.Act(ClientAction.EnableAvatar options) ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            avatar = Some(AvatarInteraction.create options) } },
+                [])
+        | ClientEvent.Act(ClientAction.DisableAvatar problem) -> finish (actDisableAvatar problem)
+        | ClientEvent.Act(ClientAction.Avatar action) ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            avatar = state.interaction.avatar |> Option.map (AvatarInteraction.update action) } },
+                [])
+        | ClientEvent.Act(ClientAction.PanAvatar(width, height, dx, dy)) ->
+            finish (fun state ->
+                state,
+                [ if state.interaction.avatar.IsSome then
+                      ClientEffect.PanAvatar(width, height, dx, dy) ])
+        | ClientEvent.Act(ClientAction.SetReader(key, reader)) ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            readers = state.interaction.readers.Add(key, reader) } },
+                [])
+        | ClientEvent.Act ClientAction.CloseOmniPalette ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            omniPalette = None } },
+                [])
+        | ClientEvent.Act(ClientAction.MoveSlash delta) ->
+            finish (fun state ->
+                { state with
+                    interaction =
+                        { state.interaction with
+                            slashIndex = state.interaction.slashIndex + delta } },
+                [])
+        | ClientEvent.Act(ClientAction.RevealSearchResult id) -> finish (actRevealSearchResult id)
+        | ClientEvent.Act ClientAction.ReturnToSearch -> finish actReturnToSearch
+        | ClientEvent.Act(ClientAction.UpdatePanel(owner, action)) ->
+            finish (fun state -> ClientPanelUpdate.update owner action state, [])
+        | ClientEvent.Act ClientAction.ClosePanel -> finish closePanel
+        | ClientEvent.Act(ClientAction.RetryPending id) -> finish (retryPending id)
+        | ClientEvent.Act(ClientAction.RestoreRecovered id) -> finish (restoreRecovered id)
+        | ClientEvent.Act(ClientAction.CopyRecovered id) -> finish (copyRecovered id)
+        | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, cursor)) ->
+            finish (actRefreshCapabilities queryText cursor)
+        | ClientEvent.Act(ClientAction.SearchSessions cursor) -> finish (actSearchSessions cursor)
+        | ClientEvent.Act ClientAction.ToggleSessionAttention -> finish actToggleSessionAttention
+        | ClientEvent.Act(ClientAction.SearchHistory cursor) -> finish (actSearchHistory cursor)
+        | ClientEvent.Act(ClientAction.AppendQuestionAnswer(question, text)) ->
+            finish (actAppendQuestionAnswer question text)
+        | ClientEvent.Act(ClientAction.SubmitQuestionAnswer(session, question)) ->
+            finish (fun state ->
+                actAnswerQuestion session question (panelText (PanelField.QuestionAnswer question) "" state) state)
+        | ClientEvent.Act ClientAction.SubmitSessionTitle -> finish actSubmitSessionTitle
+        | ClientEvent.Act(ClientAction.OpenLink target) -> finish (fun state -> state, [ ClientEffect.OpenLink target ])
+        | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
+        | ClientEvent.Act ClientAction.SubmitTokenBudget -> finish actSubmitBudget
+        | ClientEvent.Act ClientAction.SubmitInlineSetting -> finish actSubmitInline
+        | ClientEvent.Act(ClientAction.StepSetting(field, delta)) -> finish (actStepSetting field delta)
+        | ClientEvent.Act ClientAction.SearchCapabilities ->
+            finish (fun state -> actRefreshCapabilities (pageText PanelField.CapabilityQuery "" state) None state)
+        | ClientEvent.Act ClientAction.SubmitToolsBinding -> finish actSubmitToolsBinding
+        | ClientEvent.Act(ClientAction.ToggleTool tool) -> finish (actToggleTool tool)
+        | ClientEvent.Act ClientAction.CycleSessionState -> finish actCycleSessionState
+        | ClientEvent.Act(ClientAction.AnswerQuestion(session, question, text)) ->
+            finish (actAnswerQuestion session question text)
+        | ClientEvent.Act(ClientAction.LoadHistory(cursor, around)) -> finish (actLoadHistory cursor around)
+        | ClientEvent.Act(ClientAction.LoadRecordText(displayId, field)) ->
+            finish (ClientReads.loadText displayId field)
+        | ClientEvent.Act(ClientAction.ToggleDetails id) -> finish (actToggleDetails id)
+        | ClientEvent.Act(ClientAction.SetBinding(workdir, model, effort)) ->
+            finish (actSetBinding workdir model effort)
+        | ClientEvent.Act(ClientAction.SetShellMode enabled) -> finish (actSetShellMode enabled)
+        | ClientEvent.Act(ClientAction.SetShellSharing enabled) ->
+            finish (fun state -> change state.selected (fun v -> { v with shareShell = enabled }) state, [])
+        | ClientEvent.Act ClientAction.CompactContext -> finish (actSessionControl ControlRequest.Compact)
+        | ClientEvent.Act ClientAction.CyclePermissionMode -> finish actCyclePermissionMode
+        | ClientEvent.Act ClientAction.StopAgent -> finish actStopAgent
+        | ClientEvent.Act(ClientAction.CompleteReference path) -> finish (actCompleteReference path)
+        | ClientEvent.Act(ClientAction.CopySelection key) ->
+            finish (fun state ->
+                match state.interaction.readers.TryFind key with
+                | Some reader when reader.SelectedText <> "" ->
+                    { state with pendingCopy = None }, [ ClientEffect.CopySelection(key, reader) ]
+                | _ -> state, [])
+        | ClientEvent.Act ClientAction.CopyLatest -> finish actCopyLatest
+        | ClientEvent.Act(ClientAction.CopyItem(displayId, field)) -> finish (ClientReads.copyItem displayId field)
+        | ClientEvent.Act(ClientAction.Copy text) ->
+            finish (fun state -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.selected, text) ])
+        | ClientEvent.Act(ClientAction.Notice text) -> finish (actNotice text)
+        | ClientEvent.Act(ClientAction.Progress text) ->
+            finish (fun state ->
+                { state with
+                    feedback = ClientFeedback.progress text state.feedback },
+                [])
+        | ClientEvent.Act ClientAction.DismissNotice ->
+            finish (fun state ->
+                { state with
+                    feedback = ClientFeedback.dismiss state.feedback },
+                [])
+        | ClientEvent.Act ClientAction.Escape -> finish actEscape
+        | ClientEvent.Act ClientAction.HandleInterrupt -> finish actHandleInterrupt
+        | ClientEvent.Act ClientAction.DismissOrInterrupt -> finish actDismissOrInterrupt
+        | ClientEvent.Act(ClientAction.AppendToComposer(target, text)) -> finish (actAppendToComposer target text)
+        | ClientEvent.Act ClientAction.JumpToLatest -> finish actJumpToLatest
+        | ClientEvent.Act(ClientAction.FocusRegion _) -> finish (fun state -> state, [])
+        | ClientEvent.Act ClientAction.Quit -> finish actQuit
+        | ClientEvent.Act(ClientAction.Leave stop) -> finish (actLeave stop)
+        | ClientEvent.Act ClientAction.QuitAgent -> finish (fun state -> state, [ ClientEffect.QuitAgent ])
+        | ClientEvent.LoadConfiguration -> finish queryConfiguration
+        | ClientEvent.Received notification -> finish (updateNotification notification)
+        | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)
+        | ClientEvent.ClipboardBusy target ->
+            finish (fun state ->
+                let feedback =
+                    localFeedbackFor
+                        target
+                        ClientOperation.Copy
+                        "Clipboard busy; try again after the current copy finishes."
+                        state
+
+                { state with feedback = feedback }, [])
+        | ClientEvent.ClipboardStarted(operation, target, selection) ->
+            finish (onClipboardStarted operation target selection)
+        | ClientEvent.ClipboardFinished(operation, target, result) ->
+            finish (onClipboardFinished operation target result)
+        | ClientEvent.GitBranchRead(target, id, directory, branch) ->
+            finish (onGitBranchRead target id directory branch)
+        | ClientEvent.Disconnected reason -> finish (onDisconnected reason)
+        | ClientEvent.Reconnected -> finish onReconnected
+        | ClientEvent.ShellOutput(target, id, text) ->
+            finish (fun state ->
+                match state.conversations[target].items.TryFind("shell:" + id) with
+                | Some previous -> add target (ClientShell.append text previous) state, []
+                | None -> state, [])
+        | ClientEvent.ShellFinished(target, id, share, result) -> finish (onShellFinished target id share result)
+
+    let update event state =
+        if not (ClientRequests.accepts event state) then
+            state, []
+        else
+            let mutable navigationEvent = event
+
+            let changed, effects =
+                dispatch (fun action -> navigationEvent <- action) event state
+
+            finalize navigationEvent state changed effects
 
     /// Frame feedback stores view state only. It runs no transition and has no effects.
     let commitTerminal value (state: ClientSnapshot) =

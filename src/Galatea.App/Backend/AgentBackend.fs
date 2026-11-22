@@ -1,6 +1,10 @@
 namespace Galatea.App.Backend
 
 open System
+open System.Buffers.Binary
+open System.Collections.Concurrent
+open System.Security.Cryptography
+open System.Text
 open System.IO
 open System.Threading
 open System.Threading.Tasks
@@ -20,14 +24,27 @@ type internal AgentService
         config: HostConfiguration,
         store: Store,
         transport: ClientTransport,
-        model: Settings -> ModelAdapter,
-        tools: Galatea.Agent.ToolAdapter list,
+        services: Services,
         quit: unit -> unit
-    ) =
+    ) as this =
+    let model, tools = services.model, services.tools
     let gate = transport.PublicationGate
+    let rulesGate = obj ()
+    let sessions = store.Sessions()
+    let buildInstructions = AgentInstructions.build directory config
+    let instructionLengths = ConcurrentDictionary<string, int>()
+
+    let prepareInstructions workdir =
+        instructionLengths.GetOrAdd(workdir, fun path -> (buildInstructions path).Length)
+        |> ignore
+
+    do
+        sessions
+        |> List.iter (fun session -> prepareInstructions session.settings.directory)
+
     // Selectors persist with their Sessions; reload them so names survive a restart.
     let mutable presentation =
-        store.Sessions()
+        sessions
         |> List.fold
             (fun presentation session ->
                 match BackendFiles.readSelector (store.SessionDirectory session.id) with
@@ -35,20 +52,18 @@ type internal AgentService
                 | None -> presentation)
             Presentation.empty
 
-    let mutable current: Host option = None
-
     /// Permission rules from the user configuration; an "always allow" answer replaces them with the saved file's
     /// rules. Decisions read the current value.
     let mutable rules = config.permissions.rules
 
     /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
-    let suggest (session: Session) name arguments =
+    let suggest (session, directory) name arguments =
         tools
         |> List.tryFind (fun adapter -> adapter.spec.name = name)
         |> Option.bind (fun adapter ->
             adapter.target
-                { directory = session.settings.directory
-                  sessionDirectory = store.SessionDirectory session.id }
+                { directory = directory
+                  sessionDirectory = store.SessionDirectory session }
                 arguments
             |> Result.toOption
             |> Option.bind (fun target ->
@@ -58,60 +73,57 @@ type internal AgentService
                       target = target }))
         |> Option.map (List.map Permissions.format)
 
-    /// Every tool a Session can select: configured adapters and the core's built-in tools.
-    let toolNames =
-        (tools |> List.map _.spec.name)
-        @ [ "agent"; "agent_send"; "task_stop"; "ask_user" ]
-        |> Set.ofList
+    let toolCatalog =
+        [ for tool in tools do
+              tool.spec.name, (tool.spec, tool.source)
+          for spec in Host.BuiltInTools do
+              spec.name, (spec, "Galatea") ]
+        |> Map.ofList
 
-    let context: ProjectionContext =
-        { instance = transport.Instance
-          // A display subject: the command or path exactly as the call wrote it.
-          subject = fun _ arguments -> CallArguments.displaySubject arguments
-          suggest = suggest
-          // Compaction runs when the request plus the reserved output reaches the window, so clients
-          // measure context against the input budget that remains.
-          contextWindow = config.model.contextWindow - config.model.maxOutputTokens }
+    let toolNames = toolCatalog |> Map.keys |> Set.ofSeq
 
-    let host () =
-        current
-        |> Option.defaultWith (fun () -> invalidOp "The agent host is not ready.")
+    let liveHosts () =
+        try
+            BackendDiscovery.list directory
+            |> Result.defaultValue []
+            |> List.map (fun (record: HostRecord) -> record.Instance)
+            |> Set.ofList
+        with
+        // An unreadable or malformed registry record leaves the owner unknown; snapshots still publish.
+        | :? IOException
+        | :? InvalidDataException
+        | :? UnauthorizedAccessException -> Set.empty
 
     /// Another live host recorded as running the Session's root, when this host does not run it.
-    let ownerOf (session: Session) =
-        if (host ()).Owns session.root then
+    let ownerOf (agent: Host) (live: Lazy<Set<string>>) (session: Session) =
+        if agent.Owns session.root then
             None
         else
-            let live holder =
-                try
-                    BackendDiscovery.list directory
-                    |> Result.defaultValue []
-                    |> List.exists (fun (record: HostRecord) -> record.Instance = holder)
-                with
-                // An unreadable or malformed registry record leaves the owner unknown; snapshots still publish.
-                | :? IOException
-                | :? InvalidDataException
-                | :? UnauthorizedAccessException -> false
-
             Ownership.Holder(store, session.root)
-            |> Option.filter (fun holder -> holder <> transport.Instance && live holder)
+            |> Option.filter (fun holder -> holder <> transport.Instance && live.Value.Contains holder)
 
-    let observe (session: Session) : Observed =
-        let log = store.Log session.id
-        let folder = store.SessionDirectory session.id
+    let stateOf (agent: Host) id =
+        agent.State id |> Option.defaultValue SessionState.Idle
 
-        let files =
-            log
-            |> List.collect (_.message >> BackendProjection.fileRefs)
-            |> List.distinct
-            |> List.choose (fun (FileRef relative as file) ->
-                BackendFiles.length (Path.Combine(folder, relative))
-                |> Option.map (fun length -> file, length))
-            |> Map.ofList
+    let observe (agent: Host) id =
+        store.Observe id
+        |> Option.map (fun (session, log, tasks) ->
+            let stepping = agent.IsStepping id
 
-        { view = BackendProjection.ofLog session log (store.Tasks session.id) files
-          state = (host ()).State session.id |> Option.defaultValue SessionState.Idle
-          owner = ownerOf session }
+            { view = BackendProjection.ofLog session log tasks
+              state = Loop.sessionState session tasks stepping
+              stepping = stepping
+              owner = None })
+
+    let observeOwner agent live id =
+        observe agent id
+        |> Option.map (fun observed ->
+            { observed with
+                owner = ownerOf agent live observed.view.session })
+
+    let fileLength id =
+        let folder = store.SessionDirectory id
+        fun (FileRef relative) -> BackendFiles.length (Path.Combine(folder, relative))
 
     /// Applies a pure transition to the presentation state.
     let transition (change: Presentation -> 'Result * Presentation) =
@@ -123,34 +135,57 @@ type internal AgentService
     let publishAll notifications =
         notifications |> List.iter transport.Publish
 
-    let onEvent event =
-        lock gate (fun () ->
-            let observed =
-                if Presentation.observes event presentation then
-                    store.Session(Presentation.sessionOf event) |> Option.map observe
-                else
-                    None
-
-            transition (Presentation.event context event observed) |> publishAll)
-
-    let publishSession id =
-        lock gate (fun () ->
-            store.Session id
-            |> Option.iter (fun session -> transition (Presentation.session context (observe session)) |> publishAll))
-
     let hostConfig =
         { HostConfig.defaults model tools with
-            instructions = AgentInstructions.build directory config
-            rules = fun () -> rules
+            instructions =
+                fun session ->
+                    let workdir = session.settings.directory
+                    let instructions = buildInstructions workdir
+                    instructionLengths[workdir] <- instructions.Length
+                    instructions
+            rules = fun () -> Volatile.Read(&rules)
             classifier = Some(AutoClassifier.ofModel model)
             contextWindow = fun _ -> config.model.contextWindow
             reservedOutput = config.model.maxOutputTokens
             holder = Some transport.Instance
-            publish = onEvent }
+            publish = fun event -> this.OnEvent event }
 
-    do current <- Some(new Host(store, hostConfig))
+    let agent = new Host(store, hostConfig)
+    let mutable disposed = false
 
-    member _.Host = host ()
+    let context: ProjectionContext =
+        { instance = transport.Instance
+          // A display subject: the command or path exactly as the call wrote it.
+          subject = fun _ arguments -> CallArguments.displaySubject arguments
+          suggest = suggest
+          estimateContext =
+            fun session path ->
+                match instructionLengths.TryGetValue session.settings.directory with
+                | true, length -> Some(agent.EstimateContext(session, path, length))
+                | false, _ -> None
+          // Compaction runs when the request plus the reserved output reaches the window, so clients
+          // measure context against the input budget that remains.
+          contextWindow = config.model.contextWindow - config.model.maxOutputTokens }
+
+    let publishSession id =
+        lock gate (fun () ->
+            observeOwner agent (lazy (liveHosts ())) id
+            |> Option.iter (fun observed -> transition (Presentation.session context observed) |> publishAll))
+
+    member private _.OnEvent event =
+        lock gate (fun () ->
+            let id = Presentation.sessionOf event
+
+            let observed =
+                if Presentation.observes event presentation then
+                    observeOwner agent (lazy (liveHosts ())) id
+                else
+                    None
+
+            transition (Presentation.event context (fileLength id) event observed)
+            |> publishAll)
+
+    member _.Host = agent
 
     member _.Store = store
 
@@ -162,22 +197,42 @@ type internal AgentService
 
     /// Saves allow rules in the user configuration and applies the saved rules to later decisions.
     member _.AllowAlways(added: string list) =
-        ClientSettings.addAllowRules directory added
-        |> Result.map (fun saved -> lock gate (fun () -> rules <- saved))
+        lock rulesGate (fun () ->
+            ClientSettings.addAllowRules directory added
+            |> Result.map (fun saved -> Volatile.Write(&rules, saved)))
+
+    member _.PrepareInstructions(workdir) = prepareInstructions workdir
 
     member _.ToolNames = toolNames
 
+    member _.ToolCatalog = toolCatalog
+
+    member _.Notices = services.notices
+
+    member _.CloseSession id =
+        agent.Close id
+        services.forgetSession id
+
     member _.Quit() = quit ()
 
-    member _.Observe(session: Session) = observe session
+    member _.Observe(id) =
+        observe agent id |> ofOption "Session is unavailable."
 
     member _.PublishSession id = publishSession id
 
-    /// A current snapshot of a Session with the facts it was built from.
-    member _.Snapshot(session: Session) =
-        lock gate (fun () ->
-            let observed = observe session
-            Presentation.stamp context observed presentation, observed)
+    /// Current snapshots share one read of the host registry.
+    member _.Snapshots() =
+        let live = lazy (liveHosts ())
+
+        store.Sessions()
+        |> List.choose (fun session ->
+            lock gate (fun () ->
+                observeOwner agent live session.id
+                |> Option.map (fun observed -> Presentation.stamp context observed presentation, observed)))
+
+    member _.FileLength id = fileLength id
+
+    member _.State id = stateOf agent id
 
     member _.Transition(change: Presentation -> 'Result * Presentation) = transition change
 
@@ -190,21 +245,17 @@ type internal AgentService
     /// Claims the Session's root for this host on first use; a root another host owns is refused with
     /// directions to that host.
     member _.Claim(session: Session) =
-        let agent = host ()
-
         if agent.Owns session.root then
             Ok()
         else
             agent.Claim session.root
             |> Result.mapError (fun reason ->
-                match ownerOf session with
+                match ownerOf agent (lazy (liveHosts ())) session with
                 | Some holder -> $"Host %s{holder} runs this Session; it is read-only here until that host stops."
                 | None -> reason)
 
     /// Settles roots whose work a stopped host interrupted, so their state is current before clients read it.
     member _.RecoverOrphans() =
-        let agent = host ()
-
         store.Sessions()
         |> List.filter (fun session ->
             store.Tasks session.id
@@ -221,12 +272,9 @@ type internal AgentService
 
     interface IDisposable with
         member _.Dispose() =
-            match current with
-            | Some agent ->
-                // Work that ends during disposal still publishes through the host, so it is cleared afterwards.
+            if not disposed then
+                disposed <- true
                 (agent :> IDisposable).Dispose()
-                current <- None
-            | None -> ()
 
 /// Client requests on the agent core: thin I/O around the pure decisions in `Controls`, `Answers`,
 /// `Listing`, `Capabilities`, and `BackendProjection`.
@@ -256,6 +304,7 @@ module internal AgentRequests =
         result {
             let! workdir = workdir |> ofOption "New Sessions require an explicit workdir."
             let! full = existingDirectory workdir
+            service.PrepareInstructions full
             let! defaults = Config.projectModel service.Directory full service.Config.model
             let id = Selectors.session selector
 
@@ -284,18 +333,51 @@ module internal AgentRequests =
         match request.target with
         | MessageTarget.Session id -> service.Resolve id
         | MessageTarget.Selector(selector, workdir, model, effort) ->
-            match service.Store.Session(Selectors.session selector) with
-            | Some existing ->
-                check (model.IsNone && effort.IsNone) "Model selection is accepted only with a new root selector."
-                |> Result.map (fun () -> existing)
-            | None -> newSession service selector workdir model effort
+            RequestChecks.modelOptions model effort
+            |> Result.bind (fun () ->
+                match service.Store.Session(Selectors.session selector) with
+                | Some existing ->
+                    check (model.IsNone && effort.IsNone) "Model selection is accepted only with a new root selector."
+                    |> Result.map (fun () -> existing)
+                | None -> newSession service selector workdir model effort)
 
-    /// A digest of a message request's content, so a redelivered identity with changed content is a conflict.
+    /// Hash length-prefixed fields with distinct tags for options and target cases.
     let private requestDigest (request: Galatea.Protocol.Message) =
-        ClientProtocol.encode (Request.Message request)
-        |> Text.Encoding.UTF8.GetBytes
-        |> Security.Cryptography.SHA256.HashData
-        |> Convert.ToHexStringLower
+        use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
+        let numberBytes = Array.zeroCreate<byte> 4
+
+        let number value =
+            BinaryPrimitives.WriteInt32LittleEndian(numberBytes.AsSpan(), value)
+            hash.AppendData numberBytes
+
+        let stringValue (value: string) =
+            let bytes = Encoding.UTF8.GetBytes value
+            number bytes.Length
+            hash.AppendData bytes
+
+        let flag value = number (if value then 1 else 0)
+
+        let optional write value =
+            flag (Option.isSome value)
+            Option.iter write value
+
+        match request.target with
+        | MessageTarget.Selector(selector, workdir, model, effort) ->
+            number 0
+            stringValue selector
+            optional stringValue workdir
+            optional stringValue model
+            optional stringValue effort
+        | MessageTarget.Session id ->
+            number 1
+            stringValue id
+
+        stringValue request.text
+        number request.attachments.Length
+        List.iter stringValue request.attachments
+        flag request.context_only
+
+        Convert.ToHexStringLower(hash.GetHashAndReset())
 
     /// The Session a message names, without checking whether it may receive input.
     let private namedSession (service: AgentService) (request: Galatea.Protocol.Message) =
@@ -323,26 +405,18 @@ module internal AgentRequests =
             let! stored =
                 if request.context_only then
                     // Context-only input waits for the next step without starting one.
-                    Ok(
-                        service.Store.Queue(
-                            session.id,
-                            MessageBody.Input(Source.Harness "user-shell", parts),
-                            DateTimeOffset.UtcNow,
-                            client
-                        )
+                    service.Store.Queue(
+                        session.id,
+                        MessageBody.Input(Source.Harness "user-shell", parts),
+                        DateTimeOffset.UtcNow,
+                        client
                     )
                 else
                     service.Host.Send(session.id, parts, client)
 
             service.PublishSession session.id
 
-            let sequence =
-                service.Store.Log session.id
-                |> List.tryFind (fun entry -> entry.message.id = stored.id)
-                |> Option.map _.sequence
-                |> Option.defaultValue 0L
-
-            return accepted request.id session.id (BackendProjection.messageText stored.id) sequence
+            return accepted request.id session.id (BackendProjection.messageText stored.message.id) stored.sequence
         }
 
     /// Redelivery is decided before any state check, so an accepted request keeps its receipt
@@ -377,8 +451,7 @@ module internal AgentRequests =
 
             BackendFiles.writeSelector (service.Store.SessionDirectory created.id) selector
 
-            for message in kept do
-                service.Store.Append(created.id, message.body, message.at) |> ignore
+            service.Store.AppendBatch(created.id, kept)
 
             return created
         }
@@ -392,27 +465,27 @@ module internal AgentRequests =
 
             let acknowledge (session: Session) =
                 service.PublishSession session.id
-                accepted id session.id ("control-" + id) (service.Observe session).view.historyPosition
+                accepted id session.id ("control-" + id) (service.Store.LatestSequence session.id)
 
             match action with
             | ControlAction.Stop ->
                 agent.Interrupt session.id
-                agent.StopAll session.id
                 return acknowledge session
             | ControlAction.Close ->
-                agent.Close session.id
+                service.CloseSession session.id
                 return acknowledge session
             | ControlAction.Compact ->
                 do! agent.Compact session.id
                 return acknowledge session
             | ControlAction.Rewind before ->
-                let observed = service.Observe session
-                let! head = Controls.rewindHead observed.view observed.state before
+                let! observed = service.Observe session.id
+                let! head = Controls.rewindHead observed.view (agent.IsStepping session.id) before
                 do! agent.Rewind(session.id, head)
                 return acknowledge session
             | ControlAction.Fork(selector, before) ->
-                let! kept = Controls.forkMessages (service.Observe session).view before
-                let! created = fork service session selector kept
+                let! observed = service.Observe session.id
+                let! kept = Controls.forkMessages observed.view before
+                let! created = fork service observed.view.session selector kept
                 return acknowledge created
             | ControlAction.Budget budget ->
                 service.Store.UpdateSession(session.id, fun s -> { s with budget = budget })
@@ -422,11 +495,10 @@ module internal AgentRequests =
             | ControlAction.Bind change ->
                 do! usable service session
                 let! directory = change.workdir |> traverseOption existingDirectory
-                let! settings = Controls.bind service.ToolNames session.settings change directory
+                let! applyBinding = Controls.bind service.ToolNames change directory
+                directory |> Option.iter service.PrepareInstructions
 
-                service.Store.UpdateSession(session.id, fun s -> { s with settings = settings })
-                |> ignore
-
+                do! agent.Bind(session.id, applyBinding)
                 return acknowledge session
         }
 
@@ -434,14 +506,13 @@ module internal AgentRequests =
         result {
             let! session = service.Resolve selected
             do! service.Claim session
-            let observed = service.Observe session
+            let! observed = service.Observe session.id
             let! task, approval = Answers.decide service.Context observed.view question reply
 
             match approval with
             | Approval.Reply text -> do! service.Host.Respond(task, text)
             | Approval.Always rules ->
-                do! service.AllowAlways rules
-                do! service.Host.Answer(task, true)
+                do! service.Host.Answer(task, true, beforeApprove = (fun () -> service.AllowAlways rules))
             | Approval.Once -> do! service.Host.Answer(task, true)
             | Approval.Deny -> do! service.Host.Answer(task, false)
 
@@ -468,55 +539,35 @@ module internal AgentRequests =
         }
 
     let private sessions (service: AgentService) id query =
-        service.Store.Sessions()
-        |> List.map (fun session ->
-            let snapshot, observed = service.Snapshot session
-            Listing.row snapshot observed)
+        service.Snapshots()
+        |> List.map (fun (snapshot, observed) -> Listing.row snapshot observed)
         |> Listing.page query
         |> Result.map (fun page -> Notification.Sessions(id, page))
 
     let private history (service: AgentService) (request: HistoryRead) =
         result {
             let! session = service.Resolve request.session
-            let view = (service.Observe session).view
+            let! observed = service.Observe session.id
+            let view = observed.view
             let folder = service.Store.SessionDirectory session.id
 
             match request.view with
             | HistoryReadView.Conversation query ->
                 return!
-                    BackendProjection.page service.Context view query
+                    BackendProjection.page service.Context (service.FileLength session.id) view query
                     |> Result.map HistoryReply.Conversation
-            | HistoryReadView.RecordText(record, entry, field, range) ->
-                let! entryId = BackendProjection.entryOf view record entry
-                let! source = BackendProjection.fieldText view record entry field
+            | HistoryReadView.RecordText(record, field, range) ->
+                let! source = BackendProjection.fieldText view record field
 
                 let! full =
                     match source with
                     | FieldText.Inline value -> Ok value
                     | FieldText.Stored(FileRef reference) ->
-                        BackendFiles.resolve folder reference
-                        |> Result.bind (fun path ->
-                            File.ReadAllBytes path
-                            |> BackendContent.decode
-                            |> ofOption "Saved content is not valid UTF-8.")
+                        BackendFiles.resolve folder reference |> Result.bind BackendFiles.readText
 
                 return!
-                    BackendProjection.slice entryId field full range.offset range.maximumBytes
+                    BackendProjection.slice record field full range.offset range.maximumBytes
                     |> Result.map HistoryReply.RecordText
-            | HistoryReadView.ContentBytes(reference, range) ->
-                let! path = BackendFiles.resolve folder reference
-                do! check (range.maximumBytes <= 16_384) "Content read bounds are invalid."
-                let! bytes, length = BackendFiles.range path range.offset range.maximumBytes
-
-                return
-                    HistoryReply.ContentBytes(
-                        BackendProjection.content
-                            reference
-                            (BackendProjection.mediaOf view reference)
-                            range.offset
-                            bytes
-                            length
-                    )
             | HistoryReadView.InputDraft record ->
                 return! BackendProjection.inputDraft view record |> Result.map HistoryReply.InputDraft
         }
@@ -537,10 +588,9 @@ module internal AgentRequests =
                     |> Result.map (fun reply -> Notification.History(id, reply))
             | Request.Settings(id, SettingsRequest.Capabilities query) ->
                 let! session = service.Resolve query.session_id
-                let snapshot, _ = service.Snapshot session
 
                 return!
-                    Capabilities.page service.ToolNames session snapshot.binding query
+                    Capabilities.page service.ToolCatalog session query
                     |> Result.map (fun page -> Notification.Capabilities(id, page))
             | Request.Settings(id, SettingsRequest.Get workdir) ->
                 return!
@@ -579,7 +629,7 @@ module internal AgentRequests =
 
             return
                 service.Store.Sessions()
-                |> List.map (fun session -> session, (service.Observe session).state)
+                |> List.map (fun session -> session, service.State session.id)
                 |> Completion.check roots
         }
 
@@ -587,23 +637,13 @@ module internal AgentRequests =
         [ Notification.Host
               { instance = service.Context.instance
                 mode = mode }
-          yield!
-              service.Store.Sessions()
-              |> List.map (fun session -> Notification.Session(fst (service.Snapshot session))) ]
+          yield! service.Snapshots() |> List.map (fst >> Notification.Session)
+          for index, notice in List.indexed service.Notices do
+              if not (String.IsNullOrWhiteSpace notice) then
+                  Notification.StartupNotice(service.Context.instance, index, notice) ]
 
 /// Entry points with the shape of `AgentHost`; the caller supplies the model and the tools.
 module internal AgentBackend =
-    let storeDirectory directory = Composition.storeDirectory directory
-
-    let private drain (service: AgentService) (cancellation: CancellationToken) =
-        task {
-            let mutable idle = false
-
-            while not idle && not cancellation.IsCancellationRequested do
-                let! settled = service.Host.WhenStepsIdle(TimeSpan.FromSeconds 1.)
-                idle <- settled
-        }
-
     /// Stops the host after `timeout` with no attached client and no running or waiting Session.
     let private exitWhenIdle
         (service: AgentService)
@@ -633,7 +673,6 @@ module internal AgentBackend =
     let private run
         directory
         (factory: ServiceFactory)
-        drainAfterClientExit
         (idleExit: TimeSpan option)
         create
         (cancellation: CancellationToken)
@@ -652,65 +691,55 @@ module internal AgentBackend =
                             { new System.IAsyncDisposable with
                                 member _.DisposeAsync() = ValueTask(services.close ()) }
 
-                        let model, tools = services.model, services.tools
-                        use store = Store.Open(storeDirectory directory)
+                        use store = Store.Open(Config.storeDirectory directory)
                         use transport: ClientTransport = create config
                         use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
                         use service =
-                            new AgentService(
-                                directory,
-                                config,
-                                store,
-                                transport,
-                                model,
-                                tools,
-                                fun () -> shutdown.Cancel()
-                            )
+                            new AgentService(directory, config, store, transport, services, fun () -> shutdown.Cancel())
 
                         // A shared transport publishes its endpoint itself once it listens.
-                        use _publication =
+                        let publication =
                             match transport.Mode with
                             | HostMode.Standalone ->
                                 BackendDiscovery.publish directory (HostRecord.Standalone transport.Instance)
-                                |> Result.map (fun publication -> publication :> IDisposable)
-                                |> Result.defaultWith failwith
-                            | HostMode.Shared ->
-                                { new IDisposable with
-                                    member _.Dispose() = () }
+                                |> Result.map (fun publication -> Some(publication :> IDisposable))
+                            | HostMode.Shared -> Ok None
 
-                        service.RecoverOrphans()
+                        match publication with
+                        | Error detail -> return Error detail
+                        | Ok publication ->
+                            use _publication = Option.toObj publication
 
-                        let handlers =
-                            { request = ClientHandlers.respond (AgentRequests.handle service)
-                              failed = fun _ -> shutdown.Cancel()
-                              waitForCompletion = AgentRequests.waitForCompletion service
-                              snapshots = AgentRequests.snapshots service transport.Mode }
+                            service.RecoverOrphans()
 
-                        use watching = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
+                            let handlers =
+                                { request = ClientHandlers.respond (AgentRequests.handle service)
+                                  failed = fun _ -> shutdown.Cancel()
+                                  waitForCompletion = AgentRequests.waitForCompletion service
+                                  snapshots = AgentRequests.snapshots service transport.Mode }
 
-                        let watcher =
-                            match idleExit with
-                            | Some timeout ->
-                                exitWhenIdle service transport timeout (fun () -> shutdown.Cancel()) watching.Token
-                            | None -> Task.FromResult()
+                            use watching = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
 
-                        let! outcome =
-                            task {
-                                try
-                                    return! transport.Run(handlers, shutdown.Token)
-                                with :? OperationCanceledException when shutdown.IsCancellationRequested ->
-                                    return Ok()
-                            }
+                            let watcher =
+                                match idleExit with
+                                | Some timeout ->
+                                    exitWhenIdle service transport timeout (fun () -> shutdown.Cancel()) watching.Token
+                                | None -> Task.FromResult()
 
-                        watching.Cancel()
-                        do! watcher
+                            let! outcome =
+                                task {
+                                    try
+                                        return! transport.Run(handlers, shutdown.Token)
+                                    with :? OperationCanceledException when shutdown.IsCancellationRequested ->
+                                        return Ok()
+                                }
 
-                        if drainAfterClientExit && outcome = Ok() then
-                            do! drain service shutdown.Token
+                            watching.Cancel()
+                            do! watcher
 
-                        do! transport.Complete()
-                        return outcome
+                            do! transport.Complete()
+                            return outcome
             with
             // A stop signal during startup (for example while MCP servers start) is an ordinary shutdown.
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> return Ok()
@@ -718,23 +747,10 @@ module internal AgentBackend =
             | failure -> return Error failure.Message
         }
 
-    /// Runs until the client exits, then waits for accepted work.
-    let withTransport factory directory create cancellation =
-        run directory factory true None create cancellation
-
     /// Runs until the client exits; exiting stops the work.
     let standalone factory directory create cancellation =
-        run directory factory false None create cancellation
+        run directory factory None create cancellation
 
     /// A shared host over HTTP. With `idleExit`, it stops after that long without clients or active Sessions.
     let start factory directory idleExit ready cancellation =
-        run
-            directory
-            factory
-            false
-            idleExit
-            (fun config -> HttpInput.create directory config.maxClients ready)
-            cancellation
-
-    let serve factory directory cancellation =
-        start factory directory None ignore cancellation
+        run directory factory idleExit (fun config -> HttpInput.create directory config.maxClients ready) cancellation

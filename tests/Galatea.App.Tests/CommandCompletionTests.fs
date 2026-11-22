@@ -7,11 +7,12 @@ let private choice name =
     { name = name
       description = name
       disabledReason = None
-      run = ignore }
+      action = name }
 
 let private choices = [ choice "copy"; choice "compact"; choice "continue" ]
 
-let private update query (completion: CommandCompletion) = completion.UpdateQuery(query, choices)
+let private update query =
+    CommandCompletion.updateQuery query choices
 
 let tests =
     testList
@@ -20,47 +21,59 @@ let tests =
               "unit"
               [ testCase "querying matches choices by prefix, description, and subsequence"
                 <| fun _ ->
-                    let initial = CommandCompletion() |> update "co"
+                    let initial = CommandCompletion.empty |> update "co"
 
                     Expect.equal
-                        (initial.Matches |> Array.map _.name)
-                        [| "copy"; "compact"; "continue" |]
+                        (CommandCompletion.matches initial |> List.map _.name)
+                        [ "copy"; "compact"; "continue" ]
                         "prefix matches rank in order"
 
                     let narrowed = initial |> update "cm"
 
                     Expect.equal
-                        (narrowed.Selected |> Option.map _.name)
+                        (CommandCompletion.selected narrowed |> Option.map _.name)
                         (Some "compact")
                         "subsequence matches choice characters"
 
                     let exact = initial |> update "copy"
 
                     Expect.equal
-                        (exact.Selected |> Option.map _.name)
+                        (CommandCompletion.selected exact |> Option.map _.name)
                         (Some "copy")
                         "exact match selects case-insensitively"
 
                     let slashQuery = initial |> update "/copy"
 
-                    Expect.isEmpty slashQuery.Matches "leading slash is not stripped in omni search"
+                    Expect.isEmpty (CommandCompletion.matches slashQuery) "leading slash is not stripped in omni search"
 
                 testCase "moving and updating query preserves selected choice when choices reorder"
                 <| fun _ ->
-                    let moved = (CommandCompletion() |> update "").Move 1
-                    Expect.equal (moved.Selected |> Option.map _.name) (Some "compact") "Move shifts selection"
-
-                    let reordered =
-                        moved.UpdateQuery("", [ choice "continue"; choice "copy"; choice "compact" ])
+                    let moved = CommandCompletion.empty |> update "" |> CommandCompletion.move 1
 
                     Expect.equal
-                        (reordered.Selected |> Option.map _.name)
+                        (CommandCompletion.selected moved |> Option.map _.name)
+                        (Some "compact")
+                        "moving shifts selection"
+
+                    Expect.equal
+                        (moved |> CommandCompletion.move -5 |> CommandCompletion.index)
+                        2
+                        "moving backwards wraps across the list"
+
+                    let reordered =
+                        moved
+                        |> CommandCompletion.updateQuery "" [ choice "continue"; choice "copy"; choice "compact" ]
+
+                    Expect.equal
+                        (CommandCompletion.selected reordered |> Option.map _.name)
                         (Some "compact")
                         "empty re-query retains selected identity across reorder"
 
-                    let removed = reordered.UpdateQuery("", [ choice "continue"; choice "copy" ])
+                    let removed =
+                        reordered
+                        |> CommandCompletion.updateQuery "" [ choice "continue"; choice "copy" ]
 
                     Expect.equal
-                        (removed.Selected |> Option.map _.name)
+                        (CommandCompletion.selected removed |> Option.map _.name)
                         (Some "continue")
                         "removing selected choice resets selection to top" ] ]

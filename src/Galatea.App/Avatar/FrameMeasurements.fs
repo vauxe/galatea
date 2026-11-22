@@ -126,4 +126,14 @@ type FrameMeasurements(path: string) =
                        metric "newInputSnapshotToWrite" _.InputAge
                        metric "writtenFrameInterval" _.Interval |] |}
 
-            File.WriteAllText(path, JsonSerializer.Serialize(result, JsonSerializerOptions(WriteIndented = true)))
+            let json =
+                JsonSerializer.Serialize(result, JsonSerializerOptions(WriteIndented = true))
+
+            try
+                File.WriteAllText(path, json)
+            with
+            | :? ArgumentException
+            | :? IOException
+            | :? NotSupportedException
+            | :? UnauthorizedAccessException
+            | :? Security.SecurityException -> ()

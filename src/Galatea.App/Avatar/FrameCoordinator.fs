@@ -73,7 +73,7 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
         let state = { state with Time = 0. }
         let cw = defaultArg cellPixelWidth 8
         let ch = defaultArg cellPixelHeight 16
-        let old = current
+        let old = Volatile.Read(&current)
 
         if
             old.State = state
@@ -207,6 +207,66 @@ type FrameCoordinator
     let mutable started = false
     let mutable disposed = false
 
+    let run () =
+        task {
+            try
+                let mutable previous = None
+                let mutable sequence = 0L
+
+                while not token.IsCancellationRequested do
+                    // Capture after pacing, immediately before evaluating animation.
+                    let capturedAt = Stopwatch.GetTimestamp()
+                    let request = capture ()
+                    let captureMs = Stopwatch.GetElapsedTime(capturedAt).TotalMilliseconds
+
+                    if
+                        request.Columns < 20
+                        || request.Rows < 6
+                        || (not request.Animating && previous = Some request)
+                    then
+                        do! changed.WaitAsync(token)
+                    else
+                        let startedAt = Stopwatch.GetTimestamp()
+                        let cells = render request token
+                        let elapsed = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
+                        sequence <- sequence + 1L
+
+                        let frame =
+                            { Request = request
+                              Cells = cells
+                              RenderMilliseconds = elapsed
+                              Sequence = sequence
+                              CapturedAt = capturedAt
+                              CompletedAt = Stopwatch.GetTimestamp()
+                              CaptureMilliseconds = captureMs }
+
+                        if token.IsCancellationRequested then
+                            (frame :> IDisposable).Dispose()
+                        elif ready.Publish frame then
+                            notify ()
+
+                        previous <- Some request
+
+                        if targetFps > 0. then
+                            let modeCap =
+                                match request.State.Mode with
+                                | AvatarRenderMode.Sixel -> min targetFps 24.
+                                | AvatarRenderMode.Graphics -> min targetFps 30.
+                                | _ -> targetFps
+
+                            let remaining =
+                                1000. / modeCap - Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
+
+                            if remaining > 0. then
+                                do! Task.Delay(TimeSpan.FromMilliseconds remaining, token)
+            with
+            | :? OperationCanceledException when token.IsCancellationRequested -> ()
+            // boundary: Stop frame production and publish the render fault to the client.
+            | error ->
+                Volatile.Write(&failure, Some error)
+                failed ()
+        }
+
     member _.Wake() =
         lock wakeGate (fun () ->
             if not disposed && changed.CurrentCount = 0 then
@@ -216,75 +276,14 @@ type FrameCoordinator
     member _.Failure = Volatile.Read(&failure)
 
     member _.Start() =
-        ObjectDisposedException.ThrowIf(disposed, "FrameCoordinator")
+        lock wakeGate (fun () ->
+            ObjectDisposedException.ThrowIf(disposed, "FrameCoordinator")
 
-        if started then
-            invalidOp "Frame coordinator is already started."
+            if started then
+                invalidOp "Frame coordinator is already started."
 
-        started <- true
-
-        worker <-
-            Task.Run(
-                Func<Task>(fun () ->
-                    task {
-                        try
-                            let mutable previous = None
-                            let mutable sequence = 0L
-
-                            while not token.IsCancellationRequested do
-                                // Capture after pacing, immediately before evaluating animation.
-                                let capturedAt = Stopwatch.GetTimestamp()
-                                let request = capture ()
-                                let captureMs = Stopwatch.GetElapsedTime(capturedAt).TotalMilliseconds
-
-                                if
-                                    request.Columns < 20
-                                    || request.Rows < 6
-                                    || (not request.Animating && previous = Some request)
-                                then
-                                    do! changed.WaitAsync(token)
-                                else
-                                    let startedAt = Stopwatch.GetTimestamp()
-                                    let cells = render request token
-                                    let elapsed = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
-                                    sequence <- sequence + 1L
-
-                                    let frame =
-                                        { Request = request
-                                          Cells = cells
-                                          RenderMilliseconds = elapsed
-                                          Sequence = sequence
-                                          CapturedAt = capturedAt
-                                          CompletedAt = Stopwatch.GetTimestamp()
-                                          CaptureMilliseconds = captureMs }
-
-                                    if token.IsCancellationRequested then
-                                        (frame :> IDisposable).Dispose()
-                                    elif ready.Publish frame then
-                                        notify ()
-
-                                    previous <- Some request
-
-                                    if targetFps > 0. then
-                                        let modeCap =
-                                            match request.State.Mode with
-                                            | AvatarRenderMode.Sixel -> min targetFps 24.
-                                            | AvatarRenderMode.Graphics -> min targetFps 30.
-                                            | _ -> targetFps
-
-                                        let remaining =
-                                            1000. / modeCap - Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
-
-                                        if remaining > 0. then
-                                            do! Task.Delay(TimeSpan.FromMilliseconds remaining, token)
-                        with
-                        | :? OperationCanceledException when token.IsCancellationRequested -> ()
-                        | error ->
-                            Volatile.Write(&failure, Some error)
-                            failed ()
-                            return raise error
-                    })
-            )
+            worker <- Task.Run(Func<Task>(fun () -> run () :> Task))
+            started <- true)
 
     interface IDisposable with
         member _.Dispose() =

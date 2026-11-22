@@ -18,8 +18,9 @@ Drafts, selection, and reading position stay local to each client.
 ## Synchronization
 
 The protocol carries the agent core's records: Session snapshots, stored messages, and tasks. Clients derive what they display from them.
-On connection the host sends `host` metadata, then a `session` snapshot for every Session.
-Snapshot notifications and Session queries share one validation. Snapshots are applied in arrival order.
+On connection the host sends `host` metadata, then a `session` snapshot for every Session and any `startup_notice` notifications.
+An HTTP attachment succeeds after the client decodes the first nonblank event stream line as `host` metadata. If the greeting is invalid, run `galatea stop` and start Galatea again.
+Clients apply snapshots in arrival order and keep each startup notice by its host instance and index across reconnects.
 
 Every stored message arrives as a `message` notification and every task change as a `task` notification, so a connected client holds the conversation as it grows.
 Messages are identified by ID and change only when queued input joins the path, which resends it with its `parent`.
@@ -45,16 +46,16 @@ Every request receives one answer: its result or a correlated `problem`. An unex
 | `control` | Change a Session; see [Controls](#controls). | `accepted` |
 | `sessions` | List Sessions, filtered and paged. | `sessions` |
 | `rename` | Change a Session's display title. | `renamed` |
-| `history` | Read conversation pages, record text, content bytes, or an input draft. | `history` |
-| `settings` | Read or edit saved defaults, or inspect capabilities. | `settings` |
+| `history` | Read conversation pages, record text, or an input draft. | `history` |
+| `settings` | Read or edit saved defaults, or inspect capabilities. | `settings` or `capabilities` |
 | `quit_agent` | Stop the host and all its Sessions. | `quitting` |
 
 ### Messages
 
 A message has `text`, optional `attachments` (local file paths the host copies into the Session, such as images), and a target.
 File references stay in the text as `@path`; the agent reads them with its own tools and permissions.
-A new root Session needs `session` (a selector) and an absolute existing `workdir`, with optional `model` and `reasoning_effort` overrides; an existing Session keeps its settings.
-`context_only` messages carry a local shell `capture` and add context without waking the model.
+A new root Session needs `session` (a selector) and an absolute existing `workdir`, with optional `model` and `reasoning_effort` overrides; an existing Session keeps its settings. The host refuses blank model and effort overrides.
+`context_only` messages add local shell output as text without waking the model.
 The host commits the message before confirming it. Redelivery with the same `id` and payload returns the original receipt; the same `id` with another payload is refused.
 Input sent while a model step runs is queued and joins at the end of the step. Sending never interrupts work; use the `cancel` control.
 A refusal leaves the client's draft intact. Acceptance does not prove that the model read the message.
@@ -73,7 +74,7 @@ A refusal leaves the client's draft intact. Acceptance does not prove that the m
 | `rewind` | `session`, `before_input` | Move the head to before the named user input; that input and later turns leave the active path. |
 | `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path, optionally ending before the named input. The receipt names the new Session. |
 | `budget` | `session`, `tokens` | Set the Session's token budget; `0` removes it. |
-| `bind` | `session`, optional `model`, `reasoning_effort` (null clears), `workdir`, `tools`, `permission_mode` | Change settings for the next model step; a new permission mode applies to the next permission decision. `tools` must be activated tools. |
+| `bind` | `session`, optional `model`, `reasoning_effort` (null clears), `workdir`, `tools`, `permission_mode` | Change settings for the next model step; a new permission mode applies to the next permission decision. `tools` selects names from the host tool catalog. |
 
 ```json
 {"kind":"control","id":"rewind-1","control":"rewind","session":"main","before_input":"entry_..."}
@@ -86,9 +87,13 @@ Requests that need the Session to run in this host are refused for a Session ano
 ### Permission prompts and questions
 
 A Session waiting for the user carries `question`. For an `ask_user` call, `text` and `options` are the model's question and choices, and any nonempty answer settles it.
-A Session waiting for permission carries `question` with `id`, the full `text` (tool, command or path, and working directory), and `options` `Deny`, `Approve once`, and, when the call can be saved as a rule, `Always allow`; the text then names the rules it would add.
+A Session waiting for permission carries `question` with `id`, `text`, and `options`. The text includes the tool name, the working directory under review, and the call arguments. It is limited to 32,768 UTF-8 bytes.
+A `bind` request that changes the working directory is refused while a permission prompt is open.
+The choices are `Deny` and `Approve once`. When the call can be saved as a rule, the choices also include `Always allow` and the text names the rules it would add.
 The question is the oldest open prompt; later prompts follow when it resolves.
-An `answer` request has `session_id`, `question_id`, and `text`; `Approve once` starts the task; `Always allow` saves the rules in the user configuration and starts it; any other answer denies it. Ordinary messages do not answer prompts.
+An `answer` request has `session_id`, `question_id`, and `text`.
+`Approve once` or `yes` approves the task. `Always allow` saves rules derived from the reviewed directory in the user configuration and approves the task. Both approvals require an open prompt and the reviewed directory to match the current directory. A failed save leaves the prompt open. `Deny` or `no` denies the task.
+Other permission replies are refused and leave the prompt open. Ordinary messages do not answer prompts.
 
 ```json
 {"kind":"answer","id":"a1","session_id":"main","question_id":"task_...","text":"Approve once"}
@@ -98,15 +103,17 @@ An `answer` request has `session_id`, `question_id`, and `text`; `Approve once` 
 
 | kind | meaning |
 |---|---|
-| `host` | Host instance, launch mode (`standalone` for a headless script host, `shared` for a host that clients attach to), and `protocol_version` 9. Sent first; clients reject other versions. |
-| `session` | A Session snapshot (below). |
+| `host` | First notification. The `host` object carries the `instance` and a tagged `mode` (`standalone` or `shared`). |
+| `session` | The current state of a Session in `snapshot`. |
+| `startup_notice` | A host startup notice with `instance`, `index`, and `text`. |
 | `message` | A stored message in `message` (below): input, an assistant turn, a tool result, a compaction summary, or a notice. |
 | `task` | A task changed state; the task is in `task` (below). |
-| `delta` | Provisional text or visible reasoning of the step that follows message `after`. |
+| `delta` | Provisional `text` of the step that follows message `after`. The boolean `reasoning` marks visible reasoning. |
 | `accepted` | Input or a control committed: `session`, `input` (the history entry), and `sequence`. |
-| `problem` | A correlated refusal or failure, or an uncorrelated host problem, with a stable `code` (below). |
+| `problem` | A refusal, failure, or host problem in the `problem` object. Its optional `id` correlates it with a request. |
 | `quitting` | Shutdown was requested; cleanup can still be running. |
-| `sessions`, `renamed`, `history`, `settings` | Query results. |
+| `sessions`, `history`, `settings`, `capabilities` | Query results with a request `id` and typed `items`. |
+| `renamed` | The renamed `session` and the request `id`. |
 
 Every `problem` carries `code`; clients branch on it and show `text` to people.
 
@@ -118,8 +125,8 @@ Every `problem` carries `code`; clients branch on it and show `text` to people.
 | `unavailable` | The host is stopping, the request did not arrive in time, or a model retry is pending. |
 | `internal` | An unexpected host fault; the host keeps serving other requests. |
 
-[`protocol.schema.json`](../src/Galatea.App/Protocol/protocol.schema.json) is the machine-readable contract: a JSON Schema of every request and notification shape, generated from the protocol's wire records. A test fails when it no longer matches the code; regenerate it with `GALATEA_UPDATE_SCHEMA=1` after reviewing the change.
-The protocol version must match exactly, and both sides refuse unknown members.
+[`protocol.schema.json`](../src/Galatea.App/Protocol/protocol.schema.json) is the machine-readable contract: a JSON Schema of every request and notification shape, generated from request records and the `Notification` union. A test fails when it no longer matches the code; regenerate it with `GALATEA_UPDATE_SCHEMA=1` after reviewing the change.
+Both sides decode JSON strictly and refuse unknown members.
 
 Host messages omit absent members and never contain `null`; a member the host always writes is required.
 Requests accept `null` only where documented: settings edits and `bind` `reasoning_effort`.
@@ -129,41 +136,47 @@ Requests accept `null` only where documented: settings edits and `bind` `reasoni
 | member | meaning |
 |---|---|
 | `session`, `selector`, `title`, `parent` | Identity, the name clients address, display title, and parent Session. |
-| `state` | `idle`, `running`, `waiting` (a permission prompt is open), or `closed`. |
+| `state` | `idle`, `running`, `waiting` (a prompt is open), or `closed`. |
+| `stepping` | Whether a model step is active. A Session can stay `running` while a background task runs alone. |
 | `binding` | Model, reasoning effort, working directory, selected tools, and `permission_mode` (`default`, `acceptEdits`, `plan`, `auto`, or `bypass`). |
 | `question` | The open permission prompt, when any. |
 | `root`, `budget_limit`, `tokens_charged` | The root Session, which owns the budget, the budget, and recorded spend. A root's spend includes its children; a child's remaining budget is its root's limit less its root's spend. |
 | `head` | The newest message on the active path, absent before the first message. |
-| `context` | Estimated input tokens and the context window. |
+| `context` | Estimated input tokens and the context window. The estimate uses the instruction length last prepared for the working directory. |
 | `owner_host` | Another live host that runs this Session; absent when this host runs it or nobody does. |
 | `instance` | The publishing host. |
 
-Session list entries add `activity` text, a `priority` (0 needs attention, 1 runs, 2 rests), and `last_activity`.
-List replies reject duplicate Session IDs and parent cycles before updating client state.
+Each Session list entry carries a `snapshot`, `activity` text, a `priority` (0 needs attention, 1 runs, 2 rests), and `last_activity`.
 
 ### Messages and tasks
 
-| member | meaning |
-|---|---|
-| `id`, `session`, `parent`, `sequence`, `at_ms` | Identity, Session, the previous message on its path, store order, and time. |
-| `queued` | Input accepted during a step; it joins the path at the step's end. |
-| `kind` | `input`, `assistant`, `result`, `summary`, or `notice`. Members that do not apply to the kind are absent. |
-| `source` | Who produced input: `user`, `agent:<session>`, `task:<task>`, or `harness:<name>`. |
-| `parts`, `part_count` | Text, saved-output references, and media, up to 32 parts. |
-| `reasoning`, `tool_calls`, `model` | An assistant turn's visible reasoning, its tool calls (`id`, `name`, `arguments`, and the `subject` its tool names), and its model. |
-| `call_id`, `outcome`, `task` | A result's call, and either its finished outcome (`kind`: `returned`, `failed`, `denied`, `cancelled`, or `unknown`; `text`; `parts`; `complete`, false when `text` was cut) or the task it started. |
-| `text` | A summary's or notice's text. |
-| `complete` | False when a text member was cut at the record limit; `record_text` reads the full text. |
+A stored message has `id`, `session`, `parent`, `sequence`, and a tagged `body`.
 
-A task has `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pending`, `waiting` for a permission answer, `running`, or `done` with an `outcome`), `output` (its output file in the Session directory), start and finish times, and `summary`.
-A summary has `action` (a short verb phrase) and optional `subject`, `outcome`, and `detail`. The host derives it from the tool's arguments and result; clients show it as text and never parse it.
+| body kind | members |
+|---|---|
+| `input` | `source`, `content`, and `queued`. The source is a tagged object of kind `user`, `agent` with a `session`, `task` with a `task`, or `harness` with a `name`. |
+| `assistant` | `content`, optional visible `reasoning`, and `tool_calls` with each call's `id`, `name`, `arguments`, `arguments_complete`, and optional `subject`. |
+| `result` | `call_id` and a tagged `reply`. A `finished` reply carries an `outcome`. A `started` reply carries a `task` ID. |
+| `summary`, `notice` | `content` with `text` and `complete`. |
+
+Input and assistant content carry up to 32 `parts`, the original `part_count`, and a `complete` flag. An incomplete preview omits parts or cuts text, reasoning, or arguments. Use `record_text` to read the full text.
+A part is a tagged object. A `text` part carries `text`. An `image` carries a file `reference` and `media_type`. A `saved` text part carries a file `reference` and `preview`. File references include `byte_length` when available.
+
+A task has `id`, `session`, `call_id`, `name`, `arguments`, tagged `state`, an optional `started_at_ms`, and `summary`.
+The state is `pending`, `waiting`, `running`, or `done`. A `done` state carries an `outcome` with `text`, `complete`, and a `kind` of `returned`, `failed`, `denied`, `cancelled`, or `unknown`.
+A summary has `action` (a short verb phrase) and optional `subject` and `outcome`. The host derives it from the tool's arguments and result; clients show it as text and never parse it.
 A permission prompt's `question.id` names the call it gates: the issuing assistant message ID and the call ID joined by `/`.
 
 ## History
 
-`history` requires `session_id` and a `view`: `conversation`, `record_text`, `content_bytes`, or `input_draft`; each view accepts only its own members. History reads never start model execution.
-A conversation reply carries messages of the active path, oldest first, and the tasks they refer to. A query takes an exclusive `after` and an optional inclusive `through` store position; its cursor continues toward older messages and binds the position it was read at. A search matches message text and keeps the turn that issued a matching result; a record filter selects one message, or a turn and the results of one call.
-`record_text` reads one field by record: a message ID, or a call key (message ID and call ID joined by `/`) for a call's arguments or result. Saved outputs and media are read by file in bounded byte ranges; clients combine bytes before decoding characters that cross a range boundary. Partial text never counts as complete.
+`history` requires `session_id` and a `view` of `conversation`, `record_text`, or `input_draft`. Each view accepts its own members. History reads never start model execution.
+The reply's `items` is a tagged object containing the `page`, `slice`, or `draft` for the requested view.
+A conversation reply carries messages of the active path, oldest first, and the tasks they refer to. A query can specify an exclusive `after` store position. The first page captures the current history position. Its cursor continues toward older messages at that position and expires if a rewind changes the path after that position. A search matches message text and keeps the turn that issued a matching result.
+`record_text` reads one field of a message or call in UTF-8 byte ranges.
+Pass the message ID in `record`, or a call key formed by joining the assistant message ID and call ID with `/`.
+The `field` defaults to `text`. Use `reasoning` for an assistant message's visible reasoning, `arguments` for call arguments, or `part:<index>` for an individual message part.
+The reply identifies the same `record` and `field`.
+The host aligns text slices to UTF-8 character boundaries. The byte length of `text` is `range_end - range_start`, and `complete` is true exactly when `range_end` reaches `total_bytes`. Saved text parts use the same `record_text` view.
 
 The protocol has no file-browsing operations. A client runs on the same machine as its host and completes `@path` references by listing the working directory itself.
 
@@ -171,7 +184,11 @@ The protocol has no file-browsing operations. A client runs on the same machine 
 
 A settings read returns saved defaults, effective settings, optional project defaults for a `workdir`, and the saved configuration version.
 An edit names that version; omitted fields stay unchanged and `null` removes a saved value. The complete candidate is validated before an atomic replacement. Saved defaults apply after a restart.
-Capability inspection lists configured and available tools with names, descriptions, sources, and failure reasons. It never invokes a tool or a model and never exposes credentials.
+When the saved file omits `model`, Settings shows the stub defaults and creates the model section on a model edit. Host startup requires a model section.
+Capability inspection lists the tools a Session can select from the configured adapters and core built-ins.
+Each entry has a unique tool `name`, a `description`, a `source`, and a boolean `selected` that reflects the Session binding.
+Descriptions come from the tool definition and are limited to 1,024 UTF-8 bytes. MCP tools identify their configured server by name.
+Inspection never invokes a tool or a model and never exposes credentials.
 
 ## Local access
 

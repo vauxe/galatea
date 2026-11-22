@@ -7,7 +7,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private act action state =
-    (ClientTransition.update 120 40) (ClientEvent.Act action) state
+    (ClientTransition.update) (ClientEvent.Act action) state
 
 let private sentId effects =
     effects
@@ -25,8 +25,7 @@ let private reply kind id data state =
              else
                  QueryResponseFixtures.notification (kind, id, data))
 
-    (ClientTransition.update 120 40) (ClientEvent.Received notification) state
-    |> fst
+    (ClientTransition.update) (ClientEvent.Received notification) state |> fst
 
 let private json value = HostJson.serializeToElement value
 
@@ -53,6 +52,7 @@ let private withSession sessionState _runningCalls _blockedCalls =
           preview = ""
           parent = None
           state = sessionState
+          stepping = sessionState = SessionRunState.Running
           binding =
             { model = "fixture"
               reasoning_effort = None
@@ -96,7 +96,7 @@ let tests =
                         (Some PanelKind.Settings)
                         "settings opens as a panel"
 
-                    let settingsId = settings.activePanel.Value
+                    let settingsId = settings.panel.Value.scope
 
                     let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) settings
                     Expect.equal (picker.panel |> Option.map _.name) (Some PanelKind.Sessions) "picker covers settings"
@@ -110,17 +110,18 @@ let tests =
                         "late response does not steal active panel"
 
                     let restored, _ = act ClientAction.ClosePanel receivedWhileCovered
-                    Expect.equal restored.activePanel (Some settingsId) "closing picker restores settings"
 
                     Expect.equal
-                        (restored.panel
-                         |> Option.bind _.data
-                         |> Option.bind ClientPanelData.settings
-                         |> Option.map _.version)
+                        (restored.panel |> Option.map _.scope)
+                        (Some settingsId)
+                        "closing picker restores settings"
+
+                    Expect.equal
+                        (restored.panel |> Option.bind _.settings |> Option.map _.version)
                         (Some "1")
                         "settings retained across picker"
 
-                    let dismissed, _ = act ClientAction.ShowConversation restored
+                    let dismissed, _ = act ClientAction.JumpToLatest restored
 
                     let receivedDismissed =
                         reply "settings" requestId (json {| version = "2" |}) dismissed
@@ -134,32 +135,28 @@ let tests =
                     let loaded =
                         reply "settings" (sentId getEffects) (json {| version = "old" |}) opened
 
-                    let apply =
-                        ClientAction.QuerySettings(
-                            SettingsRequest.SetDefaults("old", [ SettingEdit.Model(Some "new") ])
-                        )
+                    let apply state =
+                        ClientState.querySettings
+                            RequestContext.Default
+                            (SettingsRequest.SetDefaults("old", [ SettingEdit.Model(Some "new") ]))
+                            state
 
-                    let applying, applyEffects = act apply loaded
+                    let applying, applyEffects = apply loaded
                     let applyId = sentId applyEffects
                     Expect.isTrue (applying.pending.ContainsKey applyId) "the pending operation owns the save"
                     Expect.isNone applying.panel.Value.request "saving does not replace the settings read"
 
                     let saved = reply "settings" applyId (json {| version = "new" |}) applying
 
-                    Expect.equal
-                        (saved.panel.Value.data
-                         |> Option.bind ClientPanelData.settings
-                         |> Option.map _.version)
-                        (Some "new")
-                        "version advances"
+                    Expect.equal (saved.panel.Value.settings |> Option.map _.version) (Some "new") "version advances"
 
                     Expect.isSome saved.panel.Value.notice "save is confirmed"
 
-                    let retrying, retryEffects = act apply saved
+                    let retrying, retryEffects = apply saved
                     Expect.isNone retrying.panel.Value.notice "another save clears the previous confirmation"
 
                     let failed, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some(sentId retryEffects)
@@ -174,9 +171,7 @@ let tests =
                     Expect.equal failed.notice (Some "conflict") "the write failure stays visible"
 
                     Expect.equal
-                        (failed.panel.Value.data
-                         |> Option.bind ClientPanelData.settings
-                         |> Option.map _.version)
+                        (failed.panel.Value.settings |> Option.map _.version)
                         (Some "new")
                         "saved data survives failure"
                 testCase "composer keeps work area readable as rows disappear"
@@ -209,21 +204,26 @@ let tests =
                             { name = entry.name
                               description = entry.purpose
                               disabledReason = None
-                              run = ignore })
+                              action = entry.action })
 
                     let names = ClientCommands.registry |> List.map _.name
                     Expect.equal (List.distinct names).Length names.Length "command names are unique"
 
                     for entry in ClientCommands.registry do
-                        let updated = (CommandCompletion()).UpdateQuery(entry.name, choices)
-                        Expect.equal (updated.Selected |> Option.map _.name) (Some entry.name) entry.name
+                        let updated =
+                            CommandCompletion.empty |> CommandCompletion.updateQuery entry.name choices
+
+                        Expect.equal
+                            (CommandCompletion.selected updated |> Option.map _.name)
+                            (Some entry.name)
+                            entry.name
                 testCase "pause and stop stay available for future or outstanding work"
                 <| fun _ ->
                     for sessionState, runningCalls, blockedCalls in
                         [ "idle", 0, []; "running", 1, []; "waiting", 0, [ "call-1" ] ] do
                         let state =
                             withSession
-                                ((WireCases.tryFind<SessionRunState> sessionState |> Option.get))
+                                ((SessionRunState.tryOfKey sessionState |> Option.get))
                                 runningCalls
                                 blockedCalls
 

@@ -268,8 +268,7 @@ let checkSlopedReceiver () =
                 System.IO.File.WriteAllText(
                     profile,
                     System.Text.Json.JsonSerializer.Serialize
-                        {| version = 2
-                           model = source.Name
+                        {| model = source.Name
                            modelSha256 = fingerprint
                            lighting =
                             {| direction = [| -0.35f; 0.45f; -0.82f |]
@@ -362,7 +361,16 @@ let checkSdef () =
                     source.Vertices
                     |> Array.mapi (fun i v ->
                         let p = v.Position + (if i = 0 then Vector3(0.05f, 0.02f, 0.f) else Vector3.Zero)
-                        let position, normal = skinning.Transform(v, p)
+                        let position = skinning.Position(v, p)
+
+                        let rotation =
+                            Quaternion.Slerp(
+                                Skinning.rotation matrices[v.Bones[0]],
+                                Skinning.rotation matrices[v.Bones[1]],
+                                1.f - v.Weights[0]
+                            )
+
+                        let normal = Vector3.Transform(v.Normal, rotation)
 
                         { v with
                             Position = position
@@ -435,8 +443,7 @@ let checkStudioLighting () =
         System.IO.File.WriteAllText(
             profile,
             System.Text.Json.JsonSerializer.Serialize
-                {| version = 2
-                   model = source.Name
+                {| model = source.Name
                    modelSha256 = fingerprint
                    lighting =
                     {| direction = [| -0.35f; 0.45f; -0.82f |]
@@ -566,8 +573,7 @@ let checkSecondaryMotion () =
         System.IO.File.WriteAllText(
             path,
             System.Text.Json.JsonSerializer.Serialize
-                {| version = 1
-                   modelSha256 = source.SourceSha256.Value
+                {| modelSha256 = source.SourceSha256.Value
                    springs =
                     [| {| bone = 0
                           name = "root"
@@ -642,8 +648,7 @@ let checkPaint () =
         IO.File.WriteAllText(
             path,
             System.Text.Json.JsonSerializer.Serialize
-                {| version = 2
-                   model = source.Name
+                {| model = source.Name
                    modelSha256 = fingerprint
                    lighting =
                     {| direction = [| 0.f; 0.f; -1.f |]
@@ -747,8 +752,7 @@ let checkCurvedReceiver () =
         IO.File.WriteAllText(
             path,
             System.Text.Json.JsonSerializer.Serialize
-                {| version = 2
-                   model = source.Name
+                {| model = source.Name
                    modelSha256 = source.SourceSha256.Value
                    lighting =
                     {| direction = [| direction.X; direction.Y; direction.Z |]
@@ -830,8 +834,7 @@ let checkToonDiffuse () =
         IO.File.WriteAllText(
             path,
             Text.Json.JsonSerializer.Serialize
-                {| version = 2
-                   model = source.Name
+                {| model = source.Name
                    modelSha256 = fingerprint
                    lighting =
                     {| direction = [| -0.35f; 0.45f; -0.82f |]
@@ -1128,8 +1131,7 @@ let checkAnimeAndPipelineExtensions () =
             IO.File.WriteAllText(
                 profilePath,
                 Text.Json.JsonSerializer.Serialize
-                    {| version = 2
-                       model = layeredHairFace.Name
+                    {| model = layeredHairFace.Name
                        modelSha256 = fingerprint
                        lighting =
                         {| direction = [| -0.35f; 0.55f; -0.75f |]
@@ -1340,8 +1342,7 @@ let checkAnimeAndPipelineExtensions () =
             IO.File.WriteAllText(
                 spaProfile,
                 Text.Json.JsonSerializer.Serialize
-                    {| version = 2
-                       model = "spa-test"
+                    {| model = "spa-test"
                        modelSha256 = spaFingerprint
                        lighting =
                         {| direction = [| -0.35f; 0.45f; -0.82f |]
@@ -1423,8 +1424,7 @@ let checkAnimeAndPipelineExtensions () =
             IO.File.WriteAllText(
                 bleedProfile,
                 Text.Json.JsonSerializer.Serialize
-                    {| version = 2
-                       model = "bleed-test"
+                    {| model = "bleed-test"
                        modelSha256 = bleedFingerprint
                        lighting =
                         {| direction = [| -0.35f; 0.45f; -0.82f |]
@@ -1472,7 +1472,7 @@ let checkAnimeAndPipelineExtensions () =
             let textures, toonIdx =
                 match shadowColorOpt with
                 | Some bottom ->
-                    [| { Texture.Width = 1
+                    [| { TextureImage.Width = 1
                          Height = 2
                          Pixels = [| Rgba32(255uy, 255uy, 255uy, 255uy); bottom |] } |],
                     0
@@ -1492,8 +1492,7 @@ let checkAnimeAndPipelineExtensions () =
             IO.File.WriteAllText(
                 aq1Profile,
                 Text.Json.JsonSerializer.Serialize
-                    {| version = 2
-                       model = scene.Name
+                    {| model = scene.Name
                        modelSha256 = aq1Fingerprint
                        lighting =
                         {| direction = [| -0.35f; 0.45f; -0.82f |]
@@ -1567,7 +1566,7 @@ let checkAnimeAndPipelineExtensions () =
                                    UV = Vector2(u, 0.5f) } |]
                     Indices = [| 0; 1; 2; 0; 2; 3 |]
                     Textures =
-                        [| { Texture.Width = 256
+                        [| { TextureImage.Width = 256
                              Height = 1
                              Pixels = gradPixels } |]
                     Materials =

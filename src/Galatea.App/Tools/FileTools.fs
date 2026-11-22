@@ -5,6 +5,7 @@ open System.IO
 open System.Text
 open System.Threading.Tasks
 open Galatea.Agent
+open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
 /// What the first bytes of a file say about how to show it.
@@ -124,7 +125,6 @@ module FileText =
             $"'old_string' occurs %d{count} times. Include more surrounding text to make it unique, or set replace_all."
 
     let private preamble = Encoding.UTF8.GetPreamble()
-    let private strictUtf8 = UTF8Encoding(false, true)
     let private utf8 = UTF8Encoding(false)
 
     /// Strict UTF-8 decoding; `None` for bytes that are not UTF-8 text.
@@ -135,7 +135,7 @@ module FileText =
         try
             Some
                 { bom = bom
-                  text = strictUtf8.GetString(bytes, start, bytes.Length - start) }
+                  text = Utf8.decodeSpan (ReadOnlySpan(bytes, start, bytes.Length - start)) }
         with :? DecoderFallbackException ->
             None
 
@@ -144,9 +144,28 @@ module FileText =
         if value.bom then Array.append preamble body else body
 
 /// `read`, `edit`, and `write` on host files. Each `run` is a thin I/O shell around `FileText`.
-/// Expected refusals become `Outcome.Failed`; I/O faults propagate and the core records the task's failure.
+/// Expected input refusals become `Outcome.Failed`; the core records failures while writing.
 module FileTools =
     let private inlineWait = TimeSpan.FromSeconds 30.
+
+    [<Literal>]
+    let private maximumTextBytes = 20 * 1024 * 1024
+
+    let private readInput (path: string) read =
+        try
+            use input = BoundedIO.openBoundedFile path
+            read input
+        with
+        | :? InvalidDataException as failure -> Error $"%s{path}: %s{failure.Message}"
+        | :? IOException as failure -> Error $"%s{path}: %s{failure.Message}"
+        | :? NotSupportedException as failure -> Error $"%s{path}: %s{failure.Message}"
+        | :? UnauthorizedAccessException as failure -> Error $"%s{path}: %s{failure.Message}"
+
+    let private readText path input =
+        BoundedIO.readOpenFile maximumTextBytes "text file" input
+        |> FileText.decode
+        |> ofOption $"%s{path} is not UTF-8 text."
+
 
     let private outcome result =
         match result with
@@ -160,6 +179,7 @@ module FileTools =
             { name = name
               description = description
               schema = schema }
+          source = "Galatea"
           kind = kind
           inlineWait = inlineWait
           target = target
@@ -190,32 +210,49 @@ module FileTools =
                   limit = Option.defaultValue FileText.defaultLineLimit limit }
         }
 
-    let private sample (path: string) =
-        use stream = File.OpenRead path
+    let private sample (stream: FileStream) =
         let buffer = Array.zeroCreate<byte> 8192
         let count = stream.ReadAtLeast(buffer.AsSpan(), buffer.Length, false)
         Array.truncate count buffer
 
-    let private runRead detectMedia readImage (context: ToolContext) arguments =
+    let private showLines request (current: Utf8Text) =
+        result {
+            use reader = new StringReader(current.text)
+
+            let lines =
+                Seq.unfold (fun () -> reader.ReadLine() |> Option.ofObj |> Option.map (fun line -> line, ())) ()
+
+            let! shown =
+                FileText.window request.offset request.limit lines
+                |> FileText.render request.offset
+
+            return [ Part.Text shown ]
+        }
+
+    let private runRead maximumImageBytes detectMedia readImage (context: ToolContext) arguments =
         result {
             let! request = parseRead arguments
             let! path = ToolPaths.resolveReadable File.Exists (ToolPaths.scopeOf context) request.path
             do! check (not (Directory.Exists path)) $"%s{path} is a directory, not a file."
             do! check (File.Exists path) $"File not found: %s{path}"
 
-            match FileText.classify detectMedia (sample path) with
-            | FileKind.Image _ -> return! readImage context path
-            | FileKind.Binary -> return! Error $"%s{path} is a binary file and cannot be shown as text."
-            | FileKind.Text ->
-                let! shown =
-                    File.ReadLines path
-                    |> FileText.window request.offset request.limit
-                    |> FileText.render request.offset
+            return!
+                readInput path (fun stream ->
+                    let prefix = sample stream
 
-                return [ Part.Text shown ]
+                    match FileText.classify detectMedia prefix with
+                    | FileKind.Image _ ->
+                        let bytes =
+                            BoundedIO.readOpenFileWithPrefix maximumImageBytes "image file" prefix stream
+
+                        readImage context path bytes
+                    | FileKind.Binary -> Error $"%s{path} is a binary file and cannot be shown as text."
+                    | FileKind.Text ->
+                        stream.Position <- 0L
+                        readText path stream |> Result.bind (showLines request))
         }
 
-    let read detectMedia readImage : ToolAdapter =
+    let read maximumImageBytes detectMedia readImage : ToolAdapter =
         adapter
             "read"
             ("Read a file. `path` is absolute, relative to the working directory, or a Session file such as "
@@ -228,7 +265,7 @@ module FileTools =
                 parseRead arguments
                 |> Result.bind (fun request -> ToolPaths.resolveReadable File.Exists scope request.path)
                 |> Result.map Target.Path)
-            (runRead detectMedia readImage)
+            (runRead maximumImageBytes detectMedia readImage)
 
     // ---- edit ----
 
@@ -265,10 +302,7 @@ module FileTools =
             let! path = ToolPaths.resolve context.directory request.path
             do! check (File.Exists path) $"File not found: %s{path}"
 
-            let! current =
-                File.ReadAllBytes path
-                |> FileText.decode
-                |> ofOption $"%s{path} is not UTF-8 text."
+            let! current = readInput path (readText path)
 
             let! edited, count =
                 FileText.replace current.text request.oldText request.newText request.occurrences

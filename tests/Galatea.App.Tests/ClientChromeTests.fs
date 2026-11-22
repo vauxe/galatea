@@ -12,6 +12,7 @@ let private session id title =
       preview = ""
       parent = None
       state = SessionRunState.Running
+      stepping = true
       binding =
         { model = "fixture"
           reasoning_effort = None
@@ -94,7 +95,7 @@ let tests =
                 <| fun () ->
                     let initial, _ =
                         state ()
-                        |> (ClientTransition.update 120 40) (
+                        |> (ClientTransition.update) (
                             ClientEvent.Act(
                                 ClientAction.SetEditor((EditorKey.Message "main"), TextEditor "unsent draft")
                             )
@@ -105,7 +106,7 @@ let tests =
                           HostMode.Shared, "Shared", "Disconnect; shared agent work continues" ] do
                         let current, effects =
                             initial
-                            |> (ClientTransition.update 120 40) (
+                            |> (ClientTransition.update) (
                                 ClientEvent.Received(Notification.Host { instance = "fixture"; mode = mode })
                             )
 
@@ -131,26 +132,25 @@ let tests =
                         Expect.equal quit.purpose purpose "quit explains its actual host scope"
 
                         Expect.stringContains
-                            (ClientChrome.details current)
+                            (StatusPanel.copyText current)
                             ("Launch mode: " + label)
                             "status details name the mode"
 
                         let stale, _ =
                             current
-                            |> (ClientTransition.update 120 40) (
+                            |> (ClientTransition.update) (
                                 ClientEvent.Received(Notification.Host { instance = "old"; mode = mode })
                             )
 
                         Expect.equal stale.host current.host "a stale host cannot replace current ownership"
 
-                        let reconnecting, _ =
-                            current |> (ClientTransition.update 120 40) ClientEvent.Reconnected
+                        let reconnecting, _ = current |> (ClientTransition.update) ClientEvent.Reconnected
 
                         Expect.isNone reconnecting.host "reconnection waits for fresh host metadata"
 
                         let refreshed, _ =
                             reconnecting
-                            |> (ClientTransition.update 120 40) (
+                            |> (ClientTransition.update) (
                                 ClientEvent.Received(Notification.Host { instance = "new"; mode = mode })
                             )
 
@@ -291,7 +291,7 @@ let tests =
                           "idle", [], false, "Disconnected", palette.Attention ] do
                         let snapshot =
                             { original.sessions["abcd-one"] with
-                                state = (WireCases.tryFind<SessionRunState> stateName |> Option.get)
+                                state = (SessionRunState.tryOfKey stateName |> Option.get)
                                 context =
                                     { estimated_tokens = Some 960L
                                       window_tokens = 1000L } }
@@ -325,14 +325,19 @@ let tests =
                             Expect.isLessThanOrEqual (TextWidth.measure line) width "fits terminal cells"
 
                         Expect.stringContains
-                            (ClientChrome.details current)
+                            (StatusPanel.copyText current)
                             "fixture"
                             "Status is independent of footer preferences"
 
                         Expect.stringContains
-                            (ClientChrome.details current)
+                            (StatusPanel.copyText current)
                             "Budget owner: abcd-one"
                             "root ownership is explicit"
+
+                        Expect.stringContains
+                            (StatusPanel.copyText current)
+                            "Charged tokens: 4"
+                            "status shows recorded token charges"
                 testCase "uncached retained Session is never described as an unadmitted draft"
                 <| fun _ ->
                     let initial = ClientState.create "/client" "draft"
@@ -348,7 +353,7 @@ let tests =
                                         workdir = "" }
                                 ) }
 
-                    let details = ClientChrome.details selected
+                    let details = StatusPanel.copyText selected
                     Expect.stringContains details "Session: archived" "retains selected identity"
                     Expect.stringContains details "Directory: Unavailable" "does not claim client directory"
                     Expect.stringContains details "Execution: Unavailable" "unknown is not idle"
@@ -411,7 +416,7 @@ let tests =
                         "clipping never removes the distinguishing suffix"
 
                     Expect.stringContains
-                        (ClientChrome.details first)
+                        (StatusPanel.copyText first)
                         firstId
                         "full backend identity remains inspectable"
                 testCase "compact ribbon retains target and disconnection and exposes last known details"
@@ -430,7 +435,7 @@ let tests =
                             "connection remains visible"
 
                     Expect.stringContains
-                        (ClientChrome.details disconnected)
+                        (StatusPanel.copyText disconnected)
                         "Last known execution: running"
                         "execution is not asserted current"
                 testCase "long unicode paths fit without displacing target or horizon metrics"
@@ -456,7 +461,7 @@ let tests =
                     Expect.stringContains horizon "fixture" "horizon retains active model"
 
                     Expect.stringContains
-                        (ClientChrome.details updated)
+                        (StatusPanel.copyText updated)
                         updated.conversations["main"].workdir
                         "full path is available in Status"
                 testCase "ribbon and horizon omit idle label and suppress redundant live activity"
@@ -535,7 +540,7 @@ let tests =
                     Expect.isLessThanOrEqual (TextWidth.measure narrow) 80 "fits ordinary terminal width"
                     Expect.stringContains narrow "62%" "context survives an ordinary horizon"
                     Expect.isFalse (narrow.Contains "working") "main activity stays in the conversation"
-                    Expect.stringContains (ClientChrome.details current) fullModel "full ID is inspectable in Status"
+                    Expect.stringContains (StatusPanel.copyText current) fullModel "full ID is inspectable in Status"
                 testCase "unknown context stays hidden and known context fits compact rows"
                 <| fun _ ->
                     let original = state ()
@@ -667,7 +672,7 @@ let tests =
                         "compact ribbons keep a short mark"
 
                     Expect.stringContains
-                        (ClientChrome.details elsewhere)
+                        (StatusPanel.copyText elsewhere)
                         "Owner: host 0123abcd"
                         "details name the owner"
                 testCase "long title and path keep session identity and fit within 80 columns"
@@ -727,7 +732,7 @@ let tests =
                     Expect.stringContains line "/project · ⌥ topic" "path and branch are distinct"
 
                     Expect.stringContains
-                        (ClientChrome.details current)
+                        (StatusPanel.copyText current)
                         "Git branch: topic"
                         "full Status exposes the branch"
                 testCase "home abbreviation uses a path boundary and keeps basename"

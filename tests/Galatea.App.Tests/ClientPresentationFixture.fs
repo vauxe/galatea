@@ -22,3 +22,22 @@ let writePreferences path (preferences: ClientPreferences) : Result<unit, string
 
     System.IO.File.WriteAllText(path, text)
     Ok()
+
+type PanelActions =
+    { dispatch: ClientAction -> unit
+      palette: TerminalPalette }
+
+let renderPanels (actions: PanelActions) (state: ClientSnapshot) width height =
+    let mutable prepared = Map.empty
+
+    TerminalPanels.render
+        actions.dispatch
+        actions.palette
+        state
+        state.panel.Value
+        width
+        height
+        (fun key ->
+            prepared.TryFind key
+            |> Option.defaultWith (fun () -> state.interaction.reader key))
+        (fun key reader -> prepared <- prepared.Add(key, reader))

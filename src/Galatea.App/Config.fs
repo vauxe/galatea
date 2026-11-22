@@ -3,9 +3,28 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text
+open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.App.Providers
 open Galatea.App.Tools
+
+module internal PermissionModes =
+    let private modes =
+        [ Galatea.Agent.PermissionMode.Default, SessionPermissionMode.Default
+          Galatea.Agent.PermissionMode.AcceptEdits, SessionPermissionMode.AcceptEdits
+          Galatea.Agent.PermissionMode.Plan, SessionPermissionMode.Plan
+          Galatea.Agent.PermissionMode.Auto, SessionPermissionMode.Auto
+          Galatea.Agent.PermissionMode.Bypass, SessionPermissionMode.Bypass ]
+
+    let ofCore mode =
+        modes |> List.find (fst >> (=) mode) |> snd
+
+    let toCore mode =
+        modes |> List.find (snd >> (=) mode) |> fst
+
+    let tryParse key =
+        modes
+        |> List.tryPick (fun (mode, wire) -> if wire.key = key then Some mode else None)
 
 /// Permission mode and rules for the agent core. Only user and host configuration supply them.
 type PermissionPolicy =
@@ -72,7 +91,7 @@ type PermissionsDto =
       deny: string list option }
 
 type ConfigDto =
-    { model: ModelDto
+    { model: ModelDto option
       tools: ToolsDto option
       mcp: McpMountDto list option
       sandbox: DockerSandboxConfig option
@@ -85,6 +104,8 @@ type ProjectConfigDto =
 
 module Config =
     open ResultWorkflow
+
+    let internal storeDirectory directory = Path.Combine(directory, "agent")
 
     let private fail (path: string) (requirement: string) = Error(path + " " + requirement)
 
@@ -115,45 +136,32 @@ module Config =
         | Some amount when amount > 0L -> Ok amount
         | Some _ -> fail path "must be a positive integer."
 
-    let private nonnegative path =
-        function
-        | Some bytes when bytes < 0L -> fail path "must be nonnegative."
-        | other -> Ok other
-
-    let private validateMap entries check =
-        entries
-        |> Option.defaultValue Map.empty
-        |> Map.toList
-        |> traverse check
-        |> Result.map Map.ofList
-
     let private validateModel (model: ModelDto) =
         result {
             let! kind =
                 ProviderKind.tryParse model.kind
                 |> Result.mapError (fun _ -> "$.model.kind must be a known model dialect.")
 
-            let subscription = ProviderKind.isSubscription kind
-            let keyless = kind = ProviderKind.Stub || subscription
-
-            let! key =
-                match keyless, model.key_env with
-                | true, Some _ -> fail "$.model.key_env" "is not used by this model."
-                | true, None -> Ok None
-                | false, Some name when isName name -> Ok(Some name)
-                | false, Some _ -> fail "$.model.key_env" "must name an environment variable."
-                | false, None -> fail "$.model.key_env" "is required."
+            let subscription = ProviderKinds.isSubscription kind
 
             let! auth =
-                match subscription, model.auth_file with
-                | false, Some _ -> fail "$.model.auth_file" "is not used by this model."
-                | false, None -> Ok None
-                | true, file ->
+                match kind, model.key_env, model.auth_file with
+                | (ProviderKind.Stub | ProviderKind.ChatGpt), Some _, _ ->
+                    fail "$.model.key_env" "is not used by this model."
+                | ProviderKind.ChatGpt, None, file ->
                     let path = Option.defaultWith ChatGptCredentials.defaultAuthPath file
-                    absolute "$.model.auth_file" path |> Result.map (fun () -> Some path)
+
+                    absolute "$.model.auth_file" path
+                    |> Result.map (fun () -> ProviderAuth.ChatGptAuthFile path)
+                | ProviderKind.Stub, None, None -> Ok ProviderAuth.NoAuth
+                | ProviderKind.Stub, None, Some _ -> fail "$.model.auth_file" "is not used by this model."
+                | _, None, _ -> fail "$.model.key_env" "is required."
+                | _, Some name, _ when not (isName name) -> fail "$.model.key_env" "must name an environment variable."
+                | _, Some _, Some _ -> fail "$.model.auth_file" "is not used by this model."
+                | _, Some name, None -> Ok(ProviderAuth.ApiKeyEnv name)
 
             let baseUrl =
-                model.base_url |> Option.defaultValue (ProviderKind.defaultBaseUrl kind)
+                model.base_url |> Option.defaultValue (ProviderKinds.defaultBaseUrl kind)
 
             do!
                 require
@@ -189,8 +197,7 @@ module Config =
                 { kind = kind
                   model = name
                   baseUrl = baseUrl
-                  keyEnvironment = key
-                  authFile = auth
+                  auth = auth
                   maxOutputTokens = maxTokens
                   contextWindow = contextWindow
                   reasoningEffort = model.reasoning_effort
@@ -258,13 +265,11 @@ module Config =
         result {
             let! mode =
                 match dto |> Option.bind _.mode with
-                | None
-                | Some "default" -> Ok Galatea.Agent.PermissionMode.Default
-                | Some "acceptEdits" -> Ok Galatea.Agent.PermissionMode.AcceptEdits
-                | Some "plan" -> Ok Galatea.Agent.PermissionMode.Plan
-                | Some "auto" -> Ok Galatea.Agent.PermissionMode.Auto
-                | Some "bypass" -> Ok Galatea.Agent.PermissionMode.Bypass
-                | Some _ -> fail "$.permissions.mode" "must be default, acceptEdits, plan, auto, or bypass."
+                | None -> Ok Galatea.Agent.PermissionMode.Default
+                | Some key ->
+                    match PermissionModes.tryParse key with
+                    | Some mode -> Ok mode
+                    | None -> fail "$.permissions.mode" "must be default, acceptEdits, plan, auto, or bypass."
 
             let! allow = rules "allow" (dto |> Option.bind _.allow)
             let! ask = rules "ask" (dto |> Option.bind _.ask)
@@ -278,9 +283,24 @@ module Config =
                       deny = deny } }
         }
 
-    let private validate (dto: ConfigDto) : Result<HostConfiguration, string> =
+    let private stubModel =
+        { kind = ProviderKind.Stub.key
+          model = None
+          base_url = None
+          key_env = None
+          auth_file = None
+          max_tokens = None
+          context_window = None
+          reasoning_effort = None }
+
+    let private validate allowMissingModel (dto: ConfigDto) : Result<HostConfiguration, string> =
         result {
-            let! provider = validateModel dto.model
+            let! provider =
+                match dto.model with
+                | Some model -> validateModel model
+                | None when allowMissingModel -> validateModel stubModel
+                | None -> Error "$.model is required"
+
             let local = dto.tools |> Option.bind _.local
             let localRoot = local |> Option.bind _.root
             do! optionalAbsolute "$.tools.local.root" localRoot
@@ -322,7 +342,10 @@ module Config =
         }
 
     let parse (raw: string) : Result<HostConfiguration, string> =
-        StrictJson.decode<ConfigDto> raw |> Result.bind validate
+        StrictJson.decode<ConfigDto> raw |> Result.bind (validate false)
+
+    let internal parseForSettings raw =
+        StrictJson.decode<ConfigDto> raw |> Result.bind (validate true)
 
     /// Reads a bounded file as strict UTF-8. Only file-system and decoding failures become messages.
     let private readText (read: unit -> byte[]) =

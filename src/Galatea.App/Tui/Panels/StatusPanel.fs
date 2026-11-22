@@ -1,162 +1,195 @@
 namespace Galatea.Tui
 
 open Galatea.Protocol
-open System
 
 open PanelControls
 
 module internal StatusPanel =
-    let view (frame: PanelRenderFrame) =
-        let state = frame.state
-        let rows = frame.rows
-        let dispatch = renderDispatch frame
-        let actions = renderActions frame
-        let button = renderButton frame
-        let listNamed = renderListNamed frame
-
-        let content = ClientChrome.details state
+    let private sections (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
-        let sessionOpt = ClientState.selectedSession state
-        let parentOpt = sessionOpt |> Option.bind _.parent
+        let session = ClientState.selectedSession state
 
-        let selectedMetadataMissing = conversation.session.IsSome && sessionOpt.IsNone
+        let sessionRows =
+            [ "Conversation", emphasized (ClientChrome.identity 160 state)
+              match session, conversation.session with
+              | Some snapshot, _ ->
+                  "Session", emphasized snapshot.session
+                  "Parent", plain (defaultArg snapshot.parent "None (root Session)")
+              | None, Some id ->
+                  "Session", emphasized id
 
-        rows.Add(renderInspectorTabs frame)
+                  if ClientState.hasPendingMetadata (Some state.selected) state then
+                      "Session details", subdued "Loading"
+                  else
+                      let problem =
+                          ClientState.metadataFailure state.selected state
+                          |> Option.map (fun reason -> " · " + reason)
+                          |> Option.defaultValue ""
 
-        if not selectedMetadataMissing then
-            let launchMode =
-                match state.host |> Option.map _.mode with
-                | Some HostMode.Standalone -> "Standalone"
-                | Some HostMode.Shared -> "Shared"
-                | None -> ""
+                      "Session details", attention ("Unavailable" + problem)
+              | None, None -> "Session", subdued "Local draft · not admitted"
+              "Directory",
+              (if conversation.workdir = "" then
+                   attention "Unavailable"
+               else
+                   plain conversation.workdir)
+              for branch in ClientState.gitBranch state |> Option.toList do
+                  "Git branch", emphasized branch
+              "Connection",
+              (if state.connected then
+                   emphasized "connected"
+               else
+                   attention "disconnected")
+              match state.host |> Option.map _.mode with
+              | Some HostMode.Standalone ->
+                  "Launch mode", plain "Standalone"
+                  "Quit", plain "Stop this agent and all its Sessions."
+              | Some HostMode.Shared ->
+                  "Launch mode", plain "Shared"
+                  "Quit", plain "Disconnect this client. Shared agent work continues."
+              | None -> "Launch mode", subdued "Unavailable"
+              for _, label, _ in ClientChrome.historyProgress state |> Option.toList do
+                  "History", attention label
+              let executionLabel =
+                  if state.connected then
+                      "Execution"
+                  else
+                      "Last known execution"
 
-            let connectionVal =
-                let conn = if state.connected then "connected" else "disconnected"
-                if launchMode = "" then conn else conn + " · " + launchMode
+              executionLabel, emphasized (ClientChrome.execution state)
 
-            let directoryVal =
-                if conversation.workdir = "" then
-                    "Unavailable"
-                else
-                    ClientChrome.directory 44 conversation.workdir
+              for _, description in ClientChrome.activity state |> Option.toList do
+                  "Activity", plain description
 
-            let executionVal =
-                let exec = ClientChrome.execution state
+              for owner in session |> Option.bind _.owner_host |> Option.toList do
+                  "Owner", attention ("host " + owner + " · read-only here")
 
-                match ClientChrome.activity state with
-                | Some(_, description) when description <> "" && description <> exec -> exec + " · " + description
-                | _ -> exec
+              if not state.attention.IsEmpty then
+                  "Known Sessions needing attention", attention (string<int> state.attention.Count) ]
 
-            let sessionPairs =
-                [ yield "Conversation", ClientChrome.identity 44 state
-                  match sessionOpt with
-                  | Some s ->
-                      yield "Session", s.session
-
-                      match s.parent with
-                      | Some p -> yield "Parent", p
-                      | None -> ()
-                  | None -> yield "Session", "Local draft · not admitted"
-                  yield "Directory", directoryVal
-                  match ClientState.gitBranch state with
-                  | Some branch -> yield "Git branch", branch
-                  | None -> ()
-                  yield "Connection", connectionVal
-                  yield
-                      (if state.connected then
-                           "Execution"
-                       else
-                           "Last known execution"),
-                      executionVal
-                  if state.attention.Count > 0 then
-                      yield "Attention", sprintf "%d sessions" state.attention.Count ]
-
-            rows.Add(renderSectionHeader frame "Session")
-            rows.Add(renderKvGrid frame sessionPairs)
-
-            rows.Add(renderSectionHeader frame "Model & Usage")
-
-            match sessionOpt with
-            | Some s ->
-                let effortVal = s.binding.reasoning_effort |> Option.defaultValue "default"
-
-                let contextVal =
-                    sprintf
-                        "%s / %d tokens"
-                        (s.context.estimated_tokens
-                         |> Option.map string<int64>
-                         |> Option.defaultValue "Unavailable")
-                        s.context.window_tokens
-
-                let tokensVal =
-                    match s.budget_limit with
-                    | Some limit ->
-                        let left =
-                            ClientState.balance s state
-                            |> Option.map string<int64>
-                            |> Option.defaultValue "Unavailable"
-
-                        sprintf "%d / %d (%s left)" s.tokens_charged limit left
-                    | None -> sprintf "%d charged · no limit" s.tokens_charged
-
-                rows.Add(
-                    renderKvGrid
-                        frame
-                        [ yield "Model", s.binding.model + " · " + effortVal
-                          yield "Context window", contextVal
-                          yield "Tokens", tokensVal
-                          if s.root <> s.session then
-                              yield "Budget owner", s.root
-
-                          let running = ClientState.runningCalls s state
-
-                          if running > 0 then
-                              yield "Running calls", string<int> running
-
-                          if not s.binding.tools.IsEmpty then
-                              yield "Allowed tools", String.concat ", " s.binding.tools ]
-                )
+        let modelRows =
+            match session with
+            | Some snapshot ->
+                [ (if state.connected then "Model" else "Last known model"), emphasized snapshot.binding.model
+                  "Reasoning", plain (defaultArg snapshot.binding.reasoning_effort "Default")
+                  "Context window",
+                  plain (
+                      sprintf
+                          "%s / %d tokens"
+                          (snapshot.context.estimated_tokens
+                           |> Option.map string<int64>
+                           |> Option.defaultValue "Unavailable")
+                          snapshot.context.window_tokens
+                  ) ]
+            | None when conversation.session.IsSome -> []
             | None ->
-                rows.Add(
-                    renderKvGrid
-                        frame
-                        [ "Model", (conversation.model |> Option.defaultValue "Backend default")
-                          "Reasoning effort", (conversation.effort |> Option.defaultValue "default") ]
-                )
+                [ "Candidate model", plain (defaultArg conversation.model "Backend default")
+                  "Candidate reasoning", plain (defaultArg conversation.effort "Default") ]
 
-        let blocked =
-            sessionOpt
-            |> Option.map (fun snapshot -> ClientState.blockedCalls snapshot state)
+        let usageRows =
+            session
+            |> Option.map (fun snapshot ->
+                let isChild = snapshot.root <> snapshot.session
+
+                [ "Budget owner", plain snapshot.root
+
+                  if isChild then
+                      "Child charged tokens", plain (string<int64> snapshot.tokens_charged)
+
+                  match ClientState.budgetOwner snapshot state with
+                  | Some root ->
+                      let usage =
+                          match root.budget_limit, ClientState.balance snapshot state with
+                          | Some limit, Some remaining ->
+                              sprintf "%d / %d (%d left)" root.tokens_charged limit remaining
+                          | _ -> string<int64> root.tokens_charged
+
+                      (if isChild then "Root charged tokens" else "Charged tokens"), plain usage
+
+                      if root.budget_limit.IsNone then
+                          "Total token budget", subdued "No limit"
+                  | None -> "Root budget", subdued "Unavailable" ])
             |> Option.defaultValue []
 
-        if not blocked.IsEmpty then
-            rows.Add(renderSectionHeader frame "Blocked Calls")
+        let calls =
+            session
+            |> Option.map (fun snapshot ->
+                [ "Running calls", plain (string<int> (ClientState.runningCalls snapshot state))
+                  "Allowed tools",
+                  plain (
+                      if snapshot.binding.tools.IsEmpty then
+                          "None"
+                      else
+                          String.concat ", " snapshot.binding.tools
+                  ) ])
+            |> Option.defaultValue []
 
-            rows.Add(
-                listNamed
-                    PanelListSlot.BlockedCalls
-                    (blocked
-                     |> List.map (fun callId ->
-                         let target =
-                             state.calls.TryFind callId
-                             |> Option.map _.target.name
-                             |> Option.defaultValue "Call"
+        [ "Session", sessionRows
+          "Model and context", modelRows
+          (if state.connected then
+               "Usage and budget"
+           else
+               "Last known usage and budget"),
+          usageRows
+          "Calls and access", calls ]
+        |> List.filter (fun (_, rows) -> not rows.IsEmpty)
 
-                         callId,
-                         formatMenuRow frame.width target callId,
-                         fun () -> dispatch (ClientAction.OpenCall callId)))
-            )
+    let private blockedCalls state =
+        ClientState.selectedSession state
+        |> Option.map (fun snapshot -> ClientState.blockedCalls snapshot.session state)
+        |> Option.defaultValue []
 
-        rows.Add(
-            buttons
-                [ button "Copy full status" (fun () -> dispatch (ClientAction.Copy content))
-                  match parentOpt with
-                  | Some parent ->
-                      button "Open parent" (fun () ->
-                          dispatch (ClientAction.VisitSession(parent, ClientAction.OpenPanel PanelKind.Status)))
-                  | None -> ()
-                  if not state.connected then
-                      button "Reconnect" actions.reconnect ]
-        )
+    let private format (sections: (string * (string * PanelValue) list) list) blocked notice =
+        [ for title, rows in sections do
+              yield title
 
-        rows.Add(renderMenuHint frame "←→ switch tab · Esc back")
+              for key, value in rows do
+                  yield key + ": " + ClientChrome.singleLine value.text
+
+              yield ""
+          for call in blocked do
+              yield "Blocked call: " + ClientChrome.singleLine call.call
+          if not (System.String.IsNullOrEmpty notice) then
+              yield notice ]
+        |> String.concat "\n"
+
+    let copyText state =
+        format (sections state) (blockedCalls state) (ClientState.noticeDetails state)
+
+    let view (frame: PanelRenderFrame) =
+        let state = frame.state
+        let dispatch = renderDispatch frame
+        let button = renderButton frame
+        let listNamed = renderMenuList frame
+        let sections = sections state
+        let blocked = blockedCalls state
+
+        [ yield renderInspectorTabs frame
+
+          yield
+              buttons
+                  [ button PanelButton.CopyStatus "Copy full status" (fun () ->
+                        dispatch (ClientAction.Copy(copyText state)))
+                    for parent in ClientState.selectedSession state |> Option.bind _.parent |> Option.toList do
+                        button PanelButton.OpenParent "Open parent" (fun () ->
+                            dispatch (ClientAction.VisitSession(parent, SessionDestination.Panel PanelKind.Status)))
+                    if not state.connected then
+                        button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect) ]
+
+          for heading, rows in sections do
+              yield renderSectionHeader frame heading
+              yield renderKvGrid frame rows
+
+          if not blocked.IsEmpty then
+              yield renderSectionHeader frame "Blocked calls"
+
+              yield
+                  listNamed
+                      PanelListSlot.BlockedCalls
+                      (blocked
+                       |> List.map (fun call ->
+                           call.call,
+                           (call.target.name, emphasized call.call),
+                           fun () -> dispatch (ClientAction.OpenCall call.call)))
+
+          yield renderMenuHint frame "←→ switch tab · Esc back" ]

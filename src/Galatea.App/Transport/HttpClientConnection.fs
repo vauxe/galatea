@@ -17,10 +17,28 @@ type HttpClientConnection
     (
         client: HttpClient,
         events: HttpResponseMessage,
-        stream: Stream,
+        reader: BoundedLineReader,
+        greeting: Notification,
         reconnect: CancellationToken -> Task<Result<IClientConnection, string>>
     ) =
     static let maximumBytes = ClientLimits.maxObjectUtf8Bytes
+
+    static let readEvent (reader: BoundedLineReader) cancellation =
+        task {
+            let! first = reader.Read cancellation
+            let mutable packet = first
+            let mutable blank = true
+
+            while blank do
+                match packet with
+                | Some(Ok line) when String.IsNullOrWhiteSpace line ->
+                    let! next = reader.Read cancellation
+                    packet <- next
+                | _ -> blank <- false
+
+            return packet |> Option.map (Result.bind (ClientProtocol.decode maximumBytes))
+        }
+
     let lifetime = new CancellationTokenSource()
     let token = lifetime.Token
     let writeGate = new SemaphoreSlim(1, 1)
@@ -33,6 +51,8 @@ type HttpClientConnection
     let mutable sending = 0
     let mutable eventsEnded = false
     let mutable eventFailure: exn option = None
+
+    do incoming.Writer.TryWrite greeting |> ignore
 
     let completeIncoming () =
         // An event-stream failure must still allow an in-flight POST receipt.
@@ -50,19 +70,13 @@ type HttpClientConnection
     let receive =
         task {
             try
-                let reader = LineReader(stream, maximumBytes)
                 let mutable reading = true
 
                 while reading do
-                    let! packet = reader.Read token
-
-                    match packet with
+                    match! readEvent reader token with
                     | None -> reading <- false
-                    | Some(Ok line) when String.IsNullOrWhiteSpace line -> ()
-                    | Some packet ->
-                        match packet |> Result.bind (ClientProtocol.decode maximumBytes) with
-                        | Ok notification -> do! incoming.Writer.WriteAsync(notification, token)
-                        | Error detail -> raise (InvalidDataException detail)
+                    | Some(Ok notification) -> do! incoming.Writer.WriteAsync(notification, token)
+                    | Some(Error detail) -> raise (InvalidDataException detail)
 
                 finishEvents None
             with
@@ -175,51 +189,80 @@ type HttpClientConnection
             client.DefaultRequestHeaders.Authorization <- AuthenticationHeaderValue("Bearer", endpoint.accessKey)
 
             try
-                let id = Guid.NewGuid().ToString("N")
+                let! events = client.GetAsync("events", HttpCompletionOption.ResponseHeadersRead, cancellation)
 
-                let request =
-                    Request.Sessions(
-                        id,
-                        { SessionsQuery.empty with
-                            page_size = Some 1 }
-                    )
+                try
+                    events.EnsureSuccessStatusCode() |> ignore
 
-                let! ready = HttpClientConnection.Post(client, request, ClientProtocol.encode request, cancellation)
+                    let mediaType =
+                        events.Content.Headers.ContentType
+                        |> Option.ofObj
+                        |> Option.bind (fun contentType -> contentType.MediaType |> Option.ofObj)
 
-                match ready with
-                | Notification.Problem problem ->
-                    client.Dispose()
-                    return Error problem.text
-                | _ ->
-                    let! events = client.GetAsync("events", HttpCompletionOption.ResponseHeadersRead, cancellation)
+                    if mediaType <> Some "application/x-ndjson" then
+                        raise (InvalidDataException "Backend event stream has an invalid content type.")
 
-                    try
-                        events.EnsureSuccessStatusCode() |> ignore
+                    let! stream = events.Content.ReadAsStreamAsync cancellation
+                    let reader = BoundedLineReader(stream, maximumBytes, drainOversizedLine = false)
 
-                        let mediaType =
-                            events.Content.Headers.ContentType
-                            |> Option.ofObj
-                            |> Option.bind (fun contentType -> contentType.MediaType |> Option.ofObj)
-
-                        if mediaType <> Some "application/x-ndjson" then
-                            raise (InvalidDataException "Backend event stream has an invalid content type.")
-
-                        let! stream = events.Content.ReadAsStreamAsync cancellation
-                        return Ok(new HttpClientConnection(client, events, stream, reconnect) :> IClientConnection)
-                    with error ->
-                        events.Dispose()
-                        return raise error
+                    match! readEvent reader cancellation with
+                    | Some(Ok(Notification.Host _ as greeting)) ->
+                        return
+                            Ok(
+                                new HttpClientConnection(client, events, reader, greeting, reconnect)
+                                :> IClientConnection
+                            )
+                    | _ ->
+                        return
+                            raise (
+                                InvalidDataException
+                                    "Backend event stream did not start with a valid host greeting. Run galatea stop and start Galatea again."
+                            )
+                with error ->
+                    events.Dispose()
+                    return raise error
             with error ->
                 client.Dispose()
                 return raise error
         }
 
-    /// Attaches to a shared host of `directory`: the one whose instance starts with `instance`, or the only one.
-    static member Attach(directory: string, instance: string option, cancellation: CancellationToken) =
+    static member internal AttachEndpoint
+        (directory: string, endpoint: BackendEndpoint, cancellation: CancellationToken)
+        =
         task {
             use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
             timeout.CancelAfter(TimeSpan.FromSeconds 15.)
 
+            try
+                return!
+                    HttpClientConnection.Open(
+                        endpoint,
+                        (fun token -> HttpClientConnection.Attach(directory, Some endpoint.instance, token)),
+                        timeout.Token
+                    )
+            with
+            | :? HttpRequestException
+            | :? IOException
+            | :? InvalidDataException as failure ->
+                return
+                    Error(
+                        sprintf
+                            "Cannot connect to the shared host for %s. Check that it runs with the same user and GALATEA_HOME. %s"
+                            directory
+                            failure.Message
+                    )
+            | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                return
+                    Error(
+                        sprintf
+                            "The shared host for %s did not respond within 15 seconds. Check hosts/supervisor.log or the terminal running galatea host."
+                            directory
+                    )
+        }
+
+    /// Attaches to a shared host of `directory`: the one whose instance starts with `instance`, or the only one.
+    static member Attach(directory: string, instance: string option, cancellation: CancellationToken) =
+        task {
             match BackendDiscovery.list directory |> Result.map (BackendDiscovery.select instance) with
             | Error detail -> return Error detail
             | Ok(Error None) ->
@@ -234,33 +277,5 @@ type HttpClientConnection
                     )
             | Ok(Error(Some hosts)) ->
                 return Error(sprintf "Several shared hosts are running for %s:\n%s" directory hosts)
-            | Ok(Ok endpoint) ->
-                try
-                    return!
-                        HttpClientConnection.Open(
-                            endpoint,
-                            (fun token -> HttpClientConnection.Attach(directory, Some endpoint.instance, token)),
-                            timeout.Token
-                        )
-                with
-                | :? HttpRequestException as failure ->
-                    return
-                        raise (
-                            IOException(
-                                sprintf
-                                    "Cannot connect to the shared host for %s. Check that it runs with the same user and GALATEA_HOME. %s"
-                                    directory
-                                    failure.Message,
-                                failure
-                            )
-                        )
-                | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                    return
-                        raise (
-                            TimeoutException(
-                                sprintf
-                                    "The shared host for %s did not respond within 15 seconds. Check hosts/supervisor.log or the terminal running galatea host."
-                                    directory
-                            )
-                        )
+            | Ok(Ok endpoint) -> return! HttpClientConnection.AttachEndpoint(directory, endpoint, cancellation)
         }

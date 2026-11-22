@@ -8,12 +8,12 @@ Text from a model, tool, file, or package cannot expand authority. Configuration
 
 | tool | kind | inline wait | contract |
 |---|---|---|---|
-| `read` | `Read` | 30 s | `path` (absolute, relative to the working directory, or a Session file such as `tasks/<id>.out`), optional `offset` and `limit` in lines. Returns up to 2,000 numbered lines of at most 2,000 characters each. PNG, JPEG, GIF, and WebP files up to 20 MiB return the image when the model accepts images. |
-| `edit` | `Edit` | 30 s | `path`, `old_string`, `new_string`, optional `replace_all`. `old_string` must occur exactly once unless `replace_all` is true. UTF-8 text only. |
+| `read` | `Read` | 30 s | `path` (absolute, relative to the working directory, or a Session file such as `tasks/<id>.out`), optional `offset` and `limit` in lines. Reads strict UTF-8 text files up to 20 MiB. Returns 2,000 numbered lines by default. Each line is truncated after 2,000 characters. PNG, JPEG, GIF, and WebP files up to 20 MiB are prepared and saved in the Session, and the tool returns a reference to the saved image. |
+| `edit` | `Edit` | 30 s | `path`, `old_string`, `new_string`, optional `replace_all`. `old_string` must occur exactly once unless `replace_all` is true. Strict UTF-8 text only, up to 20 MiB. |
 | `write` | `Edit` | 30 s | `path`, `content`. Creates or replaces the file. |
 | `shell` | `Execute` or `Sandboxed` | 10 s | `command`, optional `timeout_ms`, optional `description`. See [Shell](#shell). |
 | `skill` | `Harness` | 30 s | Optional `name`. Lists installed Skills or returns one Skill's instructions. |
-| `<prefix>_<name>` | `External` | 30 s | An MCP server tool. See [MCP](#mcp). |
+| `mcp__<server>__<tool>` | `External` | 30 s | An MCP server tool. See [MCP](#mcp). |
 | `agent`, `agent_send`, `task_stop` | `Agent`, `Harness` | none | Built into the core. See [Delegation](agent.md#delegation). |
 | `ask_user` | `Harness` | none | Built into the core. `question` and up to 6 `options`; see [Questions](agent.md#questions). |
 
@@ -21,6 +21,7 @@ File tools act on the host filesystem with the backend account's permissions, wh
 Relative paths resolve against the Session's working directory; a working directory is not a permission boundary.
 Reads inside the working directory or the Session's own directory need no prompt; other paths follow the permission mode and rules.
 Search uses `shell` (for example `rg` or `grep`).
+An image read uses one open file and accepts up to 20 MiB of input before image preparation.
 
 A call that outlives its inline wait continues as a background task. Its output streams to `tasks/<task>.out` in the Session directory, which `read` can open while the task runs.
 
@@ -40,7 +41,7 @@ Host commands run with the backend account's permissions and inherited environme
 Sandboxed commands run without a prompt except in `Plan` mode or under a deny or ask rule, because the sandbox bounds their effects.
 A sandbox failure never falls back to the host.
 
-On Linux and Android, commands run under the process owner (below) and require `/usr/bin/setsid`; startup refuses the shell without it.
+On Linux and Android, commands run in the operating-system session created by the [process owner](#process-owner).
 macOS and Windows start a plain child process and end it by terminating its process tree, without containing descendants that leave the tree.
 A background process that keeps the output pipe open ends capture with a note.
 
@@ -69,7 +70,11 @@ To change resources, stop the work, verify that sandbox commands have ended (sto
 Each configured mount is a stdio command or an HTTP endpoint. Discovery publishes the server's tools under the mount prefix.
 Selecting a stdio command authorizes that process and its inherited environment; an HTTP mount reaches its endpoint with the configured bearer token.
 The service enforces its own resource access, independent of local directory settings. Root and child Sessions can select activated MCP tools.
+The mount completes initialization before sharing a replacement connection with tool calls.
+HTTP session expiry triggers initialization before a later call, while the original discovery catalog stays in use.
 Interrupted MCP effects remain unknown; a later query is a new call.
+Decoded image and audio items are limited to 20 MiB each.
+Image items use the same preparation as file reads and attachments.
 
 ## Skills and plugins
 
@@ -93,6 +98,8 @@ A headless script host calls its client directly. The background host accepts at
 Clients have bounded queues; a slow or disconnected client cannot block other clients or the work.
 
 The terminal client's `!` commands run locally under the user's account in the conversation directory, outside any Docker Sandbox, and the client owns their lifetime.
+On Windows, the command starts inside a Job Object with separate anonymous output pipes and EOF on standard input.
+Disposal stops the job and waits up to 3.5 seconds for command exit.
 
 ## Avatar renderer
 

@@ -15,18 +15,16 @@ module ClientComposer =
 
     /// Paths found for the query the reference popup currently shows.
     let referenceCandidates (state: ClientSnapshot) =
-        match state.panel |> Option.map _.state with
-        | Some(PanelState.Reference(Some search)) when
-            search.query = ClientState.panelText PanelField.ReferenceQuery "" state
-            ->
-            search.paths
-        | _ -> []
+        state.panel
+        |> Option.bind _.referenceSearch
+        |> Option.bind _.paths
+        |> Option.defaultValue []
 
     let referenceSelected state =
         let candidates = referenceCandidates state
 
         let selected =
-            (ClientState.pageState state).listSelections.TryFind
+            (ClientState.listSelections state).TryFind
                 { panel = PanelKind.Reference
                   slot = PanelListSlot.Completion }
 
@@ -34,14 +32,13 @@ module ClientComposer =
         |> List.tryFind (fun path -> Some path = selected)
         |> Option.orElse (List.tryHead candidates)
 
-    /// Resolve keyboard selection only within its originating page, then retain that page on the queued action.
-    let acceptReference page state =
-        if ClientPanels.isActive page state then
+    let acceptReference state =
+        match state.panel with
+        | Some { state = PanelState.Reference _
+                 scope = scope } ->
             referenceSelected state
-            |> Option.map (fun path -> ClientAction.FromPage(page, [ ClientAction.CompleteReference path ]))
-        else
-            None
-
+            |> Option.map (fun path -> ClientAction.PanelGesture(scope, [ ClientAction.CompleteReference path ]))
+        | _ -> None
 
     let layout columns rows state =
         let conversation = ClientState.conversation state
@@ -60,3 +57,26 @@ module ClientComposer =
             || (current.Length > 0 && (CommandAvailability.messageReason state).IsSome)
 
         TerminalLayout.calculate rows draftRows supporting conversation.shellMode (jumpVisible state)
+
+    let avatarLayout columns lines (state: ClientSnapshot) =
+        match state.interaction.avatar with
+        | None -> AvatarLayout.Hidden
+        | Some avatar ->
+            let conversationRows =
+                layout columns lines state |> TerminalLayout.minimumConversationRows lines
+
+            let dialogOpen =
+                avatar.stage = AvatarStage.Full true
+                || (ClientState.composerEditor state).Length > 0
+                || (ClientState.conversation state).shellMode
+                || ClientState.hasQuestions state
+
+            TerminalLayout.avatarStageLayoutForModeWithDialog
+                avatar.stage.mode
+                columns
+                lines
+                conversationRows
+                true
+                (ClientState.omniPaletteVisible state)
+                (state.panel |> Option.map _.name)
+                dialogOpen

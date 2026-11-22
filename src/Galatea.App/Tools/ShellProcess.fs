@@ -3,19 +3,14 @@ namespace Galatea.App.Tools
 open System
 open System.Diagnostics
 open System.IO
-open System.Threading
-open System.Threading.Channels
 open System.Threading.Tasks
-open System.Collections.Generic
 open Galatea.App.Common
 
-/// A session handle derives from the launching Call, so a retry of that Call finds the same handle.
 type internal LaunchedCommand =
     { stdin: Stream
       stdout: Stream
       stderr: Stream
       stop: unit -> unit
-      exited: unit -> bool
       completion: Task<Result<int, string>>
       release: unit -> unit }
 
@@ -28,12 +23,7 @@ module internal ShellProcess =
         if OperatingSystem.IsWindows() then
             info.FileName <- plan.program
         else
-            if linux then
-                info.FileName <- "/usr/bin/setsid"
-                info.ArgumentList.Add "/bin/sh"
-            else
-                info.FileName <- "/bin/sh"
-
+            info.FileName <- "/bin/sh"
             info.ArgumentList.Add "-c"
             info.ArgumentList.Add "exec \"$@\" 2>&1"
             info.ArgumentList.Add "galatea-shell"
@@ -45,7 +35,7 @@ module internal ShellProcess =
         info.CreateNoWindow <- true
         info.RedirectStandardInput <- true
         info.RedirectStandardOutput <- true
-        info.RedirectStandardError <- true
+        info.RedirectStandardError <- OperatingSystem.IsWindows()
         info
 
     let launch (plan: CommandPlan) : LaunchedCommand =
@@ -66,9 +56,8 @@ module internal ShellProcess =
 
             { stdin = owner.child.StandardInput.BaseStream
               stdout = owner.child.StandardOutput.BaseStream
-              stderr = owner.child.StandardError.BaseStream
+              stderr = Stream.Null
               stop = owner.stop
-              exited = fun () -> completion.IsCompleted
               completion = completion
               release = owner.close }
         else
@@ -93,8 +82,11 @@ module internal ShellProcess =
 
             { stdin = child.StandardInput.BaseStream
               stdout = child.StandardOutput.BaseStream
-              stderr = child.StandardError.BaseStream
+              stderr =
+                if info.RedirectStandardError then
+                    child.StandardError.BaseStream
+                else
+                    Stream.Null
               stop = fun () -> child.Kill true
-              exited = fun () -> completion.IsCompleted
               completion = completion
               release = child.Dispose }

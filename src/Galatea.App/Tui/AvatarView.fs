@@ -12,33 +12,12 @@ open Galatea.Terminal
 type internal AvatarView
     (options: AvatarOptions, renderer: IAvatarRenderer, invalidate: unit -> unit, ?measurements: FrameMeasurements) =
     let clock = AnimationClock()
-    let mutable stageMode = options.Layout
-    let mutable fullComposerOpen = false
-
-    let mutable preferredGraphicsMode =
-        match options.Graphics with
-        | AvatarGraphics.Sixel -> AvatarRenderMode.Sixel
-        | _ -> AvatarRenderMode.Graphics
-
-    let initialMode =
-        match options.Graphics with
-        | AvatarGraphics.Sixel -> AvatarRenderMode.Sixel
-        | AvatarGraphics.Kitty -> AvatarRenderMode.Graphics
-        | AvatarGraphics.Auto
-        | AvatarGraphics.Off ->
-            if options.Glyphs = AvatarGlyphMode.Braille then
-                AvatarRenderMode.Braille
-            else
-                AvatarRenderMode.Full
-
-    let mutable scene =
-        { Scene.initial with
-            Mode = initialMode }
+    let mutable animation = Scene.initial
 
     let mutable cellPixelWidth, cellPixelHeight = 8, 16
 
     let inputs =
-        RenderInputs(scene, clock.Snapshot, 0, 0, cellPixelWidth, cellPixelHeight)
+        RenderInputs(animation, clock.Snapshot, 0, 0, cellPixelWidth, cellPixelHeight)
 
     let coordinator =
         new FrameCoordinator(
@@ -53,68 +32,11 @@ type internal AvatarView
     let mutable columns, rows = 0, 0
     let mutable observedItems: Map<string, ClientItem> option = None
     let mutable assistantStreaming = false
-    let mutable paused = false
-    let mutable help = false
     let mutable reported = false
     let mutable lastChoreography: ChoreographyState option = None
     let fpsWindow = Stopwatch.StartNew()
     let mutable lastSequence = 0L
     let mutable renderFps, renderMs = 0, 0.
-
-    let publish () =
-        if inputs.Publish(scene, clock.Snapshot, columns, rows, cellPixelWidth, cellPixelHeight) then
-            coordinator.Wake()
-
-    let change update =
-        scene <- update scene
-        publish ()
-        invalidate ()
-
-    let composition () =
-        change (fun state ->
-            { state with
-                Composition =
-                    match state.Composition with
-                    | Composition.UpperBody -> Composition.Close
-                    | Composition.Close -> Composition.Full
-                    | Composition.Full -> Composition.UpperBody
-                Zoom = 1.f
-                Pan = Vector3.Zero
-                Pitch = 0.f })
-
-    let pause () =
-        paused <- not paused
-        clock.Paused <- paused || rows < 6 || columns < 20
-        publish ()
-        invalidate ()
-
-    let toggleHelp () =
-        help <- not help
-        invalidate ()
-
-    let cycleMode () =
-        change (fun state ->
-            { state with
-                Mode =
-                    match state.Mode with
-                    | AvatarRenderMode.Full -> AvatarRenderMode.Braille
-                    | AvatarRenderMode.Braille -> preferredGraphicsMode
-                    | AvatarRenderMode.Graphics
-                    | AvatarRenderMode.Sixel -> AvatarRenderMode.Full })
-
-    let cycleStage () =
-        fullComposerOpen <- false
-
-        stageMode <-
-            match stageMode with
-            | AvatarStageMode.Split -> AvatarStageMode.Cinema
-            | AvatarStageMode.Cinema -> AvatarStageMode.Full
-            | AvatarStageMode.Full -> AvatarStageMode.Split
-
-        invalidate ()
-
-    let pan dx dy () =
-        change (fun state -> renderer.Pan(columns, rows, dx, dy, state))
 
     static member Height(width, height, conversationRows) =
         let available = height - conversationRows
@@ -126,60 +48,17 @@ type internal AvatarView
 
     member _.Start() = coordinator.Start()
     member _.Options = options
-    member _.StageMode = stageMode
-    member _.FullComposerOpen = fullComposerOpen
-    member _.Failed = coordinator.Failure.IsSome
 
-    member _.Choreography = lastChoreography |> Option.map _.name |> Option.defaultValue ""
 
-    member _.CycleStage() = cycleStage ()
-    member _.CycleMode() = cycleMode ()
-    member _.ToggleHelp() = toggleHelp ()
-    member _.ResetView() = change Scene.resetView
-
-    member _.OpenFullComposer() =
-        if not fullComposerOpen then
-            fullComposerOpen <- true
-            invalidate ()
-
-    member _.CloseFullComposer() =
-        if fullComposerOpen then
-            fullComposerOpen <- false
-            invalidate ()
+    member _.Pan(width, height, dx, dy, state) =
+        (renderer.Pan(width, height, dx, dy, state)).Pan
 
     member _.ConfigureTerminal(capabilities: TerminalCapabilities) =
         let cw, ch = capabilities.CellPixels |> Option.defaultValue (8, 16)
         cellPixelWidth <- Math.Clamp(cw, 1, 128)
         cellPixelHeight <- Math.Clamp(ch, 1, 255)
 
-        preferredGraphicsMode <-
-            match options.Graphics with
-            | AvatarGraphics.Kitty -> AvatarRenderMode.Graphics
-            | AvatarGraphics.Sixel -> AvatarRenderMode.Sixel
-            | AvatarGraphics.Auto
-            | AvatarGraphics.Off ->
-                if capabilities.Sixel && not capabilities.KittyGraphics then
-                    AvatarRenderMode.Sixel
-                else
-                    AvatarRenderMode.Graphics
-
-        if options.Graphics = AvatarGraphics.Auto then
-            let autoTarget =
-                if capabilities.KittyGraphics then
-                    AvatarRenderMode.Graphics
-                elif capabilities.Sixel then
-                    AvatarRenderMode.Sixel
-                elif options.Glyphs = AvatarGlyphMode.Braille then
-                    AvatarRenderMode.Braille
-                else
-                    AvatarRenderMode.Full
-
-            if scene.Mode <> autoTarget then
-                scene <- { scene with Mode = autoTarget }
-
-        publish ()
-
-    member _.Publish(width, height, snapshot: ClientSnapshot) =
+    member _.Publish(width, height, avatar: AvatarInteraction, snapshot: ClientSnapshot) =
         let items = (ClientState.conversation snapshot).items
 
         if
@@ -216,22 +95,29 @@ type internal AvatarView
 
         columns <- width
         rows <- height
-        clock.Paused <- paused || rows < 6 || columns < 20
+        clock.Paused <- avatar.paused || rows < 6 || columns < 20
 
-        scene <-
+        animation <-
             match choreographed with
             | Some(expression, gaze, actionOpt) ->
-                { scene with
+                { animation with
                     SpeakingUntil = if assistantStreaming then Double.MaxValue else 0.
                     Expression = expression
                     Gaze = gaze
-                    Action = defaultArg actionOpt scene.Action
-                    ActionStart = if actionOpt.IsSome then clock.Time else scene.ActionStart }
+                    Action = defaultArg actionOpt animation.Action
+                    ActionStart =
+                        if actionOpt.IsSome then
+                            clock.Time
+                        else
+                            animation.ActionStart }
             | None ->
-                { scene with
+                { animation with
                     SpeakingUntil = if assistantStreaming then Double.MaxValue else 0. }
 
-        publish ()
+        let scene = AvatarInteraction.applyToScene avatar animation
+
+        if inputs.Publish(scene, clock.Snapshot, columns, rows, cellPixelWidth, cellPixelHeight) then
+            coordinator.Wake()
 
     member _.BeforeFrame() =
         if rows = 0 then
@@ -268,14 +154,18 @@ type internal AvatarView
         (
             width: int,
             height: int,
+            avatar: AvatarInteraction,
+            dispatch: ClientAction -> unit,
+            onTypeToChat: string -> unit,
+            onPasteToChat: string -> unit,
             ?palette: TerminalPalette,
             ?isFullStage: bool,
-            ?fullStageSubtitle: string * bool,
-            ?onFocusComposer: unit -> unit,
-            ?onTypeToChat: string -> unit,
-            ?onPasteToChat: string -> unit
+            ?fullStageSubtitle: string * bool
         ) =
         let isFullStage = defaultArg isFullStage false
+        let stageMode = avatar.stage.mode
+        let paused = avatar.paused
+        let help = avatar.diagnostics
         let showStrip = width >= 28 && height >= 7
         let canvasHeight = if showStrip then height - 1 else height
 
@@ -283,7 +173,7 @@ type internal AvatarView
             image
             |> Option.filter (fun frame -> frame.Width = width && frame.Height = canvasHeight)
 
-        let state = inputs.Capture().State
+        let state = AvatarInteraction.applyToScene avatar animation
 
         let foreground =
             palette
@@ -590,45 +480,30 @@ type internal AvatarView
                                 )
                                 |> ignore }
         |> Ui.key AvatarControl.Stage.key
-        |> Ui.inRegion (FocusRegion.Other "avatar")
+        |> Ui.inRegion FocusRegion.Avatar
         |> Ui.fixedWidth (max 1 width)
         |> Ui.fixedHeight (max 1 height)
         |> Ui.bind (fun bindings ->
+            let act action = dispatch (ClientAction.Avatar action)
+
             let focusComposer () =
-                onFocusComposer |> Option.iter (fun f -> f ())
-                bindings.Focus.Focus ComposerControl.Editor.key
+                dispatch (ClientAction.FocusRegion FocusRegion.Composer)
 
-            let returnToComposer () =
-                if stageMode = AvatarStageMode.Full then
-                    stageMode <- AvatarStageMode.Split
-                    fullComposerOpen <- false
-                    invalidate ()
+            let activateChat text =
+                act AvatarAction.OpenComposer
+                onTypeToChat text
 
-                focusComposer ()
+            let pan dx dy () =
+                dispatch (ClientAction.PanAvatar(width, canvasHeight, dx, dy))
 
-            let activateChat initialText =
-                match onTypeToChat with
-                | Some sendToChat ->
-                    sendToChat initialText
-                    focusComposer ()
-                | None -> returnToComposer ()
-
-            let orbitYaw delta () =
-                change (CameraInput.orbit (delta / max 1.f scene.Zoom) 0.f)
-
-            let orbitPitch delta () =
-                change (CameraInput.orbit 0.f (delta / max 1.f scene.Zoom))
-
-            bindings.Bind(KeyPress.Of Key.Tab, composition)
-            bindings.Bind(KeyPress.Of Key.Space, pause)
-
+            bindings.Bind(KeyPress.Of Key.Tab, fun () -> act AvatarAction.CycleComposition)
+            bindings.Bind(KeyPress.Of Key.Space, fun () -> act AvatarAction.TogglePause)
             bindings.Bind(KeyPress.Of Key.Enter, fun () -> if isFullStage then activateChat "" else focusComposer ())
-
-            bindings.Bind(KeyPress.Of Key.Escape, returnToComposer)
-            bindings.Bind(KeyPress.Of Key.Left, orbitYaw -0.15f)
-            bindings.Bind(KeyPress.Of Key.Right, orbitYaw 0.15f)
-            bindings.Bind(KeyPress.Of Key.Up, orbitPitch 0.10f)
-            bindings.Bind(KeyPress.Of Key.Down, orbitPitch -0.10f)
+            bindings.Bind(KeyPress.Of Key.Escape, fun () -> act AvatarAction.ReturnToComposer)
+            bindings.Bind(KeyPress.Of Key.Left, fun () -> act (AvatarAction.Orbit(-0.15f, 0.f)))
+            bindings.Bind(KeyPress.Of Key.Right, fun () -> act (AvatarAction.Orbit(0.15f, 0.f)))
+            bindings.Bind(KeyPress.Of Key.Up, fun () -> act (AvatarAction.Orbit(0.f, 0.10f)))
+            bindings.Bind(KeyPress.Of Key.Down, fun () -> act (AvatarAction.Orbit(0.f, -0.10f)))
             bindings.Bind("Shift+Left", pan -6 0)
             bindings.Bind("Shift+Right", pan 6 0)
             bindings.Bind("Shift+Up", pan 0 -3)
@@ -636,16 +511,16 @@ type internal AvatarView
 
             bindings.Text <-
                 Some(fun text ->
-                    if isFullStage && onTypeToChat.IsSome then
+                    if isFullStage then
                         activateChat text
                         true
                     elif text = "+" || text = "=" then
-                        change (CameraInput.zoom 1.f)
+                        act (AvatarAction.Zoom 1.f)
                         true
                     elif text = "-" || text = "_" then
-                        change (CameraInput.zoom -1.f)
+                        act (AvatarAction.Zoom -1.f)
                         true
-                    elif onTypeToChat.IsSome && text.Length > 0 then
+                    elif text.Length > 0 then
                         activateChat text
                         true
                     else
@@ -653,14 +528,14 @@ type internal AvatarView
 
             bindings.Paste <-
                 Some(fun text ->
-                    match onPasteToChat with
-                    | Some pasteToChat when text.Length > 0 ->
-                        pasteToChat text
-                        focusComposer ()
+                    if text.Length > 0 then
+                        act AvatarAction.OpenComposer
+                        onPasteToChat text
                         true
-                    | _ -> false)
+                    else
+                        false)
 
-            bindings.Wheel <- Some(fun delta _ -> change (CameraInput.zoom (-float32 delta / 3.f)))
+            bindings.Wheel <- Some(fun delta _ -> act (AvatarAction.Zoom(-float32 delta / 3.f)))
 
             let handleStripClick (args: MouseArgs) =
                 let struct (_, struct (modeStart, modeEnd), _, struct (stageStart, stageEnd), resetSpan, leftLimit) =
@@ -674,20 +549,17 @@ type internal AvatarView
                     | ValueNone -> false
 
                 if hitReset then
-                    change Scene.resetView
+                    act AvatarAction.ResetCamera
 
                     if not isFullStage then
                         focusComposer ()
                 elif x >= modeStart && x < modeEnd then
-                    cycleMode ()
+                    act AvatarAction.CycleRenderMode
 
                     if not isFullStage then
                         focusComposer ()
                 elif x >= stageStart && x < stageEnd then
-                    cycleStage ()
-
-                    if stageMode <> AvatarStageMode.Full then
-                        focusComposer ()
+                    act (AvatarAction.CycleStage true)
                 elif isFullStage && x >= 0 && x <= leftLimit then
                     activateChat ""
 
@@ -709,12 +581,9 @@ type internal AvatarView
                             | _ -> false
 
                         if hitsCharacter then
-                            change Scene.resetView
+                            act AvatarAction.ResetCamera
                         else
-                            cycleStage ()
-
-                            if stageMode <> AvatarStageMode.Full then
-                                focusComposer ())
+                            act (AvatarAction.CycleStage true))
 
             bindings.Click <-
                 Some(fun args ->
@@ -731,8 +600,8 @@ type internal AvatarView
                             let struct (material, worldY) = frame.Hit(args.LocalColumn, args.LocalRow)
 
                             if material >= 0 then
-                                change (fun state ->
-                                    { state with
+                                animation <-
+                                    { animation with
                                         Gaze =
                                             Vector2(
                                                 Math.Clamp(
@@ -756,7 +625,9 @@ type internal AvatarView
                                             if worldY > renderer.ModelHeight * 0.8f then
                                                 Expression.Happy
                                             else
-                                                state.Expression })
+                                                animation.Expression }
+
+                                invalidate ()
                         | _ -> ())
 
             let drag forcePan (start: MouseArgs) =
@@ -776,10 +647,9 @@ type internal AvatarView
                                     let dx, dy = next.Column - prior.Column, next.Row - prior.Row
 
                                     if panning then
-                                        change (fun state ->
-                                            renderer.Pan(next.Bounds.Width, next.Bounds.Height, dx, dy, state))
+                                        dispatch (ClientAction.PanAvatar(next.Bounds.Width, canvasHeight, dx, dy))
                                     else
-                                        change (CameraInput.drag next.Bounds.Height dx dy)
+                                        act (AvatarAction.Drag(canvasHeight, dx, dy))
 
                                 prior <- next
                           Finish = ignore }

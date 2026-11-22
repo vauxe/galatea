@@ -3,44 +3,29 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text
-open System.Text.Json
-open System.Text.Json.Nodes
-open System.Threading
 open Galatea.App.Common
 open YamlDotNet.Core
 open YamlDotNet.RepresentationModel
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type SkillsFailure =
-    | InvalidLimit
     | InvalidDirectory of string
     | InvalidSkill of string
 
     member this.Message =
         match this with
-        | SkillsFailure.InvalidLimit -> "The Skill catalog limit is invalid."
         | SkillsFailure.InvalidDirectory reason -> "Invalid Skills directory: " + reason
         | SkillsFailure.InvalidSkill reason -> "Invalid Skill: " + reason
-
-type SkillCatalogEntry =
-    { name: string
-      description: string
-      source: string
-      version: string }
 
 type internal ActivatedSkill =
     { name: string
       description: string
       directory: string
-      instructions: string
-      digest: ContentDigest }
+      instructions: string }
 
 type SkillNotice = { source: string; reason: string }
 
 module Skills =
-
-    [<Literal>]
-    let private maximumResourceBytes = 1024 * 1024
 
     let private invalidSkill source reason =
         Error(SkillsFailure.InvalidSkill(sprintf "%s: %s" source reason))
@@ -59,15 +44,6 @@ module Skills =
                Char.IsAsciiLetterLower character
                || Char.IsAsciiDigit character
                || character = '-')
-
-    let private characterCount (value: string) =
-        let mutable count = 0
-        let mutable runes = value.EnumerateRunes()
-
-        while runes.MoveNext() do
-            count <- count + 1
-
-        count
 
     let private fields (mapping: YamlMappingNode) : (string * YamlNode) list =
         mapping.Children
@@ -102,7 +78,7 @@ module Skills =
         |> Result.bind (fun () -> oneScalar "allowed-tools" (fun _ -> Ok()))
         |> Result.bind (fun () ->
             oneScalar "compatibility" (fun value ->
-                let count = characterCount value
+                let count = UnicodeText.scalarCount value
 
                 if count >= 1 && count <= 500 then
                     Ok()
@@ -160,7 +136,7 @@ module Skills =
                             | [ Ok name ], [ Ok description ] when
                                 validName name
                                 && not (String.IsNullOrWhiteSpace description)
-                                && characterCount description <= 1024
+                                && UnicodeText.scalarCount description <= 1024
                                 ->
                                 validateOptional source values |> Result.map (fun () -> name, description)
                             | _ -> invalidSkill source "name and description must be unique and valid"
@@ -174,13 +150,12 @@ module Skills =
                 invalidSkill source "SKILL.md path must not contain links"
             else
                 let bytes = BoundedIO.readDirectFile maximumBytes "skill instructions" source
-                let body = UTF8Encoding(false, true).GetString bytes
-
-                Ok(body, ContentDigest.compute bytes)
+                Ok(Utf8.decode bytes)
         with
         | :? DecoderFallbackException -> invalidSkill source "SKILL.md must be strict UTF-8"
         | :? InvalidDataException as failure -> invalidSkill source failure.Message
         | :? IOException as failure -> invalidSkill source failure.Message
+        | :? NotSupportedException as failure -> invalidSkill source failure.Message
         | :? UnauthorizedAccessException as failure -> invalidSkill source failure.Message
 
     let private notice source =
@@ -191,9 +166,7 @@ module Skills =
               reason = failure.Message }
 
     let internal discover maximumBytes directory =
-        if maximumBytes <= 0 then
-            Error SkillsFailure.InvalidLimit
-        elif not (Directory.Exists directory) then
+        if not (Directory.Exists directory) then
             Ok([], [])
         elif containsLink directory then
             Error(SkillsFailure.InvalidDirectory "the skills path must not contain links")
@@ -222,7 +195,7 @@ module Skills =
                         else
                             match readInstructions maximumBytes source with
                             | Error failure -> collect activated (notice source failure :: notices) tail
-                            | Ok(body, digest) ->
+                            | Ok body ->
                                 match metadata source body with
                                 | Error failure -> collect activated (notice source failure :: notices) tail
                                 | Ok(name, description) ->
@@ -241,8 +214,7 @@ module Skills =
                                             ({ name = name
                                                description = description
                                                directory = skillDirectory
-                                               instructions = source
-                                               digest = digest }
+                                               instructions = source }
                                              :: activated)
                                             notices
                                             tail

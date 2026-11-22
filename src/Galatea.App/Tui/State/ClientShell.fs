@@ -1,7 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open Galatea.Protocol
 
 /// Pure shell-output presentation. Message admission belongs to the client coordinator.
 module internal ClientShell =
@@ -14,7 +13,7 @@ module internal ClientShell =
 
         { previous with textContent = content }
 
-    let capture (host: string) id share (result: ShellResult) =
+    let capture id share (result: ShellResult) =
         let text =
             [ if result.captured && result.output <> "" then
                   result.output
@@ -30,14 +29,11 @@ module internal ClientShell =
 
         let outcome =
             result.problem
-            |> Option.defaultValue (
+            |> Option.orElseWith (fun () ->
                 if result.interrupted then
-                    "Interrupted"
+                    Some "Interrupted"
                 else
-                    result.exitCode
-                    |> Option.map (sprintf "Exit %d")
-                    |> Option.defaultValue "Outcome unknown"
-            )
+                    result.exitCode |> Option.map (sprintf "Exit %d"))
 
         // The model's sourced execution record and the displayed output have
         // different purposes. Keep exact boundaries so reopening can project
@@ -48,23 +44,25 @@ module internal ClientShell =
             + "\nDirectory: "
             + result.directory
             + "\n"
-            + outcome
+            + defaultArg outcome "Outcome unknown"
             + "\n"
 
+        let warnings =
+            [ if not result.captured then
+                  "Output was not captured"
+              if result.screenOmitted then
+                  "Screen-control output omitted"
+              if result.partial then
+                  "Output capture partial"
+              if result.truncated then
+                  "Output capture limit reached" ]
+
         let shell =
-            { command = Some result.command
-              directory = Some result.directory
-              host = Some host
-              exit_code = result.exitCode
-              interrupted = Some result.interrupted
-              captured = Some result.captured
-              truncated = Some result.truncated
-              output_kind = Some "stdio"
-              screen_omitted = Some result.screenOmitted
-              partial = Some result.partial
-              problem = result.problem
-              output_offset = Some prefix.Length
-              output_length = Some result.output.Length }
+            ShellMetadata.Completed
+                { command = result.command
+                  outcome = outcome
+                  warnings = warnings
+                  outputRange = prefix.Length, result.output.Length }
 
         let entry =
             { ClientConversations.item
@@ -79,4 +77,4 @@ module internal ClientShell =
                         { ItemMetadata.empty with
                             shell = Some shell } }
 
-        entry, shell, prefix + text
+        entry, prefix + text

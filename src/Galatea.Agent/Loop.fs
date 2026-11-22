@@ -2,6 +2,42 @@ namespace Galatea.Agent
 
 open System
 open System.IO
+open System.Text.Json
+
+module internal ToolArguments =
+    let parse tool decode (arguments: string) =
+        let error = Error $"%s{tool} arguments must be a JSON object."
+
+        try
+            use document = JsonDocument.Parse arguments
+            let root = document.RootElement
+
+            if root.ValueKind = JsonValueKind.Object then
+                decode root
+            else
+                error
+        with
+        | :? JsonException -> error
+        | :? ArgumentException as failure when (failure.InnerException :? Text.EncoderFallbackException) -> error
+
+    let tryText (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.String then
+            try
+                JsonSerializer.Deserialize<string>(value) |> Option.ofObj
+            with :? JsonException ->
+                None
+        else
+            None
+
+    let text (root: JsonElement) (name: string) =
+        match root.TryGetProperty name with
+        | true, value -> tryText value
+        | _ -> None
+
+    let requiredText tool root name =
+        match text root name with
+        | Some value -> Ok value
+        | None -> Error $"%s{tool} requires a string '%s{name}'."
 
 /// Pure decisions of the Session loop. The host performs the effects they describe.
 module Loop =
@@ -88,32 +124,18 @@ module Loop =
 
     /// The question and optional choices of an `ask_user` call, within the bounds clients can display.
     let askUser (arguments: string) =
-        try
-            use document = System.Text.Json.JsonDocument.Parse arguments
-            let root = document.RootElement
-
-            let text name =
-                match root.TryGetProperty(name: string) with
-                | true, value when value.ValueKind = System.Text.Json.JsonValueKind.String -> value.GetString()
-                | _ -> null
-
+        let decode (root: JsonElement) =
             let options =
                 match root.TryGetProperty "options" with
-                | true, value when value.ValueKind = System.Text.Json.JsonValueKind.Array ->
+                | true, value when value.ValueKind = JsonValueKind.Array ->
                     value.EnumerateArray()
-                    |> Seq.choose (fun item ->
-                        if item.ValueKind = System.Text.Json.JsonValueKind.String then
-                            item.GetString()
-                            |> Option.ofObj
-                            |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                        else
-                            None)
+                    |> Seq.choose ToolArguments.tryText
+                    |> Seq.filter (String.IsNullOrWhiteSpace >> not)
                     |> Seq.distinct
                     |> List.ofSeq
                 | _ -> []
 
-            // Bounds keep every question within what clients display: at most 4 UTF-8 bytes per character.
-            match text "question" |> Option.ofObj with
+            match ToolArguments.text root "question" with
             | Some question when String.IsNullOrWhiteSpace question -> Error "ask_user needs a nonempty 'question'."
             | Some question when question.Length > 8_000 -> Error "ask_user questions are limited to 8,000 characters."
             | Some _ when options.Length > 6 -> Error "ask_user offers at most 6 options."
@@ -121,8 +143,8 @@ module Loop =
                 Error "ask_user options are limited to 60 characters each."
             | Some question -> Ok(question, options)
             | None -> Error "ask_user needs a nonempty 'question'."
-        with :? System.Text.Json.JsonException ->
-            Error "ask_user arguments must be a JSON object."
+
+        ToolArguments.parse "ask_user" decode arguments
 
     /// Text parts longer than the inline limit become saved files with a preview.
     /// Returns the replacement outcome and the files to write, relative to the Session directory.
@@ -152,7 +174,7 @@ module Loop =
     let sessionState (session: Session) (tasks: TaskRecord list) stepping =
         let waiting =
             tasks
-            |> List.filter (fun task -> task.state = TaskState.Waiting)
+            |> List.filter (fun task -> TaskState.isWaiting task.state)
             |> List.map _.id
 
         let active =
@@ -175,5 +197,6 @@ module Loop =
             match task.state with
             | TaskState.Done _ -> false
             | TaskState.Pending
-            | TaskState.Waiting
+            | TaskState.WaitingForPermission _
+            | TaskState.WaitingForAnswer
             | TaskState.Running -> true)

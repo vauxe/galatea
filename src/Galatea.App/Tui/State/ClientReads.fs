@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System.Text
 open Galatea.Protocol
 
 /// Retained reads own chunk progression, source validation, and deferred copying.
@@ -44,37 +45,18 @@ module internal ClientReads =
                       view =
                         HistoryReadView.RecordText(
                             read.source.record,
-                            Some read.source.entry,
                             read.field,
                             { offset = read.offset
                               maximumBytes = 16384 }
                         ) }
                 )
 
+            let context = RequestContext.RecordText read.source.entry
+
             if initiatedByUser then
-                sendAs target None RequestContext.Default request state
+                sendAs target None context request state
             else
-                sendBackground target None RequestContext.Default request state
-
-    let private loadContentPart target (source: ContentReadTarget) digest offset state =
-        match state.conversations[target].session with
-        | None -> state, []
-        | Some session ->
-            let id, state = requestId state
-
-            let request =
-                Request.ReadHistory(
-                    id,
-                    { session = session
-                      view =
-                        HistoryReadView.ContentBytes(
-                            digest,
-                            { offset = offset
-                              maximumBytes = 16384 }
-                        ) }
-                )
-
-            sendAs target None (RequestContext.ContentBytes source) request state
+                sendBackground target None context request state
 
     let private copyFieldText (item: ClientItem) field text =
         if field = CopyContent.ShellOutput then
@@ -82,8 +64,8 @@ module internal ClientReads =
         else
             Ok text
 
-    let private loadTextWith initiatedByUser target displayId field (state: ClientSnapshot) =
-
+    let loadText displayId field (state: ClientSnapshot) =
+        let target = state.selected
         let view = state.conversations[target]
 
         match tryItem displayId view |> Option.map (fun item -> item, item.retained) with
@@ -96,7 +78,7 @@ module internal ClientReads =
                 |> Option.defaultValue 0L
 
             loadRecordText
-                initiatedByUser
+                true
                 target
                 { source = source
                   field = field
@@ -106,56 +88,6 @@ module internal ClientReads =
             { state with
                 feedback = localFeedback ClientOperation.RecordText "This item has no retained record identity." state },
             []
-
-    let loadTextFor target displayId field (state: ClientSnapshot) =
-        loadTextWith false target displayId field state
-
-    let loadText displayId field (state: ClientSnapshot) =
-        loadTextWith true state.selected displayId field state
-
-    let loadPart displayId index (state: ClientSnapshot) =
-
-        let view = state.conversations[state.selected]
-
-        match tryItem displayId view with
-        | Some item when index >= 0 && index < item.parts.Length ->
-            let part = item.parts[index]
-            let digest = part.digest |> Option.defaultValue ""
-            let record = item.record
-
-            let alreadyLoading =
-                state.pending
-                |> Map.exists (fun _ pending ->
-                    pending.target = state.selected
-                    && (pending.contentRead
-                        |> Option.exists (fun (read, _, _) ->
-                            read.entry = displayId && read.record = record && read.part = index)))
-
-            if alreadyLoading then
-                state, []
-            elif digest = "" then
-                { state with
-                    feedback =
-                        localFeedback ClientOperation.ContentBytes "This part has no retained content digest." state },
-                []
-            else
-                let offset =
-                    item.contentSlices.TryFind index
-                    |> Option.map _.range_end
-                    |> Option.defaultValue 0L
-
-                match item.contentSlices.TryFind index with
-                | Some slice when slice.complete -> state, []
-                | _ ->
-                    loadContentPart
-                        state.selected
-                        { entry = displayId
-                          record = record
-                          part = index }
-                        digest
-                        offset
-                        state
-        | _ -> state, []
 
     let copyItem displayId field (state: ClientSnapshot) =
 
@@ -169,13 +101,14 @@ module internal ClientReads =
                 |> Option.orElseWith (fun () ->
                     if
                         value.availability = Some ContentAvailability.Chunked
-                        || value.availability = Some ContentAvailability.Provisional
-                        || value.availability = Some ContentAvailability.Unavailable
-                        || (sourceField = RecordField.Text
-                            && (value.parts |> List.exists (fun part -> part.kind <> ContentPartKind.Text)))
+                        || (sourceField = ClientItem.textField value
+                            && (value.parts
+                                |> List.exists (function
+                                    | HistoryPart.Text _ -> false
+                                    | _ -> true)))
                     then
                         None
-                    elif sourceField = RecordField.Text then
+                    elif sourceField = ClientItem.textField value then
                         Some value.text
                     elif sourceField = RecordField.Arguments then
                         value.arguments
@@ -185,13 +118,13 @@ module internal ClientReads =
         match content, item, item |> Option.bind _.retained with
         | Some text, Some source, _ ->
             match copyFieldText source field text with
-            | Ok copied -> { state with pendingCopy = None }, [ ClientEffect.Copy copied ]
+            | Ok copied -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.selected, copied) ]
             | Error problem ->
                 { state with
                     pendingCopy = None
                     feedback = localFeedback ClientOperation.Copy problem state },
                 []
-        | None, Some item, Some source when item.availability <> Some ContentAvailability.Unavailable && state.connected ->
+        | None, _, Some source when state.connected ->
             let loading =
                 { state with
                     pendingCopy =
@@ -213,37 +146,6 @@ module internal ClientReads =
                          else
                              "Disconnected; reconnect before copying retained text.")
                         state },
-            []
-
-    let contentReceived
-        (pending: PendingRequest)
-        id
-        (read: ContentReadTarget, digest, range: HistoryRange)
-        (slice: ContentSlice)
-        (next: ClientSnapshot)
-        =
-        let displayId, record, index = read.entry, read.record, read.part
-
-        let currentSource =
-            next.conversations.TryFind pending.target
-            |> Option.bind (tryItem displayId)
-            |> Option.exists (fun item ->
-                item.record = record
-                && (item.parts |> List.tryItem index |> Option.bind _.digest) = Some digest)
-
-        if not currentSource then
-            next, []
-        elif slice.digest <> digest || slice.range_start <> range.offset then
-            { next with
-                feedback = requestFeedback pending id ("Content bytes did not match the requested range.") next },
-            []
-        else
-            change
-                pending.target
-                (mapItem displayId (fun item ->
-                    { item with
-                        contentSlices = item.contentSlices.Add(index, slice) }))
-                next,
             []
 
     let textReceived (pending: PendingRequest) id (read: RecordRead) (slice: RecordTextSlice) (next: ClientSnapshot) =
@@ -274,13 +176,19 @@ module internal ClientReads =
                         next.feedback },
             []
         elif
-            slice.entry <> displayId
+            slice.record <> read.source.record
             || slice.field <> field
             || slice.range_start <> read.offset
             || slice.range_start <> offset
+            || slice.range_end < offset
+            || slice.total_bytes < slice.range_end
+            || slice.range_end - offset <> int64 (Encoding.UTF8.GetByteCount slice.text)
+            || slice.complete <> (slice.range_end = slice.total_bytes)
+            || (not slice.complete && slice.range_end = offset)
         then
             { next with
                 pendingCopy = if copying then None else next.pendingCopy
+                recordProgress = next.recordProgress.Remove key
                 feedback = requestFeedback pending id ("Record text response did not match the requested range.") next },
             []
         else
@@ -293,7 +201,7 @@ module internal ClientReads =
                     { next with
                         pendingCopy = if copying then None else next.pendingCopy
                         feedback =
-                            if copying then
+                            if copying && pending.target = next.selected then
                                 { next.feedback with transient = None }
                             else
                                 next.feedback
@@ -308,7 +216,7 @@ module internal ClientReads =
                             else
                                 { item with
                                     textContent =
-                                        if field = RecordField.Text then
+                                        if field = ClientItem.textField item then
                                             ClientText.ofString combined
                                         else
                                             item.textContent
@@ -318,7 +226,7 @@ module internal ClientReads =
                                         else
                                             item.arguments
                                     availability =
-                                        if field = RecordField.Text then
+                                        if field = ClientItem.textField item then
                                             Some ContentAvailability.Exact
                                         else
                                             item.availability
@@ -326,11 +234,11 @@ module internal ClientReads =
                         doneState
 
                 match copyField with
-                | Some requestedField when next.selected = pending.target ->
+                | Some requestedField ->
                     match tryItem displayId completed.conversations[pending.target] with
                     | Some source ->
                         match copyFieldText source requestedField combined with
-                        | Ok copied -> completed, [ ClientEffect.Copy copied ]
+                        | Ok copied -> completed, [ ClientEffect.Copy(pending.target, copied) ]
                         | Error problem ->
                             { completed with
                                 feedback = requestFeedback pending id problem completed },

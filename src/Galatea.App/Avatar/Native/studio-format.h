@@ -2,7 +2,7 @@
 #define GALATEA_STUDIO_FORMAT_H
 #include <stddef.h>
 #include <stdint.h>
-/* Fixed little-endian binary16 studio reflection data, version 1. */
+/* Fixed little-endian binary16 studio reflection data. */
 #define STUDIO_MAGIC 0x31545347u
 #define STUDIO_LEVELS 7
 #define STUDIO_WIDTH 256
@@ -14,8 +14,9 @@ static size_t studio_data_size(void) {
   return size;
 }
 static inline int studio_data_decode(unsigned char *data,size_t size) {
-  if(!data || size!=studio_data_size() || data[0]!='G' || data[1]!='S' || data[2]!='T' || data[3]!='1' ||
-     data[4]!=STUDIO_LEVELS || data[5] || data[6] || data[7]) return 0;
+  if(!data || size!=studio_data_size()) return 0;
+  uint32_t magic=(uint32_t)data[0] | (uint32_t)data[1]<<8 | (uint32_t)data[2]<<16 | (uint32_t)data[3]<<24;
+  if(magic!=STUDIO_MAGIC || data[4]!=STUDIO_LEVELS || data[5] || data[6] || data[7]) return 0;
   uint16_t *pixels=(uint16_t *)(data+8);
   for(size_t i=0;i<(size-8)/2;i++) {
     unsigned value=data[8+i*2]|((unsigned)data[9+i*2]<<8);

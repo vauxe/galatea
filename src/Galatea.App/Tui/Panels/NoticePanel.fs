@@ -10,56 +10,43 @@ open PanelControls
 module internal NoticePanel =
     let view (frame: PanelRenderFrame) =
         let state = frame.state
-        let rows = frame.rows
         let dispatch = renderDispatch frame
-        let actions = renderActions frame
         let button = renderButton frame
         let display = renderDisplay frame
 
         let content = ClientState.noticeDetails state
 
-        rows.Add(
-            buttons
-                [ button "Copy full notice" (fun () -> dispatch (ClientAction.Copy content))
-                  button "Hide notice" (fun () -> dispatch ClientAction.DismissNotice) ]
-        )
+        [ yield
+              (buttons
+                  [ button PanelButton.CopyNotice "Copy full notice" (fun () -> dispatch (ClientAction.Copy content))
+                    button PanelButton.DismissNotice "Hide notice" (fun () -> dispatch ClientAction.DismissNotice) ])
 
-        rows.Add(display ReaderSlot.Summary "Notice" content)
+          yield (display ReaderSlot.Summary "Notice" content)
 
-        for KeyValue(id, recovered) in state.recoveredDrafts do
-            if recovered.target = state.selected then
-                rows.Add(display (ReaderSlot.Recovered id) "Recovered message" recovered.text)
+          for id, recovered in state.recoveredDrafts do
+              if recovered.target = state.selected then
+                  yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
 
-                rows.Add(text (sprintf "Delivery: %s" recovered.admission.label))
+                  yield (text (sprintf "Delivery: %s" recovered.admission.label))
 
-                rows.Add(
-                    buttons
-                        [ if recovered.admission <> AdmissionState.Accepted then
-                              button "Restore recovered message" (fun () -> dispatch (ClientAction.RestoreRecovered id))
-                              |> Ui.key ("recovered.restore:" + id)
-                          button "Copy recovered message" (fun () -> dispatch (ClientAction.CopyRecovered id))
-                          |> Ui.key ("recovered.copy:" + id) ]
-                )
+                  yield
+                      (buttons
+                          [ button (PanelButton.RestoreRecovered id) "Restore to empty composer" (fun () ->
+                                dispatch (ClientAction.RestoreRecovered id))
+                            button (PanelButton.CopyRecovered id) "Copy recovered message" (fun () ->
+                                dispatch (ClientAction.CopyRecovered id)) ])
 
-        for KeyValue(id, retained) in state.retainedNewerDrafts do
-            if retained.recovered.target = state.selected then
-                rows.Add(
-                    button "Return to newer draft" (fun () -> dispatch (ClientAction.ReturnNewerDraft id))
-                    |> Ui.key ("recovered.return:" + id)
-                )
+          for KeyValue(id, pending) in state.pending do
+              if pending.target = state.selected && ClientState.admissionUnknown id state then
+                  match pending.request with
+                  | Request.Message _ ->
+                      if state.connected then
+                          yield
+                              (button (PanelButton.RetryAdmission id) "Retry admission" (fun () ->
+                                  dispatch (ClientAction.RetryPending id)))
+                      else
+                          yield (text "Reconnect before sending this message again.")
+                          yield (button PanelButton.Reconnect "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
+                  | _ -> ()
 
-        for KeyValue(id, pending) in state.pending do
-            if pending.target = state.selected && ClientState.isRestored id state then
-                match pending.request with
-                | Request.Message _ ->
-                    if state.connected then
-                        rows.Add(
-                            button "Retry admission" (fun () -> dispatch (ClientAction.RetryPending id))
-                            |> Ui.key ("admission.retry:" + id)
-                        )
-                    else
-                        rows.Add(text "Reconnect before sending this message again.")
-                        rows.Add(button "Reconnect" actions.reconnect)
-                | _ -> ()
-
-        rows.Add(renderMenuHint frame "Esc back")
+          yield (renderMenuHint frame "Esc back") ]

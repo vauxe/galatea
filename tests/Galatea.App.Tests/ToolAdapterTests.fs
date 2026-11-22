@@ -1,8 +1,10 @@
 module Galatea.App.ToolAdapterTests
 
+open Galatea.App.Common
 open System
 open System.Diagnostics
 open System.IO
+open System.Runtime.InteropServices
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -13,6 +15,7 @@ open FsCheck.FSharp
 open SkiaSharp
 open Galatea.App.Backend
 open Galatea.App.Fixtures
+open Galatea.App.Providers
 open Galatea.App.Tools
 open Galatea.Agent
 
@@ -95,12 +98,12 @@ let private readTests =
       <| fun h ->
           task {
               File.WriteAllText(Path.Combine(h.directory, "a.txt"), "one\ntwo\nthree\nfour\n")
-              let! all = run (Composition.readFile true) h {| path = "a.txt" |}
+              let! all = run Composition.readFile h {| path = "a.txt" |}
               Expect.equal (returnedText all) "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n" "all lines"
 
               let! window =
                   run
-                      (Composition.readFile true)
+                      Composition.readFile
                       h
                       {| path = "a.txt"
                          offset = 2
@@ -111,7 +114,7 @@ let private readTests =
                   "     2\ttwo\n     3\tthree\n(More lines follow. Continue with offset 4.)\n"
                   "a window names the next offset"
 
-              let! past = run (Composition.readFile true) h {| path = "a.txt"; offset = 9 |}
+              let! past = run Composition.readFile h {| path = "a.txt"; offset = 9 |}
               Expect.stringContains (failedText past) "past the end" "an offset past the end is refused"
           }
 
@@ -120,10 +123,10 @@ let private readTests =
           task {
               Directory.CreateDirectory(Path.Combine(h.sessionDirectory, "tasks")) |> ignore
               File.WriteAllText(Path.Combine(h.sessionDirectory, "tasks", "t1.out"), "task output\n")
-              let! outcome = run (Composition.readFile true) h {| path = "tasks/t1.out" |}
+              let! outcome = run Composition.readFile h {| path = "tasks/t1.out" |}
               Expect.equal (returnedText outcome) "     1\ttask output\n" "the task output file is read"
 
-              let! missing = run (Composition.readFile true) h {| path = "tasks/none.out" |}
+              let! missing = run Composition.readFile h {| path = "tasks/none.out" |}
 
               Expect.stringContains
                   (failedText missing)
@@ -131,33 +134,123 @@ let private readTests =
                   "absent Session files resolve in the working directory"
           }
 
-      fileCase "read returns images as saved image parts"
+      fileCase "read saves images with a text-only startup model and requests apply image capability"
       <| fun h ->
           task {
-              File.WriteAllBytes(Path.Combine(h.directory, "pixel.png"), png ())
-              let! outcome = run (Composition.readFile true) h {| path = "pixel.png" |}
+              let bytes = png ()
+              File.WriteAllBytes(Path.Combine(h.directory, "pixel.png"), bytes)
+
+              let config =
+                  Config.parse """{"model":{"kind":"stub"}}""" |> Result.defaultWith failtest
+
+              let! started = Composition.services h.directory config CancellationToken.None
+              let services = started |> Result.defaultWith failtest
+              let read = services.tools |> List.find (fun tool -> tool.spec.name = "read")
+              let! outcome = run read h {| path = "pixel.png" |}
+              do! services.close ()
 
               match outcome with
               | Outcome.Returned [ Part.Text text; Part.Image(FileRef file, mediaType) ] ->
                   Expect.stringContains text "8x4" "the description has the dimensions"
                   Expect.equal mediaType "image/png" "the media type is kept"
-                  Expect.isTrue (File.Exists(Path.Combine(h.sessionDirectory, file))) "the image is saved"
-              | other -> failtestf "unexpected image outcome: %A" other
+                  let saved = File.ReadAllBytes(Path.Combine(h.sessionDirectory, file))
+                  Expect.equal saved bytes "the prepared image is saved in the Session"
 
-              let! refused = run (Composition.readFile false) h {| path = "pixel.png" |}
-              Expect.stringContains (failedText refused) "does not accept images" "text-only models refuse images"
+                  let settings: Settings =
+                      { model = config.model.model
+                        effort = None
+                        directory = h.directory
+                        tools = Set.empty
+                        mode = PermissionMode.Default }
+
+                  let textOnly = RequestModel.resolve config.model settings
+
+                  let vision =
+                      RequestModel.resolve
+                          { config.model with
+                              kind = ProviderKind.Responses }
+                          { settings with model = "gpt-5.5" }
+
+                  let images = Map.ofList [ (h.context.session, FileRef file), Ok saved ]
+                  let reply = TaskReply.Finished outcome
+                  let textBlocks = Blocks.ofReply textOnly images h.context.session reply
+                  Expect.isFalse (Blocks.hasImage textBlocks) "a text-only request omits the saved image"
+                  Expect.stringContains (Blocks.joinedText textBlocks) text "the description is still sent"
+
+                  Expect.equal
+                      (Blocks.ofReply vision images h.context.session reply)
+                      [ Block.Text text; Block.Image(mediaType, saved) ]
+                      "a vision-capable Session request presents the same saved image"
+              | other -> failtestf "unexpected image outcome: %A" other
+          }
+
+      fileCase "read and edit reject invalid UTF-8 beyond the requested window"
+      <| fun h ->
+          task {
+              let path = Path.Combine(h.directory, "text.txt")
+              let bytes = Array.concat [ "first\n"B; Array.create 8192 (byte 'x'); [| 0xffuy |] ]
+              File.WriteAllBytes(path, bytes)
+
+              let! reading = run Composition.readFile h {| path = path; limit = 1 |}
+              Expect.stringContains (failedText reading) "not UTF-8 text" "read validates the entire input"
+
+              let! editing =
+                  run
+                      FileTools.edit
+                      h
+                      {| path = path
+                         old_string = "first"
+                         new_string = "second" |}
+
+              Expect.stringContains (failedText editing) "not UTF-8 text" "edit uses the same validation"
+              Expect.equal (File.ReadAllBytes path) bytes "invalid bytes survive refusal"
           }
 
       fileCase "read refuses directories, missing files, and binary files"
       <| fun h ->
           task {
               File.WriteAllBytes(Path.Combine(h.directory, "blob.bin"), [| 1uy; 0uy; 2uy |])
-              let! directory = run (Composition.readFile true) h {| path = "." |}
-              let! missing = run (Composition.readFile true) h {| path = "none.txt" |}
-              let! binary = run (Composition.readFile true) h {| path = "blob.bin" |}
+              let! directory = run Composition.readFile h {| path = "." |}
+              let! missing = run Composition.readFile h {| path = "none.txt" |}
+              let! binary = run Composition.readFile h {| path = "blob.bin" |}
               Expect.stringContains (failedText directory) "directory" "directories are refused"
               Expect.stringContains (failedText missing) "not found" "missing files are refused"
               Expect.stringContains (failedText binary) "binary" "binary files are refused"
+          } ]
+
+module private Fifo =
+    [<DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)>]
+    extern int create(string path, uint32 mode)
+
+let private fifoTests =
+    [ fileCase "read and edit promptly refuse a FIFO without a writer"
+      <| fun h ->
+          task {
+              if not (OperatingSystem.IsLinux()) then
+                  skiptest "This FIFO fixture uses Linux."
+
+              let path = Path.Combine(h.directory, "pipe")
+              Expect.equal (Fifo.create (path, 0o600u)) 0 "FIFO created"
+
+              let! reading =
+                  Task
+                      .Run<Outcome>(fun () -> run Composition.readFile h {| path = path |})
+                      .WaitAsync(TimeSpan.FromSeconds 2.)
+
+              Expect.stringContains (failedText reading) "seekable" "read refuses nonseekable input"
+
+              let! editing =
+                  Task
+                      .Run<Outcome>(fun () ->
+                          run
+                              FileTools.edit
+                              h
+                              {| path = path
+                                 old_string = "a"
+                                 new_string = "b" |})
+                      .WaitAsync(TimeSpan.FromSeconds 2.)
+
+              Expect.stringContains (failedText editing) "seekable" "edit refuses nonseekable input"
           } ]
 
 let private editTests =
@@ -218,6 +311,28 @@ let private editTests =
               Expect.equal (File.ReadAllText path) "z z z" "replace_all edits every occurrence"
           }
 
+      fileCase "edit refuses an oversized file before decoding it"
+      <| fun h ->
+          task {
+              let path = Path.Combine(h.directory, "large.txt")
+              let length = 20L * 1024L * 1024L + 1L
+
+              do
+                  use file = File.Create path
+                  file.SetLength length
+
+              let! editing =
+                  run
+                      FileTools.edit
+                      h
+                      {| path = path
+                         old_string = "a"
+                         new_string = "b" |}
+
+              Expect.stringContains (failedText editing) "exceeds the configured limit" "edit is bounded"
+              Expect.equal (FileInfo(path).Length) length "the refusal leaves the file intact"
+          }
+
       fileCase "write creates parent directories and overwrites"
       <| fun h ->
           task {
@@ -245,12 +360,12 @@ let private targetTests =
               File.WriteAllText(Path.Combine(h.sessionDirectory, "results", "r.txt"), "saved")
 
               Expect.equal
-                  ((Composition.readFile true).target s (args {| path = "src/a.fs" |}))
+                  (Composition.readFile.target s (args {| path = "src/a.fs" |}))
                   (Ok(Target.Path(Path.Combine(h.directory, "src", "a.fs"))))
                   "relative reads resolve in the working directory"
 
               Expect.equal
-                  ((Composition.readFile true).target s (args {| path = "results/r.txt" |}))
+                  (Composition.readFile.target s (args {| path = "results/r.txt" |}))
                   (Ok(Target.Path(Path.Combine(h.sessionDirectory, "results", "r.txt"))))
                   "Session files resolve in the Session directory"
 
@@ -275,7 +390,7 @@ let private targetTests =
                   "shell targets the command"
 
               Expect.isError
-                  ((Composition.readFile true).target s """{"path":"a","extra":1}""")
+                  (Composition.readFile.target s """{"path":"a","extra":1}""")
                   "unknown arguments are refused"
 
               Expect.isError
@@ -312,6 +427,17 @@ let private skillTests =
                   Expect.stringContains (returnedText loaded) demo "the Skill directory is named"
                   let! unknown = run adapter h {| name = "other" |}
                   Expect.stringContains (failedText unknown) "Unknown Skill" "unknown Skills are refused"
+
+                  do
+                      use file = File.OpenWrite(Path.Combine(demo, "SKILL.md"))
+                      file.SetLength(256L * 1024L + 1L)
+
+                  let! oversized = run adapter h {| name = "demo" |}
+
+                  Expect.stringContains
+                      (failedText oversized)
+                      "exceeds the configured limit"
+                      "load bounds files after discovery"
           }
 
       fileCase "no skill tool is created without installed Skills"
@@ -358,7 +484,7 @@ let private mcpClient (calls: Collections.Generic.List<string>) : McpClient =
                             json (
                                 """{"content":[{"type":"text","text":"""
                                 + JsonSerializer.Serialize text
-                                + """},{"type":"image","mimeType":"image/png","data":"""
+                                + """},{"type":"image","mimeType":"image/webp","data":"""
                                 + JsonSerializer.Serialize image
                                 + "}]}"
                             )
@@ -368,21 +494,26 @@ let private mcpClient (calls: Collections.Generic.List<string>) : McpClient =
       isClosed = fun () -> false
       dispose = ignore }
 
+let private mcpOptions =
+    { prefix = "srv"
+      auth = None
+      required = true
+      discoveryTimeout = TimeSpan.FromSeconds 5.
+      callTimeout = TimeSpan.FromSeconds 5.
+      transport = McpMountTransport.Http(4096, "https://example.test/mcp") }
+
 let private mcpTests =
     [ fileCase "MCP tools are named per server and return saved media"
       <| fun h ->
           task {
               let calls = Collections.Generic.List<string>()
 
-              let options: McpMountOptions =
-                  { prefix = "srv"
-                    auth = None
-                    required = true
-                    discoveryTimeout = TimeSpan.FromSeconds 5.
-                    callTimeout = TimeSpan.FromSeconds 5.
-                    transport = McpMountTransport.Http(4096, "https://example.test/mcp") }
+              let prepareImage =
+                  Galatea.App.Media.ImagePreparation.tryPrepareHigh
+                  >> Result.map (fun image -> image.mediaType, image.bytes)
 
-              let! mount = McpToolAdapters.mountClient options (fun () -> mcpClient calls) CancellationToken.None
+              let! mount =
+                  McpToolAdapters.mountClient prepareImage mcpOptions (fun () -> mcpClient calls) CancellationToken.None
 
               try
                   let adapter = List.exactlyOne mount.tools
@@ -416,12 +547,84 @@ let private mcpTests =
                   mount.close ()
           }
 
+      fileCase "MCP replacement waits for initialization and closing interrupts it"
+      <| fun h ->
+          task {
+              for closeDuringHandshake in [ false; true ] do
+                  let calls = Collections.Generic.List<string>()
+                  let mutable expired = false
+
+                  let first =
+                      { mcpClient calls with
+                          isClosed = fun () -> expired }
+
+                  let initializing =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let release =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let mutable disposed = false
+                  let replacement = mcpClient calls
+
+                  let next =
+                      { replacement with
+                          call =
+                              fun method parameters cancellation ->
+                                  task {
+                                      if method = "initialize" then
+                                          initializing.SetResult()
+                                          do! release.Task
+
+                                      return! replacement.call method parameters cancellation
+                                  }
+                          dispose =
+                              fun () ->
+                                  disposed <- true
+                                  release.TrySetException(ObjectDisposedException "replacement") |> ignore }
+
+                  let connect () = if expired then next else first
+                  let prepareImage bytes = Ok("image/png", bytes)
+                  let! mount = McpToolAdapters.mountClient prepareImage mcpOptions connect CancellationToken.None
+
+                  try
+                      expired <- true
+                      let tool = List.exactlyOne mount.tools
+                      let original = run tool h {| text = "one" |}
+                      do! initializing.Task.WaitAsync(TimeSpan.FromSeconds 2.)
+                      let waiting = run tool h {| text = "two" |}
+                      Expect.isFalse waiting.IsCompleted "another invocation cannot use the handshaking client"
+
+                      if closeDuringHandshake then
+                          mount.close ()
+                          Expect.isTrue disposed "closing disposes the handshaking client"
+
+                          for request in [ original; waiting ] do
+                              try
+                                  let! _ = request.WaitAsync(TimeSpan.FromSeconds 2.)
+                                  failtest "The invocation must fail during shutdown."
+                              with :? ObjectDisposedException ->
+                                  ()
+                      else
+                          release.SetResult()
+                          let! _ = original.WaitAsync(TimeSpan.FromSeconds 2.)
+                          let! _ = waiting.WaitAsync(TimeSpan.FromSeconds 2.)
+
+                          Expect.equal
+                              (List.ofSeq calls)
+                              [ "initialize"; "tools/list"; "initialize"; "tools/call"; "tools/call" ]
+                              "both invocations run after the replacement handshake"
+                  finally
+                      mount.close ()
+          }
+
       fileCase "a tool set without optional tools has the file tools"
       <| fun h ->
           task {
               let options =
                   { shell = None
-                    fileRead = Composition.readFile true
+                    fileRead = Composition.readFile
+                    prepareImage = fun _ -> failwith "No MCP tools were mounted."
                     mcp = []
                     skillDirectories = [ Path.Combine(h.directory, "skills") ]
                     pluginsDirectory = Path.Combine(h.directory, "plugins")
@@ -785,6 +988,7 @@ let private propertyTests =
           Expect.isError (FileTools.parseEdit """{"path":"a","old_string":"x","new_string":"x"}""") "identical edits"
           Expect.isError (FileTools.parseEdit """{"path":"a","old_string":"","new_string":"x"}""") "empty old_string"
           Expect.isError (FileTools.parseRead """{"path":"a","offset":0}""") "offsets start at 1"
+          Expect.isError (FileTools.parseRead """{"path":"a","offset":"2"}""") "wrong JSON types are refused"
           Expect.isError (FileTools.parseWrite """{"path":"a"}""") "content is required"
 
           match FileTools.parseRead """{"path":"a"}""" with
@@ -812,10 +1016,29 @@ let private propertyTests =
 
           Expect.isError
               (parse """{"content":[{"type":"image","data":"%%%","mimeType":"image/png"}]}""")
-              "invalid base64" ]
+              "invalid base64"
+
+          Expect.isError
+              (parse """{"content":[{"type":"text","text":"\ud800"}]}""")
+              "an unpaired surrogate is invalid text"
+
+      testCase "MCP media limits apply to the decoded byte count"
+      <| fun () ->
+          let encoded = Convert.ToBase64String(Array.zeroCreate<byte> (20 * 1024 * 1024 + 1))
+
+          let response =
+              JsonSerializer.SerializeToElement
+                  {| content =
+                      [| {| ``type`` = "image"
+                            mimeType = "image/png"
+                            data = encoded |} |] |}
+
+          match McpToolAdapters.resultItems response with
+          | Error reason -> Expect.stringContains reason "20971520-byte limit" "decoded payload limit"
+          | Ok _ -> failtest "An oversized decoded payload was accepted." ]
 
 let tests =
     testList
         "tool adapters"
         [ testList "unit" (propertyTests @ readTests @ editTests @ targetTests @ skillTests @ mcpTests)
-          testList "integration" shellTests ]
+          testList "integration" (fifoTests @ shellTests) ]

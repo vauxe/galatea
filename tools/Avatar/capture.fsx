@@ -195,8 +195,7 @@ let binaryFiles =
 
 writeJson
     "manifest.json"
-    {| schemaVersion = 1
-       capturedUtc = DateTimeOffset.UtcNow
+    {| capturedUtc = DateTimeOffset.UtcNow
        model = modelPath
        modelSha256 = hashFile modelPath
        modelName = model.Name

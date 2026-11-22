@@ -43,7 +43,7 @@ let tests =
               Expect.isFalse
                   (ClientKeys.actions |> List.collect _.keys |> List.exists isFunctionKey)
                   "no binding uses F1 through F12"
-          testCase "load ignores legacy display flags"
+          testCase "preferences reads enforce the byte limit and UTF-8"
           <| fun () ->
               temporary (fun root ->
                   let path = Path.Combine(root, "preferences.json")
@@ -53,24 +53,45 @@ let tests =
                       ClientPreferences.defaults
                       "a missing file uses defaults"
 
-                  File.WriteAllText(path, """{"appearance":"dark","color_enabled":false,"simple_symbols":true}""")
-
-                  let migrated = ClientPreferences.load path |> ok
+                  let atLimit = "{}" + String.replicate (65_536 - 2) " "
+                  File.WriteAllText(path, atLimit)
 
                   Expect.equal
-                      migrated
+                      (ClientPreferences.load path |> ok)
                       ClientPreferences.defaults
-                      "legacy appearance, color_enabled, and simple_symbols are ignored cleanly"
+                      "valid preferences at the byte limit load"
 
-                  let p = TerminalTheme.createForBackground None
+                  File.WriteAllText(path, atLimit + " ")
 
                   Expect.equal
-                      p.Accent
-                      (Indexed 6uy)
-                      "legacy color_enabled=false on disk never disables semantic colors"
+                      (ClientPreferences.load path)
+                      (Error "Preferences exceed 64 KiB.")
+                      "one extra byte is refused"
+
+                  File.WriteAllBytes(path, [| 0xFFuy |])
+
+                  Expect.equal
+                      (ClientPreferences.load path)
+                      (Error "Preferences must be valid UTF-8.")
+                      "malformed UTF-8 fails before JSON decoding"
 
                   File.WriteAllText(path, "{broken")
-                  Expect.isError (ClientPreferences.load path) "invalid preferences visible")
+                  Expect.isError (ClientPreferences.load path) "invalid preferences visible"
+
+                  if not (OperatingSystem.IsWindows()) then
+                      let target = Path.Combine(root, "target.json")
+                      File.WriteAllText(target, "{}")
+                      File.Delete path
+                      File.CreateSymbolicLink(path, target) |> ignore
+
+                      for targetExists in [ true; false ] do
+                          if not targetExists then
+                              File.Delete target
+
+                          Expect.equal
+                              (ClientPreferences.load path)
+                              (Error "Preferences file cannot be a link.")
+                              "links are refused even if the target is missing")
           testCase "missing fields use defaults and removed or malformed fields are rejected"
           <| fun () ->
               temporary (fun root ->
@@ -82,7 +103,14 @@ let tests =
                       ClientPreferences.defaults
                       "empty file uses defaults"
 
-                  for removed in [ "status_fields"; "mouse_auto_copy"; "bindings"; "reasoning_collapsed" ] do
+                  for removed in
+                      [ "status_fields"
+                        "mouse_auto_copy"
+                        "bindings"
+                        "reasoning_collapsed"
+                        "appearance"
+                        "color_enabled"
+                        "simple_symbols" ] do
                       File.WriteAllText(path, "{\"" + removed + "\":null}")
 
                       match ClientPreferences.load path with

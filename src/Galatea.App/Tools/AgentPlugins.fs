@@ -1,7 +1,6 @@
 namespace Galatea.App.Tools
 
 open System
-open System.Collections.Generic
 open System.IO
 open System.Text
 open System.Text.Json
@@ -25,7 +24,6 @@ type PluginNotice =
 type ActivatedPlugin =
     { selection: string
       name: string
-      manifestDigest: ContentDigest
       skillsDirectory: string option }
 
 type PluginActivation =
@@ -47,13 +45,6 @@ module AgentPlugins =
     let private invalidPlugin selection reason =
         Error(AgentPluginsFailure.InvalidPlugin(selection + ": " + reason))
 
-    let private isLink (path: string) =
-        try
-            File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> false
-
     let private validName (value: string) =
         value.Length >= 1
         && value.Length <= 64
@@ -68,18 +59,6 @@ module AgentPlugins =
                || character = '-'
                || character = '.')
 
-    let private requireUniqueProperties selection path (value: JsonElement) =
-        let names = HashSet<string>(StringComparer.Ordinal)
-
-        value.EnumerateObject()
-        |> Seq.tryPick (fun property ->
-            if names.Add property.Name then
-                None
-            else
-                Some(sprintf "%s contains duplicate field '%s'" path property.Name))
-        |> Option.map (invalidPlugin selection)
-        |> Option.defaultValue (Ok())
-
     let private requireString selection path (value: JsonElement) =
         match StrictJson.text value with
         | Some text -> Ok text
@@ -89,18 +68,16 @@ module AgentPlugins =
         if value.ValueKind <> JsonValueKind.Object then
             invalidPlugin selection "plugin.json.author must be an object"
         else
-            requireUniqueProperties selection "plugin.json.author" value
-            |> Result.bind (fun () ->
-                value.EnumerateObject()
-                |> Seq.tryPick (fun property ->
-                    if property.Name <> "name" && property.Name <> "email" && property.Name <> "url" then
-                        Some(sprintf "plugin.json.author.%s is not recognized" property.Name)
-                    elif property.Value.ValueKind <> JsonValueKind.String then
-                        Some(sprintf "plugin.json.author.%s must be a string" property.Name)
-                    else
-                        None)
-                |> Option.map (invalidPlugin selection)
-                |> Option.defaultValue (Ok()))
+            value.EnumerateObject()
+            |> Seq.tryPick (fun property ->
+                if property.Name <> "name" && property.Name <> "email" && property.Name <> "url" then
+                    Some(sprintf "plugin.json.author.%s is not recognized" property.Name)
+                elif property.Value.ValueKind <> JsonValueKind.String then
+                    Some(sprintf "plugin.json.author.%s must be a string" property.Name)
+                else
+                    None)
+            |> Option.map (invalidPlugin selection)
+            |> Option.defaultValue (Ok())
 
     let private validateKeywords selection (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Array then
@@ -114,112 +91,99 @@ module AgentPlugins =
             Ok()
 
     let private validateManifest selection (root: JsonElement) =
-        if root.ValueKind <> JsonValueKind.Object then
-            invalidPlugin selection "plugin.json must contain an object"
-        else
-            requireUniqueProperties selection "plugin.json" root
-            |> Result.bind (fun () ->
-                match root.TryGetProperty "$schema", root.TryGetProperty "name" with
-                | (true, schema), (true, name) ->
-                    requireString selection "plugin.json.$schema" schema
-                    |> Result.bind (fun schemaValue ->
-                        if schemaValue <> manifestSchema then
-                            invalidPlugin selection "plugin.json.$schema targets an unsupported Agent Plugins version"
-                        else
-                            requireString selection "plugin.json.name" name)
-                    |> Result.bind (fun nameValue ->
-                        if validName nameValue then
-                            Ok nameValue
-                        else
-                            invalidPlugin selection "plugin.json.name is not a valid Agent Plugins package name")
-                | (false, _), _ -> invalidPlugin selection "plugin.json.$schema is required"
-                | _, (false, _) -> invalidPlugin selection "plugin.json.name is required")
-            |> Result.bind (fun name ->
-                let known =
-                    set
-                        [ "$schema"
-                          "name"
-                          "version"
-                          "description"
-                          "author"
-                          "homepage"
-                          "repository"
-                          "license"
-                          "keywords"
-                          "extensions" ]
+        (match root.TryGetProperty "$schema", root.TryGetProperty "name" with
+         | (true, schema), (true, name) ->
+             requireString selection "plugin.json.$schema" schema
+             |> Result.bind (fun schemaValue ->
+                 if schemaValue <> manifestSchema then
+                     invalidPlugin selection "plugin.json.$schema targets an unsupported Agent Plugins version"
+                 else
+                     requireString selection "plugin.json.name" name)
+             |> Result.bind (fun nameValue ->
+                 if validName nameValue then
+                     Ok nameValue
+                 else
+                     invalidPlugin selection "plugin.json.name is not a valid Agent Plugins package name")
+         | (false, _), _ -> invalidPlugin selection "plugin.json.$schema is required"
+         | _, (false, _) -> invalidPlugin selection "plugin.json.name is required")
+        |> Result.bind (fun name ->
+            let known =
+                set
+                    [ "$schema"
+                      "name"
+                      "version"
+                      "description"
+                      "author"
+                      "homepage"
+                      "repository"
+                      "license"
+                      "keywords"
+                      "extensions" ]
 
-                let fatal =
+            let fatal =
+                root.EnumerateObject()
+                |> Seq.tryPick (fun property ->
+                    match property.Name with
+                    | "version"
+                    | "description"
+                    | "homepage"
+                    | "repository"
+                    | "license" when property.Value.ValueKind <> JsonValueKind.String ->
+                        Some(sprintf "plugin.json.%s must be a string" property.Name)
+                    | "author" ->
+                        match validateAuthor selection property.Value with
+                        | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
+                        | Error failure -> Some(failure.Message)
+                        | Ok() -> None
+                    | "keywords" ->
+                        match validateKeywords selection property.Value with
+                        | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
+                        | Error failure -> Some(failure.Message)
+                        | Ok() -> None
+                    | _ -> None)
+
+            match fatal with
+            | Some message -> Error(AgentPluginsFailure.InvalidPlugin message)
+            | None ->
+                let notices =
                     root.EnumerateObject()
-                    |> Seq.tryPick (fun property ->
-                        match property.Name with
-                        | "version"
-                        | "description"
-                        | "homepage"
-                        | "repository"
-                        | "license" when property.Value.ValueKind <> JsonValueKind.String ->
-                            Some(sprintf "plugin.json.%s must be a string" property.Name)
-                        | "author" ->
-                            match validateAuthor selection property.Value with
-                            | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
-                            | Error failure -> Some(failure.Message)
-                            | Ok() -> None
-                        | "keywords" ->
-                            match validateKeywords selection property.Value with
-                            | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
-                            | Error failure -> Some(failure.Message)
-                            | Ok() -> None
-                        | _ -> None)
+                    |> Seq.choose (fun property ->
+                        if property.Name = "extensions" && property.Value.ValueKind <> JsonValueKind.Object then
+                            Some
+                                { selection = selection
+                                  subject = "plugin.json.extensions"
+                                  reason = "the non-object field was ignored" }
+                        elif not (Set.contains property.Name known) then
+                            Some
+                                { selection = selection
+                                  subject = "plugin.json." + property.Name
+                                  reason = "the unknown field was ignored" }
+                        else
+                            None)
+                    |> Seq.toList
 
-                match fatal with
-                | Some message -> Error(AgentPluginsFailure.InvalidPlugin message)
-                | None ->
-                    let notices =
-                        root.EnumerateObject()
-                        |> Seq.choose (fun property ->
-                            if property.Name = "extensions" && property.Value.ValueKind <> JsonValueKind.Object then
-                                Some
-                                    { selection = selection
-                                      subject = "plugin.json.extensions"
-                                      reason = "the non-object field was ignored" }
-                            elif not (Set.contains property.Name known) then
-                                Some
-                                    { selection = selection
-                                      subject = "plugin.json." + property.Name
-                                      reason = "the unknown field was ignored" }
-                            else
-                                None)
-                        |> Seq.toList
-
-                    Ok(name, notices))
+                Ok(name, notices))
 
     let private loadManifest selection pluginRoot =
         let source = Path.Combine(pluginRoot, "plugin.json")
 
         if not (File.Exists source) then
             invalidPlugin selection "plugin.json is missing or is not a regular file"
-        elif isLink source then
+        elif HostFilePath.isLink source then
             invalidPlugin selection "plugin.json must not be a link"
         else
             try
                 let bytes = BoundedIO.readDirectFile maximumManifestBytes "plugin manifest" source
-                let text = UTF8Encoding(false, true).GetString bytes
 
-                let options =
-                    JsonDocumentOptions(
-                        AllowTrailingCommas = false,
-                        CommentHandling = JsonCommentHandling.Disallow,
-                        MaxDepth = 64
-                    )
-
-                use document = JsonDocument.Parse(text, options)
-
-                validateManifest selection document.RootElement
-                |> Result.map (fun (name, notices) -> name, ContentDigest.compute bytes, notices)
+                Utf8.decode bytes
+                |> StrictJson.parseObject "plugin.json"
+                |> Result.mapError (fun reason -> AgentPluginsFailure.InvalidPlugin(selection + ": " + reason))
+                |> Result.bind (validateManifest selection)
             with
             | :? DecoderFallbackException -> invalidPlugin selection "plugin.json must be strict UTF-8"
-            | :? JsonException as failure -> invalidPlugin selection ("plugin.json is invalid: " + failure.Message)
             | :? InvalidDataException as failure -> invalidPlugin selection failure.Message
             | :? IOException as failure -> invalidPlugin selection failure.Message
+            | :? NotSupportedException as failure -> invalidPlugin selection failure.Message
             | :? UnauthorizedAccessException as failure -> invalidPlugin selection failure.Message
 
     let private fixedComponents selection pluginRoot =
@@ -227,9 +191,9 @@ module AgentPlugins =
         let mcp = Path.Combine(pluginRoot, "mcp.json")
 
         let skillsDirectory, skillNotices =
-            if Directory.Exists skills && not (isLink skills) then
+            if Directory.Exists skills && not (HostFilePath.isLink skills) then
                 Some skills, []
-            elif File.Exists skills || Directory.Exists skills || isLink skills then
+            elif File.Exists skills || Directory.Exists skills || HostFilePath.isLink skills then
                 None,
                 [ { selection = selection
                     subject = "skills"
@@ -238,11 +202,11 @@ module AgentPlugins =
                 None, []
 
         let mcpNotices =
-            if File.Exists mcp && not (isLink mcp) then
+            if File.Exists mcp && not (HostFilePath.isLink mcp) then
                 [ { selection = selection
                     subject = "mcp.json"
                     reason = "MCP components are not activated by this skills-only client" } ]
-            elif File.Exists mcp || Directory.Exists mcp || isLink mcp then
+            elif File.Exists mcp || Directory.Exists mcp || HostFilePath.isLink mcp then
                 [ { selection = selection
                     subject = "mcp.json"
                     reason = "the fixed component path is not a regular file and was ignored" } ]
@@ -259,16 +223,15 @@ module AgentPlugins =
 
             if not (Directory.Exists pluginRoot) then
                 invalidPlugin selection "the selected package directory is missing"
-            elif isLink pluginRoot then
+            elif HostFilePath.isLink pluginRoot then
                 invalidPlugin selection "the selected package directory must not be a link"
             else
                 loadManifest selection pluginRoot
-                |> Result.map (fun (name, digest, manifestNotices) ->
+                |> Result.map (fun (name, manifestNotices) ->
                     let skillsDirectory, componentNotices = fixedComponents selection pluginRoot
 
                     { selection = selection
                       name = name
-                      manifestDigest = digest
                       skillsDirectory = skillsDirectory },
                     manifestNotices @ componentNotices)
 
@@ -279,7 +242,7 @@ module AgentPlugins =
             invalidDirectory "plugin selections must be unique"
         elif not (Directory.Exists pluginsRoot) then
             invalidDirectory "the plugins directory is missing"
-        elif isLink pluginsRoot then
+        elif HostFilePath.isLink pluginsRoot then
             invalidDirectory "the plugins directory must not be a link"
         else
             let rec collect plugins notices =

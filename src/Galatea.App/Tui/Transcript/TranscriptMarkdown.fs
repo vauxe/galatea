@@ -29,7 +29,7 @@ module internal TranscriptMarkdown =
     // An unfinished fenced block can keep only its opener in Span. Its
     // retained physical lines are the authoritative extent of a top-level code
     // body. Container code needs its own prefix mapping; keep that parser path.
-    let blockEnd (block: Block) =
+    let private blockEnd (block: Block) =
         match block with
         | :? FencedCodeBlock as fence when fence.Lines.Count > 0 && (fence.Parent :? MarkdownDocument) ->
             let last = fence.Lines.Lines[fence.Lines.Count - 1]
@@ -78,7 +78,7 @@ module internal TranscriptMarkdown =
                          link = "" } |]
 
     /// Cells of a code line with the token of each character.
-    let codeCells (line: string) baseOffset (tokens: TokenKind array) =
+    let private codeCells (line: string) baseOffset (tokens: TokenKind array) =
         clusters line baseOffset
         |> Array.map (fun cell ->
             let index = cell.sourceStart - baseOffset
@@ -231,7 +231,7 @@ module internal TranscriptMarkdown =
 
         result.ToArray()
 
-    let splitLines (source: string) =
+    let private splitLines (source: string) =
         let lines = ResizeArray<string * int * bool>()
         let mutable start = 0
 
@@ -613,43 +613,9 @@ module internal TranscriptMarkdown =
                       lineStart = if isPresentation then -1 else offset
                       lineEnd = if isPresentation then -1 else offset + line.Length })
         |> Array.choose id
-        |> Array.toList
 
     let prepareEntry (entry: TranscriptEntry) =
-        if entry.kind = Source then
-            let source = entry.text.Split('\n')
-            let mutable offset = 0
-
-            // A file preview is highlighted by its content (a diff) or its path.
-            let language =
-                if CodeHighlight.isDiff entry.text then
-                    Some CodeHighlight.diffLanguage
-                else
-                    CodeHighlight.forPath entry.id
-
-            let mutable highlight = CodeHighlight.Normal
-
-            source
-            |> Array.mapi (fun index line ->
-                let start = offset
-                offset <- offset + line.Length + 1
-
-                let cells =
-                    match language with
-                    | Some lexer ->
-                        let tokens, next = CodeHighlight.line lexer highlight line
-                        highlight <- next
-                        codeCells line start tokens
-                    | None -> clusters line start
-
-                { cells = cells
-                  breakAfter = index < source.Length - 1
-                  horizontal = true
-                  style = Code
-                  lineStart = start
-                  lineEnd = start + line.Length })
-            |> Array.toList
-        elif entry.kind = UserMessage || entry.kind = Shell then
+        if entry.kind = UserMessage || entry.kind = Shell then
             let lines = entry.text.Split('\n')
             let mutable offset = 0
 
@@ -664,6 +630,5 @@ module internal TranscriptMarkdown =
                   style = Prose
                   lineStart = start
                   lineEnd = start + line.Length })
-            |> Array.toList
         else
             classifyLines entry.text

@@ -1,18 +1,12 @@
 namespace Galatea.Protocol
 
 open System
-open System.IO
 open System.Text.Json
-open System.Text.Json.Nodes
 open System.Text.Json.Serialization
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
-
-/// The host and its clients must run the same protocol version.
-module WireProtocol =
-    let version = 9L
 
 /// Where a message goes. A selector names a root Session; a new Session needs `workdir`
 /// and can choose its model. An existing Session is addressed by its ID alone.
@@ -26,8 +20,7 @@ type Message =
       target: MessageTarget
       text: string
       attachments: string list
-      context_only: bool
-      capture: ShellCapture option }
+      context_only: bool }
 
 module Message =
     let private ofSelector pick message =
@@ -78,6 +71,7 @@ module Request =
         | Request.Control _
         | Request.Message _ -> "accepted"
         | Request.ReadHistory _ -> "history"
+        | Request.Settings(_, SettingsRequest.Capabilities _) -> "capabilities"
         | Request.Settings _ -> "settings"
         | Request.Sessions _ -> "sessions"
         | Request.Rename _ -> "renamed"
@@ -109,7 +103,13 @@ type ProblemCode =
         member this.key = this.key
 
         static member parse value =
-            WireCases.tryParse<ProblemCode> "is not a known problem code." value
+            match value with
+            | "invalid_request" -> Ok ProblemCode.InvalidRequest
+            | "refused" -> Ok ProblemCode.Refused
+            | "too_large" -> Ok ProblemCode.TooLarge
+            | "unavailable" -> Ok ProblemCode.Unavailable
+            | "internal" -> Ok ProblemCode.Internal
+            | _ -> Error "is not a known problem code."
 
 type ProtocolProblem =
     { id: string option
@@ -119,21 +119,22 @@ type ProtocolProblem =
 
 [<RequireQualifiedAccess>]
 type Notification =
-    | History of id: string * reply: HistoryReply
-    | Settings of id: string * snapshot: SettingsSnapshot
-    | Host of HostSnapshot
+    | History of id: string * items: HistoryReply
+    | Settings of id: string * items: SettingsSnapshot
+    | Host of host: HostSnapshot
     | Accepted of id: string * session: string * input: string * sequence: int64
-    | Session of SessionSnapshot
+    | Session of snapshot: SessionSnapshot
     /// A stored message: new input, a model turn, a tool result, a summary, or a notice.
-    | Message of MessageSnapshot
+    | Message of message: MessageSnapshot
     /// A task changed state.
-    | Task of TaskSnapshot
+    | Task of task: TaskSnapshot
     /// Provisional text of the model step that follows message `after`, replaced by the stored turn.
     | Delta of session: string * after: string option * reasoning: bool * text: string
-    | Problem of ProtocolProblem
+    | Problem of problem: ProtocolProblem
+    | StartupNotice of instance: string * index: int * text: string
     | Quitting of id: string
-    | Sessions of id: string * page: SessionPage
-    | Capabilities of id: string * page: CapabilityPage
+    | Sessions of id: string * items: SessionPage
+    | Capabilities of id: string * items: CapabilityPage
     | Renamed of id: string * session: string
 
 module Response =
@@ -143,7 +144,7 @@ module Response =
         | Notification.Accepted(id, _, _, _) -> Some(id, Some "accepted")
         | Notification.Settings(id, _) -> Some(id, Some "settings")
         | Notification.Sessions(id, _) -> Some(id, Some "sessions")
-        | Notification.Capabilities(id, _) -> Some(id, Some "settings")
+        | Notification.Capabilities(id, _) -> Some(id, Some "capabilities")
         | Notification.Renamed(id, _) -> Some(id, Some "renamed")
         | Notification.Quitting id -> Some(id, Some "quitting")
         | Notification.Problem { id = Some id } -> Some(id, None)
@@ -199,8 +200,7 @@ module RequestWire =
           attachments: string list option
           model: string option
           reasoning_effort: string option
-          context_only: bool option
-          capture: ShellCapture option }
+          context_only: bool option }
 
     type Rename =
         { kind: string
@@ -249,6 +249,7 @@ module Protocol =
 
             match selector, sessionId with
             | Some selector, None ->
+                do! RequestChecks.modelOptions wire.model wire.reasoning_effort
                 return MessageTarget.Selector(selector, wire.workdir, wire.model, wire.reasoning_effort)
             | None, Some id ->
                 do!
@@ -265,26 +266,13 @@ module Protocol =
             let! wire = StrictJson.decodeElement<RequestWire.Submit> root
             let! target = messageTarget wire
 
-            do!
-                match wire.capture with
-                | Some capture when
-                    RequestChecks.utf8Length (HostJson.serialize capture)
-                    |> Option.forall (fun length -> length > 16_384)
-                    ->
-                    Error "$.capture metadata exceeds 16 KiB."
-                | _ -> Ok()
-
-            let contextOnly = defaultArg wire.context_only false
-            do! check (wire.capture.IsNone || contextOnly) "$.capture requires context_only."
-
             return
                 Request.Message
                     { id = id
                       target = target
                       text = wire.text
                       attachments = defaultArg wire.attachments []
-                      context_only = contextOnly
-                      capture = wire.capture }
+                      context_only = defaultArg wire.context_only false }
         }
 
     let private requestCases id =
@@ -336,94 +324,16 @@ module Protocol =
                 | Error text -> problem (Some id) text
 
     let decode maximumBytes (line: string) : Result<Request, ProtocolProblem> =
-        match RequestChecks.utf8Length line with
-        | None -> problem None "Input is not valid UTF-8 text."
-        | Some length when length > maximumBytes -> problem None "Input line exceeds its byte limit."
-        | Some _ ->
-            try
-                use document = JsonDocument.Parse line
-                decodeRoot document.RootElement
-            with :? JsonException as failure ->
-                problem None failure.Message
+        match
+            RequestChecks.parseLine
+                maximumBytes
+                "Input is not valid UTF-8 text."
+                "Input line exceeds its byte limit."
+                line
+        with
+        | Error detail -> problem None detail
+        | Ok document ->
+            use document = document
+            decodeRoot document.RootElement
 
-    let encode notification =
-        let root =
-            match notification with
-            | Notification.Session snapshot -> (HostJson.serializeToNode snapshot |> nonNull).AsObject()
-            | _ -> JsonObject()
-
-        let text = JsonOut.text root
-        let number = JsonOut.int64 root
-        let optional = JsonOut.optText root
-
-        match notification with
-        | Notification.Quitting id ->
-            text "kind" "quitting"
-            text "id" id
-        | Notification.Host host ->
-            text "kind" "host"
-            number "protocol_version" WireProtocol.version
-            text "instance" host.instance
-
-            text
-                "mode"
-                (if host.mode = HostMode.Standalone then
-                     "standalone"
-                 else
-                     "shared")
-        | Notification.Accepted(id, session, input, sequence) ->
-            text "kind" "accepted"
-            text "id" id
-            text "session" session
-            text "input" input
-            number "sequence" sequence
-        | Notification.Session _ -> text "kind" "session"
-        | Notification.Message message ->
-            text "kind" "message"
-            root["message"] <- HostJson.serializeToNode message
-        | Notification.Task task ->
-            text "kind" "task"
-            root["task"] <- HostJson.serializeToNode task
-        | Notification.Delta(session, after, reasoning, body) ->
-            text "kind" "delta"
-            text "session" session
-            optional "after" after
-            text "content_kind" (if reasoning then "reasoning" else "text")
-            text "text" body
-        | Notification.Settings(id, snapshot) ->
-            text "kind" "settings"
-            text "id" id
-            root["items"] <- HostJson.serializeToNode snapshot
-        | Notification.History(id, reply) ->
-            text "kind" "history"
-            text "id" id
-            text "view" (HistoryReply.view reply)
-            root.Add("items", HistoryReply.encode reply)
-        | Notification.Sessions(id, page) ->
-            text "kind" "sessions"
-            text "id" id
-            root.Add("items", SessionPage.encode page)
-        | Notification.Capabilities(id, page) ->
-            text "kind" "settings"
-            text "id" id
-            root["items"] <- HostJson.serializeToNode page
-        | Notification.Renamed(id, session) ->
-            text "kind" "renamed"
-            text "id" id
-            root["items"] <- HostJson.serializeToNode {| session = session |}
-        | Notification.Problem problem ->
-            text "kind" "problem"
-            optional "id" problem.id
-            optional "session" problem.session
-            text "code" problem.code.key
-            text "text" problem.text
-
-        root.ToJsonString()
-
-/// Oversized lines drain by default so the next read starts at a frame boundary.
-/// With drainOversizedLine=false, the caller must stop reading after overflow.
-type LineReader(stream: Stream, maximumBytes: int, ?drainOversizedLine: bool) =
-    let reader =
-        Galatea.App.Common.BoundedLineReader(stream, maximumBytes, ?drainOversizedLine = drainOversizedLine)
-
-    member _.Read(cancellation: CancellationToken) = reader.Read cancellation
+    let encode (notification: Notification) = HostJson.serialize notification

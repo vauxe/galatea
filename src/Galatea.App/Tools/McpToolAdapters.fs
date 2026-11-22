@@ -2,7 +2,6 @@ namespace Galatea.App.Tools
 
 open System
 open System.IO
-open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -14,9 +13,11 @@ module McpToolAdapters =
     [<Literal>]
     let private maximumMediaBytes = 20 * 1024 * 1024
 
-    // Duplicate of the private connection owner in McpTools.fs; delete that copy with McpTools.fs.
-    // One live client per mount. When its transport has closed, the next call connects again and repeats the
-    // initialize handshake. The catalog discovered at startup stays frozen, as for an expired HTTP session.
+    type private ConnectionState =
+        | Disconnected
+        | Connecting of McpClient
+        | Ready of McpClient
+
     type private Connection(options: McpMountOptions, connect: unit -> McpClient, first: McpClient) =
         let own (client: McpClient) =
             let release = lazy (client.dispose ())
@@ -25,93 +26,104 @@ module McpToolAdapters =
                 dispose = fun () -> release.Value }
 
         let gate = new SemaphoreSlim(1, 1)
-        let mutable current = own first
-        let mutable closed = 0
+        let stateGate = obj ()
+        let mutable current = Ready(own first)
+        let activity = McpLifetime("MCP mount", gate.Dispose)
+
+        let replace state =
+            let previous = current
+            current <- state
+            previous
+
+        let dispose =
+            function
+            | Ready client
+            | Connecting client -> client.dispose ()
+            | Disconnected -> ()
 
         let cleanup =
-            lazy
-                (let failures = ResizeArray<exn>()
+            lazy (activity.Close(fun () -> lock stateGate (fun () -> replace Disconnected) |> dispose))
 
-                 let dispose client =
-                     try
-                         client.dispose ()
-                     // boundary: Disposal collects every client failure and reports them together.
-                     with failure ->
-                         failures.Add failure
+        let publish state =
+            lock stateGate (fun () ->
+                if activity.IsClosed then
+                    false
+                else
+                    current <- state
+                    true)
 
-                 let before = Volatile.Read(&current)
-                 // Interrupt a replacement handshake before waiting for its gate.
-                 dispose before
-                 gate.Wait()
+        let ready () =
+            lock stateGate (fun () ->
+                ObjectDisposedException.ThrowIf(activity.IsClosed, "MCP mount")
 
-                 try
-                     if not (obj.ReferenceEquals(before, current)) then
-                         dispose current
-                 finally
-                     gate.Release() |> ignore
-
-                 if failures.Count > 0 then
-                     raise (AggregateException(failures)))
-
-        let requireOpen () =
-            if Volatile.Read(&closed) <> 0 then
-                raise (ObjectDisposedException "MCP mount")
+                match current with
+                | Ready client when not (client.isClosed ()) -> Some client
+                | _ -> None)
 
         member _.Client(cancellation: CancellationToken) =
             task {
                 cancellation.ThrowIfCancellationRequested()
-                requireOpen ()
+                use _active = activity.Enter()
 
-                if not ((Volatile.Read(&current)).isClosed ()) then
-                    return Volatile.Read(&current)
-                else
+                match ready () with
+                | Some client -> return client
+                | None ->
                     do! gate.WaitAsync cancellation
 
                     try
-                        requireOpen ()
-
-                        if current.isClosed () then
-                            current.dispose ()
+                        match ready () with
+                        | Some client -> return client
+                        | None ->
+                            lock stateGate (fun () -> replace Disconnected) |> dispose
                             cancellation.ThrowIfCancellationRequested()
-                            requireOpen ()
                             let next = connect () |> own
-                            Volatile.Write(&current, next)
-                            // Publishing before initialize gives Close ownership of the new client.
-                            if Volatile.Read(&closed) <> 0 then
+
+                            if not (publish (Connecting next)) then
                                 next.dispose ()
-                                requireOpen ()
+                                raise (ObjectDisposedException "MCP mount")
 
-                            do! McpDiscovery.initialize options.discoveryTimeout next cancellation
+                            try
+                                do! McpDiscovery.initialize options.discoveryTimeout next cancellation
 
-                        requireOpen ()
-                        return current
+                                if not (publish (Ready next)) then
+                                    raise (ObjectDisposedException "MCP mount")
+
+                                return next
+                            finally
+                                lock stateGate (fun () ->
+                                    match current with
+                                    | Connecting _ -> current <- Disconnected
+                                    | _ -> ())
                     finally
                         gate.Release() |> ignore
             }
 
-        member _.Close() =
-            Interlocked.Exchange(&closed, 1) |> ignore
-            cleanup.Value
+        member _.Close() = cleanup.Value
 
     [<RequireQualifiedAccess>]
     type internal Item =
         | Text of string
-        | Media of mediaType: string * bytes: byte array
+        | Image of byte array
+        | Audio of mediaType: string * bytes: byte array
 
     let private stringProperty (name: string) (item: JsonElement) =
         match item.TryGetProperty name with
-        | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
+        | true, value -> StrictJson.text value
         | _ -> None
 
-    let private decodeMedia label (mediaType: string) (encoded: string) =
+    let private decodeMedia label (encoded: string) =
         if int64 encoded.Length > int64 maximumMediaBytes / 3L * 4L + 8L then
             Error $"%s{label} exceeds the %d{maximumMediaBytes}-byte limit."
         else
             try
-                Ok(Convert.FromBase64String encoded)
+                let bytes = Convert.FromBase64String encoded
+
+                if bytes.Length > maximumMediaBytes then
+                    Error $"%s{label} exceeds the %d{maximumMediaBytes}-byte limit."
+                else
+                    Ok bytes
             with :? FormatException ->
                 Error $"%s{label} contains invalid base64."
-        |> Result.map (fun bytes -> Item.Media(mediaType, bytes))
 
     let private item (value: JsonElement) : Result<Item, string> =
         if value.ValueKind <> JsonValueKind.Object then
@@ -124,7 +136,13 @@ module McpToolAdapters =
                 |> Option.defaultValue (Error "MCP text content requires string field 'text'.")
             | Some("image" | "audio" as kind) ->
                 match stringProperty "data" value, stringProperty "mimeType" value with
-                | Some data, Some mediaType -> decodeMedia ("MCP " + kind) mediaType data
+                | Some data, Some mediaType ->
+                    decodeMedia ("MCP " + kind) data
+                    |> Result.map (fun bytes ->
+                        if kind = "image" then
+                            Item.Image bytes
+                        else
+                            Item.Audio(mediaType, bytes))
                 | _ -> Error $"MCP %s{kind} content requires string fields 'data' and 'mimeType'."
             // Resources and later content kinds are shown to the model as their JSON.
             | Some _ -> Ok(Item.Text(value.GetRawText()))
@@ -179,24 +197,31 @@ module McpToolAdapters =
         | "audio/flac" -> ".flac"
         | _ -> ".bin"
 
-    let private parts (context: ToolContext) (name: string) items =
+    let private parts prepareImage (context: ToolContext) (name: string) items =
         items
-        |> List.map (function
-            | Item.Text text -> Part.Text text
-            | Item.Media(mediaType, bytes) ->
-                let saved = context.save (name + extension mediaType) bytes
+        |> ResultWorkflow.traverse (function
+            | Item.Text text -> Ok(fun () -> Part.Text text)
+            | Item.Image bytes ->
+                prepareImage bytes
+                |> Result.map (fun (mediaType, prepared) ->
+                    fun () -> Part.Image(context.save (name + extension mediaType) prepared, mediaType))
+            | Item.Audio(mediaType, bytes) ->
+                Ok(fun () ->
+                    let (FileRef file) = context.save (name + extension mediaType) bytes
+                    Part.Text $"The tool returned %s{mediaType} content, saved as %s{file}."))
+        |> Result.map (List.map (fun save -> save ()))
 
-                if mediaType.StartsWith("image/", StringComparison.Ordinal) then
-                    Part.Image(saved, mediaType)
-                else
-                    let (FileRef file) = saved
-                    Part.Text $"The tool returned %s{mediaType} content, saved as %s{file}.")
-
-    let private adapter (connection: Connection) (declaration: McpDiscovery.MountedDeclaration) : ToolAdapter =
+    let private adapter
+        prepareImage
+        source
+        (connection: Connection)
+        (declaration: McpDiscovery.MountedDeclaration)
+        : ToolAdapter =
         { spec =
             { name = declaration.publicName
               description = declaration.description
               schema = McpDiscovery.schemaText declaration }
+          source = source
           kind = ToolKind.External
           inlineWait = TimeSpan.FromSeconds 30.
           target = fun _ arguments -> ToolJson.parseAnyObject arguments |> Result.map (fun _ -> Target.Nothing)
@@ -227,7 +252,8 @@ module McpToolAdapters =
                                     items
                                     |> List.choose (function
                                         | Item.Text text -> Some text
-                                        | Item.Media _ -> None)
+                                        | Item.Image _
+                                        | Item.Audio _ -> None)
                                     |> String.concat "\n"
 
                                 return
@@ -238,7 +264,10 @@ module McpToolAdapters =
                                             text
                                     )
                             | Ok(false, []) -> return Outcome.Returned [ Part.Text "(no content)" ]
-                            | Ok(false, items) -> return Outcome.Returned(parts context declaration.serverName items)
+                            | Ok(false, items) ->
+                                match parts prepareImage context declaration.serverName items with
+                                | Ok parts -> return Outcome.Returned parts
+                                | Error reason -> return Outcome.Unknown reason
                         with :? McpSessionExpiredException as failure ->
                             return Outcome.Failed failure.Message
                 } }
@@ -248,21 +277,26 @@ module McpToolAdapters =
         { tools: ToolAdapter list
           close: unit -> unit }
 
-    let internal mountClient (options: McpMountOptions) (connect: unit -> McpClient) (cancellation: CancellationToken) =
+    let internal mountClient
+        prepareImage
+        (options: McpMountOptions)
+        (connect: unit -> McpClient)
+        (cancellation: CancellationToken)
+        =
         task {
             cancellation.ThrowIfCancellationRequested()
             let first = connect ()
-            // Discovery names tools `<prefix>_<tool>`, so this prefix yields `mcp__<server>__<tool>`.
-            let prefix = "mcp__" + options.prefix + "_"
+            let prefix = "mcp__" + options.prefix
             let! declarations = McpDiscovery.discoverClient prefix options.discoveryTimeout first cancellation
             let connection = Connection(options, connect, first)
 
             return
-                { tools = declarations |> List.map (adapter connection)
+                { tools =
+                    declarations
+                    |> List.map (adapter prepareImage ("MCP: " + options.prefix) connection)
                   close = connection.Close }
         }
 
-    // Duplicate of McpTools.credential, without Core text types; delete that copy with McpTools.fs.
     let private credential auth =
         match auth with
         | None -> Ok None
@@ -273,7 +307,7 @@ module McpToolAdapters =
             |> ResultWorkflow.ofOption "MCP credential environment variable is missing."
         | Some(McpAuth.File path) ->
             let bytes = BoundedIO.readFile 16_384 "MCP credential file" path
-            Ok(Some((UTF8Encoding(false, true).GetString bytes).Trim()))
+            Ok(Some((Utf8.decode bytes).Trim()))
         |> Result.bind McpHttpClient.validateCredential
 
     let private connect (options: McpMountOptions) () =
@@ -286,7 +320,7 @@ module McpToolAdapters =
                 credential options.auth |> Result.defaultWith (InvalidDataException >> raise))
 
     /// Connects to one server and discovers its tools. Startup failures are an `Error`.
-    let mount (options: McpMountOptions) (cancellation: CancellationToken) : Task<Result<Mount, string>> =
+    let mount prepareImage (options: McpMountOptions) (cancellation: CancellationToken) : Task<Result<Mount, string>> =
         task {
             try
                 cancellation.ThrowIfCancellationRequested()
@@ -299,7 +333,7 @@ module McpToolAdapters =
                 match authorization with
                 | Error reason -> return Error reason
                 | Ok _ ->
-                    let! mounted = mountClient options (connect options) cancellation
+                    let! mounted = mountClient prepareImage options (connect options) cancellation
                     return Ok mounted
             with
             | :? OperationCanceledException as failure when

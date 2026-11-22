@@ -69,6 +69,7 @@ let private sessionNotice id selector title state _runningCalls =
           preview = ""
           parent = None
           state = state
+          stepping = state = SessionRunState.Running
           binding =
             { model = "echo"
               reasoning_effort = None
@@ -128,7 +129,7 @@ let private clickText (presentation: TestPresentation) (label: string) =
     let line = row + 1
     presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
 
-let private withClientPreferences (preferences: ClientPreferences option) check =
+let private withClientAt workdir (preferences: ClientPreferences option) check =
     task {
         if not (OperatingSystem.IsWindows()) then
             use peer = new ClientConnectionFixture()
@@ -162,7 +163,7 @@ let private withClientPreferences (preferences: ClientPreferences option) check 
                             copies.Enqueue text
                             Ok())
                         (prefRoot |> Option.map snd)
-                        (Path.GetTempPath())
+                        workdir
                         "main"
                         connection
                         cancellation.Token
@@ -205,6 +206,9 @@ let private withClientPreferences (preferences: ClientPreferences option) check 
                         Directory.Delete(dir, true))
     }
 
+let private withClientPreferences preferences check =
+    withClientAt (Path.GetTempPath()) preferences check
+
 let private withClient check = withClientPreferences None check
 
 let tests =
@@ -212,7 +216,38 @@ let tests =
         "client journeys"
         [ testList
               "integration"
-              [ testCaseTask "offline footer offers reconnect instead of an unavailable Send action"
+              [ testCaseTask "typing @ lists local paths before further input"
+                <| fun () ->
+                    task {
+                        let workspace = Directory.CreateTempSubdirectory("galatea-completion-")
+
+                        try
+                            File.WriteAllText(Path.Combine(workspace.FullName, "first.txt"), "")
+                            File.WriteAllText(Path.Combine(workspace.FullName, "second.txt"), "")
+
+                            do!
+                                withClientAt workspace.FullName None (fun presentation reader writer _ _ token ->
+                                    task {
+                                        presentation.Push("@")
+                                        do! presentation.WaitFor("first.txt", token) |> waitUnit
+                                        do! presentation.WaitFor("second.txt", token) |> waitUnit
+
+                                        presentation.Push("se")
+                                        do! presentation.WaitForAbsent("first.txt", token) |> waitUnit
+                                        do! presentation.WaitFor("second.txt", token) |> waitUnit
+                                        presentation.Push("\r")
+
+                                        do!
+                                            eventually presentation token "the completed path in the draft" (fun () ->
+                                                presentation.FocusedEditor |> Option.map fst = Some "@second.txt ")
+
+                                        do! expectNoUserRequest reader writer token
+                                    })
+                        finally
+                            workspace.Delete(true)
+                    }
+
+                testCaseTask "offline footer offers reconnect instead of an unavailable Send action"
                 <| fun () ->
                     task {
                         do!
@@ -1076,6 +1111,7 @@ let tests =
                                           preview = ""
                                           parent = None
                                           state = SessionRunState.Waiting
+                                          stepping = false
                                           binding =
                                             { model = "echo"
                                               reasoning_effort = Some "high"
@@ -1088,7 +1124,7 @@ let tests =
                                                   text = "Execute external command?"
                                                   options = [ "Deny"; "Approve once" ] }
                                           root = "sess-gate"
-                                          head = None
+                                          head = Some "a1"
                                           budget_limit = None
                                           instance = "fixture"
                                           tokens_charged = 0L
@@ -1122,7 +1158,6 @@ let tests =
                                                     "call-approve"
                                                     "shell"
                                                     TaskRunState.Waiting
-                                                    None
                                             ))
                                             cancellation
 
@@ -1213,6 +1248,7 @@ let tests =
                                           preview = ""
                                           parent = None
                                           state = SessionRunState.Running
+                                          stepping = true
                                           binding =
                                             { model = "echo"
                                               reasoning_effort = Some "high"
@@ -1262,8 +1298,17 @@ let tests =
                                             presentation.ScreenContains "◇ Root session"
                                             && not (presentation.ScreenContains "Root session › Verifier worker"))
 
-                                    // Open Config via '/config': test live Filter, 1-level Esc/Ctrl+C step-back, and orthogonal Left/Right + Enter tabs.
-                                    presentation.Push("/config\r")
+                                    presentation.Push("/config")
+                                    do! presentation.WaitFor("▍ Settings", cancellation) |> waitUnit
+                                    presentation.Push("\t")
+                                    do! presentation.WaitForEditorCursor(9, cancellation)
+
+                                    Expect.equal
+                                        presentation.FocusedEditor
+                                        (Some("/Settings", 9))
+                                        "Tab completes the alias in place"
+
+                                    presentation.Push("\t")
 
                                     do!
                                         presentation.WaitForFocusedMetric(
@@ -1273,7 +1318,13 @@ let tests =
 
                                     // Up once from Row 0 (Scope) reaches Filter input; typing filters live.
                                     presentation.Push("\u001b[A")
-                                    do! presentation.WaitForFocusedMetric("settings:entry:Filter", cancellation)
+
+                                    do!
+                                        presentation.WaitForFocusedMetric(
+                                            "settings:entry:settings-filter",
+                                            cancellation
+                                        )
+
                                     presentation.Push("effort")
 
                                     do!
@@ -1331,7 +1382,7 @@ let tests =
                                     presentation.Push("\u001b[A\r")
                                     do! presentation.WaitFor("╭─ Filter ─", cancellation) |> waitUnit
                                     do! presentation.WaitFor("╭─ Edit · Model · Session ─", cancellation) |> waitUnit
-                                    do! presentation.WaitForFocusedMetric("settings:entry:model", cancellation)
+                                    do! presentation.WaitForFocusedMetric("settings:entry:session:model", cancellation)
 
                                     Expect.isTrue
                                         (presentation.ScreenContains "Global · Provider")
@@ -1353,9 +1404,9 @@ let tests =
 
                                     // Up twice reaches active tab [◂Config▸]; Right immediately switches submenu to Tools without needing Enter!
                                     presentation.Push("\u001b[A\u001b[A")
-                                    do! presentation.WaitForFocusedMetric("settings:button:Config", cancellation)
+                                    do! presentation.WaitForFocusedMetric("settings:button:tab:settings", cancellation)
                                     presentation.Push("\u001b[C")
-                                    do! presentation.WaitForFocusedMetric("tools:button:Tools", cancellation)
+                                    do! presentation.WaitForFocusedMetric("tools:button:tab:tools", cancellation)
 
                                     Expect.isTrue
                                         (presentation.ScreenContains "╭─ Allowed tools ─"
@@ -1364,7 +1415,7 @@ let tests =
 
                                     // Left twice switches directly to Status; clicking Copy full status shows ✓ Copied. inside Status!
                                     presentation.Push("\u001b[D\u001b[D")
-                                    do! presentation.WaitForFocusedMetric("status:button:Status", cancellation)
+                                    do! presentation.WaitForFocusedMetric("status:button:tab:status", cancellation)
                                     clickText presentation "Copy full status"
                                     do! presentation.WaitFor("✓ Copied.", cancellation) |> waitUnit
 
@@ -1373,7 +1424,7 @@ let tests =
                                     do! presentation.WaitForFocusedRegion("composer", cancellation)
 
                                     Expect.isNone
-                                        (presentation.Bounds "status:button:Status")
+                                        (presentation.Bounds "status:button:tab:status")
                                         "Top-level Status closed to composer"
                                 })
                     }
@@ -1390,6 +1441,7 @@ let tests =
                                           preview = ""
                                           parent = None
                                           state = SessionRunState.Idle
+                                          stepping = false
                                           binding =
                                             { model = "echo"
                                               reasoning_effort = Some "high"
@@ -1464,17 +1516,19 @@ let tests =
                         { name = name
                           description = description
                           disabledReason = None
-                          run = ignore }
+                          action = name }
 
                     let completion =
-                        CommandCompletion()
-                            .UpdateQuery(
-                                "copy",
-                                [ choice "notice details" "Read or copy the complete notice"
-                                  choice "copy" "Copy the latest reply" ]
-                            )
+                        CommandCompletion.empty
+                        |> CommandCompletion.updateQuery
+                            "copy"
+                            [ choice "notice details" "Read or copy the complete notice"
+                              choice "copy" "Copy the latest reply" ]
 
-                    Expect.equal (completion.Selected |> Option.map _.name) (Some "copy") "Enter selects exact copy"
+                    Expect.equal
+                        (CommandCompletion.selected completion |> Option.map _.name)
+                        (Some "copy")
+                        "Enter selects exact copy"
                 testCase "link parsing keeps paths and line numbers, accepts web URLs, rejects other schemes"
                 <| fun _ ->
                     Expect.equal

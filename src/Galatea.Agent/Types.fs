@@ -43,10 +43,17 @@ type Outcome =
 [<RequireQualifiedAccess>]
 type TaskState =
     | Pending
-    /// A permission prompt is open.
-    | Waiting
+    | WaitingForPermission of directory: string
+    | WaitingForAnswer
     | Running
     | Done of Outcome
+
+module TaskState =
+    let isWaiting =
+        function
+        | TaskState.WaitingForPermission _
+        | TaskState.WaitingForAnswer -> true
+        | _ -> false
 
 [<RequireQualifiedAccess>]
 type StopReason =

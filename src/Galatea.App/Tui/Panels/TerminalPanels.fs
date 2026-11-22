@@ -6,107 +6,63 @@ open Galatea.Protocol
 
 open PanelControls
 
-type TerminalPanels(actions: TerminalPanelActions) =
-    let details = PanelDetailsCache()
-
-    static member IsSelfScrolling(name: PanelKind) =
+module internal TerminalPanels =
+    let isSelfScrolling name =
         name = PanelKind.Sessions
         || name = PanelKind.Question
         || name = PanelKind.Rewind
         || name = PanelKind.Item
         || name = PanelKind.Diagnostics
-        || name = PanelKind.Setup
-        || name = PanelKind.Model
 
-    member _.ClearToolDetailsCache() = details.Clear()
-
-    member _.Render
-        (
-            state: ClientSnapshot,
-            ?panel: ClientPanel,
-            ?pageId: int64,
-            ?width: int,
-            ?height: int,
-            ?unread: bool,
-            ?prepareReader: ReaderKey -> TranscriptState -> unit
-        ) : Element =
-        let panel =
-            match panel |> Option.orElse state.panel with
-            | Some active -> active
-            | None -> invalidOp "TerminalPanels.Render requires an active panel."
-
-        let pageId =
-            pageId
-            |> Option.orElse state.activePanel
-            |> Option.defaultValue panel.viewIdentity
-
-        if panel.name <> PanelKind.Diagnostics then
-            details.Clear()
-
+    let render dispatch palette state (panel: ClientPanel) width height currentReader prepareReader =
         let frame =
             { state = state
               panel = panel
-              pageId = pageId
-              width = max 1 (defaultArg width 68)
+              width = width
               height = height
-              unread = unread
               prepareReader = prepareReader
-              actions = actions
-              details = details
-              palette = actions.palette ()
-              rows = ResizeArray<Element>() }
+              currentReader = currentReader
+              dispatch = dispatch
+              palette = palette }
 
-        renderHeading frame
-        renderMissingMetadata frame
+        let header = renderHeading frame @ renderMissingMetadata frame
 
-        let panel = frame.panel
-        let rows = frame.rows
-
-        match panel.state with
-        | PanelState.Reference _ -> ReferencePanel.view frame
-        | PanelState.Question _ -> QuestionPanel.view frame
-        | PanelState.Item
-        | PanelState.Diagnostics -> ItemPanel.view frame
-        | PanelState.Notice -> NoticePanel.view frame
-        | PanelState.Status -> StatusPanel.view frame
-        | PanelState.Help -> HelpPanel.view frame
-        | PanelState.Rename -> RenamePanel.view frame
-        | PanelState.Sessions _ -> SessionsPanel.view frame
-        | PanelState.Search _ -> HistorySearchPanel.view frame
-        | PanelState.Model _ -> ModelPanel.view frame
-        | PanelState.Settings _ -> SettingsPanel.view frame
-        | PanelState.Setup _ -> SetupPanel.view frame
-        | PanelState.Rewind _ -> RewindPanel.view frame
-        | PanelState.Close -> ClosePanel.view frame
-        | PanelState.Leave -> LeavePanel.view frame
-        | PanelState.Call -> CallPanel.view frame
-        | PanelState.Budget -> BudgetPanel.view frame
-        | PanelState.Tools -> ToolsPanel.view frame
+        let body =
+            match panel.state with
+            | PanelState.Reference _ -> ReferencePanel.view frame
+            | PanelState.Question question -> QuestionPanel.view frame question
+            | PanelState.Item _
+            | PanelState.Diagnostics _ -> ItemPanel.view frame
+            | PanelState.Notice -> NoticePanel.view frame
+            | PanelState.Status -> StatusPanel.view frame
+            | PanelState.Help -> HelpPanel.view frame
+            | PanelState.Rename -> RenamePanel.view frame
+            | PanelState.Sessions browser -> SessionsPanel.view frame header browser
+            | PanelState.Search page -> HistorySearchPanel.view frame page
+            | PanelState.Settings(settings, _, _) -> SettingsPanel.view frame settings
+            | PanelState.Rewind -> RewindPanel.view frame
+            | PanelState.Close -> ClosePanel.view frame
+            | PanelState.Leave -> LeavePanel.view frame
+            | PanelState.Call id -> CallPanel.view frame id
+            | PanelState.Budget -> BudgetPanel.view frame
+            | PanelState.Tools -> ToolsPanel.view frame
 
         let cycleDeck delta =
             let deck =
                 match panel.name with
                 | PanelKind.Status
                 | PanelKind.Settings
-                | PanelKind.Model
-                | PanelKind.Setup
                 | PanelKind.Tools
                 | PanelKind.Budget -> [| PanelKind.Status; PanelKind.Settings; PanelKind.Tools; PanelKind.Budget |]
                 | _ -> [||]
 
             if deck.Length > 1 then
-                let currentTab =
-                    match panel.name with
-                    | PanelKind.Model
-                    | PanelKind.Setup -> PanelKind.Settings
-                    | other -> other
-
-                let idx = Array.tryFindIndex ((=) currentTab) deck |> Option.defaultValue 0
+                let idx = Array.findIndex ((=) panel.name) deck
                 let nextTab = deck[(idx + delta + deck.Length) % deck.Length]
                 renderDispatch frame (ClientAction.SwitchPanel nextTab)
 
         let content =
-            Ui.vertical (List.ofSeq rows)
+            Ui.vertical (header @ body)
             |> Ui.fillWidth
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureNavigation bindings
@@ -115,7 +71,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 bindings.Bind("Alt+[", fun () -> cycleDeck -1)
                 bindings.Bind("Alt+]", fun () -> cycleDeck 1))
 
-        if TerminalPanels.IsSelfScrolling panel.name then
-            content |> Ui.scroll |> Ui.key (PanelControlKey.scroll panel.name "content")
+        if isSelfScrolling panel.name then
+            content
+            |> Ui.scroll
+            |> Ui.key (PanelControlKey.scroll panel.name PanelScroll.Content)
         else
             content

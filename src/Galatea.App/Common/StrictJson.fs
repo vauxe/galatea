@@ -40,6 +40,7 @@ module StrictJson =
         | Leaf of (string -> JsonElement -> string option)
         | Option of Shape
         | Record of required: string array * byName: Dictionary<string, Shape>
+        | TaggedUnion of tag: string * cases: Map<string, Shape>
         | StringMap of Shape
         | Sequence of Shape
         | Deferred of Type
@@ -103,9 +104,7 @@ module StrictJson =
             |> Seq.tryPick (fun (i, item) -> noDuplicates $"%s{path}[%d{i}]" item)
         | _ -> None
 
-    let private shapes = ConcurrentDictionary<Type, Shape>()
-
-    let rec private buildShape (visiting: Type list) (target: Type) : Shape =
+    let rec private buildShape unionFormat (visiting: Type list) (target: Type) : Shape =
         if target = typeof<JsonElement> then
             RawElement
         elif target = typeof<string> then
@@ -119,30 +118,30 @@ module StrictJson =
         elif target = typeof<float> then
             Leaf floatLeaf
         elif isOption target then
-            Option(buildShape visiting (target.GetGenericArguments()[0]))
+            Option(buildShape unionFormat visiting (target.GetGenericArguments()[0]))
         elif target.GetCustomAttribute<JsonConverterAttribute>() <> null then
             Leaf noDuplicates
+        elif List.contains target visiting then
+            Deferred target
         elif FSharpType.IsRecord(target, true) then
-            if List.contains target visiting then
-                Deferred target
-            else
-                let next = target :: visiting
-                let byName = Dictionary<string, Shape>(StringComparer.Ordinal)
-                let required = ResizeArray<string>()
+            Record(recordShape unionFormat (target :: visiting) (FSharpType.GetRecordFields(target, true)))
+        elif
+            unionFormat |> Option.isSome
+            && FSharpType.IsUnion(target, true)
+            && not (typeof<IEnumerable>.IsAssignableFrom target)
+        then
+            let tag, caseName = Option.get unionFormat
 
-                for prop in FSharpType.GetRecordFields(target, true) do
-                    let name =
-                        match prop.GetCustomAttribute<JsonPropertyNameAttribute>() with
-                        | null -> prop.Name
-                        | attr -> attr.Name
+            let cases =
+                FSharpType.GetUnionCases(target, true)
+                |> Array.map (fun case ->
+                    let fields = case.GetFields()
+                    let required, byName = recordShape unionFormat (target :: visiting) fields
+                    byName.Add(tag, Leaf stringLeaf)
+                    caseName case.Name, Record(Array.append [| tag |] required, byName))
+                |> Map.ofArray
 
-                    let ft = prop.PropertyType
-                    byName[name] <- buildShape next ft
-
-                    if not (isOption ft) && ft <> typeof<JsonElement> then
-                        required.Add name
-
-                Record(required.ToArray(), byName)
+            TaggedUnion(tag, cases)
         elif typeof<IEnumerable>.IsAssignableFrom target then
             let item = elementType target
 
@@ -150,16 +149,41 @@ module StrictJson =
                 genericIs item typedefof<KeyValuePair<_, _>>
                 && item.GetGenericArguments()[0] = typeof<string>
             then
-                StringMap(buildShape visiting (item.GetGenericArguments()[1]))
+                StringMap(buildShape unionFormat visiting (item.GetGenericArguments()[1]))
             else
-                Sequence(buildShape visiting item)
+                Sequence(buildShape unionFormat visiting item)
         else
             Leaf noDuplicates
 
-    let private shapeOf (target: Type) : Shape =
-        shapes.GetOrAdd(target, Func<Type, Shape>(buildShape []))
+    and private recordShape unionFormat visiting (fields: PropertyInfo array) =
+        let byName = Dictionary<string, Shape>(StringComparer.Ordinal)
+        let required = ResizeArray<string>()
 
-    let rec private validate (path: string) (element: JsonElement) (shape: Shape) : string option =
+        for prop in fields do
+            let name =
+                match prop.GetCustomAttribute<JsonPropertyNameAttribute>() with
+                | null -> prop.Name
+                | attr -> attr.Name
+
+            let ft = prop.PropertyType
+            byName[name] <- buildShape unionFormat visiting ft
+
+            if not (isOption ft) && ft <> typeof<JsonElement> then
+                required.Add name
+
+        required.ToArray(), byName
+
+    /// The text of a string element. Text with an unpaired surrogate escape is not valid text.
+    let text (element: JsonElement) =
+        if element.ValueKind = JsonValueKind.String then
+            try
+                JsonSerializer.Deserialize<string>(element, options) |> Option.ofObj
+            with :? JsonException ->
+                None
+        else
+            None
+
+    let rec private validate shapeOf (path: string) (element: JsonElement) (shape: Shape) : string option =
         let checkObject (seen: HashSet<string>) onProperty =
             if element.ValueKind <> JsonValueKind.Object then
                 wrongType path
@@ -175,30 +199,44 @@ module StrictJson =
 
         match shape with
         | RawElement -> noDuplicates path element
-        | Deferred target -> validate path element (shapeOf target)
+        | Deferred target -> validate shapeOf path element (shapeOf target)
         | _ when element.ValueKind = JsonValueKind.Null -> Some(path + " cannot be null")
-        | Option inner -> validate path element inner
+        | Option inner -> validate shapeOf path element inner
         | Leaf check -> check path element
+        | TaggedUnion(tag, cases) ->
+            if element.ValueKind <> JsonValueKind.Object then
+                wrongType path
+            else
+                let memberPath = path + "." + tag
+
+                match element.TryGetProperty tag with
+                | false, _ -> Some(memberPath + " is required")
+                | true, value when value.ValueKind = JsonValueKind.String ->
+                    match text value |> Option.bind cases.TryFind with
+                    | Some shape -> validate shapeOf path element shape
+                    | None -> Some(memberPath + " is not a known case")
+                | _ -> wrongType memberPath
         | Record(required, byName) ->
             let seen = HashSet<string>(StringComparer.Ordinal)
 
             checkObject seen (fun next prop ->
                 match byName.TryGetValue prop.Name with
                 | false, _ -> Some(next + " is not a known field")
-                | true, fieldShape -> validate next prop.Value fieldShape)
+                | true, fieldShape -> validate shapeOf next prop.Value fieldShape)
             |> Option.orElseWith (fun () ->
                 required
                 |> Array.tryFind (seen.Contains >> not)
                 |> Option.map (fun name -> path + "." + name + " is required"))
         | StringMap itemShape ->
-            checkObject (HashSet<string>(StringComparer.Ordinal)) (fun next prop -> validate next prop.Value itemShape)
+            checkObject (HashSet<string>(StringComparer.Ordinal)) (fun next prop ->
+                validate shapeOf next prop.Value itemShape)
         | Sequence itemShape ->
             if element.ValueKind <> JsonValueKind.Array then
                 wrongType path
             else
                 element.EnumerateArray()
                 |> Seq.indexed
-                |> Seq.tryPick (fun (i, item) -> validate $"%s{path}[%d{i}]" item itemShape)
+                |> Seq.tryPick (fun (i, item) -> validate shapeOf $"%s{path}[%d{i}]" item itemShape)
 
     let private tryWireReason (failure: exn | null) =
         Option.ofObj failure
@@ -213,32 +251,32 @@ module StrictJson =
         failure.Data[wireReasonKey] <- reason
         failure
 
+    type internal Decoder(options: JsonSerializerOptions, ?unionFormat: string * (string -> string)) =
+        let shapes = ConcurrentDictionary<Type, Shape>()
+
+        let shapeOf (target: Type) =
+            shapes.GetOrAdd(target, Func<Type, Shape>(buildShape unionFormat []))
+
+        member _.Decode<'T>(element: JsonElement) : Result<'T, string> =
+            match validate shapeOf "$" element (shapeOf typeof<'T>) with
+            | Some message -> Error message
+            | None ->
+                try
+                    Ok(JsonSerializer.Deserialize(element, typeof<'T>, options) |> unbox<'T>)
+                with :? JsonException as failure ->
+                    let path = failure.Path |> Option.ofObj |> Option.defaultValue "$"
+
+                    match
+                        tryWireReason failure
+                        |> Option.orElseWith (fun () -> tryWireReason failure.InnerException)
+                    with
+                    | Some reason -> Error(path + " " + reason)
+                    | None -> Error(path + " has the wrong value type")
+
+    let private decoder = Decoder options
+
     /// Decode an element that an outer decoder has already parsed.
-    let decodeElement<'T> (element: JsonElement) : Result<'T, string> =
-        match validate "$" element (shapeOf typeof<'T>) with
-        | Some message -> Error message
-        | None ->
-            try
-                Ok(JsonSerializer.Deserialize(element, typeof<'T>, options) |> unbox<'T>)
-            with :? JsonException as failure ->
-                let path = failure.Path |> Option.ofObj |> Option.defaultValue "$"
-
-                match
-                    tryWireReason failure
-                    |> Option.orElseWith (fun () -> tryWireReason failure.InnerException)
-                with
-                | Some reason -> Error(path + " " + reason)
-                | None -> Error(path + " has the wrong value type")
-
-    /// The text of a string element. Text with an unpaired surrogate escape is not valid text.
-    let text (element: JsonElement) =
-        if element.ValueKind = JsonValueKind.String then
-            try
-                JsonSerializer.Deserialize<string>(element, options) |> Option.ofObj
-            with :? JsonException ->
-                None
-        else
-            None
+    let decodeElement<'T> (element: JsonElement) = decoder.Decode<'T> element
 
     /// Decode a JSON text. Repeated members are reported, with their path, when the element is decoded.
     let decode<'T> (json: string) : Result<'T, string> =
@@ -248,22 +286,26 @@ module StrictJson =
         with :? JsonException ->
             Error "$ is not valid JSON"
 
-    /// Parse external JSON text that must be a JSON object with no repeated members or invalid UTF-16 names.
-    let parseObject (kind: string) (raw: string | null) : Result<JsonElement, string> =
+    /// Parse external JSON with unique members and valid UTF-16 names.
+    let internal parseElement (kind: string) (raw: string | null) : Result<JsonElement, string> =
         match Option.ofObj raw with
         | None -> Error(kind + " must be valid JSON")
         | Some raw ->
             try
-                let root =
-                    JsonSerializer.Deserialize(raw, typeof<JsonElement>, strictElementOptions)
-                    |> unbox<JsonElement>
-
-                if root.ValueKind <> JsonValueKind.Object then
-                    Error(kind + " must be a JSON object")
-                else
-                    Ok root
+                JsonSerializer.Deserialize(raw, typeof<JsonElement>, strictElementOptions)
+                |> unbox<JsonElement>
+                |> Ok
             with :? JsonException ->
                 Error(kind + " must be valid JSON")
+
+    /// Parse external JSON text that must be a JSON object.
+    let parseObject (kind: string) (raw: string | null) : Result<JsonElement, string> =
+        parseElement kind raw
+        |> Result.bind (fun root ->
+            if root.ValueKind = JsonValueKind.Object then
+                Ok root
+            else
+                Error(kind + " must be a JSON object"))
 
     /// Decode a Base64-encoded JSON cursor under a byte limit.
     let decodeCursor<'T> (maximumBytes: int) (name: string) (value: string) : Result<'T, string> =
@@ -309,15 +351,6 @@ module StrictJson =
                 | Some(_, decodeCase) -> decodeCase root
                 | None -> Error($"$.%s{tag} must be one of: " + (cases |> List.map fst |> String.concat ", "))
             | [ _ ] -> Error($"$.%s{tag} has the wrong value type")
-
-    /// Decode an object whose string member `tag` selects the case decoder.
-    /// Each case decoder receives the whole object, so its record includes the tag member.
-    let decodeTagged (tag: string) (cases: (string * (JsonElement -> Result<'T, string>)) list) (json: string) =
-        try
-            use document = JsonDocument.Parse json
-            decodeTaggedElement tag cases document.RootElement
-        with :? JsonException ->
-            Error "$ is not valid JSON"
 
     /// Move an error from a nested decoder under the member that held its element.
     let under (path: string) (message: string) =

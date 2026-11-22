@@ -3,17 +3,9 @@ namespace Galatea.Protocol
 open System
 open System.Text
 open System.Text.Json
-open System.Text.Json.Nodes
+open System.Text.Json.Serialization
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
-
-module internal JsonOut =
-    let text (root: JsonObject) (name: string) (value: string) = root[name] <- JsonValue.Create value
-    let optText root name value = value |> Option.iter (text root name)
-    let int64 (root: JsonObject) (name: string) (value: int64) = root[name] <- JsonValue.Create value
-    let optInt64 root name value = value |> Option.iter (int64 root name)
-    let int32 (root: JsonObject) (name: string) (value: int) = root[name] <- JsonValue.Create value
-    let flag (root: JsonObject) (name: string) (value: bool) = root[name] <- JsonValue.Create value
 
 /// Checks shared by the client request decoders. Every error starts with its JSON path.
 module internal RequestChecks =
@@ -26,6 +18,24 @@ module internal RequestChecks =
         with :? EncoderFallbackException ->
             None
 
+    let parseLine maximumBytes invalidText tooLarge (line: string) =
+        let size =
+            if int64 line.Length * 4L > int64 maximumBytes then
+                match utf8Length line with
+                | None -> Error invalidText
+                | Some length when length > maximumBytes -> Error tooLarge
+                | Some _ -> Ok()
+            else
+                Ok()
+
+        size
+        |> Result.bind (fun () ->
+            try
+                Ok(JsonDocument.Parse line)
+            with
+            | :? ArgumentException -> Error invalidText
+            | :? JsonException as failure -> Error failure.Message)
+
     let isBlank (value: string) = String.IsNullOrWhiteSpace value
 
     let identity (path: string) (value: string) =
@@ -37,8 +47,12 @@ module internal RequestChecks =
         check (not (isBlank value)) (path + " must be nonempty.")
         |> Result.map (fun () -> value)
 
-    let blankToNone (value: string option) =
-        value |> Option.filter (fun text -> text <> "")
+    let modelOptions model effort =
+        result {
+            let! _ = model |> traverseOption (nonBlank "$.model")
+            let! _ = effort |> traverseOption (nonBlank "$.reasoning_effort")
+            return ()
+        }
 
     /// An optional integer inside `minimum..maximum`; an absent value takes `fallback`.
     let bounded (path: string) (fallback: int64) (minimum: int64) (maximum: int64) (value: int64 option) =
@@ -68,39 +82,6 @@ module internal RequestChecks =
             |> ofOption (path + " must be valid text.")
             |> Result.map Some
         | _ -> Error(path + " must be text or null.")
-
-
-/// Checks shared by the host reply decoders. Every error starts with its JSON path.
-module internal ReplyChecks =
-    let at (path: string) (name: string) = path + "." + name
-
-    let atIndex (path: string) (index: int) = path + "[" + string<int> index + "]"
-
-    /// Decodes an object element under `path`; any other value is an error.
-    let wire<'T> (path: string) (element: JsonElement) : Result<'T, string> =
-        if element.ValueKind = JsonValueKind.Object then
-            StrictJson.decodeMember<'T> path element
-        else
-            Error(path + " must be an object")
-
-    let nonBlank (path: string) (name: string) (value: string) =
-        check (not (String.IsNullOrWhiteSpace value)) (at path name + " must not be empty.")
-        |> Result.map (fun () -> value)
-
-    let nonnegative (path: string) (name: string) (value: int64) =
-        check (value >= 0L) (at path name + " must be a nonnegative integer.")
-        |> Result.map (fun () -> value)
-
-    /// Applies `decode` to each item with the item's indexed path.
-    let traverseAt (path: string) (name: string) (decode: string -> 'a -> Result<'b, string>) (items: 'a list) =
-        items
-        |> List.indexed
-        |> traverse (fun (index, item) -> decode (atIndex (at path name) index) item)
-
-    let nonBlankCursor (path: string) (name: string) (cursor: string option) =
-        match cursor with
-        | Some value when String.IsNullOrWhiteSpace value -> Error(at path name + " must not be empty.")
-        | _ -> Ok cursor
 
 
 /// Stable filters for an authorized, paged Session listing.
@@ -153,7 +134,9 @@ module SessionsQuery =
 
             let! state =
                 wire.state
-                |> traverseOption (WireCases.tryParse<SessionRunState> "$.state is not a known Session state.")
+                |> traverseOption (fun value ->
+                    SessionRunState.tryOfKey value
+                    |> ofOption "$.state is not a known Session state.")
 
             return
                 { session_id = wire.session_id
@@ -166,72 +149,25 @@ module SessionsQuery =
                   page_size = pageSize }
         }
 
-    let toJson id (query: SessionsQuery) =
-        let root = JsonObject()
-        JsonOut.text root "kind" "sessions"
-        JsonOut.text root "id" id
-        JsonOut.optText root "session_id" query.session_id
-        JsonOut.optText root "query" query.query
-        JsonOut.optText root "directory" query.directory
-        JsonOut.optText root "state" (query.state |> Option.map _.key)
-        JsonOut.optText root "cursor" query.cursor
+    let encode id (query: SessionsQuery) =
+        let wire: SessionsWire.Query =
+            { kind = "sessions"
+              id = id
+              query = query.query
+              session_id = query.session_id
+              directory = query.directory
+              state = query.state |> Option.map _.key
+              include_ended = if query.include_ended then Some true else None
+              attention_only = if query.attention_only then Some true else None
+              cursor = query.cursor
+              page_size = query.page_size |> Option.map int64 }
 
-        if query.include_ended then
-            JsonOut.flag root "include_ended" true
+        HostJson.serialize wire
 
-        if query.attention_only then
-            JsonOut.flag root "attention_only" true
-
-        query.page_size |> Option.iter (JsonOut.int32 root "page_size")
-        root
-
-type HistoryPart =
-    { kind: ContentPartKind
-      text: string option
-      digest: string option
-      media_type: string option
-      byte_length: int64 option
-      preview: string option }
-
-/// What a client shows for a tool Call. The host derives it from the tool; absent members have no value.
 type ToolSummary =
     { action: string
       subject: string option
-      outcome: string option
-      detail: string option }
-
-/// A user shell command run by a client, with its captured outcome.
-/// `output_offset` and `output_length` locate the command output in the sourced message text.
-type ShellCapture =
-    { command: string option
-      directory: string option
-      host: string option
-      exit_code: int option
-      interrupted: bool option
-      captured: bool option
-      truncated: bool option
-      output_kind: string option
-      screen_omitted: bool option
-      partial: bool option
-      problem: string option
-      output_offset: int option
-      output_length: int option }
-
-module ShellCapture =
-    let empty =
-        { command = None
-          directory = None
-          host = None
-          exit_code = None
-          interrupted = None
-          captured = None
-          truncated = None
-          output_kind = None
-          screen_omitted = None
-          partial = None
-          problem = None
-          output_offset = None
-          output_length = None }
+      outcome: string option }
 
 /// Byte ranges and history queries are decoded before client or backend state handling.
 type HistoryRange = { offset: int64; maximumBytes: int }
@@ -239,27 +175,22 @@ type HistoryRange = { offset: int64; maximumBytes: int }
 type ConversationQuery =
     { query: string option
       around: RecordId option
-      record: RecordId option
       cursor: string option
       after: int64 option
-      through: int64 option
       pageSize: int }
 
 module ConversationQuery =
     let empty =
         { query = None
           around = None
-          record = None
           cursor = None
           after = None
-          through = None
           pageSize = 20 }
 
 [<RequireQualifiedAccess>]
 type HistoryReadView =
     | InputDraft of RecordId
-    | ContentBytes of digest: string * range: HistoryRange
-    | RecordText of record: RecordId * entry: string option * field: RecordField * range: HistoryRange
+    | RecordText of record: RecordId * field: RecordField * range: HistoryRange
     | Conversation of ConversationQuery
 
 type HistoryRead =
@@ -275,23 +206,13 @@ module HistoryWire =
           session_id: string
           record: string }
 
-    type ContentBytes =
-        { kind: string
-          id: string
-          view: string
-          session_id: string
-          digest: string
-          offset: int64 option
-          maximum_bytes: int64 option }
-
     type RecordText =
         { kind: string
           id: string
           view: string
           session_id: string
           record: string
-          entry: string option
-          field: string option
+          field: RecordField option
           offset: int64 option
           maximum_bytes: int64 option }
 
@@ -302,10 +223,8 @@ module HistoryWire =
           session_id: string
           query: string option
           around: string option
-          record: string option
           cursor: string option
           after: int64 option
-          through: int64 option
           page_size: int64 option }
 
 module HistoryRead =
@@ -336,17 +255,6 @@ module HistoryRead =
                   view = HistoryReadView.InputDraft record }
         }
 
-    let private contentBytes root =
-        result {
-            let! wire = StrictJson.decodeElement<HistoryWire.ContentBytes> root
-            let! session = session wire.session_id
-            let! range = range wire.offset wire.maximum_bytes
-
-            return
-                { session = session
-                  view = HistoryReadView.ContentBytes(wire.digest, range) }
-        }
-
     let private recordText root =
         result {
             let! wire = StrictJson.decodeElement<HistoryWire.RecordText> root
@@ -354,14 +262,9 @@ module HistoryRead =
             let! record = recordId "$.record" wire.record
             let! range = range wire.offset wire.maximum_bytes
 
-            let! field =
-                match wire.field with
-                | None -> Ok RecordField.Text
-                | Some key -> RecordField.tryOfKey key |> Result.mapError ((+) "$.field ")
-
             return
                 { session = session
-                  view = HistoryReadView.RecordText(record, wire.entry, field, range) }
+                  view = HistoryReadView.RecordText(record, defaultArg wire.field RecordField.Text, range) }
         }
 
     let private conversation root =
@@ -369,9 +272,7 @@ module HistoryRead =
             let! wire = StrictJson.decodeElement<HistoryWire.Conversation> root
             let! session = session wire.session_id
             let! around = wire.around |> traverseOption (recordId "$.around")
-            let! record = wire.record |> traverseOption (recordId "$.record")
             let! after = RequestChecks.nonnegative "$.after" wire.after
-            let! through = RequestChecks.nonnegative "$.through" wire.through
             let! pageSize = RequestChecks.size "$.page_size" 20 32 wire.page_size
 
             return
@@ -380,10 +281,8 @@ module HistoryRead =
                     HistoryReadView.Conversation
                         { query = wire.query
                           around = around
-                          record = record
                           cursor = wire.cursor
                           after = after
-                          through = through
                           pageSize = pageSize } }
         }
 
@@ -391,46 +290,49 @@ module HistoryRead =
         StrictJson.decodeTaggedElement
             "view"
             [ "input_draft", inputDraft
-              "content_bytes", contentBytes
               "record_text", recordText
               "conversation", conversation ]
             root
 
-    let toJson id (request: HistoryRead) =
-        let root = JsonObject()
-        JsonOut.text root "kind" "history"
-        JsonOut.text root "id" id
-        JsonOut.text root "session_id" request.session
-
-        let range value =
-            JsonOut.int64 root "offset" value.offset
-            JsonOut.int32 root "maximum_bytes" value.maximumBytes
+    let encode id (request: HistoryRead) =
+        let kind = "history"
+        let session = request.session
 
         match request.view with
         | HistoryReadView.InputDraft record ->
-            JsonOut.text root "view" "input_draft"
-            JsonOut.text root "record" record.value
-        | HistoryReadView.ContentBytes(digest, slice) ->
-            JsonOut.text root "view" "content_bytes"
-            JsonOut.text root "digest" digest
-            range slice
-        | HistoryReadView.RecordText(record, entry, field, slice) ->
-            JsonOut.text root "view" "record_text"
-            JsonOut.text root "record" record.value
-            JsonOut.optText root "entry" entry
-            JsonOut.text root "field" field.key
-            range slice
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  view = "input_draft"
+                  session_id = session
+                  record = record.value }
+                : HistoryWire.InputDraft
+            )
+        | HistoryReadView.RecordText(record, field, range) ->
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  view = "record_text"
+                  session_id = session
+                  record = record.value
+                  field = Some field
+                  offset = Some range.offset
+                  maximum_bytes = Some(int64 range.maximumBytes) }
+                : HistoryWire.RecordText
+            )
         | HistoryReadView.Conversation query ->
-            JsonOut.text root "view" "conversation"
-            JsonOut.optText root "query" query.query
-            JsonOut.optText root "around" (query.around |> Option.map _.value)
-            JsonOut.optText root "record" (query.record |> Option.map _.value)
-            JsonOut.optText root "cursor" query.cursor
-            JsonOut.optInt64 root "after" query.after
-            JsonOut.optInt64 root "through" query.through
-            JsonOut.int32 root "page_size" query.pageSize
-
-        root
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  view = "conversation"
+                  session_id = session
+                  query = query.query
+                  around = query.around |> Option.map _.value
+                  cursor = query.cursor
+                  after = query.after
+                  page_size = Some(int64 query.pageSize) }
+                : HistoryWire.Conversation
+            )
 
 type BindingRequest =
     { model: string option
@@ -494,6 +396,7 @@ module ControlWire =
           control: string
           session: string
           model: string option
+          [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)>]
           reasoning_effort: JsonElement
           workdir: string option
           tools: string list option
@@ -515,6 +418,8 @@ module ControlRequest =
                 | _ ->
                     RequestChecks.optionalText "$.reasoning_effort" wire.reasoning_effort
                     |> Result.map Some
+
+            do! RequestChecks.modelOptions wire.model (Option.flatten effort)
 
             return
                 ControlRequest.Bind(
@@ -548,42 +453,63 @@ module ControlRequest =
               "bind", bind ]
             root
 
-    let toJson id control =
-        let root = JsonObject()
+    let encode id control =
+        let kind = "control"
 
-        let operation name session =
-            JsonOut.text root "control" name
-            JsonOut.text root "session" session
-
-        JsonOut.text root "kind" "control"
-        JsonOut.text root "id" id
+        let simple name session =
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  control = name
+                  session = session }
+                : ControlWire.Session
+            )
 
         match control with
-        | ControlRequest.Cancel session -> operation "cancel" session
-        | ControlRequest.Close session -> operation "close" session
-        | ControlRequest.Compact session -> operation "compact" session
+        | ControlRequest.Cancel session -> simple "cancel" session
+        | ControlRequest.Close session -> simple "close" session
+        | ControlRequest.Compact session -> simple "compact" session
         | ControlRequest.Rewind(session, before) ->
-            operation "rewind" session
-            JsonOut.text root "before_input" before
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  control = "rewind"
+                  session = session
+                  before_input = before }
+                : ControlWire.Rewind
+            )
         | ControlRequest.Fork(session, selector, before) ->
-            operation "fork" session
-            JsonOut.text root "selector" selector
-            JsonOut.optText root "before_input" before
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  control = "fork"
+                  session = session
+                  selector = selector
+                  before_input = before }
+                : ControlWire.Fork
+            )
         | ControlRequest.Budget(session, tokens) ->
-            operation "budget" session
-            JsonOut.int64 root "tokens" tokens
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  control = "budget"
+                  session = session
+                  tokens = tokens }
+                : ControlWire.Budget
+            )
         | ControlRequest.Bind(session, change) ->
-            operation "bind" session
-            JsonOut.optText root "model" change.model
-            JsonOut.optText root "workdir" change.workdir
-
-            change.reasoning_effort
-            |> Option.iter (fun value -> root.Add("reasoning_effort", JsonSerializer.SerializeToNode value))
-
-            change.tools
-            |> Option.iter (fun value -> root.Add("tools", JsonSerializer.SerializeToNode value))
-
-            change.permission_mode
-            |> Option.iter (fun mode -> JsonOut.text root "permission_mode" mode.key)
-
-        root
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  control = "bind"
+                  session = session
+                  model = change.model
+                  reasoning_effort =
+                    change.reasoning_effort
+                    |> Option.map HostJson.serializeToElement
+                    |> Option.defaultValue Unchecked.defaultof<JsonElement>
+                  workdir = change.workdir
+                  tools = change.tools
+                  permission_mode = change.permission_mode }
+                : ControlWire.Bind
+            )

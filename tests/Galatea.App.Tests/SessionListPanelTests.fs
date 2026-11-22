@@ -11,11 +11,12 @@ open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
+open Galatea.App.ClientPresentationFixture
 open Galatea.Terminal
 
 let rec private pageActions =
     function
-    | ClientAction.FromPage(_, actions) -> actions |> List.collect pageActions
+    | ClientAction.PanelGesture(_, actions) -> actions |> List.collect pageActions
     | action -> [ action ]
 
 let private item id parent selector activity priority lastActivity =
@@ -40,6 +41,7 @@ let private snapshot id state =
       preview = ""
       parent = None
       state = state
+      stepping = state = SessionRunState.Running
       binding =
         { model = "test"
           reasoning_effort = None
@@ -67,43 +69,29 @@ let private withSessionPanel entries check =
             let initial = ClientState.create (absolutePath "/project") "draft"
 
             let panel =
-                { saveOnClose = true
-                  view = PanelViewState.Empty
-                  viewIdentity = 0L
-                  owner = "draft"
-                  state =
-                    PanelState.create PanelKind.Sessions
-                    |> PanelState.withData (Some(ClientPanelData.Sessions(panelResponse entries)))
-                  request = None
-                  notice = None }
+                ClientPanel.create
+                    initial.selected
+                    (PanelState.Sessions
+                        { SessionBrowserState.Empty with
+                            page = Some(panelResponse entries) })
 
-            { initial with
-                activePanel = Some 1L
-                viewSequence = 1L
-                panels = initial.panels.Add(1L, panel)
-                panelStates = Map.ofList [ "draft", ConversationPanelState.empty ] }
+            { initial with panel = Some panel }
 
         let mutable invalidate = ignore
 
         let actions =
-            { target = "draft"
-              current = (fun () -> state)
-              dispatch =
+            { dispatch =
                 (fun action ->
-                    for action in pageActions action do
-                        match action with
-                        | ClientAction.SelectSession id -> selected.Enqueue id
-                        | _ -> ()
+                    let next, _ = ClientTransition.update (ClientEvent.Act action) state
 
-                    let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
+                    if next.selected <> state.selected then
+                        selected.Enqueue next.selected
+
                     state <- next
                     invalidate ())
-              palette = (fun () -> TerminalTheme.createForBackground None)
-              openLink = ignore
-              reconnect = ignore
-              revealResult = ignore }
+              palette = TerminalTheme.createForBackground None }
 
-        let panels = TerminalPanels actions
+        let panels = actions
         let presentation = TestPresentation(100, 20)
         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
@@ -112,7 +100,7 @@ let private withSessionPanel entries check =
                 presentation
                 (fun () ->
                     if state.panel.IsSome then
-                        panels.Render(state)
+                        ClientPresentationFixture.renderPanels panels state 68 18
                     else
                         Ui.empty)
                 cancellation.Token
@@ -122,16 +110,10 @@ let private withSessionPanel entries check =
         let updateRows nextEntries =
             task {
                 state <-
-                    { state with
-                        panels =
-                            state.panels
-                            |> Map.change
-                                state.activePanel.Value
-                                (Option.map (fun panel ->
-                                    { ClientPanel.withData
-                                          (Some(ClientPanelData.Sessions(panelResponse nextEntries)))
-                                          panel with
-                                        request = None })) }
+                    state
+                    |> ClientPanels.update (fun panel ->
+                        { ClientPanel.acceptSessions SessionsQuery.empty (panelResponse nextEntries) panel with
+                            request = None })
 
                 app.Invalidate()
                 return! Task.Delay(50, cancellation.Token)
@@ -140,15 +122,12 @@ let private withSessionPanel entries check =
         let updateStatus request notice =
             task {
                 state <-
-                    { state with
-                        panels =
-                            state.panels
-                            |> Map.change
-                                state.activePanel.Value
-                                (Option.map (fun panel ->
-                                    { panel with
-                                        request = request
-                                        notice = notice })) }
+                    ClientPanels.update
+                        (fun panel ->
+                            { panel with
+                                request = request
+                                notice = notice })
+                        state
 
                 app.Invalidate()
                 return! Task.Delay(50, cancellation.Token)
@@ -216,12 +195,12 @@ let tests =
                         ClientState.create (absolutePath "/project") "draft"
                         |> ClientPresentationFixture.initialize 100 24
 
-                    let source =
+                    let reader =
                         TranscriptState().SetEntries
-                            [ { id = "file"
-                                kind = TranscriptKind.Source
-                                summary = TranscriptSummary.plain ("")
-                                text = "A completed file preview."
+                            [ { id = "reply"
+                                kind = TranscriptKind.AssistantMessage
+                                summary = TranscriptSummary.plain ""
+                                text = "A completed reply."
                                 state = ItemState.Complete
                                 complete = true
                                 expanded = true } ]
@@ -232,8 +211,8 @@ let tests =
                                 { initial.interaction with
                                     readers =
                                         initial.interaction.readers
-                                            .Add(ReaderKey.Conversation "draft", source)
-                                            .Add((ReaderKey.Panel("draft", PanelKind.Item, None)), source) } }
+                                            .Add(ReaderKey.Conversation "draft", reader)
+                                            .Add((ReaderKey.Panel("draft", PanelKind.Item, None)), reader) } }
 
                     let bounds key =
                         match key with
@@ -252,15 +231,20 @@ let tests =
                         | _ -> None
 
                     let prepared =
-                        ClientPresentation.prepareReaderLayouts (initial.interaction.readers |> Map.keys) bounds initial
+                        ClientPresentation.prepareReaderLayouts
+                            (ConversationView.transcriptHeight false)
+                            (initial.interaction.readers |> Map.keys)
+                            bounds
+                            initial
 
                     let conversation = prepared.interaction.readers[ReaderKey.Conversation "draft"]
 
-                    let file =
+                    let item =
                         prepared.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Item, None))]
 
                     let repeated =
                         ClientPresentation.prepareReaderLayouts
+                            (ConversationView.transcriptHeight false)
                             (prepared.interaction.readers |> Map.keys)
                             bounds
                             prepared
@@ -274,14 +258,14 @@ let tests =
                         "conversation drawing reuses completed rows at the arranged width"
 
                     Expect.isTrue
-                        (obj.ReferenceEquals(file.Rows[0], (file.Layout(47, 15)).Rows[0]))
-                        "file drawing reuses completed rows at the arranged width"
+                        (obj.ReferenceEquals(item.Rows[0], (item.Layout(47, 15)).Rows[0]))
+                        "item drawing reuses completed rows at the arranged width"
 
                     let updated = ClientPresentationFixture.initialize 100 24 prepared
 
                     Expect.isTrue
                         (obj.ReferenceEquals(
-                            file.Rows[0],
+                            item.Rows[0],
                             updated.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Item, None))].Rows[0]
                         ))
                         "source reconciliation retains the prepared cache"
@@ -291,15 +275,10 @@ let tests =
                     let mutable dispatched = []
 
                     let actions =
-                        { target = "draft"
-                          current = (fun () -> initial)
-                          dispatch = (fun action -> dispatched <- action :: dispatched)
-                          palette = (fun () -> TerminalTheme.createForBackground None)
-                          openLink = ignore
-                          reconnect = ignore
-                          revealResult = ignore }
+                        { dispatch = (fun action -> dispatched <- action :: dispatched)
+                          palette = TerminalTheme.createForBackground None }
 
-                    let panels = TerminalPanels actions
+                    let panels = actions
 
                     for name in
                         [ PanelKind.Sessions
@@ -309,21 +288,10 @@ let tests =
                           PanelKind.Help ] do
                         let snapshot =
                             { initial with
-                                activePanel = Some 1L
-                                viewSequence = 1L
-                                panels =
-                                    Map.ofList
-                                        [ 1L,
-                                          { saveOnClose = true
-                                            view = PanelViewState.Empty
-                                            viewIdentity = 0L
-                                            owner = initial.selected
-                                            state = PanelState.create name |> PanelState.withData (None)
-                                            request = None
-                                            notice = None } ] }
+                                panel = Some(ClientPanel.create initial.selected (PanelState.create name)) }
 
-                        panels.Render(snapshot, width = 80, height = 20) |> ignore
-                        panels.Render(snapshot, width = 30, height = 8) |> ignore
+                        ClientPresentationFixture.renderPanels panels snapshot 80 20 |> ignore
+                        ClientPresentationFixture.renderPanels panels snapshot 30 8 |> ignore
 
                         Expect.equal
                             snapshot.interaction
@@ -337,12 +305,12 @@ let tests =
                     let editor = (TextEditor "draft").Insert " text"
 
                     let saved, effects =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Act(ClientAction.SetEditor((EditorKey.Message "draft"), editor)))
                             initial
 
                     let switched, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Act(ClientAction.NewSession "other")) saved
+                        (ClientTransition.update) (ClientEvent.Act(ClientAction.NewSession "other")) saved
 
                     Expect.isEmpty effects "editing has no I/O"
                     Expect.isTrue initial.interaction.editors.IsEmpty "the old snapshot is unchanged"
@@ -451,27 +419,24 @@ let tests =
 
                     Expect.stringStarts expanded[3].label " ╰─ Inspect" "child label shows nesting"
 
-                    let blockedCall =
-                        { session = "child-a"
-                          call = "call-a"
-                          target = (CallTargetView.Tool "shell")
-                          state = CallRunState.Blocked
-                          sequence = 40L
-
-                          arguments = None
-                          result = None
-                          summary = None
-                          awaitingApproval = false
-                          problem = None }
-
                     let live =
                         { ClientState.create (absolutePath "/project") "draft" with
                             sessions =
                                 Map.ofList
                                     [ "child-a",
-                                      { snapshot "child-a" SessionRunState.Idle with
+                                      { snapshot "child-a" SessionRunState.Waiting with
                                           parent = Some "root-a" } ]
-                            calls = Map.ofList [ blockedCall.call, blockedCall ] }
+                            records =
+                                Map.ofList
+                                    [ "child-a",
+                                      SessionRecords.addTasks
+                                          [ HistoryResponseFixtures.task
+                                                "child-a"
+                                                "call-a"
+                                                "call-a"
+                                                "shell"
+                                                TaskRunState.Waiting ]
+                                          SessionRecords.empty ] }
 
                     let updated = SessionListPresentation.rows live loaded (Set.singleton "root-a")
 
@@ -493,31 +458,29 @@ let tests =
                 testCase "pagination intent is preserved until a correlated response arrives"
                 <| fun () ->
                     let opened, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
                             (ClientState.create (absolutePath "/project") "draft")
 
                     let firstId = opened.panel.Value.request.Value
-                    let first = panelResponse [ item "one" None "One" "Idle" 2 1L ]
+
+                    let first =
+                        { panelResponse [ item "one" None "One" "Idle" 2 1L ] with
+                            cursor = Some "next" }
 
                     let loaded, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(Notification.Sessions(firstId, first)))
-                            opened
+                        (ClientTransition.update) (ClientEvent.Received(Notification.Sessions(firstId, first))) opened
 
                     Expect.equal loaded.panel.Value.sessionRows.Count 1 "first page is reconciled"
 
-                    let request =
-                        ClientAction.QuerySessions
-                            { SessionsQuery.empty with
-                                cursor = Some "next" }
+                    let request = ClientAction.SearchSessions(Some "next")
 
-                    let pending, _ = (ClientTransition.update 120 40) (ClientEvent.Act request) loaded
+                    let pending, _ = (ClientTransition.update) (ClientEvent.Act request) loaded
                     let secondId = pending.panel.Value.request.Value
                     let second = panelResponse [ item "two" None "Two" "Idle" 2 2L ]
 
                     let appended, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(Notification.Sessions(secondId, second)))
                             pending
 
@@ -527,43 +490,36 @@ let tests =
                         "second page joins first"
 
                     let duplicate, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(Notification.Sessions(secondId, second)))
                             appended
 
-                    Expect.equal
-                        (ClientState.panelState duplicate)
-                        (ClientState.panelState appended)
-                        "duplicate reply is inert"
+                    Expect.equal duplicate.panel appended.panel "duplicate reply is inert"
 
                     let covered, _ =
-                        ClientTransition.update
-                            100
-                            40
-                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status))
-                            appended
+                        ClientTransition.update (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Status)) appended
 
                     let returned, _ =
-                        ClientTransition.update 100 40 (ClientEvent.Act ClientAction.ClosePanel) covered
+                        ClientTransition.update (ClientEvent.Act ClientAction.ClosePanel) covered
 
                     Expect.equal returned.panel.Value.sessionRows.Count 2 "Back retains both Session pages"
 
                 testCase "late Session page stays with its original selector"
                 <| fun () ->
                     let opened, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions))
                             (ClientState.create (absolutePath "/project") "a")
 
                     let requestId = opened.panel.Value.request.Value
 
                     let switched, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Act(ClientAction.NewSession "b")) opened
+                        (ClientTransition.update) (ClientEvent.Act(ClientAction.NewSession "b")) opened
 
                     let response = panelResponse [ item "old" None "Old" "Idle" 2 1L ]
 
                     let received, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(Notification.Sessions(requestId, response)))
                             switched
 
@@ -571,18 +527,99 @@ let tests =
 
                     Expect.isNone received.panel "late query does not open a panel"
 
-                    Expect.isEmpty
-                        (ClientState.panelState received).browserCache.browsers
-                        "late query does not enter B's panel cache" ]
+                    Expect.isEmpty received.coveredPanels "late query does not enter B's panel cache" ]
           testList
               "integration"
-              [ testCaseTask "rename panel accepts a Unicode title through its editor"
+              [ testCaseTask "following up from a closed child opens the parent and appends to its draft"
                 <| fun () ->
                     task {
-                        let actionsSeen = ConcurrentQueue<ClientAction>()
+                        let workdir = absolutePath "/project"
+                        let parent = snapshot "parent" SessionRunState.Idle
+
+                        let child =
+                            { snapshot "child" SessionRunState.Closed with
+                                parent = Some parent.session
+                                root = parent.session }
+
+                        let update action state =
+                            ClientTransition.update (ClientEvent.Act action) state |> fst
+
+                        let initial = ClientState.create workdir child.session
+
+                        let childView =
+                            { initial.conversations[child.session] with
+                                session = Some child.session }
+
+                        let mutable state =
+                            { initial with
+                                conversations = initial.conversations.Add(child.session, childView)
+                                sessions = Map.ofList [ parent.session, parent; child.session, child ] }
+                            |> update (
+                                ClientAction.SetEditor(EditorKey.Message parent.session, TextEditor "Parent draft. ")
+                            )
+                            |> update (ClientAction.OpenPanel PanelKind.Sessions)
+
+                        let mutable invalidate = ignore
+
+                        let inputs: TerminalClientView.FrameInputs =
+                            { columns = 100
+                              lines = 24
+                              palette = TerminalTheme.createForBackground None
+                              pulse = 0
+                              dispatch =
+                                fun action ->
+                                    state <- update action state
+                                    invalidate ()
+                              copy = ignore
+                              currentReader = fun key -> state.interaction.reader key
+                              prepareReader = fun _ _ -> ()
+                              renderAvatar = None }
+
+                        let presentation = TestPresentation(100, 24)
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                        let app, running =
+                            startView presentation (fun () -> TerminalClientView.render inputs state) cancellation.Token
+
+                        invalidate <- app.Invalidate
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let! button =
+                                            presentation.WaitForBounds(
+                                                "sessions:button:follow-up-parent",
+                                                cancellation.Token
+                                            )
+
+                                        presentation.Push(
+                                            sprintf
+                                                "\u001b[<0;%d;%dM\u001b[<0;%d;%dm"
+                                                (button.X + 1)
+                                                (button.Y + 1)
+                                                (button.X + 1)
+                                                (button.Y + 1)
+                                        )
+
+                                        do!
+                                            presentation.WaitFor(
+                                                "Parent draft. Regarding child Session child:",
+                                                cancellation.Token
+                                            )
+
+                                        Expect.equal state.selected parent.session "the parent is selected"
+                                        Expect.isNone state.panel "the Sessions panel is closed"
+                                    })
+                                (fun () -> stopView app running)
+                    }
+                testCaseTask "rename panel accepts a Unicode title through its editor"
+                <| fun () ->
+                    task {
+                        let titles = ConcurrentQueue<string>()
 
                         let bound, _ =
-                            (ClientTransition.update 120 40)
+                            (ClientTransition.update)
                                 (ClientEvent.Received(
                                     Notification.Session
                                         { snapshot "s" SessionRunState.Idle with
@@ -591,33 +628,34 @@ let tests =
                                 (ClientState.create (absolutePath "/project") "draft")
 
                         let opened, _ =
-                            (ClientTransition.update 120 40)
-                                (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rename))
-                                bound
+                            (ClientTransition.update) (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rename)) bound
 
                         let mutable state = opened
                         let mutable invalidate = ignore
 
                         let actions =
-                            { target = "draft"
-                              current = (fun () -> state)
-                              dispatch =
+                            { dispatch =
                                 (fun action ->
-                                    pageActions action |> List.iter actionsSeen.Enqueue
-                                    let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
+                                    let next, effects = ClientTransition.update (ClientEvent.Act action) state
+
+                                    for effect in effects do
+                                        match effect with
+                                        | ClientEffect.Send(Request.Rename(_, request)) -> titles.Enqueue request.title
+                                        | _ -> ()
+
                                     state <- next
                                     invalidate ())
-                              palette = (fun () -> TerminalTheme.createForBackground None)
-                              openLink = ignore
-                              reconnect = ignore
-                              revealResult = ignore }
+                              palette = TerminalTheme.createForBackground None }
 
-                        let panels = TerminalPanels actions
+                        let panels = actions
                         let presentation = TestPresentation(100, 20)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let app, running =
-                            startView presentation (fun () -> panels.Render(state)) cancellation.Token
+                            startView
+                                presentation
+                                (fun () -> ClientPresentationFixture.renderPanels panels state 68 18)
+                                cancellation.Token
 
                         invalidate <- app.Invalidate
 
@@ -629,7 +667,7 @@ let tests =
 
                                         let isEditor () =
                                             presentation.FocusedNode
-                                            |> Option.exists (fun node -> node.MetricName = "rename:entry:Title")
+                                            |> Option.exists (fun node -> node.MetricName = "rename:entry:title")
 
                                         let focused () =
                                             presentation.FocusedNode |> Option.map _.MetricName
@@ -654,148 +692,11 @@ let tests =
 
                                         let! awaited2 =
                                             Galatea.TestSupport.TestWait.Until(
-                                                (fun () ->
-                                                    actionsSeen.ToArray()
-                                                    |> Array.contains (ClientAction.RenameSession "新标题")),
+                                                (fun () -> titles.ToArray() |> Array.contains "新标题"),
                                                 TimeSpan.FromSeconds 5.
                                             )
 
                                         return Expect.isTrue (awaited2) "Enter submits title"
-                                    })
-                                (fun () -> task { return! stopView app running }))
-                    }
-
-                testCaseTask "model menu keeps candidate separate until explicit Apply"
-                <| fun () ->
-                    task {
-                        let initial = ClientState.create (absolutePath "/project") "draft"
-
-                        let data =
-                            HostJson.serializeToElement
-                                {| model_choices = [| "current"; "candidate" |]
-                                   reasoning_choices = [| "low" |]
-                                   saved = {| model = "saved" |}
-                                   effective = {| model = "current" |} |}
-
-                        let mutable state =
-                            { initial with
-                                conversations =
-                                    initial.conversations.Add(
-                                        "draft",
-                                        { initial.conversations["draft"] with
-                                            modelChoice = BindingChoice.Inherited(Some "current") }
-                                    )
-                                activePanel = Some 1L
-                                viewSequence = 1L
-                                panels =
-                                    Map.ofList
-                                        [ 1L,
-                                          { saveOnClose = true
-                                            view = PanelViewState.Empty
-                                            viewIdentity = 0L
-                                            owner = initial.selected
-                                            state =
-                                              PanelState.create PanelKind.Model
-                                              |> PanelState.withData (
-                                                  Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
-                                              )
-                                            request = None
-                                            notice = None } ] }
-
-                        let mutable invalidate = ignore
-                        let actionsSeen = ConcurrentQueue<ClientAction>()
-
-                        let actions =
-                            { target = "draft"
-                              current = (fun () -> state)
-                              dispatch =
-                                (fun action ->
-                                    pageActions action |> List.iter actionsSeen.Enqueue
-                                    let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
-                                    state <- next
-                                    invalidate ())
-                              palette = (fun () -> TerminalTheme.createForBackground None)
-                              openLink = ignore
-                              reconnect = ignore
-                              revealResult = ignore }
-
-                        let panels = TerminalPanels actions
-                        let presentation = TestPresentation(100, 25)
-                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                        let app, running =
-                            startView presentation (fun () -> panels.Render(state)) cancellation.Token
-
-                        invalidate <- app.Invalidate
-
-                        do!
-                            (Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        do! presentation.WaitFor("Current model", cancellation.Token)
-                                        do! presentation.WaitFor("current", cancellation.Token)
-
-                                        Expect.stringContains presentation.Screen "Saved default" "scope is visible"
-                                        Expect.stringContains presentation.Screen "saved" "saved model is visible"
-
-                                        let focus metric =
-                                            task {
-                                                let mutable observations = 0
-
-                                                while (presentation.FocusedNode |> Option.map _.MetricName)
-                                                      <> Some metric
-                                                      && observations < 16 do
-                                                    presentation.Push "\t"
-                                                    do! Task.Delay(40, cancellation.Token)
-                                                    observations <- observations + 1
-
-                                                return
-                                                    Expect.equal
-                                                        (presentation.FocusedNode |> Option.map _.MetricName)
-                                                        (Some metric)
-                                                        metric
-                                            }
-
-                                        do! focus "model:list:model-choices"
-                                        presentation.Push "\u001b[B"
-                                        presentation.Push "\r"
-
-                                        do!
-                                            Galatea.TestSupport.TestWait.Until(
-                                                (fun () ->
-                                                    presentation.Screen.Split('\n')
-                                                    |> Array.exists (fun row ->
-                                                        row.Contains "Candidate" && row.Contains "candidate")),
-                                                TimeSpan.FromSeconds 2.
-                                            )
-                                            |> fun t ->
-                                                task {
-                                                    let! ok = t
-                                                    Expect.isTrue ok "Candidate row shows candidate"
-                                                }
-
-
-                                        Expect.equal
-                                            (ClientState.conversation state).model
-                                            (Some "current")
-                                            "highlighting and accepting a candidate do not change the effective model"
-
-                                        do! focus "model:button:Use for this conversation"
-                                        presentation.Push "\r"
-                                        do! Task.Delay(100, cancellation.Token)
-
-                                        Expect.equal
-                                            (ClientState.conversation state).model
-                                            (Some "candidate")
-                                            "Apply changes the local draft"
-
-                                        return
-                                            Expect.isTrue
-                                                (actionsSeen.ToArray()
-                                                 |> Array.exists (function
-                                                     | ClientAction.SetBinding(_, Some "candidate", _) -> true
-                                                     | _ -> false))
-                                                "Apply sends the scoped model action"
                                     })
                                 (fun () -> task { return! stopView app running }))
                     }
@@ -962,7 +863,7 @@ let tests =
 
                                     while presentation.FocusedNode
                                           |> Option.exists (fun node ->
-                                              node.MetricName = "sessions:button:Show children")
+                                              node.MetricName = "sessions:button:toggle-children")
                                           |> not
                                           && observations < 10 do
                                         presentation.Push "\t"
@@ -971,7 +872,7 @@ let tests =
 
                                     Expect.equal
                                         (presentation.FocusedNode |> Option.map _.MetricName)
-                                        (Some "sessions:button:Show children")
+                                        (Some "sessions:button:toggle-children")
                                         "disclosure is a separate focusable action"
 
                                     presentation.Push "\r"

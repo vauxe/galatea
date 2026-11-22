@@ -2,6 +2,7 @@ namespace Galatea.Agent
 
 open System
 open System.IO
+open System.Text.RegularExpressions
 
 /// What a tool does, as permission modes see it.
 [<RequireQualifiedAccess>]
@@ -82,24 +83,35 @@ module Permissions =
 
     /// Glob matching. With `pathSegments`, `*` stops at `/` and `**` crosses it.
     let glob pathSegments (pattern: string) (text: string) =
-        let rec go p t =
-            if p = pattern.Length then
-                t = text.Length
-            elif pattern[p] = '*' then
-                let crosses = p + 1 < pattern.Length && pattern[p + 1] = '*'
-                let next = if crosses then p + 2 else p + 1
+        if not (pattern.Contains '*') then
+            String.Equals(pattern, text, StringComparison.Ordinal)
+        else
+            // reachable[i] means the pattern so far matches the first i characters of text.
+            let reachable = Array.zeroCreate<bool> (text.Length + 1)
+            reachable[0] <- true
+            let mutable p = 0
 
-                let rec tryFrom i =
-                    if go next i then true
-                    elif i = text.Length then false
-                    elif pathSegments && not crosses && text[i] = '/' then false
-                    else tryFrom (i + 1)
+            while p < pattern.Length do
+                let c = pattern[p]
+                p <- p + 1
 
-                tryFrom t
-            else
-                t < text.Length && pattern[p] = text[t] && go (p + 1) (t + 1)
+                if c = '*' then
+                    let crosses = p < pattern.Length && pattern[p] = '*'
 
-        go 0 0
+                    while p < pattern.Length && pattern[p] = '*' do
+                        p <- p + 1
+
+                    for i = 1 to text.Length do
+                        reachable[i] <-
+                            reachable[i]
+                            || (reachable[i - 1] && (crosses || not pathSegments || text[i - 1] <> '/'))
+                else
+                    for i = text.Length downto 1 do
+                        reachable[i] <- reachable[i - 1] && text[i - 1] = c
+
+                    reachable[0] <- false
+
+            reachable[text.Length]
 
     let private normalize (path: string) = path.Replace('\\', '/').TrimEnd('/')
 
@@ -117,11 +129,19 @@ module Permissions =
 
             normalize scope.directory + "/" + relative
 
-    /// Splits a command at `&&`, `||`, `;`, `|`, and newlines outside quotes.
-    let commandParts (command: string) =
+    type private CommandQuote =
+        | Unquoted
+        | SingleQuoted
+        | DoubleQuoted
+        | AnsiQuoted
+
+    let private scanCommand (command: string) =
         let parts = ResizeArray<string>()
         let current = Text.StringBuilder()
-        let mutable quote = None
+        let mutable quote = Unquoted
+        let mutable wordStart = true
+        let mutable eligible = true
+        let mutable opaque = false
         let mutable i = 0
 
         let flush () =
@@ -131,30 +151,230 @@ module Permissions =
                 parts.Add part
 
             current.Clear() |> ignore
+            wordStart <- true
+
+        let charAt index =
+            if index < command.Length then command[index] else '\000'
+
+        let skipContinuation index =
+            let mutable next = index
+
+            while charAt next = '\\' && charAt (next + 1) = '\n' do
+                next <- next + 2
+
+            next
+
+        let substitutionAt quote c next =
+            c = '`'
+            || (next = '(' && (c = '$' || (quote = Unquoted && (c = '<' || c = '>'))))
+
+        let descriptorAt index =
+            let mutable operand = skipContinuation index
+
+            while charAt operand = ' ' || charAt operand = '\t' do
+                operand <- skipContinuation (operand + 1)
+
+            let start = operand
+
+            while Char.IsAsciiDigit(charAt operand) do
+                operand <- skipContinuation (operand + 1)
+
+            operand > start
+            && (operand = command.Length || " \t\n;&|<>()".Contains(charAt operand))
 
         while i < command.Length do
             let c = command[i]
+            let next = charAt (i + 1)
 
-            match quote with
-            | Some q ->
+            match quote, c with
+            | (SingleQuoted | AnsiQuoted), '\''
+            | DoubleQuoted, '"' ->
                 current.Append c |> ignore
-
-                if c = q then
-                    quote <- None
-            | None when c = '\'' || c = '"' ->
-                quote <- Some c
+                quote <- Unquoted
+            | Unquoted, ('\'' | '"') ->
+                quote <- if c = '\'' then SingleQuoted else DoubleQuoted
+                wordStart <- false
                 current.Append c |> ignore
-            | None when c = ';' || c = '\n' -> flush ()
-            | None when (c = '&' || c = '|') && i + 1 < command.Length && command[i + 1] = c ->
-                flush ()
+            | (SingleQuoted | DoubleQuoted | AnsiQuoted), ('\n' | '\r') ->
+                eligible <- false
+                current.Append c |> ignore
+            | SingleQuoted, _ -> current.Append c |> ignore
+            | _, '\\' when i + 1 = command.Length ->
+                eligible <- false
+                current.Append c |> ignore
+            | _, '\\' when next = '\n' -> i <- i + 1
+            | _, '\\' when
+                i + 1 < command.Length
+                && (quote <> DoubleQuoted || next = '"' || next = '\\' || next = '$' || next = '`')
+                ->
+                current.Append(command, i, 2) |> ignore
+                wordStart <- false
                 i <- i + 1
-            | None when c = '|' -> flush ()
-            | None -> current.Append c |> ignore
+            | AnsiQuoted, _ -> current.Append c |> ignore
+            | Unquoted, '#' when wordStart ->
+                let newline = command.IndexOf('\n', i)
+                let stop = if newline < 0 then command.Length else newline
+                current.Append(command, i, stop - i) |> ignore
+                i <- stop - 1
+            | _ ->
+                let following = skipContinuation (i + 1)
+                let next = charAt following
+
+                if substitutionAt quote c next then
+                    eligible <- false
+                    opaque <- true
+
+                if c = '$' then
+                    eligible <- false
+
+                    if next = '{' then
+                        opaque <- true
+
+                match quote, c, next with
+                | Unquoted, '$', '\'' ->
+                    current.Append(c).Append(next) |> ignore
+                    quote <- AnsiQuoted
+                    wordStart <- false
+                    i <- following
+                | Unquoted, ('&' | '|'), next when c = next ->
+                    flush ()
+                    i <- following
+                | Unquoted, ('<' | '>'), '&' ->
+                    let duplicate = descriptorAt (following + 1)
+                    eligible <- eligible && duplicate
+                    current.Append(c).Append(next) |> ignore
+                    wordStart <- true
+                    i <- following
+                | Unquoted, '&', '>'
+                | Unquoted, '>', ('|' | '>')
+                | Unquoted, '<', '>' ->
+                    eligible <- false
+                    current.Append(c).Append(next) |> ignore
+                    wordStart <- true
+                    i <- following
+                | Unquoted, ('&' | '|' | ';' | '\n'), _ -> flush ()
+                | Unquoted, '<', '<' ->
+                    eligible <- false
+                    let third = skipContinuation (following + 1)
+
+                    if charAt third = '<' then
+                        current.Append("<<<") |> ignore
+                        i <- third
+                    else
+                        opaque <- true
+                        current.Append("<<") |> ignore
+                        i <- following
+
+                    wordStart <- true
+                | Unquoted, ('<' | '>'), _ ->
+                    eligible <- false
+                    current.Append c |> ignore
+                    wordStart <- true
+                | Unquoted, ('(' | ')' | '{' | '}'), _ ->
+                    eligible <- false
+                    opaque <- true
+                    current.Append c |> ignore
+                    wordStart <- true
+                | _ ->
+                    current.Append c |> ignore
+
+                    wordStart <-
+                        quote = Unquoted
+                        && (c = ' ' || c = '\t' || c = '<' || c = '>' || c = '(' || c = ')')
 
             i <- i + 1
 
         flush ()
-        List.ofSeq parts
+
+        List.ofSeq parts, eligible && quote = Unquoted, opaque || quote <> Unquoted
+
+    let private shellTokens =
+        Regex(
+            """(?<redirect>(?:[0-9]+)?(?:<<<|<>|<&|>>|>&|>\||<|>)|&>>?)|(?<word>(?:[^ \t\n'"\\<>&]|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+)""",
+            RegexOptions.NonBacktracking
+        )
+
+    let private assignment = Regex("^[a-zA-Z_][a-zA-Z_0-9]*=")
+
+    let private unquoteWord =
+        Regex(
+            """'(?<single>[^']*)'|"(?<double>(?:\\.|[^"\\])*)"|\\(?<escaped>.)|(?<dollar>\$)""",
+            RegexOptions.NonBacktracking
+        )
+
+    let private doubleEscape = Regex("""\\(?<escaped>["\\$`])|(?<dollar>\$)""")
+
+    let private restrictiveCommand (part: string) =
+        let words =
+            shellTokens.Matches part
+            |> Seq.fold
+                (fun (skip, words) token ->
+                    if token.Groups["redirect"].Success then
+                        true, words
+                    elif skip then
+                        false, words
+                    elif List.isEmpty words && assignment.IsMatch token.Value then
+                        false, words
+                    else
+                        false, token.Value :: words)
+                (false, [])
+            |> snd
+            |> List.rev
+
+        match words with
+        | raw :: args ->
+            let mutable expands = false
+
+            let unescape (token: Match) =
+                if token.Groups["dollar"].Success then
+                    expands <- true
+                    token.Value
+                else
+                    token.Groups["escaped"].Value
+
+            let head =
+                unquoteWord.Replace(
+                    raw,
+                    fun token ->
+                        if token.Groups["double"].Success then
+                            doubleEscape.Replace(token.Groups["double"].Value, MatchEvaluator unescape)
+                        elif token.Groups["single"].Success then
+                            token.Groups["single"].Value
+                        else
+                            unescape token
+                )
+
+            let compound =
+                match raw with
+                | "!"
+                | "if"
+                | "then"
+                | "elif"
+                | "else"
+                | "for"
+                | "select"
+                | "while"
+                | "until"
+                | "do"
+                | "case"
+                | "time"
+                | "function"
+                | "coproc" -> true
+                | _ -> false
+
+            String.concat " " (head :: args), compound || expands
+        | [] -> "", false
+
+    let private shellParts command =
+        let parts, eligible, opaque = scanCommand command
+        let restricted = List.map restrictiveCommand parts
+        let unresolved = restricted |> List.exists snd
+        parts, eligible && not unresolved, opaque || unresolved, List.map fst restricted
+
+    /// Splits a command at `&&`, `||`, `&`, `;`, `|`, and newlines outside quotes and redirections.
+    let commandParts (command: string) =
+        let parts, _, _ = scanCommand command
+        parts
 
     let private toolMatches (rule: Rule) (subject: Subject) =
         String.Equals(rule.tool, subject.tool, StringComparison.Ordinal)
@@ -165,23 +385,14 @@ module Permissions =
         let path = normalize (Path.GetFullPath path)
         path = directory || path.StartsWith(directory + "/", StringComparison.Ordinal)
 
-    /// A rule matches when its tool matches and its pattern, if any, matches the target.
-    /// For commands, `all` requires every part of the given command to match; otherwise any part (deny, ask).
-    let private matches (scope: Scope) all (subject: Subject) (rule: Rule) =
+    let private matches (scope: Scope) opaque parts (subject: Subject) (rule: Rule) =
         toolMatches rule subject
         && match rule.pattern, subject.target with
            | None, _ -> true
            | Some pattern, Target.Path path ->
                glob true (resolvePattern scope pattern) (normalize (Path.GetFullPath path))
-           | Some pattern, Target.Command command ->
-               let parts = commandParts command
-               let test part = glob false pattern part
-
-               not parts.IsEmpty
-               && (if all then
-                       List.forall test parts
-                   else
-                       List.exists test parts)
+           // An unresolved command could contain a match, even in Bypass or Auto.
+           | Some pattern, Target.Command _ -> opaque || List.exists (glob false pattern) parts
            | Some _, Target.Nothing -> false
 
     let private modeDefault (mode: PermissionMode) (scope: Scope) (subject: Subject) =
@@ -225,38 +436,41 @@ module Permissions =
             else
                 None
         | Target.Command command ->
-            match commandParts command with
-            | [] -> None
-            | parts when parts |> List.exists (fun part -> part.Contains '*') -> None
-            | parts -> Some(parts |> List.distinct |> List.map (Some >> rule))
+            match shellParts command with
+            | parts, true, _, _ when
+                not parts.IsEmpty
+                && not (List.exists (fun (part: string) -> part.Contains '*') parts)
+                ->
+                Some(parts |> List.distinct |> List.map (Some >> rule))
+            | _ -> None
 
     /// Deny rules, then the Plan restriction, then ask rules, then allow rules, then the mode default.
     /// Deny applies in every mode; Plan never permits edits or commands.
     let decide (mode: PermissionMode) (rules: Rules) (scope: Scope) (subject: Subject) =
-        let any all list =
-            list |> List.exists (matches scope all subject)
+        let parts, permitsAllow, opaque, restricted =
+            match subject.target with
+            | Target.Command command -> shellParts command
+            | _ -> [], true, false, []
+
+        let any list =
+            list |> List.exists (matches scope opaque (parts @ restricted) subject)
 
         // Each part of a compound command must be covered by some allow rule; other targets need one rule.
         let allowed (list: Rule list) =
             match subject.target with
-            | Target.Command command ->
-                let parts = commandParts command
-
-                not parts.IsEmpty
+            | Target.Command _ ->
+                permitsAllow
+                && not parts.IsEmpty
                 && parts
                    |> List.forall (fun part ->
                        list
-                       |> List.exists (
-                           matches
-                               scope
-                               true
-                               { subject with
-                                   target = Target.Command part }
-                       ))
+                       |> List.exists (fun rule ->
+                           toolMatches rule subject
+                           && Option.forall (fun p -> glob false p part) rule.pattern))
             | Target.Path _
-            | Target.Nothing -> any true list
+            | Target.Nothing -> any list
 
-        if any false rules.deny then
+        if any rules.deny then
             Decision.Deny $"A deny rule blocks %s{subject.tool}."
         elif
             mode = PermissionMode.Plan
@@ -265,7 +479,7 @@ module Permissions =
                 || subject.kind = ToolKind.Sandboxed)
         then
             Decision.Deny "Plan mode does not permit edits or commands."
-        elif any false rules.ask then
+        elif subject.tool <> "ask_user" && any rules.ask then
             Decision.Ask
         elif allowed rules.allow then
             Decision.Allow

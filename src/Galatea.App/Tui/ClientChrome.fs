@@ -8,11 +8,7 @@ open Galatea.Protocol
 
 /// Shared context for the conversation and fullscreen browsers.
 module ClientChrome =
-    let private singleLine (text: string) =
-        text
-        |> Seq.map (fun c -> if Char.IsControl c then ' ' else c)
-        |> Seq.toArray
-        |> String
+    let internal singleLine = DisplayText.sanitize false (Some ' ')
 
     let private prefix columns (text: string) =
         let mutable remaining = max 0 columns
@@ -23,8 +19,8 @@ module ClientChrome =
             let width = TextWidth.cluster text start length
             remaining <- remaining - width
             remaining >= 0)
-        |> Seq.map (fun struct (start, length) -> text.Substring(start, length))
-        |> String.concat ""
+        |> Seq.fold (fun _ struct (start, length) -> start + length) 0
+        |> fun length -> text.Substring(0, length)
 
     let private suffix columns (text: string) =
         let mutable remaining = max 0 columns
@@ -104,7 +100,7 @@ module ClientChrome =
     let private selected (state: ClientSnapshot) =
         (ClientState.conversation state).session |> Option.bind state.sessions.TryFind
 
-    let private historyProgress (state: ClientSnapshot) =
+    let internal historyProgress (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
         selected state
@@ -165,10 +161,10 @@ module ClientChrome =
             )
         | None ->
             let active =
-                state.calls
-                |> Map.toSeq
-                |> Seq.map snd
-                |> Seq.filter (fun call -> Some call.session = view.session && call.state = CallRunState.Running)
+                view.session
+                |> Option.map (fun session -> ClientState.activeCalls session state)
+                |> Option.defaultValue []
+                |> Seq.filter (fun call -> call.state = CallRunState.Running)
                 |> Seq.sortBy (fun call -> call.sequence, call.call)
                 |> Seq.toList
 
@@ -192,142 +188,6 @@ module ClientChrome =
                 | Some session when session.state = SessionRunState.Running ->
                     Some("session:" + session.session, "Working")
                 | _ -> None
-
-    let private values values =
-        if List.isEmpty values then
-            "None"
-        else
-            values |> List.map singleLine |> String.concat ", "
-
-    let details (state: ClientSnapshot) =
-        let conversation = ClientState.conversation state
-        let session = selected state
-        let stale = if state.connected then "" else "Last known "
-
-        [ "Conversation: " + identity 160 state
-          match session, conversation.session with
-          | Some session, _ ->
-              "Session: " + singleLine session.session
-
-              "Parent: "
-              + (session.parent
-                 |> Option.map singleLine
-                 |> Option.defaultValue "None (root Session)")
-          | None, Some sessionId ->
-              "Session: " + singleLine sessionId
-
-              if ClientState.hasPendingMetadata (Some state.selected) state then
-                  "Session details: loading"
-              else
-                  "Session details: unavailable"
-                  + (ClientState.metadataFailure state.selected state
-                     |> Option.map (fun reason -> " · " + singleLine reason)
-                     |> Option.defaultValue "")
-          | None, None -> "Local draft: not yet admitted"
-          "Directory: "
-          + (if conversation.workdir = "" then
-                 "Unavailable"
-             else
-                 singleLine conversation.workdir)
-          match ClientState.gitBranch state with
-          | Some branch -> "Git branch: " + singleLine branch
-          | None -> ()
-          "Connection: " + (if state.connected then "connected" else "disconnected")
-          match historyProgress state with
-          | Some(_, _, description) -> description
-          | None -> ()
-          match state.host |> Option.map _.mode with
-          | Some HostMode.Standalone ->
-              "Launch mode: Standalone"
-              "Quit: stop this agent and all its Sessions."
-          | Some HostMode.Shared ->
-              "Launch mode: Shared"
-              "Quit: disconnect this client; shared agent work continues."
-          | None -> "Launch mode: unavailable"
-          (if state.connected then
-               "Execution: "
-           else
-               "Last known execution: ")
-          + execution state
-          match activity state with
-          | Some(_, description) -> stale + "Activity: " + description
-          | None -> ()
-          match selected state |> Option.bind _.owner_host with
-          | Some holder -> $"Owner: host %s{holder} runs this Session; it is read-only here."
-          | None -> ()
-          "Known Sessions needing attention: " + string<int> state.attention.Count
-          "Attention counts reflect received Session snapshots."
-          ""
-          "Model and context"
-          match session with
-          | Some session ->
-              stale + "Model: " + singleLine session.binding.model
-
-              "Reasoning: "
-              + (session.binding.reasoning_effort
-                 |> Option.map singleLine
-                 |> Option.defaultValue "Default")
-
-              "Estimated context: "
-              + (session.context.estimated_tokens
-                 |> Option.map string<int64>
-                 |> Option.defaultValue "Unavailable")
-              + " / "
-              + string<int64> session.context.window_tokens
-              + " tokens"
-
-              ""
-
-              (if state.connected then
-                   "Usage and budget"
-               else
-                   "Last known usage and budget")
-
-              "Budget owner: " + singleLine session.root
-
-              "Charged tokens (including reservations): "
-              + string<int64> session.tokens_charged
-
-              "Total token budget: "
-              + (state.sessions.TryFind session.root
-                 |> Option.defaultValue session
-                 |> _.budget_limit
-                 |> Option.map string<int64>
-                 |> Option.defaultValue "Not configured")
-
-              "Remaining tokens: "
-              + (ClientState.balance session state
-                 |> Option.map string<int64>
-                 |> Option.defaultValue "No configured limit")
-
-              "Root and children share this budget; token charges are not a monetary bill."
-
-
-              ""
-              "Calls and access"
-              "Running Calls: " + string<int> (ClientState.runningCalls session state)
-              "Blocked Calls: " + values (ClientState.blockedCalls session state)
-              "Selected tools: " + values session.binding.tools
-              "Selected tools do not establish which declarations a model request received."
-          | None when conversation.session.IsSome ->
-              "Model, context, budget, and access: unavailable until Session details load."
-          | None ->
-              "Candidate model: "
-              + (conversation.model
-                 |> Option.map singleLine
-                 |> Option.defaultValue "Backend default")
-
-              "Candidate reasoning: "
-              + (conversation.effort |> Option.map singleLine |> Option.defaultValue "Default")
-
-              "Usage and access become Session facts after the first admission."
-          if not state.feedback.conditions.IsEmpty then
-              ""
-              "Warnings"
-              ClientState.noticeDetails state
-          else
-              yield! state.notice |> Option.toList ]
-        |> String.concat "\n"
 
     /// Keep the last path component recognizable without claiming the shortened value is exact.
     let directory columns (path: string) =
@@ -614,10 +474,17 @@ module ClientChrome =
 
         let tokText =
             match session with
-            | Some({ budget_limit = Some limit } as value) ->
-                Some(sprintf "%s/%s tok" (formatTokens value.tokens_charged) (formatTokens limit))
-            | Some value when value.tokens_charged > 0L -> Some(sprintf "%s tok" (formatTokens value.tokens_charged))
-            | _ -> None
+            | Some value ->
+                let budget =
+                    ClientState.budgetOwner value state
+                    |> Option.bind (fun root ->
+                        root.budget_limit |> Option.map (fun limit -> root.tokens_charged, limit))
+
+                match budget with
+                | Some(spent, limit) -> Some(sprintf "%s/%s tok" (formatTokens spent) (formatTokens limit))
+                | None when value.tokens_charged > 0L -> Some(sprintf "%s tok" (formatTokens value.tokens_charged))
+                | None -> None
+            | None -> None
 
         let modelText =
             if columns >= 32 then

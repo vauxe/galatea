@@ -20,37 +20,11 @@ module Scene =
           Gaze = Vector2.Zero
           Mode = AvatarRenderMode.Full }
 
-    let resetView (state: SceneState) =
-        { state with
-            Yaw = initial.Yaw
-            Pitch = initial.Pitch
-            Zoom = initial.Zoom
-            Pan = Vector3.Zero
-            Composition = initial.Composition }
-
     let fullView (state: SceneState) =
         { state with
             Composition = Composition.Full
             Zoom = 1.f
             Pan = Vector3.Zero }
-
-    /// Compute camera bounds from posed positions; interactive deformation runs on the GPU.
-    let positions (model: Model) (state: SceneState) =
-        let pose = Animator.Evaluator(model).Evaluate state
-        let skin, weights = pose.Matrices, pose.MorphWeights
-        let positions = model.Vertices |> Array.map (fun v -> v.Position)
-
-        for m in 0 .. model.Morphs.Length - 1 do
-            if weights[m] > 0.f then
-                for i, delta in model.Morphs[m].Offsets do
-                    positions[i] <- positions[i] + delta * weights[m]
-
-        let skinning = Skinning.Evaluator(skin)
-
-        for i in 0 .. positions.Length - 1 do
-            positions[i] <- skinning.Position(model.Vertices[i], positions[i])
-
-        positions
 
     /// Compute min/max posed AABB directly without allocating an intermediate full-mesh Vector3 array.
     let internal positionBounds (model: Model) (state: SceneState) =

@@ -6,6 +6,7 @@ open System.Diagnostics
 open System.IO
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Avatar
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -49,7 +50,6 @@ module internal TerminalClientRuntime =
         // Workers may finish after the caller disposes the cancellation source.
         let cancellation = lifetime.Token
 
-        let mutable quitting = false
         let mutable exitRejected = false
         let mutable shutdownTask: Task option = None
 
@@ -102,13 +102,19 @@ module internal TerminalClientRuntime =
             enqueue cancellation (fun () -> post event)
 
         let mutable state = ClientState.create workdir selector
-        let mutable panelInstance: (string * TerminalPanels) option = None
         let mutable connection = initialConnection
 
         let shells = Dictionary<string, UserShell>()
         let shellTasks = ResizeArray<Task>()
-        let gitTasks = ResizeArray<Task>()
-        let referenceSearches = Dictionary<string * EditorKey, CancellationTokenSource>()
+        let backgroundTasks = ResizeArray<Task>()
+
+        let trackBackground (work: Task) =
+            backgroundTasks.RemoveAll(fun task -> task.IsCompletedSuccessfully || task.IsCanceled)
+            |> ignore
+
+            backgroundTasks.Add work
+
+        let referenceSearches = Dictionary<string, CancellationTokenSource * Task>()
         let mutable publishAvatar: unit -> unit = ignore
         let mutable app: UiApp option = None
 
@@ -124,7 +130,7 @@ module internal TerminalClientRuntime =
 
         let reconcile () =
             reconciledSize <- device.Size
-            act ClientAction.RefreshLayout
+            invalidate ()
 
         let reconcileSize () =
             if reconciledSize <> device.Size then
@@ -140,35 +146,9 @@ module internal TerminalClientRuntime =
             restoreFocus { key = None; region = name }
 
         let apply event =
-            let struct (columns, lines) = device.Size
-            let next, effects = ClientTransition.update columns lines event state
+            let next, effects = ClientTransition.update event state
             state <- next
             effects
-
-        let editorFor key = state.interaction.editor key
-
-        let setEditor key value =
-            act (ClientAction.SetEditor(key, value))
-
-        let composerKey target shell = (EditorKey.composer target shell)
-
-        let currentEditorKey () =
-            composerKey state.selected (ClientState.conversation state).shellMode
-
-        let currentEditor () = editorFor (currentEditorKey ())
-        let setCurrentEditor value = setEditor (currentEditorKey ()) value
-
-        let browseInput direction =
-            if ClientState.canBrowseInput direction state then
-                act (ClientAction.BrowseInput direction)
-                true
-            else
-                false
-
-        let readerFor target = state.interaction.reader target
-
-        let setReader target value =
-            act (ClientAction.SetReader(target, value))
 
         let openLink target =
             match ConversationLinks.parse target with
@@ -188,31 +168,6 @@ module internal TerminalClientRuntime =
                 )
             | None -> act (ClientAction.Notice "This link is not a web address or a file location.")
 
-        let revealResult id =
-            act (ClientAction.RevealSearchResult id)
-
-        let panels () =
-            let key = state.selected
-
-            match panelInstance with
-            | Some(owner, panels) when owner = key -> panels
-            | _ ->
-                let created =
-                    TerminalPanels
-                        { target = key
-                          current = (fun () -> state)
-                          dispatch = act
-                          palette = (fun () -> palette)
-                          openLink = openLink
-                          reconnect =
-                            (fun () ->
-                                if reconnect.CurrentCount = 0 then
-                                    reconnect.Release() |> ignore)
-                          revealResult = revealResult }
-
-                panelInstance <- Some(key, created)
-                created
-
         let mutable sender: OrderedConnectionSender<IClientConnection> option = None
         let mutable copySequence = 0L
 
@@ -220,20 +175,14 @@ module internal TerminalClientRuntime =
         let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
         let mutable failure: exn option = None
 
-        let copyWithConfirmation selection text =
+        let copyWithConfirmation target selection text =
             // The committed snapshot owns single-flight clipboard admission.
             if state.interaction.clipboardPending.IsSome || stopped then
-                act (
-                    ClientAction.ValidationFailed(
-                        ClientOperation.Copy,
-                        "Clipboard busy; try again after the current copy finishes."
-                    )
-                )
+                post (ClientEvent.ClipboardBusy target)
             else
                 copySequence <- copySequence + 1L
                 let id = string<int64> copySequence
-                let owner = state.selected
-                post (ClientEvent.ClipboardStarted(id, owner, selection))
+                post (ClientEvent.ClipboardStarted(id, target, selection))
 
                 task {
                     let! result =
@@ -244,18 +193,16 @@ module internal TerminalClientRuntime =
                             with failure ->
                                 Error failure.Message)
 
-                    do! enqueue cancellation (fun () -> post (ClientEvent.ClipboardFinished(id, owner, result)))
+                    do! enqueue cancellation (fun () -> post (ClientEvent.ClipboardFinished(id, target, result)))
                 }
-                |> ignore
-
-        let copy text = copyWithConfirmation None text
+                |> trackBackground
 
         let disconnected (source: IClientConnection) detail =
             if not stopped && obj.ReferenceEquals(source, connection) && state.connected then
                 sender |> Option.iter _.Close()
                 post (ClientEvent.Disconnected detail)
                 // Wake the reader and retire this transport. Its work is admission-unknown.
-                source.Close() |> ignore
+                source.Close() |> trackBackground
 
         let createSender source =
             let writer =
@@ -286,13 +233,15 @@ module internal TerminalClientRuntime =
                         enqueue cancellation (fun () ->
                             disconnected source ("Client sender failed: " + error.GetBaseException().Message))
             }
-            |> ignore
+            |> trackBackground
 
             writer
 
+        let exiting () = state.interaction.exiting
+
         let requestQuitAgent () =
-            if not quitting then
-                quitting <- true
+            if not (exiting ()) then
+                act (ClientAction.SetExiting true)
                 let source = connection
                 act (ClientAction.Progress "Requesting agent shutdown.")
 
@@ -320,18 +269,18 @@ module internal TerminalClientRuntime =
                                     )
                                 )
 
-                        do! enqueue cancellation (fun () -> quitting <- false)
+                        do! enqueue cancellation (fun () -> act (ClientAction.SetExiting false))
                     }
 
                 shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
 
         let requestExit () =
-            if not quitting then
+            if not (exiting ()) then
                 if not state.connected then
                     stopped <- true
                     app |> Option.iter _.Stop()
                 else
-                    quitting <- true
+                    act (ClientAction.SetExiting true)
                     exitRejected <- false
                     let source = connection
                     act (ClientAction.Progress "Waiting for pending message admission before exit.")
@@ -350,11 +299,11 @@ module internal TerminalClientRuntime =
                                         raise (IOException "Connection changed before pending admission was confirmed.")
 
                                     not exitRejected
-                                    && (not state.queued.IsEmpty
+                                    && ((state.conversations |> Map.exists (fun _ view -> not view.queued.IsEmpty))
                                         || (state.pending
                                             |> Map.exists (fun id pending ->
                                                 match pending.request with
-                                                | Request.Message _ -> not (ClientState.isRestored id state)
+                                                | Request.Message _ -> not (ClientState.admissionUnknown id state)
                                                 | _ -> false)))
 
                                 let mutable pending = true
@@ -405,48 +354,61 @@ module internal TerminalClientRuntime =
                                                 "Exit postponed: pending admission could not be confirmed. Recovered drafts remain available; inspect or retry before leaving."
                                         ))
 
-                            do! enqueue cancellation (fun () -> quitting <- false)
+                            do! enqueue cancellation (fun () -> act (ClientAction.SetExiting false))
                         }
 
                     shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
 
         let execute effect =
             match effect with
-            | ClientEffect.DelayReferenceSearch(target, key, version, query) ->
-                let identity = target, key
+            | ClientEffect.SearchPaths(id, target, directory, query, delayMs) ->
+                match referenceSearches.TryGetValue target with
+                | true, (previousCancel, previousTask) ->
+                    referenceSearches.Remove target |> ignore
+                    previousCancel.Cancel()
 
-                match referenceSearches.TryGetValue identity with
-                | true, previous ->
-                    previous.Cancel()
-                    previous.Dispose()
+                    let cleanup =
+                        task {
+                            try
+                                try
+                                    do! previousTask
+                                with :? OperationCanceledException ->
+                                    ()
+                            finally
+                                previousCancel.Dispose()
+                        }
+
+                    trackBackground cleanup
                 | _ -> ()
 
                 let pending = CancellationTokenSource.CreateLinkedTokenSource cancellation
                 let token = pending.Token
-                referenceSearches[identity] <- pending
 
-                task {
-                    try
-                        do! Task.Delay(120, token)
+                let running =
+                    Task.Run<unit>(
+                        Func<Task<unit>>(fun () ->
+                            task {
+                                if delayMs > 0 then
+                                    do! Task.Delay(delayMs, token)
+                                else
+                                    token.ThrowIfCancellationRequested()
 
-                        do!
-                            enqueue token (fun () ->
-                                match referenceSearches.TryGetValue identity with
-                                | true, current when obj.ReferenceEquals(current, pending) ->
-                                    referenceSearches.Remove identity |> ignore
-                                    pending.Dispose()
-                                    post (ClientEvent.ReferenceSearchDue(target, key, version, query))
-                                | _ -> ())
-                    with :? OperationCanceledException when token.IsCancellationRequested ->
-                        ()
-                }
-                |> ignore
-            | ClientEffect.SearchPaths(target, directory, query) ->
-                task {
-                    let paths = LocalPaths.find directory query
-                    do! enqueue cancellation (fun () -> post (ClientEvent.PathsFound(target, query, paths)))
-                }
-                |> ignore
+                                let paths = LocalPaths.find directory query token
+
+                                do!
+                                    enqueue token (fun () ->
+                                        match referenceSearches.TryGetValue target with
+                                        | true, (current, _) when obj.ReferenceEquals(current, pending) ->
+                                            referenceSearches.Remove target |> ignore
+                                            pending.Dispose()
+                                            post (ClientEvent.PathsFound(id, paths))
+                                        | _ -> ())
+                            })
+                    )
+
+                referenceSearches[target] <- pending, running
+
+                trackBackground running
             | ClientEffect.Send request ->
                 match sender with
                 | Some writer when writer.TrySend request -> ()
@@ -460,9 +422,14 @@ module internal TerminalClientRuntime =
                                   text = "Client send queue is full or closed; request was not sent." }
                         )
                     )
-            | ClientEffect.Copy text -> copy text
+            | ClientEffect.Copy(target, text) -> copyWithConfirmation target None text
             | ClientEffect.CopySelection(key, snapshot) ->
-                copyWithConfirmation (Some(key, snapshot)) snapshot.SelectedText
+                let target =
+                    match key with
+                    | ReaderKey.Conversation target
+                    | ReaderKey.Panel(target, _, _) -> target
+
+                copyWithConfirmation target (Some(key, snapshot)) snapshot.SelectedText
             | ClientEffect.ReadGitBranch(target, id, directory) ->
                 let running =
                     Task.Run<unit>(
@@ -473,8 +440,7 @@ module internal TerminalClientRuntime =
                             })
                     )
 
-                gitTasks.RemoveAll(fun work -> work.IsCompleted) |> ignore
-                gitTasks.Add running
+                trackBackground running
             | ClientEffect.RunShell(target, id, directory, command, share) ->
                 let shell =
                     new UserShell(command, directory, fun text -> postAsync (ClientEvent.ShellOutput(target, id, text)))
@@ -503,6 +469,17 @@ module internal TerminalClientRuntime =
                 match shells.TryGetValue id with
                 | true, shell -> shell.Interrupt()
                 | _ -> ()
+            | ClientEffect.OpenLink target -> openLink target
+            | ClientEffect.Reconnect ->
+                if reconnect.CurrentCount = 0 then
+                    reconnect.Release() |> ignore
+            | ClientEffect.FocusNext -> app |> Option.iter _.FocusNext()
+            | ClientEffect.PanAvatar(width, height, dx, dy) ->
+                match avatar, state.interaction.avatar with
+                | Some view, Some interaction ->
+                    let camera = AvatarInteraction.applyToScene interaction Scene.initial
+                    act (ClientAction.Avatar(AvatarAction.SetPan(view.Pan(width, height, dx, dy, camera))))
+                | _ -> ()
             | ClientEffect.QuitAgent -> requestQuitAgent ()
             | ClientEffect.Quit ->
                 match state.host |> Option.map _.mode with
@@ -511,7 +488,7 @@ module internal TerminalClientRuntime =
 
         let handle event =
             match event with
-            | ClientEvent.Received(Notification.Problem problem) when quitting ->
+            | ClientEvent.Received(Notification.Problem problem) when exiting () ->
                 match problem.id |> Option.bind state.pending.TryFind with
                 | Some pending ->
                     match pending.request with
@@ -520,74 +497,10 @@ module internal TerminalClientRuntime =
                 | None -> ()
             | _ -> ()
 
-            let event =
-                match event with
-                | ClientEvent.Act(ClientAction.SubmitDraft _ | ClientAction.SubmitComposer) when quitting ->
-                    ClientEvent.Act(ClientAction.Notice "Exit is in progress; the draft has been kept.")
-                | _ -> event
+            for effect in apply event do
+                execute effect
 
-            let interceptFullComposerDismissal =
-                match event, avatar with
-                | ClientEvent.Act(ClientAction.Escape | ClientAction.DismissOrInterrupt | ClientAction.HandleInterrupt),
-                  Some value when
-                    value.StageMode = Galatea.Avatar.AvatarStageMode.Full
-                    && value.FullComposerOpen
-                    && state.panel.IsNone
-                    && not (ClientState.omniPaletteVisible state)
-                    && (ClientState.composerEditor state).Length = 0
-                    && not (ClientState.conversation state).shellMode
-                    ->
-                    value.CloseFullComposer()
-                    true
-                | _ -> false
-
-            if not interceptFullComposerDismissal then
-                let effects = apply event
-
-                match event, avatar with
-                | ClientEvent.Act(ClientAction.SubmitComposer | ClientAction.SubmitDraft _), Some value when
-                    (ClientState.composerEditor state).Length = 0
-                    ->
-                    value.CloseFullComposer()
-                | _, Some value when
-                    value.StageMode = Galatea.Avatar.AvatarStageMode.Full
-                    && not value.FullComposerOpen
-                    && (ClientState.composerEditor state).Length > 0
-                    ->
-                    value.OpenFullComposer()
-                | _ -> ()
-
-                for effect in effects do
-                    execute effect
-
-
-        let avatarStage columns lines =
-            match avatar with
-            | Some value when not value.Failed ->
-                let layout = ClientComposer.layout columns lines state
-                let conversationRows = TerminalLayout.minimumConversationRows lines layout
-                let conv = ClientState.conversation state
-                let editor = ClientState.composerEditor state
-
-                // Layout only reads stage state; event handling opens the full composer for a draft.
-                let fullDialogOpen =
-                    value.FullComposerOpen
-                    || editor.Length > 0
-                    || conv.shellMode
-                    || ClientState.hasQuestions state
-
-                TerminalLayout.avatarStageLayoutForModeWithDialog
-                    value.StageMode
-                    columns
-                    lines
-                    conversationRows
-                    true
-                    (ClientState.omniPaletteVisible state)
-                    (state.panel |> Option.map _.name)
-                    fullDialogOpen
-            | _ -> AvatarLayout.Hidden
-
-        let loadConfiguration () = act (ClientAction.QueryConfiguration)
+        let loadConfiguration () = post ClientEvent.LoadConfiguration
 
         let syncPulseActivity () =
             let active = (ClientChrome.activity state).IsSome
@@ -631,24 +544,28 @@ module internal TerminalClientRuntime =
                         None)
 
             avatar <- created
+
+            created
+            |> Option.iter (fun value -> act (ClientAction.EnableAvatar value.Options))
+
             created
 
         member _.EnableAvatar() =
             publishAvatar <-
                 fun () ->
-                    let struct (columns, lines) = device.Size
+                    match avatar, state.interaction.avatar with
+                    | Some value, Some interaction ->
+                        let struct (columns, lines) = device.Size
 
-                    avatar
-                    |> Option.iter (fun value ->
-                        match avatarStage columns lines with
-                        | AvatarLayout.FullStage ->
-                            value.Publish(columns, AvatarView.CanvasHeight(columns, lines), state)
-                        | AvatarLayout.LeftStage stageCols ->
-                            value.Publish(stageCols, AvatarView.CanvasHeight(stageCols, lines), state)
-                        | AvatarLayout.TopCameo stageRows ->
-                            value.Publish(columns, AvatarView.CanvasHeight(columns, stageRows), state)
-                        | AvatarLayout.Hidden -> value.Publish(columns, 0, state))
+                        let stageWidth, stageHeight =
+                            match ClientComposer.avatarLayout columns lines state with
+                            | AvatarLayout.FullStage -> columns, lines
+                            | AvatarLayout.LeftStage stageCols -> stageCols, lines
+                            | AvatarLayout.TopCameo stageRows -> columns, stageRows
+                            | AvatarLayout.Hidden -> columns, 0
 
+                        value.Publish(stageWidth, AvatarView.CanvasHeight(stageWidth, stageHeight), interaction, state)
+                    | _ -> ()
 
         member _.LoadConfiguration() = loadConfiguration ()
 
@@ -717,20 +634,38 @@ module internal TerminalClientRuntime =
 
         member _.PrepareFrame(render) =
             preparedReaders <- Map.empty
-            let snapshot = state
+            let struct (columns, lines) = device.Size
+            let framePalette = palette
 
-            match panelInstance with
-            | Some(owner, _) when owner <> snapshot.selected -> panelInstance <- None
-            | Some(_, panels) when
-                not (
-                    snapshot.panel
-                    |> Option.exists (fun panel -> panel.name = PanelKind.Diagnostics)
-                )
-                ->
-                panels.ClearToolDetailsCache()
-            | _ -> ()
+            let renderAvatar =
+                avatar
+                |> Option.map (fun view width height interaction isFullStage subtitle ->
+                    view.RenderStage(
+                        width,
+                        height,
+                        interaction,
+                        act,
+                        (fun text ->
+                            if text <> "" then
+                                act (ClientAction.TypeComposerText text)),
+                        (ClientAction.PasteComposerText >> act),
+                        framePalette,
+                        isFullStage = isFullStage,
+                        ?fullStageSubtitle = subtitle
+                    ))
 
-            render snapshot
+            let inputs: TerminalClientView.FrameInputs =
+                { columns = columns
+                  lines = lines
+                  palette = framePalette
+                  pulse = pulseTick
+                  dispatch = act
+                  copy = fun text -> copyWithConfirmation state.selected None text
+                  currentReader = fun key -> state.interaction.reader key
+                  prepareReader = fun key reader -> preparedReaders <- preparedReaders.Add(key, reader)
+                  renderAvatar = renderAvatar }
+
+            render inputs state
 
         member _.CreateUi(view) =
             let ui =
@@ -739,8 +674,17 @@ module internal TerminalClientRuntime =
                     view,
                     themeFor =
                         (fun capabilities ->
-                            avatar |> Option.iter (fun value -> value.ConfigureTerminal capabilities)
                             palette <- TerminalTheme.createForCapabilities capabilities
+
+                            avatar
+                            |> Option.iter (fun value ->
+                                value.ConfigureTerminal capabilities
+
+                                act (
+                                    ClientAction.Avatar(
+                                        AvatarInteraction.configureGraphics value.Options capabilities
+                                    )
+                                ))
 
                             TerminalTheme.theme palette),
                     frameInterval =
@@ -770,7 +714,7 @@ module internal TerminalClientRuntime =
                     publishAvatar ()
 
                     avatar
-                    |> Option.iter (fun value -> value.BeforeFrame() |> Option.iter (ClientAction.Notice >> act))
+                    |> Option.iter (fun value -> value.BeforeFrame() |> Option.iter (ClientAction.DisableAvatar >> act))
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets
@@ -781,10 +725,15 @@ module internal TerminalClientRuntime =
                     let targets =
                         Set.add (ReaderKey.Conversation state.selected) (preparedReaders |> Map.keys |> Set.ofSeq)
 
+                    let hasTip = (ClientChrome.activity state).IsSome
+
                     let prepared =
                         state
                         |> TerminalPanelState.commitPrepared preparedReaders
-                        |> ClientPresentation.prepareReaderLayouts targets bounds
+                        |> ClientPresentation.prepareReaderLayouts
+                            (ConversationView.transcriptHeight hasTip)
+                            targets
+                            bounds
 
                     preparedReaders <- Map.empty
 
@@ -819,7 +768,7 @@ module internal TerminalClientRuntime =
                         ()
                 }
 
-            gitTasks.Add clock
+            trackBackground clock
             timer
 
         member _.CreatePulseClock() =
@@ -837,7 +786,7 @@ module internal TerminalClientRuntime =
                         ()
                 }
 
-            gitTasks.Add clock
+            trackBackground clock
 
         member _.Run(ui: UiApp, receive: Task<unit>) =
             task {
@@ -856,17 +805,12 @@ module internal TerminalClientRuntime =
 
                 lifetime.Cancel()
 
-                for pending in referenceSearches.Values do
-                    pending.Dispose()
-
-                referenceSearches.Clear()
-
                 for shell in shells.Values do
                     shell.Stop()
 
                 for running in
                     (receive :> Task)
-                    :: (Option.toList shutdownTask @ List.ofSeq shellTasks @ List.ofSeq gitTasks) do
+                    :: (Option.toList shutdownTask @ List.ofSeq shellTasks @ List.ofSeq backgroundTasks) do
                     try
                         do! running
                     with
@@ -876,6 +820,10 @@ module internal TerminalClientRuntime =
                         if failure.IsNone then
                             failure <- Some error
 
+                for pending, _ in referenceSearches.Values do
+                    pending.Dispose()
+
+                referenceSearches.Clear()
                 pulseWake.Dispose()
 
                 if not (obj.ReferenceEquals(connection, initialConnection)) then
@@ -887,23 +835,4 @@ module internal TerminalClientRuntime =
             }
 
         member _.State = state
-        member _.Device = device
-        member _.Palette = palette
-        member _.App = app
-        member _.Avatar = avatar
-        member _.Reconnect = reconnect
         member _.Act action = act action
-        member _.Panels() = panels ()
-        member _.CurrentEditor() = currentEditor ()
-        member _.SetCurrentEditor value = setCurrentEditor value
-        member _.SetEditor key value = setEditor key value
-        member _.ReaderFor key = readerFor key
-        member _.SetReader key value = setReader key value
-        member _.BrowseInput direction = browseInput direction
-        member _.OpenLink target = openLink target
-        member _.Copy text = copy text
-        member _.AvatarStage(columns, lines) = avatarStage columns lines
-        member _.PulseTick = pulseTick
-
-        member _.PrepareReader key reader =
-            preparedReaders <- preparedReaders.Add(key, reader)

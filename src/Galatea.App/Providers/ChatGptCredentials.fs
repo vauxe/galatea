@@ -12,6 +12,14 @@ open ChatGptOAuth
 
 /// One protected registration per file. A stable sidecar locks the complete read/exchange/write transaction.
 module internal ChatGptCredentials =
+    open ResultWorkflow
+
+    let private fail message = raise (ProviderErrors.local message)
+
+    let private ensure condition message =
+        if not condition then
+            fail message
+
     let defaultAuthPath () =
         Path.Combine(AgentDirectory.defaultPath (), "chatgpt", "default.json")
 
@@ -142,37 +150,63 @@ module internal ChatGptCredentials =
         ensure (FileInfo(path).Length <= int64 limit) "ChatGPT credential file exceeds its size limit."
         File.ReadAllText path
 
-    let read path =
-        if not (File.Exists path) then
-            None
-        else
-            let root = readText path |> objectOf
+    let private parse raw =
+        result {
+            let! root = objectOf raw
+            let! issuerField = optional "issuer" root
 
-            ensure
-                (optional "issuer" root = Some issuer
-                 && not (fst (root.TryGetProperty "auth_mode")))
-                "This is not a Galatea ChatGPT registration. Run galatea auth login with a new file; Codex auth.json is not supported."
+            do!
+                check
+                    (issuerField = Some issuer && not (fst (root.TryGetProperty "auth_mode")))
+                    "This is not a Galatea ChatGPT registration. Run galatea auth login with a new file; Codex auth.json is not supported."
 
-            let client = required "client_id" root
-            ensure (client <> dynamicClient) "ChatGPT registration has no issued client ID."
+            let! client = required "client_id" root
+            do! check (client <> dynamicClient) "ChatGPT registration has no issued client ID."
+            let! subject = required "subject" root
+            let! email = optional "email" root
+            let! access = optional "access_token" root
 
-            let credentials =
-                optional "access_token" root
-                |> Option.map (fun access ->
-                    { accessToken = access
-                      refreshToken = optional "refresh_token" root
-                      idToken = required "id_token" root
-                      expiresAt = DateTimeOffset.FromUnixTimeSeconds(root.GetProperty("expires_at").GetInt64())
-                      scopes =
-                        root.GetProperty("scopes").EnumerateArray()
-                        |> Seq.map (fun item -> item.GetString() |> nonNull)
-                        |> Seq.toList })
+            let! credentials =
+                access
+                |> traverseOption (fun access ->
+                    result {
+                        let! refresh = optional "refresh_token" root
+                        let! id = required "id_token" root
+                        let! expires = int64Field "expires_at" root
 
-            Some
+                        do!
+                            check
+                                (expires >= DateTimeOffset.MinValue.ToUnixTimeSeconds()
+                                 && expires <= DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+                                "Invalid ChatGPT credential expiry."
+
+                        let! scopes = arrayField "scopes" root |> Result.bind (strings "scopes")
+
+                        return
+                            { accessToken = access
+                              refreshToken = refresh
+                              idToken = id
+                              expiresAt = DateTimeOffset.FromUnixTimeSeconds expires
+                              scopes = scopes }
+                    })
+
+            return
                 { clientId = client
-                  subject = required "subject" root
-                  email = optional "email" root
+                  subject = subject
+                  email = email
                   tokens = credentials }
+        }
+
+    let tryRead path =
+        try
+            if File.Exists path then
+                readText path |> parse |> Result.map Some |> Result.mapError localError
+            else
+                Ok None
+        with ProviderErrors.Failure(error, code) ->
+            Error(error, code)
+
+    let read path = tryRead path |> orRaise
 
     let writeText path value =
         directory path
@@ -211,7 +245,7 @@ module internal ChatGptCredentials =
 
         writeText path (JsonSerializer.Serialize value)
 
-    let acquire path (cancellation: CancellationToken) =
+    let tryAcquire path (cancellation: CancellationToken) =
         task {
             directory path
             let lockPath = path + ".lock"
@@ -231,9 +265,15 @@ module internal ChatGptCredentials =
                     with :? IOException ->
                         do! Task.Delay(50, deadline.Token)
 
-                return acquired.Value
+                return Ok acquired.Value
             with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
-                return fail "ChatGPT authentication is busy. Retry after login or refresh completes."
+                return Error(localError "ChatGPT authentication is busy. Retry after login or refresh completes.")
+        }
+
+    let acquire path cancellation =
+        task {
+            let! outcome = tryAcquire path cancellation
+            return orRaise outcome
         }
 
     let hostId cancellation =

@@ -1,8 +1,6 @@
 namespace Galatea.App.Media
 
 open System
-open System.IO
-open Galatea.App.Common
 open SkiaSharp
 
 type internal PreparedImage =
@@ -15,14 +13,9 @@ type internal PreparedImage =
 
 /// Shared preparation for image tools, attachments, and retained model inputs.
 module internal ImagePreparation =
-    exception SizeLimitExceeded of string
-
-    // Match Codex's 32-pixel patch grid and high/original prompt budgets.
-    let dimensions detail width height =
-        let maximum, patches =
-            match detail with
-            | ImageDetail.High -> 2048, 2500L
-            | ImageDetail.Original -> 6000, 10000L
+    // Match the high-detail 32-pixel patch grid and prompt budget.
+    let private dimensions width height =
+        let maximum, patches = 2048, 2500L
 
         let fits w h =
             w <= maximum
@@ -50,24 +43,19 @@ module internal ImagePreparation =
                 let scale = areaScale * min (floor columns / columns) (floor rows / rows)
                 max 1 (int (floor (float w * scale))), max 1 (int (floor (float h * scale)))
 
-    [<RequireQualifiedAccess>]
-    type internal DecodeFailure =
-        | Invalid of string
-        | TooLarge of string
-
     let private encodedMedia (format: SKEncodedImageFormat) =
         match format with
         | SKEncodedImageFormat.Png -> Ok "image/png"
         | SKEncodedImageFormat.Jpeg -> Ok "image/jpeg"
         | SKEncodedImageFormat.Gif -> Ok "image/gif"
         | SKEncodedImageFormat.Webp -> Ok "image/webp"
-        | _ -> Error(DecodeFailure.Invalid "Unsupported image format; use PNG, JPEG, GIF, or WebP.")
+        | _ -> Error "Unsupported image format; use PNG, JPEG, GIF, or WebP."
 
     let private checkedInfo (info: SKImageInfo) =
         if info.Width < 1 || info.Height < 1 then
-            Error(DecodeFailure.Invalid "Image dimensions must be positive.")
+            Error "Image dimensions must be positive."
         elif int64 info.Width * int64 info.Height > 67_108_864L then
-            Error(DecodeFailure.TooLarge "Image exceeds the 64 Mi-pixel decode limit.")
+            Error "Image exceeds the 64 Mi-pixel decode limit."
         else
             Ok info
 
@@ -76,7 +64,7 @@ module internal ImagePreparation =
         use codec = SKCodec.Create data
 
         if isNull codec then
-            Error(DecodeFailure.Invalid "Unable to process image: invalid or unsupported image data.")
+            Error "Unable to process image: invalid or unsupported image data."
         else
             match encodedMedia codec.EncodedFormat, checkedInfo codec.Info with
             | Error failure, _
@@ -89,25 +77,9 @@ module internal ImagePreparation =
                 use bitmap = new SKBitmap(decodedInfo)
 
                 if codec.GetPixels(decodedInfo, bitmap.GetPixels()) <> SKCodecResult.Success then
-                    Error(DecodeFailure.Invalid "Unable to process image: invalid or incomplete image data.")
+                    Error "Unable to process image: invalid or incomplete image data."
                 else
                     Ok(action codec.EncodedOrigin media bitmap)
-
-    let private decoded =
-        function
-        | Ok value -> value
-        | Error(DecodeFailure.Invalid reason) -> raise (InvalidDataException reason)
-        | Error(DecodeFailure.TooLarge reason) -> raise (SizeLimitExceeded reason)
-
-    /// The media type of a decodable image, or the reason it cannot be processed.
-    let tryValidate bytes =
-        tryDecode bytes (fun _ media _ -> media)
-        |> Result.mapError (function
-            | DecodeFailure.Invalid reason
-            | DecodeFailure.TooLarge reason -> reason)
-
-    let validate bytes =
-        tryDecode bytes (fun _ media _ -> media) |> decoded
 
     // Let Skia perform resampling and EXIF orientation in one draw.
     let private render origin width height (source: SKBitmap) =
@@ -138,12 +110,13 @@ module internal ImagePreparation =
             output.Dispose()
             reraise ()
 
-    let tryPrepare detail bytes =
+    /// High-detail preparation, or the reason the bytes are unusable.
+    let tryPrepareHigh bytes =
         tryDecode bytes (fun origin media bitmap ->
-            let width, height = dimensions detail bitmap.Width bitmap.Height
+            let width, height = dimensions bitmap.Width bitmap.Height
             let unchanged = width = bitmap.Width && height = bitmap.Height
 
-            if unchanged && media <> "image/gif" then
+            if unchanged && media <> "image/gif" && origin = SKEncodedOrigin.TopLeft then
                 { bytes = bytes
                   mediaType = media
                   sourceWidth = bitmap.Width
@@ -179,12 +152,3 @@ module internal ImagePreparation =
                   sourceHeight = if swapped then bitmap.Width else bitmap.Height
                   width = output.Width
                   height = output.Height })
-
-    let prepare detail bytes = tryPrepare detail bytes |> decoded
-
-    /// High-detail preparation for callers outside the Runtime boundary, or the reason the bytes are unusable.
-    let tryPrepareHigh bytes =
-        tryPrepare ImageDetail.High bytes
-        |> Result.mapError (function
-            | DecodeFailure.Invalid reason
-            | DecodeFailure.TooLarge reason -> reason)

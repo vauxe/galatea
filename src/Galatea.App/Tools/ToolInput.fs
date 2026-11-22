@@ -3,39 +3,28 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text.Json
+open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 open Galatea.Agent
 
 /// Strict decoding of tool arguments: one JSON object with known, unique members. All functions are pure.
 module internal ToolJson =
-    let private parseDocument (arguments: string) =
-        try
-            use document = JsonDocument.Parse arguments
-            Ok(document.RootElement.Clone())
-        with :? JsonException as failure ->
-            Error("Arguments must be JSON: " + failure.Message)
-
-    let private requireObject (root: JsonElement) =
-        check (root.ValueKind = JsonValueKind.Object) "Arguments must be a JSON object."
-        |> Result.map (fun () -> root)
+    /// Parses any JSON object, for tools whose schema the harness does not own.
+    let parseAnyObject (arguments: string) =
+        StrictJson.parseObject "Arguments" arguments
 
     /// Parses an object, rejecting duplicate members and members outside `allowed`.
     let parseObject (allowed: string list) (arguments: string) =
         result {
-            let! root = parseDocument arguments |> Result.bind requireObject
-            let names = root.EnumerateObject() |> Seq.map _.Name |> List.ofSeq
+            let! root = parseAnyObject arguments
 
-            match names |> List.countBy id |> List.tryFind (fun (_, count) -> count > 1) with
-            | Some(name, _) -> return! Error $"Argument '%s{name}' occurs more than once."
-            | None ->
-                match names |> List.tryFind (fun name -> not (List.contains name allowed)) with
-                | Some name -> return! Error $"Unknown argument '%s{name}'."
-                | None -> return root
+            match
+                root.EnumerateObject()
+                |> Seq.tryFind (fun property -> not (List.contains property.Name allowed))
+            with
+            | Some property -> return! Error $"Unknown argument '%s{property.Name}'."
+            | None -> return root
         }
-
-    /// Parses any JSON object, for tools whose schema the harness does not own.
-    let parseAnyObject (arguments: string) =
-        parseDocument arguments |> Result.bind requireObject
 
     let private field (root: JsonElement) (name: string) =
         match root.TryGetProperty name with
@@ -45,8 +34,10 @@ module internal ToolJson =
     let optionalString (root: JsonElement) name =
         match field root name with
         | None -> Ok None
-        | Some value when value.ValueKind = JsonValueKind.String -> Ok(value.GetString() |> Option.ofObj)
-        | Some _ -> Error $"'%s{name}' must be a string."
+        | Some value ->
+            StrictJson.text value
+            |> ofOption $"'%s{name}' must be a string."
+            |> Result.map Some
 
     let requiredString root name =
         optionalString root name |> Result.bind (ofOption $"'%s{name}' is required.")
@@ -55,9 +46,17 @@ module internal ToolJson =
         match field root name with
         | None -> Ok None
         | Some value ->
-            match value.ValueKind, value.TryGetInt32() with
-            | JsonValueKind.Number, (true, number) when number >= minimum && number <= maximum -> Ok(Some number)
-            | _ -> Error $"'%s{name}' must be an integer from %d{minimum} through %d{maximum}."
+            let mutable number = 0
+
+            if
+                value.ValueKind = JsonValueKind.Number
+                && value.TryGetInt32(&number)
+                && number >= minimum
+                && number <= maximum
+            then
+                Ok(Some number)
+            else
+                Error $"'%s{name}' must be an integer from %d{minimum} through %d{maximum}."
 
     let optionalBool (root: JsonElement) name =
         match field root name with
@@ -85,9 +84,9 @@ module internal ToolPaths =
         valid path
         |> Result.bind (fun path ->
             if Path.IsPathFullyQualified path then
-                Ok(Path.GetFullPath path)
+                HostFilePath.fullPath path
             elif Path.IsPathFullyQualified directory then
-                Ok(Path.GetFullPath(path, directory))
+                HostFilePath.fullPathFrom directory path
             else
                 Error "The Session working directory is not an absolute path.")
 

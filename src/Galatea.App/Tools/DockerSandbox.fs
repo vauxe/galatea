@@ -176,14 +176,8 @@ module DockerSandbox =
         | true, property -> StrictJson.text property
         | _ -> None
 
-    let private hasUniqueProperties (value: JsonElement) =
-        let names = Collections.Generic.HashSet<string>(StringComparer.Ordinal)
-        value.EnumerateObject() |> Seq.forall (fun property -> names.Add property.Name)
-
     let private sandboxRow (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Object then
-            Error(DockerSandboxFailure.InvalidOutput "sbx ls --json")
-        elif not (hasUniqueProperties value) then
             Error(DockerSandboxFailure.InvalidOutput "sbx ls --json")
         else
             match
@@ -196,20 +190,22 @@ module DockerSandbox =
             | _ -> Error(DockerSandboxFailure.InvalidOutput "sbx ls --json")
 
     let private sandboxRows (output: string) =
-        try
-            use document = JsonDocument.Parse output
+        let invalid = DockerSandboxFailure.InvalidOutput "sbx ls --json"
 
+        StrictJson.parseElement "sbx ls --json" output
+        |> Result.mapError (fun _ -> invalid)
+        |> Result.bind (fun root ->
             let rows =
-                match document.RootElement.ValueKind with
-                | JsonValueKind.Array -> Some document.RootElement
-                | JsonValueKind.Object when hasUniqueProperties document.RootElement ->
-                    match document.RootElement.TryGetProperty "sandboxes" with
+                match root.ValueKind with
+                | JsonValueKind.Array -> Some root
+                | JsonValueKind.Object ->
+                    match root.TryGetProperty "sandboxes" with
                     | true, value when value.ValueKind = JsonValueKind.Array -> Some value
                     | _ -> None
                 | _ -> None
 
             match rows with
-            | None -> Error(DockerSandboxFailure.InvalidOutput "sbx ls --json")
+            | None -> Error invalid
             | Some values ->
                 values.EnumerateArray()
                 |> Seq.fold
@@ -217,55 +213,50 @@ module DockerSandbox =
                         result
                         |> Result.bind (fun parsed -> sandboxRow value |> Result.map (fun row -> row :: parsed)))
                     (Ok [])
-                |> Result.map List.rev
-        with :? JsonException ->
-            Error(DockerSandboxFailure.InvalidOutput "sbx ls --json")
+                |> Result.map List.rev)
 
     let private jsonDigest command (output: string) =
-        try
-            use document = JsonDocument.Parse output
+        let invalid = DockerSandboxFailure.InvalidOutput command
 
-            let rec write (writer: Utf8JsonWriter) (value: JsonElement) =
-                match value.ValueKind with
-                | JsonValueKind.Object ->
-                    let properties =
-                        value.EnumerateObject()
-                        |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left.Name, right.Name))
-                        |> Seq.toList
+        let rec write (writer: Utf8JsonWriter) (value: JsonElement) =
+            match value.ValueKind with
+            | JsonValueKind.Object ->
+                let properties =
+                    value.EnumerateObject()
+                    |> Seq.sortWith (fun left right -> StringComparer.Ordinal.Compare(left.Name, right.Name))
+                    |> Seq.toList
 
-                    if
-                        properties |> List.map _.Name |> List.distinct |> List.length
-                        <> properties.Length
-                    then
-                        raise (JsonException "duplicate object field")
+                writer.WriteStartObject()
 
-                    writer.WriteStartObject()
+                for property in properties do
+                    writer.WritePropertyName property.Name
+                    write writer property.Value
 
-                    for property in properties do
-                        writer.WritePropertyName property.Name
-                        write writer property.Value
+                writer.WriteEndObject()
+            | JsonValueKind.Array ->
+                writer.WriteStartArray()
 
-                    writer.WriteEndObject()
-                | JsonValueKind.Array ->
-                    writer.WriteStartArray()
+                for item in value.EnumerateArray() do
+                    write writer item
 
-                    for item in value.EnumerateArray() do
-                        write writer item
+                writer.WriteEndArray()
+            | _ -> value.WriteTo writer
 
-                    writer.WriteEndArray()
-                | _ -> value.WriteTo writer
+        StrictJson.parseElement command output
+        |> Result.mapError (fun _ -> invalid)
+        |> Result.bind (fun root ->
+            try
+                use bytes = new MemoryStream()
 
-            use bytes = new MemoryStream()
+                use writer = new Utf8JsonWriter(bytes)
+                write writer root
+                writer.Flush()
+                let canonical = bytes.ToArray()
 
-            use writer = new Utf8JsonWriter(bytes)
-            write writer document.RootElement
-            writer.Flush()
-            let canonical = bytes.ToArray()
-
-            Ok(ContentDigest.compute canonical)
-        with
-        | :? JsonException
-        | :? Text.EncoderFallbackException -> Error(DockerSandboxFailure.InvalidOutput command)
+                Ok(ContentDigest.compute canonical)
+            with
+            | :? JsonException
+            | :? Text.EncoderFallbackException -> Error invalid)
 
     let activateWith runner agentDirectory (config: DockerSandboxConfig) =
         let wslDistribution = currentWslDistribution ()

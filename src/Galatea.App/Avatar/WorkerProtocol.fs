@@ -3,6 +3,8 @@ namespace Galatea.Avatar
 open System
 open System.Buffers
 open System.Buffers.Binary
+open System.Buffers.Text
+open System.Collections.Concurrent
 open System.IO
 open System.Numerics
 open System.Runtime.InteropServices
@@ -30,15 +32,33 @@ module internal WorkerProtocol =
     let requestLimit = 82
     let maximumGraphicsFrameBytes = 8 * 1024 * 1024
 
-    let private base64Chars =
-        SearchValues.Create(ReadOnlySpan<byte>("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="B))
-
-    let private sixelInteriorChars =
-        SearchValues.Create(
-            ReadOnlySpan<byte>("0123456789;\"#!$-?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"B)
-        )
-
     let private sixelPrefix = "\u001bP0;1;0q\""B
+
+    let private pngSignature =
+        [| 0x89uy; 0x50uy; 0x4euy; 0x47uy; 0x0duy; 0x0auy; 0x1auy; 0x0auy |]
+
+    let private glyphValidity = ConcurrentDictionary<int, bool>()
+
+    let private validGlyph =
+        Func<int, bool>(fun codepoint ->
+            if codepoint < 0x20 || (codepoint >= 0x7f && codepoint <= 0x9f) then
+                false
+            else
+                let text = Char.ConvertFromUtf32 codepoint
+                TextWidth.cluster text 0 text.Length = 1)
+
+    let private validKittyPng (payload: ReadOnlySpan<byte>) =
+        if payload.Length < 12 || not (Base64.IsValid payload) then
+            false
+        else
+            let decoded = Array.zeroCreate<byte> 9
+
+            let status, _, written =
+                Base64.DecodeFromUtf8(payload.Slice(0, 12), decoded.AsSpan())
+
+            status = OperationStatus.Done
+            && written >= pngSignature.Length
+            && ReadOnlySpan<byte>(decoded).StartsWith(pngSignature)
 
     let write (stream: Stream) kind (body: byte array) (token: CancellationToken) =
         task {
@@ -390,14 +410,14 @@ module internal WorkerProtocol =
 
                 let payloadLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(cellBytes, 4))
 
-                if payloadLen <= 0 || cellBytes + 4 + payloadLen <> bytes.Length then
+                if payloadLen <= 0 || payloadLen <> bytes.Length - cellBytes - 4 then
                     raise (InvalidDataException "Avatar graphics payload length mismatch.")
 
                 let span = ReadOnlySpan<byte>(bytes, cellBytes + 4, payloadLen)
 
                 if kind = graphicsFrame then
-                    if span.IndexOfAnyExcept(base64Chars) >= 0 then
-                        raise (InvalidDataException "Invalid base64 byte in avatar graphics payload.")
+                    if not (validKittyPng span) then
+                        raise (InvalidDataException "Invalid Kitty PNG payload in avatar graphics frame.")
 
                     Some(GraphicsFormat.KittyPng, Encoding.ASCII.GetString span)
                 else
@@ -406,9 +426,12 @@ module internal WorkerProtocol =
                         || not (span.StartsWith(ReadOnlySpan<byte> sixelPrefix))
                         || span[payloadLen - 2] <> 0x1buy
                         || span[payloadLen - 1] <> byte '\\'
-                        || span.Slice(2, payloadLen - 4).IndexOfAnyExcept(sixelInteriorChars) >= 0
+                        || span
+                            .Slice(sixelPrefix.Length, payloadLen - sixelPrefix.Length - 2)
+                            .IndexOfAnyExceptInRange(0x20uy, 0x7euy)
+                           >= 0
                     then
-                        raise (InvalidDataException "Invalid Sixel DCS byte in avatar graphics payload.")
+                        raise (InvalidDataException "Invalid Sixel DCS framing in avatar graphics payload.")
 
                     Some(GraphicsFormat.SixelDcs, Encoding.ASCII.GetString span)
             else
@@ -428,19 +451,14 @@ module internal WorkerProtocol =
                 for index in 0 .. cellBytes / 4 - 1 do
                     buffer[index] <- BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index * 4, 4))
 
-            for index in 0 .. columns * rows - 1 do
-                let offset = index * 5
-                let cp = buffer[offset]
+            for offset in 0..5 .. cellBytes / 4 - 1 do
+                let codepoint = int buffer[offset]
 
                 if
-                    // The validated atlas admits only independent, one-column Unicode scalars.
-                    not (GlyphCatalog.contains cp)
-                    || buffer[offset + 1] > 0xffffffu
-                    || buffer[offset + 2] > 0xffffffu
-                    || buffer[offset + 3] > 255u
-                    || not (Single.IsFinite(BitConverter.UInt32BitsToSingle buffer[offset + 4]))
+                    not (Rune.IsValid codepoint)
+                    || not (glyphValidity.GetOrAdd(codepoint, validGlyph))
                 then
-                    raise (InvalidDataException "Invalid avatar cell data.")
+                    raise (InvalidDataException "Invalid single-cell glyph in avatar frame.")
 
             result
         with _ ->

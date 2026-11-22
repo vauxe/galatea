@@ -26,6 +26,34 @@ let private subject tool kind target =
 let private shell command =
     subject "shell" ToolKind.Execute (Target.Command command)
 
+let private ineligibleShellSuffixes =
+    [ "$(printf helper)"
+      "`printf helper`"
+      "\"$(printf helper)\""
+      "\"`printf helper`\""
+      "<(printf helper)"
+      ">(printf helper)"
+      "'unclosed"
+      "\"unclosed"
+      "$\\\n(printf helper)"
+      "# 'comment\nprintf $(printf helper) # comment'"
+      "$'can\\'t' $(printf helper) 'text'"
+      "$HOME"
+      "\"$HOME\""
+      "\\"
+      "'line\nbreak'"
+      "\"line\nbreak\""
+      "(printf nested)"
+      "{ printf grouped; }"
+      "< input"
+      "> output"
+      ">> output"
+      "&> output"
+      "&>> output"
+      ">&output"
+      "<<< input"
+      "<<EOF\n'$(printf helper)'\nEOF" ]
+
 let private edit path =
     subject "edit" ToolKind.Edit (Target.Path path)
 
@@ -86,10 +114,34 @@ let private arbitraryCase =
 let private arbitraryCommand =
     gen {
         let! words = Gen.listOfLength 3 (Gen.elements [ "npm"; "test"; "git"; "status"; "rm"; "-rf"; "*.log"; "echo" ])
-        let! separators = Gen.listOfLength 2 (Gen.elements [ " "; " && "; " | "; "; "; " || " ])
+        let! separators = Gen.listOfLength 2 (Gen.elements [ " "; " && "; " & "; " | "; "; "; " || " ])
         return String.concat "" [ words[0]; separators[0]; words[1]; separators[1]; words[2] ]
     }
     |> Arb.fromGen
+
+let private globReference pathSegments (pattern: string) (text: string) =
+    let rec matches patternIndex textIndex =
+        match patternIndex with
+        | i when i = pattern.Length -> textIndex = text.Length
+        | i when pattern[i] = '*' ->
+            let doubleStar = i + 1 < pattern.Length && pattern[i + 1] = '*'
+            let next = i + (if doubleStar then 2 else 1)
+            let available = text.Substring textIndex
+            let slash = available.IndexOf '/'
+
+            let limit =
+                if pathSegments && not doubleStar && slash >= 0 then
+                    slash
+                else
+                    available.Length
+
+            seq { 0..limit } |> Seq.exists (fun length -> matches next (textIndex + length))
+        | i ->
+            textIndex < text.Length
+            && pattern[i] = text[textIndex]
+            && matches (i + 1) (textIndex + 1)
+
+    matches 0 0
 
 let tests =
     testList
@@ -123,6 +175,175 @@ let tests =
                         (Permissions.commandParts "npm test && rm -rf x | tee 'a;b' ; echo \"c||d\"")
                         [ "npm test"; "rm -rf x"; "tee 'a;b'"; "echo \"c||d\"" ]
                         "compound command"
+
+                testCase "background operators separate commands and ampersand redirections stay intact"
+                <| fun () ->
+                    for redirection in [ "2>&1"; ">&2"; "<&0"; "&>out"; "&>>out" ] do
+                        let first = "git status " + redirection
+                        let command = first + " & curl example.invalid"
+                        Expect.equal (Permissions.commandParts command) [ first; "curl example.invalid" ] redirection
+
+                        let rules =
+                            { Permissions.empty with
+                                allow = [ rule "shell(git status*)" ] }
+
+                        let decide text =
+                            Permissions.decide PermissionMode.Default rules directory (shell text)
+
+                        let expected =
+                            if redirection.StartsWith("&>") then
+                                Decision.Ask
+                            else
+                                Decision.Allow
+
+                        Expect.equal (decide first) expected "only descriptor duplication is eligible"
+                        Expect.equal (decide command) Decision.Ask "the background separator exposes the next command"
+
+                    Expect.equal
+                        (Permissions.commandParts "git status&curl example.invalid")
+                        [ "git status"; "curl example.invalid" ]
+                        "the separator needs no surrounding space"
+
+                    Expect.equal
+                        (Permissions.commandParts "git status \\>& curl example.invalid")
+                        [ "git status \\>"; "curl example.invalid" ]
+                        "an escaped angle bracket does not start a redirection"
+
+                testCase "double-quoted escapes preserve quote boundaries and literal substitution markers"
+                <| fun () ->
+                    let first = "printf \"left\\\" & middle \\\\ \\$(literal) \\`literal\\` right\""
+                    let next = "echo ready"
+                    let command = first + " & " + next
+                    Expect.equal (Permissions.commandParts command) [ first; next ] "the escaped quote stays open"
+
+                    let saved =
+                        Permissions.suggest (shell command)
+                        |> Option.defaultWith (fun () -> failtest "expected exact rules")
+
+                    let rules = { Permissions.empty with allow = saved }
+
+                    Expect.equal
+                        (Permissions.decide PermissionMode.Default rules directory (shell command))
+                        Decision.Allow
+                        "literal escapes allow"
+
+                    let singleQuoted = shell "printf '$(literal) `literal` <(literal) &'"
+                    Expect.isSome (Permissions.suggest singleQuoted) "single quotes keep substitution markers literal"
+
+                    Expect.isSome
+                        (Permissions.suggest (shell "'$literal'"))
+                        "a quoted command word can contain a literal dollar"
+
+                testCase "substitutions and unclosed quotes skip allow rules while deny and ask still apply"
+                <| fun () ->
+                    for suffix in ineligibleShellSuffixes do
+                        let command = shell ("git status " + suffix)
+
+                        for allow in [ rule "shell(git status*)"; rule "shell" ] do
+                            let rules =
+                                { Permissions.empty with
+                                    allow = [ allow ] }
+
+                            Expect.equal
+                                (Permissions.decide PermissionMode.Default rules directory command)
+                                Decision.Ask
+                                suffix
+
+                            Expect.isNone (Permissions.suggest command) suffix
+
+                            let matching = rule "shell(git status*)"
+
+                            let decide rules =
+                                Permissions.decide PermissionMode.Bypass rules directory command
+
+                            Expect.equal (decide { rules with ask = [ matching ] }) Decision.Ask "the ask rule applies"
+
+                            match decide { rules with deny = [ matching ] } with
+                            | Decision.Deny _ -> ()
+                            | other -> failtestf "expected Deny for %s, got %A" suffix other
+
+                testCase "deny and ask see commands behind shell syntax in every mode"
+                <| fun () ->
+                    let matching = rule "shell(blocked *)"
+
+                    for command in
+                        [ "(blocked argument)"
+                          "{ blocked argument; }"
+                          "> output blocked argument"
+                          "3<input CONFIG='two words' >'output path' blocked argument"
+                          "CONFIG=value \"blocked\" argument"
+                          "'blocked' argument"
+                          "\\blocked argument"
+                          "bl'ock'\\ed argument"
+                          "echo \"$(printf '%s' $(blocked argument))\""
+                          "echo \"`blocked argument`\""
+                          "cat <<EOF\n$(blocked argument)\nEOF" ] do
+                        for mode in [ PermissionMode.Bypass; PermissionMode.Auto ] do
+                            let decide rules =
+                                Permissions.decide mode rules directory (shell command)
+
+                            Expect.equal
+                                (decide
+                                    { Permissions.empty with
+                                        ask = [ matching ] })
+                                Decision.Ask
+                                command
+
+                            Expect.equal
+                                (decide
+                                    { Permissions.empty with
+                                        deny = [ matching ] })
+                                (Decision.Deny "A deny rule blocks shell.")
+                                command
+
+                    let unrelated =
+                        { Permissions.empty with
+                            deny = [ matching ] }
+
+                    Expect.equal
+                        (Permissions.decide
+                            PermissionMode.Bypass
+                            unrelated
+                            directory
+                            (shell "CONFIG='value' >'output path' 'printf' ok"))
+                        Decision.Allow
+                        "ordinary redirections and quoting still resolve a command"
+
+                testCase "ask_user honors deny but skips the wildcard ask rule"
+                <| fun () ->
+                    let question = subject "ask_user" ToolKind.Harness Target.Nothing
+
+                    let rules =
+                        { Permissions.empty with
+                            ask = [ rule "ask_user"; rule "*" ] }
+
+                    for mode in modes do
+                        Expect.equal (Permissions.decide mode rules directory question) Decision.Allow "question"
+
+                        Expect.equal
+                            (Permissions.decide
+                                mode
+                                { rules with
+                                    deny = [ rule "ask_user" ] }
+                                directory
+                                question)
+                            (Decision.Deny "A deny rule blocks ask_user.")
+                            "explicit denial"
+
+                testCase "many overlapping stars finish for matching and failing inputs"
+                <| fun () ->
+                    let text = String.replicate 500 "a"
+                    let pattern = String.replicate 40 "*a**a"
+
+                    for segments in [ false; true ] do
+                        Expect.isTrue (Permissions.glob segments (pattern + "*") text) "matching input"
+
+                        Expect.isFalse
+                            (Permissions.glob segments (pattern + "z") text)
+                            "near miss with overlapping stars"
+
+                    Expect.isTrue (Permissions.glob true "**a*b" "one/a/two/ab") "a later segment can match"
+                    Expect.isFalse (Permissions.glob true "**a*b" "one/a/two/b") "the last single star cannot cross"
 
                 testCase "an allow rule must cover every part of a compound command"
                 <| fun () ->
@@ -245,7 +466,99 @@ let tests =
                         "another path still asks" ]
           testList
               "properties/unit"
-              [ testCase "deny rules decide in every mode"
+              [ testCase "glob agrees with a reference matcher for bounded patterns"
+                <| fun () ->
+                    Check.One(
+                        config,
+                        Prop.forAll
+                            (ArbMap.defaults |> ArbMap.arbitrary<bool * byte list * byte list>)
+                            (fun (segments, pattern, text) ->
+                                let sample (alphabet: string) values =
+                                    values
+                                    |> List.truncate 12
+                                    |> List.map (fun value -> alphabet[int value % alphabet.Length])
+                                    |> List.toArray
+                                    |> System.String
+
+                                let pattern = sample "ab/**" pattern
+                                let text = sample "ab/" text
+                                Permissions.glob segments pattern text = globReference segments pattern text)
+                    )
+
+                testCase "a background command needs its own allow rule, even after a redirection"
+                <| fun () ->
+                    Check.One(
+                        config,
+                        Prop.forAll (ArbMap.defaults |> ArbMap.arbitrary<byte * byte>) (fun (spacing, redirect) ->
+                            let spaces = String.replicate (int spacing % 5) " "
+                            let redirects = [| "2>&1"; ">&2"; "<&0"; "&>out"; "&>>out" |]
+                            let first = "git status " + redirects[int redirect % redirects.Length]
+                            let next = "curl example.invalid"
+                            let command = first + spaces + "&" + spaces + next
+
+                            let rules =
+                                { Permissions.empty with
+                                    allow = [ rule "shell(git status*)" ] }
+
+                            Permissions.commandParts command = [ first; next ]
+                            && Permissions.decide PermissionMode.Default rules directory (shell command) = Decision.Ask)
+                    )
+
+                testCase "unsafe syntax inhibits allow rules across a compound command"
+                <| fun () ->
+                    Check.One(
+                        config,
+                        Prop.forAll (ArbMap.defaults |> ArbMap.arbitrary<byte * bool>) (fun (choice, bare) ->
+                            let suffix = ineligibleShellSuffixes[int choice % ineligibleShellSuffixes.Length]
+                            let command = shell ("echo ready & git status " + suffix)
+
+                            let allow =
+                                if bare then
+                                    [ rule "shell" ]
+                                else
+                                    [ rule "shell(echo ready)"; rule "shell(git status*)" ]
+
+                            let rules = { Permissions.empty with allow = allow }
+
+                            Permissions.suggest command = None
+                            && Permissions.decide PermissionMode.Default rules directory command = Decision.Ask)
+                    )
+
+                testCase "restrictive matching survives independent assignments, redirects, and command quoting"
+                <| fun () ->
+                    Check.One(
+                        config,
+                        Prop.forAll
+                            (ArbMap.defaults |> ArbMap.arbitrary<byte * byte * bool>)
+                            (fun (space, form, redirected) ->
+                                let space = String.replicate (1 + int space % 5) " "
+                                let forms = [| "blocked"; "'blocked'"; "\"blocked\""; "\\blocked"; "blo'ck'ed" |]
+
+                                let command =
+                                    String.concat
+                                        space
+                                        [ if redirected then
+                                              "2>'test output'"
+                                          "NAME='literal value'"
+                                          forms[int form % forms.Length]
+                                          "argument" ]
+
+                                let rule = rule "shell(blocked argument)"
+
+                                let deny =
+                                    { Permissions.empty with
+                                        deny = [ rule ] }
+
+                                let ask =
+                                    { Permissions.empty with
+                                        ask = [ rule ] }
+
+                                Permissions.decide PermissionMode.Bypass deny directory (shell command) = Decision.Deny
+                                    "A deny rule blocks shell."
+                                && Permissions.decide PermissionMode.Auto ask directory (shell command) = Decision.Ask)
+                    )
+
+                testCase "deny rules decide in every mode"
                 <| fun () ->
                     Check.One(
                         config,

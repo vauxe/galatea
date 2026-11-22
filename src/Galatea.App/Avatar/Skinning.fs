@@ -51,7 +51,7 @@ module Skinning =
 
             rotations[bone]
 
-        let transform (vertex: Vertex) position normals =
+        member _.Position(vertex: Vertex, position) =
             match vertex.Sdef with
             | Some sdef ->
                 if vertex.Bones.Length <> 2 || vertex.Weights.Length <> 2 then
@@ -62,32 +62,14 @@ module Skinning =
                 let c0, c1 = controls sdef w
                 let q = Quaternion.Slerp(boneRotation a, boneRotation b, 1.f - w)
 
-                let p =
-                    Vector3.Transform(position - sdef.Center, q)
-                    + Vector3.Transform(c0, matrices[a]) * w
-                    + Vector3.Transform(c1, matrices[b]) * (1.f - w)
-
-                struct (p,
-                        if normals then
-                            Vector3.Transform(vertex.Normal, q)
-                        else
-                            Vector3.Zero)
+                Vector3.Transform(position - sdef.Center, q)
+                + Vector3.Transform(c0, matrices[a]) * w
+                + Vector3.Transform(c1, matrices[b]) * (1.f - w)
             | None ->
-                let mutable p, n = Vector3.Zero, Vector3.Zero
+                let mutable p = Vector3.Zero
 
                 for j in 0 .. vertex.Bones.Length - 1 do
                     let matrix = matrices[vertex.Bones[j]]
                     p <- p + Vector3.Transform(position, matrix) * vertex.Weights[j]
 
-                    if normals then
-                        n <- n + Vector3.TransformNormal(vertex.Normal, matrix) * vertex.Weights[j]
-
-                struct (p, n)
-
-        member _.Position(vertex, position) =
-            let struct (p, _) = transform vertex position false
-            p
-
-        member _.Transform(vertex, position) =
-            let struct (p, n) = transform vertex position true
-            p, n
+                p

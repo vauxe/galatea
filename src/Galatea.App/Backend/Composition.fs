@@ -14,8 +14,9 @@ type internal Services =
     {
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
-        /// Optional components that did not start, reported to clients once.
+        /// Optional components that did not start, reported when clients attach.
         notices: string list
+        forgetSession: SessionId -> unit
         close: unit -> Task
     }
 
@@ -24,23 +25,9 @@ type internal ServiceFactory = string -> HostConfiguration -> CancellationToken 
 
 /// The composition root: configuration in, provider adapter and tool set out.
 module internal Composition =
-    /// The core store lives beside the old store, which it neither reads nor changes.
-    let storeDirectory directory = Path.Combine(directory, "agent")
-
     /// Reads a file stored under a Session directory, for attachments and images in model requests.
     let private sessionFiles directory (SessionId session) (FileRef file) =
-        File.ReadAllBytes(Path.Combine(storeDirectory directory, "sessions", session, file))
-
-    /// Fixed services, for tests and embedders that build their own model and tools.
-    let fixedServices model tools : ServiceFactory =
-        fun _ _ _ ->
-            Task.FromResult(
-                Ok
-                    { model = model
-                      tools = tools
-                      notices = []
-                      close = fun () -> Task.CompletedTask }
-            )
+        File.ReadAllBytes(Path.Combine(Config.storeDirectory directory, "sessions", session, file))
 
     /// Shell runs on the host unless a Docker Sandbox is configured; permission rules govern both.
     let private shellBackend directory (config: HostConfiguration) =
@@ -50,9 +37,6 @@ module internal Composition =
             DockerSandbox.activate directory sandbox
             |> Result.map ShellBackend.DockerSandbox
             |> Result.mapError _.Message
-
-    [<Literal>]
-    let private maximumImageBytes = 20 * 1024 * 1024
 
     let private imageExtension mediaType =
         match mediaType with
@@ -70,26 +54,21 @@ module internal Composition =
 
         $"Image %s{path} (%s{image.mediaType}, %s{size})."
 
-    let private readImage imageInput (context: ToolContext) (path: string) =
-        if not imageInput then
-            Error "The selected model does not accept images, so this image file cannot be read."
-        elif FileInfo(path).Length > int64 maximumImageBytes then
-            Error $"The image exceeds the %d{maximumImageBytes}-byte read limit."
-        else
-            File.ReadAllBytes path
-            |> ImagePreparation.tryPrepareHigh
-            |> Result.map (fun image ->
-                let name =
-                    (Path.GetFileNameWithoutExtension path
-                     |> Option.ofObj
-                     |> Option.defaultValue "image")
-                    + imageExtension image.mediaType
+    let private readImage (context: ToolContext) (path: string) bytes =
+        bytes
+        |> ImagePreparation.tryPrepareHigh
+        |> Result.map (fun image ->
+            let name =
+                (Path.GetFileNameWithoutExtension path
+                 |> Option.ofObj
+                 |> Option.defaultValue "image")
+                + imageExtension image.mediaType
 
-                let saved = context.save name image.bytes
-                [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
+            let saved = context.save name image.bytes
+            [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
 
-    let readFile imageInput =
-        FileTools.read (fun bytes -> ContentMedia.detect bytes None) (readImage imageInput)
+    let readFile =
+        FileTools.read BackendContent.maximumImageBytes (fun bytes -> ContentMedia.detect bytes None) readImage
 
     let services: ServiceFactory =
         fun directory config cancellation ->
@@ -99,7 +78,10 @@ module internal Composition =
                 | Ok shell ->
                     let options =
                         { shell = Some shell
-                          fileRead = readFile (fst (ModelCapabilities.image config.model config.model.model))
+                          fileRead = readFile
+                          prepareImage =
+                            ImagePreparation.tryPrepareHigh
+                            >> Result.map (fun image -> image.mediaType, image.bytes)
                           mcp = config.mcp
                           skillDirectories = [ Path.Combine(directory, "skills") ]
                           pluginsDirectory = Path.Combine(directory, "plugins")
@@ -110,8 +92,16 @@ module internal Composition =
                     return
                         toolSet
                         |> Result.map (fun toolSet ->
-                            { model = ProviderAdapters.create config.model (sessionFiles directory)
+                            let scope = new ProviderScope(config.model, sessionFiles directory)
+
+                            { model = scope.Adapter
                               tools = toolSet.tools
                               notices = toolSet.notices
-                              close = toolSet.close })
+                              forgetSession = scope.ForgetSession
+                              close =
+                                fun () ->
+                                    task {
+                                        use _scope = scope
+                                        do! toolSet.close ()
+                                    } })
             }

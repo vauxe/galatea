@@ -194,8 +194,6 @@ module AvatarOptions =
         match options with
         | None -> JsonSerializer.SerializeToElement(null: obj | null)
         | Some options ->
-            validate options |> ignore
-
             let dto: AvatarDto =
                 { model = options.Model
                   toons = options.Toons

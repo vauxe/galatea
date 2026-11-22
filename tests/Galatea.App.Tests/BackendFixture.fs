@@ -6,6 +6,7 @@ open System.Threading
 open Galatea.Protocol
 open System.Text.Json
 open Galatea.App.Backend
+open Galatea.App.Common
 open Galatea.App.Transport
 
 [<AutoOpen>]
@@ -16,8 +17,7 @@ module internal RequestFixtures =
 
     let (|ControlRequest|_|) =
         function
-        | Request.Control(id, request) ->
-            Some(id, ControlRequest.toJson id request |> JsonSerializer.SerializeToElement)
+        | Request.Control(id, _) as request -> Some(id, wireBody request)
         | _ -> None
 
     let (|SettingsRequest|_|) =
@@ -31,77 +31,11 @@ module internal RequestFixtures =
         | _ -> None
 
 module internal BackendFixture =
-    let stdio (input: Stream) (output: TextWriter) cancellation =
-        let gate = obj ()
-        let instance = Guid.NewGuid().ToString("N")
-
-        let writer =
-            new ClientOutput(output, ClientTransports.outputBytes, (fun () -> input.Close()), cancellation)
-
-        { new ClientTransport with
-            member _.Instance = instance
-            member _.Mode = HostMode.Standalone
-            member _.Clients = 1
-            member _.PublicationGate = gate
-
-            member _.Publish notification =
-                lock gate (fun () -> writer.Send(NotificationLine.encode notification))
-
-            member _.Run(handlers, cancellation) =
-                task {
-                    use reading =
-                        CancellationTokenSource.CreateLinkedTokenSource(cancellation, writer.Cancellation)
-                    // stdin implementations need not honor ReadAsync cancellation.
-                    // Stop only the input here; Complete still drains final output.
-                    use _closeInput = reading.Token.Register(fun () -> input.Close())
-
-                    try
-                        lock gate (fun () ->
-                            handlers.snapshots () |> List.iter (NotificationLine.encode >> writer.Send))
-
-                        let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
-                        let mutable active = true
-
-                        while active do
-                            let! line = reader.Read reading.Token
-
-                            match line with
-                            | None -> active <- false
-                            | Some result ->
-                                let decoded =
-                                    result
-                                    |> Result.mapError (fun text ->
-                                        { id = None
-                                          session = None
-                                          code = ProblemCode.Refused
-                                          text = text })
-                                    |> Result.bind (Protocol.decode ClientLimits.maxObjectUtf8Bytes)
-
-                                match decoded with
-                                | Ok request ->
-                                    let! response = handlers.request request CancellationToken.None
-                                    writer.Send(NotificationLine.encode response)
-                                | Error error -> writer.Send(NotificationLine.encode (Notification.Problem error))
-                    with
-                    | :? OperationCanceledException
-                    | :? ObjectDisposedException
-                    | :? IOException when cancellation.IsCancellationRequested ->
-                        cancellation.ThrowIfCancellationRequested()
-
-                    return Ok()
-                }
-
-            member _.Complete() = writer.Complete()
-            member _.Dispose() = (writer :> IDisposable).Dispose() }
-
     let run directory input output cancellation =
-        task {
-            let! result =
-                AgentBackend.withTransport
-                    Composition.services
-                    directory
-                    (fun _ -> stdio input output cancellation)
-                    cancellation
-
-            return result |> Result.map ignore
-        }
+        AgentBackend.standalone
+            Composition.services
+            directory
+            (fun _ ->
+                InProcessTransport.create (fun connection finish token ->
+                    ScriptClient.relayAndDrain finish directory connection input output token))
+            cancellation

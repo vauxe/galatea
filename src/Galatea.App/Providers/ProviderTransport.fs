@@ -8,7 +8,6 @@ open System.Net.Http
 open System.Net.WebSockets
 open System.Text
 open System.Text.Json
-open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
@@ -36,39 +35,6 @@ module internal TransportFailure =
 
 /// HTTP streaming for every dialect. Each SSE payload is parsed once and passed to the consumer.
 module internal ProviderHttpStream =
-    // Provider POSTs do not legitimately redirect. Following a 3xx could forward the request body and custom
-    // authorization headers to another origin. Automatic response decompression matches ordinary HTTP clients.
-    let http =
-        new HttpClient(
-            new SocketsHttpHandler(
-                PooledConnectionLifetime = TimeSpan.FromMinutes 2.0,
-                ConnectTimeout = TimeSpan.FromSeconds 10.0,
-                AllowAutoRedirect = false,
-                UseCookies = false,
-                AutomaticDecompression = DecompressionMethods.All
-            ),
-            Timeout = Timeout.InfiniteTimeSpan
-        )
-
-    let private headerValue (response: HttpResponseMessage) (name: string) =
-        match response.Headers.TryGetValues name with
-        | true, values -> nonNull values |> Seq.tryFind (String.IsNullOrWhiteSpace >> not)
-        | _ -> None
-
-    /// The failure an unsuccessful response describes.
-    let statusFailure (response: HttpResponseMessage) (details: string) =
-        let requestId =
-            headerValue response "x-request-id"
-            |> Option.orElseWith (fun () -> headerValue response "request-id")
-
-        let retryAfter =
-            Failures.retryAfter
-                DateTimeOffset.UtcNow
-                (headerValue response "retry-after-ms")
-                (Option.ofObj response.Headers.RetryAfter)
-
-        Failures.status (int response.StatusCode) requestId retryAfter details
-
     /// Error bodies are diagnostics; they share the per-event bound and a failed read leaves them empty.
     let private failureDetails maxBytes (content: HttpContent) cancellation =
         task {
@@ -99,14 +65,15 @@ module internal ProviderHttpStream =
                 then
                     invalidOp $"provider authorization produced an invalid HTTP header '%s{name}'"
 
-            let! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
+            let! response =
+                ProviderClient.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
             if response.IsSuccessStatusCode then
                 return Ok response
             else
                 use failed = response
                 let! details = failureDetails model.maxEventBytes failed.Content cancellation
-                return Error(statusFailure failed details)
+                return Error(ProviderErrors.statusFailure (RequestModel.kind model) failed details |> fst)
         }
 
     /// Posts `body` and passes each parsed event to `onEvent` until it stops or the stream ends.
@@ -119,11 +86,17 @@ module internal ProviderHttpStream =
         (cancellation: CancellationToken)
         : Task<Result<unit, Fault>> =
         task {
+            let mutable submitted = false
+
             try
                 match! send model url headers body cancellation with
                 | Error failure -> return Error failure
                 | Ok response ->
+                    submitted <- true
                     use response = response
+
+                    let withHeaders =
+                        ProviderErrors.withStreamHeaders (RequestModel.kind model) response.Headers
                     // Owned by this read: the first failure reported by the consumer or the parser.
                     let failure = ref None
 
@@ -134,7 +107,7 @@ module internal ProviderHttpStream =
                            | Ok Next.Stop -> false
                            | Ok(Next.Fail reason)
                            | Error reason ->
-                               failure.Value <- Some reason
+                               failure.Value <- Some(withHeaders reason)
                                false
 
                     match response.Content.Headers.ContentType |> Option.ofObj with
@@ -154,8 +127,10 @@ module internal ProviderHttpStream =
                         match failure.Value with
                         | Some reason -> Error reason
                         | None -> Ok()
-            with :? TaskCanceledException when cancellation.IsCancellationRequested ->
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)
+            | TransportFailure.Recognized reason when submitted -> return Error { reason with submitted = true }
         }
 
 /// How one request used its WebSocket, for the Session's fallback decision.
@@ -181,56 +156,23 @@ module internal Fallback =
 
 /// Responses WebSocket transport with a bounded fallback to HTTP streaming.
 module internal ResponsesSocket =
-    let private properties (request: JsonObject) =
-        let value = JsonObject()
+    type private Baseline =
+        { responseId: string
+          propertiesDigest: string
+          itemDigests: string array }
 
-        for pair in request do
-            if pair.Key <> "input" then
-                value[pair.Key] <-
-                    match pair.Value with
-                    | null -> null
-                    | node -> node.DeepClone()
-
-        value
-
-    /// The remaining input when `request` extends the previous request input followed by its accepted output.
-    let incremental (previous: JsonObject) ((responseId, output): ResponsesDialect.Continuation) (request: JsonObject) =
-        let baseline =
-            [| yield! (previous["input"] |> nonNull).AsArray() |> Seq.map nonNull
-               yield! output |> List.map (fun raw -> JsonNode.Parse raw |> nonNull) |]
-
-        let current = (request["input"] |> nonNull).AsArray()
-
+    let private incremental propertiesDigest (current: string array) (previous: Baseline) =
         if
-            JsonNode.DeepEquals(properties previous, properties request)
-            && current.Count >= baseline.Length
-            && (baseline
-                |> Array.indexed
-                |> Array.forall (fun (i, item) -> JsonNode.DeepEquals(item, current[i])))
+            previous.propertiesDigest = propertiesDigest
+            && current.Length >= previous.itemDigests.Length
+            && current.AsSpan(0, previous.itemDigests.Length).SequenceEqual(previous.itemDigests.AsSpan())
         then
-            Some(responseId, [| for i in baseline.Length .. current.Count - 1 -> (nonNull current[i]).DeepClone() |])
+            Some(previous.responseId, previous.itemDigests.Length)
         else
             None
 
-    /// The `response.create` message: incremental when it extends the previous exchange.
-    let createMessage (full: JsonObject) (previous: (JsonObject * ResponsesDialect.Continuation) option) =
-        let request = properties full
-        request["type"] <- ProviderJson.text "response.create"
-        request.Remove "stream" |> ignore
-
-        match
-            previous
-            |> Option.bind (fun (prior, response) -> incremental prior response full)
-        with
-        | Some(id, input) ->
-            request["previous_response_id"] <- ProviderJson.text id
-            request["input"] <- JsonArray input
-        | None -> request["input"] <- (full["input"] |> nonNull).DeepClone()
-
-        request.ToJsonString()
-
     [<RequireQualifiedAccess>]
-    type private Ending =
+    type Ending =
         | Finished
         /// The server lost the continuation or connection slot before output; one full retry follows.
         | RetryFull
@@ -238,76 +180,68 @@ module internal ResponsesSocket =
     /// The server asks for a full retry with these codes when no output was produced.
     let private recoverable (event: JsonElement) =
         Json.peekText "type" event = Some "error"
-        && match Json.present "error" event |> Option.bind (Json.peekText "code") with
+        && match ProviderErrors.errorCode event with
            | Some("previous_response_not_found" | "websocket_connection_limit_reached") -> true
            | _ -> false
 
-    type private Reader =
-        { model: RequestModel
-          canRecover: bool
-          onEvent: JsonElement -> Next
-          socket: ClientWebSocket
-          buffer: byte array
-          message: MemoryStream
-          cancellation: CancellationToken }
-
-    let private utf8 = UTF8Encoding(false, true)
-
-    let rec private readFrom (reader: Reader) total outputObserved : Task<Result<Ending, Fault>> =
-        task {
-            let! frame = reader.socket.ReceiveAsync(reader.buffer.AsMemory(), reader.cancellation)
-
-            if frame.MessageType = WebSocketMessageType.Close then
-                raise (IOException "Responses socket closed before the response finished.")
-
-            if frame.MessageType <> WebSocketMessageType.Text then
-                return Error(Fault.malformed "Unexpected binary provider frame.")
-            elif int reader.message.Length + frame.Count > reader.model.maxEventBytes then
-                return Error(Fault.malformed $"A Responses message exceeds %d{reader.model.maxEventBytes} bytes.")
-            elif total + frame.Count > reader.model.maxResponseBytes then
-                return Error(Fault.malformed $"The Responses payload exceeds %d{reader.model.maxResponseBytes} bytes.")
-            else
-                reader.message.Write(reader.buffer, 0, frame.Count)
-                let total = total + frame.Count
-
-                if not frame.EndOfMessage then
-                    return! readFrom reader total outputObserved
-                else
-                    let payload =
-                        try
-                            Ok(utf8.GetString(reader.message.GetBuffer(), 0, int reader.message.Length))
-                        with :? DecoderFallbackException ->
-                            Error(Fault.malformed "Responses returned invalid UTF-8.")
-
-                    reader.message.SetLength 0L
-
-                    match payload |> Result.bind Json.parse with
-                    | Error failure -> return Error failure
-                    | Ok event when reader.canRecover && not outputObserved && recoverable event ->
-                        return Ok Ending.RetryFull
-                    | Ok event ->
-                        match reader.onEvent event with
-                        | Next.Continue -> return! readFrom reader total (outputObserved || Failures.generated event)
-                        | Next.Stop -> return Ok Ending.Finished
-                        | Next.Fail failure -> return Error failure
-        }
+    let private readEvent (message: MemoryStream) =
+        try
+            Utf8.decodeSpan (ReadOnlySpan(message.GetBuffer(), 0, int message.Length))
+            |> Json.parse
+        with :? DecoderFallbackException ->
+            Error(Fault.malformed "Responses returned invalid UTF-8.")
 
     /// Reads messages until the consumer stops. Each message and the whole response are bounded.
-    let private readMessages (model: RequestModel) canRecover onEvent (socket: ClientWebSocket) cancellation =
+    let readMessages (model: RequestModel) canRecover onEvent (socket: WebSocket) cancellation =
         task {
             use message = new MemoryStream()
+            let buffer = Array.zeroCreate<byte> 8192
+            let mutable total = 0L
+            let mutable emptyFragments = 0
+            let mutable outputObserved = false
+            let mutable ending = None
 
-            return!
-                readFrom
-                    { model = model
-                      canRecover = canRecover
-                      onEvent = onEvent
-                      socket = socket
-                      buffer = Array.zeroCreate<byte> 8192
-                      message = message
-                      cancellation = cancellation }
-                    0
-                    false
+            while ending.IsNone do
+                let! frame = socket.ReceiveAsync(buffer.AsMemory(), cancellation)
+
+                if frame.MessageType = WebSocketMessageType.Close then
+                    raise (IOException "Responses socket closed before the response finished.")
+
+                total <- total + int64 frame.Count
+
+                emptyFragments <-
+                    if frame.Count = 0 && not frame.EndOfMessage then
+                        emptyFragments + 1
+                    else
+                        0
+
+                if frame.MessageType <> WebSocketMessageType.Text then
+                    ending <- Some(Error(Fault.malformed "Unexpected binary provider frame."))
+                elif emptyFragments > 1024 then
+                    ending <- Some(Error(Fault.malformed "Too many consecutive empty Responses fragments."))
+                elif message.Length + int64 frame.Count > int64 model.maxEventBytes then
+                    ending <- Some(Error(Fault.malformed $"A Responses message exceeds %d{model.maxEventBytes} bytes."))
+                elif total > int64 model.maxResponseBytes then
+                    ending <-
+                        Some(Error(Fault.malformed $"The Responses payload exceeds %d{model.maxResponseBytes} bytes."))
+                else
+                    message.Write(buffer, 0, frame.Count)
+
+                    if frame.EndOfMessage then
+                        let event = readEvent message
+                        message.SetLength 0L
+
+                        match event with
+                        | Error failure -> ending <- Some(Error failure)
+                        | Ok event when canRecover && not outputObserved && recoverable event ->
+                            ending <- Some(Ok Ending.RetryFull)
+                        | Ok event ->
+                            match onEvent event with
+                            | Next.Continue -> outputObserved <- outputObserved || Failures.generated event
+                            | Next.Stop -> ending <- Some(Ok Ending.Finished)
+                            | Next.Fail failure -> ending <- Some(Error failure)
+
+            return ending.Value
         }
 
     [<RequireQualifiedAccess>]
@@ -317,12 +251,12 @@ module internal ResponsesSocket =
         | Refused of Fault
 
     /// A leased connection has one reader and one writer. A completed response is its only continuation baseline.
-    type private Connection() =
+    type private Connection(createSocket: unit -> ClientWebSocket) =
         let gate = obj ()
         let mutable socket: ClientWebSocket option = None
         let mutable disposed = false
         let mutable headers: (string * string) list = []
-        let mutable previous: (JsonObject * ResponsesDialect.Continuation) option = None
+        let mutable previous: Baseline option = None
 
         let reset () =
             previous <- None
@@ -339,28 +273,28 @@ module internal ResponsesSocket =
                 ObjectDisposedException.ThrowIf(disposed, typeof<Connection>)
 
                 match socket with
-                | Some value when value.State = WebSocketState.Open -> value
+                | Some value when value.State = WebSocketState.Open -> value, true
                 | _ ->
                     reset ()
-                    let value = new ClientWebSocket()
+                    let value = createSocket ()
                     value.Options.CollectHttpResponseDetails <- true
 
                     for name, valueText in requestHeaders do
                         value.Options.SetRequestHeader(name, valueText)
 
                     socket <- Some value
-                    value)
+                    value, false)
 
-        let connect (endpoint: string) (value: ClientWebSocket) (cancellation: CancellationToken) =
+        let connect existing (endpoint: string) (value: ClientWebSocket) (cancellation: CancellationToken) =
             task {
-                if value.State = WebSocketState.Open then
+                if existing then
                     return Connected.Open
                 else
                     let builder = UriBuilder endpoint
                     builder.Scheme <- if builder.Scheme = "https" then "wss" else "ws"
 
                     try
-                        do! value.ConnectAsync(builder.Uri, ProviderHttpStream.http, cancellation)
+                        do! value.ConnectAsync(builder.Uri, ProviderClient.http, cancellation)
                         return Connected.Open
                     with :? WebSocketException as failure ->
                         match value.HttpStatusCode with
@@ -376,59 +310,114 @@ module internal ResponsesSocket =
                                 for header in responseHeaders do
                                     response.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
 
-                            return Connected.Refused(ProviderHttpStream.statusFailure response "")
+                            return
+                                Connected.Refused(
+                                    ProviderErrors.statusFailure ProviderKind.Responses response "" |> fst
+                                )
                         | _ -> return raise failure
             }
 
-        // One reconnect at most: a recovered retry runs with canRecover = false.
         let rec attempt
             (model: RequestModel)
             (requestHeaders: (string * string) list)
-            (full: JsonObject)
+            (request: ResponsesDialect.Request)
             (onEvent: JsonElement -> Next)
             (completed: unit -> ResponsesDialect.Continuation option)
             (cancellation: CancellationToken)
             canRecover
             : Task<Result<unit, Fault> * SocketOutcome> =
             task {
-                let endpoint = RequestModel.endpoint model "/responses"
-                let value = current requestHeaders
+                let mutable submitted = false
+                let mutable reused = false
 
-                match! connect endpoint value cancellation with
-                | Connected.Rejected ->
-                    lock gate reset
+                try
+                    let endpoint = RequestModel.endpoint model "/responses"
+                    let value, existing = current requestHeaders
+                    reused <- existing
 
-                    let! result =
-                        ProviderHttpStream.read model endpoint requestHeaders (full.ToJsonString()) onEvent cancellation
-
-                    return result, SocketOutcome.UpgradeRejected
-                | Connected.Refused failure ->
-                    lock gate reset
-                    return Error failure, SocketOutcome.NotUsed
-                | Connected.Open ->
-                    let message = createMessage full previous
-                    // Consume the baseline before sending. A failed or cancelled request cannot retain it.
-                    previous <- None
-                    let bytes = Encoding.UTF8.GetBytes message
-                    do! value.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellation)
-
-                    match! readMessages model canRecover onEvent value cancellation with
-                    | Ok Ending.RetryFull ->
+                    match! connect existing endpoint value cancellation with
+                    | Connected.Rejected ->
                         lock gate reset
-                        return! attempt model requestHeaders full onEvent completed cancellation false
-                    | Ok Ending.Finished ->
-                        previous <- completed () |> Option.map (fun response -> full, response)
-                        return Ok(), SocketOutcome.Completed
-                    | Error failure ->
+
+                        let! result =
+                            ProviderHttpStream.read
+                                model
+                                endpoint
+                                requestHeaders
+                                (ResponsesDialect.httpBody request)
+                                onEvent
+                                cancellation
+
+                        return result, SocketOutcome.UpgradeRejected
+                    | Connected.Refused failure ->
                         lock gate reset
                         return Error failure, SocketOutcome.NotUsed
+                    | Connected.Open ->
+                        let prior =
+                            lock gate (fun () ->
+                                ObjectDisposedException.ThrowIf(disposed, typeof<Connection>)
+                                let baseline = previous
+                                previous <- None
+                                baseline)
+
+                        let propertiesDigest = (Digest.items [| request.properties |])[0]
+                        let inputDigests = Digest.items request.input
+                        let delta = prior |> Option.bind (incremental propertiesDigest inputDigests)
+                        let bytes = ResponsesDialect.socketBody request delta
+
+                        if value.State <> WebSocketState.Open then
+                            raise (IOException "Responses socket closed before sending the request.")
+
+                        cancellation.ThrowIfCancellationRequested()
+                        // A failed write cannot prove the peer did not receive the request.
+                        submitted <- true
+                        do! value.SendAsync(bytes, WebSocketMessageType.Text, true, cancellation)
+
+                        match! readMessages model canRecover onEvent value cancellation with
+                        | Ok Ending.RetryFull ->
+                            lock gate reset
+                            return! attempt model requestHeaders request onEvent completed cancellation false
+                        | Ok Ending.Finished ->
+                            cancellation.ThrowIfCancellationRequested()
+
+                            let baseline =
+                                completed ()
+                                |> Option.map (fun (id, outputDigests) ->
+                                    { responseId = id
+                                      propertiesDigest = propertiesDigest
+                                      itemDigests = Array.append inputDigests outputDigests })
+
+                            lock gate (fun () ->
+                                if not disposed then
+                                    previous <- baseline)
+
+                            return Ok(), SocketOutcome.Completed
+                        | Error failure ->
+                            lock gate reset
+                            return Error failure, SocketOutcome.NotUsed
+                with
+                | :? WebSocketException
+                | :? IOException as failure ->
+                    lock gate reset
+
+                    if canRecover && reused && not submitted then
+                        cancellation.ThrowIfCancellationRequested()
+                        return! attempt model requestHeaders request onEvent completed cancellation false
+                    else
+                        let fault =
+                            Fault.create ProviderErrorKind.Unavailable ("Provider transport failed: " + failure.Message)
+
+                        return Error { fault with submitted = submitted }, SocketOutcome.Transient
+                | failure ->
+                    lock gate reset
+                    return raise failure
             }
 
         member _.Read
             (model: RequestModel)
             (requestHeaders: (string * string) list)
             (httpOnly: bool)
-            (body: string)
+            (request: ResponsesDialect.Request)
             (onEvent: JsonElement -> Next)
             (completed: unit -> ResponsesDialect.Continuation option)
             (cancellation: CancellationToken)
@@ -443,34 +432,21 @@ module internal ResponsesSocket =
                         reset ()
                         headers <- requestHeaders)
 
-                let endpoint = RequestModel.endpoint model "/responses"
-
-                let http () =
-                    ProviderHttpStream.read model endpoint requestHeaders body onEvent cancellation
-
                 if httpOnly then
-                    let! result = http ()
+                    let endpoint = RequestModel.endpoint model "/responses"
+
+                    let! result =
+                        ProviderHttpStream.read
+                            model
+                            endpoint
+                            requestHeaders
+                            (ResponsesDialect.httpBody request)
+                            onEvent
+                            cancellation
+
                     return result, SocketOutcome.NotUsed
                 else
-                    let full = (JsonNode.Parse body |> nonNull).AsObject()
-
-                    try
-                        return! attempt model requestHeaders full onEvent completed cancellation true
-                    with
-                    | :? WebSocketException
-                    | :? IOException as failure ->
-                        lock gate reset
-
-                        return
-                            Error(
-                                Fault.create
-                                    ProviderErrorKind.Unavailable
-                                    ("Provider transport failed: " + failure.Message)
-                            ),
-                            SocketOutcome.Transient
-                    | failure ->
-                        lock gate reset
-                        return raise failure
+                    return! attempt model requestHeaders request onEvent completed cancellation true
             }
 
         interface IDisposable with
@@ -479,13 +455,16 @@ module internal ResponsesSocket =
                     disposed <- true
                     reset ())
 
-    type private Key = string * string option * string
+    type private Key = string * ProviderAuth * string
 
     /// Owns idle connections and per-Session fallback counts. Idle connections are bounded and evicted
     /// least recently used first. Concurrent leases never share a socket.
-    type Pool(maximumIdle: int) =
+    type Pool(maximumIdle: int, ?createSocket: unit -> ClientWebSocket) =
+        let createSocket = defaultArg createSocket (fun () -> new ClientWebSocket())
+        let clock = TimeProvider.System
+        let idleLimit = TimeSpan.FromSeconds 90.
         let gate = obj ()
-        let idle = LinkedList<Key * Connection>()
+        let idle = LinkedList<Key * Connection * int64>()
         let fallback = Dictionary<Key, (string * string) list * int>()
         // Incremented when a Session ends, so a lease taken before cannot return its connection or decision.
         let generations = Dictionary<string, int>()
@@ -493,22 +472,49 @@ module internal ResponsesSocket =
         let mutable disposed = false
 
         let removeIdle predicate =
-            for pair in idle |> Seq.filter predicate |> Seq.toArray do
-                idle.Remove pair |> ignore
-                (snd pair :> IDisposable).Dispose()
+            for (_, connection, _) as entry in idle |> Seq.filter predicate |> Seq.toArray do
+                idle.Remove entry |> ignore
+                (connection :> IDisposable).Dispose()
+
+        let pruneExpired () =
+            let now = clock.GetTimestamp()
+
+            while idle.First
+                  |> Option.ofObj
+                  |> Option.exists (fun node ->
+                      let _, _, since = node.Value
+                      clock.GetElapsedTime(since, now) >= idleLimit) do
+                let _, oldest, _ = (nonNull idle.First).Value
+                idle.RemoveFirst()
+                (oldest :> IDisposable).Dispose()
 
         do
             if maximumIdle < 0 then
                 invalidArg (nameof maximumIdle) "Idle connection capacity must not be negative."
+
+        let sweepInterval = TimeSpan.FromSeconds 15.
+
+        let sweep =
+            clock.CreateTimer(
+                (fun _ ->
+                    lock gate (fun () ->
+                        if not disposed then
+                            pruneExpired ())),
+                null,
+                sweepInterval,
+                sweepInterval
+            )
 
         let generation (session: string) =
             match generations.TryGetValue session with
             | true, value -> value
             | _ -> 0
 
-        let lease (key: Key) headers =
+        let lease (key: Key) headers (cancellation: CancellationToken) =
             lock gate (fun () ->
+                cancellation.ThrowIfCancellationRequested()
                 ObjectDisposedException.ThrowIf(disposed, typeof<Pool>)
+                pruneExpired ()
                 let _, _, session = key
 
                 let failures =
@@ -517,11 +523,11 @@ module internal ResponsesSocket =
                     | _ -> 0
 
                 let connection =
-                    match idle |> Seq.tryFind (fun (owner, _) -> owner = key) with
-                    | Some pair ->
-                        idle.Remove pair |> ignore
-                        snd pair
-                    | None -> new Connection()
+                    match idle |> Seq.tryFind (fun (owner, _, _) -> owner = key) with
+                    | Some((_, connection, _) as entry) ->
+                        idle.Remove entry |> ignore
+                        connection
+                    | None -> new Connection(createSocket)
 
                 active.Add connection |> ignore
                 connection, failures, generation session)
@@ -538,11 +544,11 @@ module internal ResponsesSocket =
                 if not retained then
                     (connection :> IDisposable).Dispose()
                 else
-                    removeIdle (fun (owner, _) -> owner = key)
-                    idle.AddLast((key, connection)) |> ignore
+                    removeIdle (fun (owner, _, _) -> owner = key)
+                    idle.AddLast((key, connection, clock.GetTimestamp())) |> ignore
 
                     while idle.Count > maximumIdle do
-                        let _, oldest = (nonNull idle.First).Value
+                        let _, oldest, _ = (nonNull idle.First).Value
                         idle.RemoveFirst()
                         (oldest :> IDisposable).Dispose())
 
@@ -556,7 +562,7 @@ module internal ResponsesSocket =
                     |> Seq.toArray do
                     fallback.Remove key |> ignore
 
-                removeIdle (fun ((_, _, owner), _) -> owner = session))
+                removeIdle (fun ((_, _, owner), _, _) -> owner = session))
 
         /// Streams one Responses request. Only API-key Responses uses WebSocket; other kinds use HTTP directly.
         member _.Read
@@ -564,7 +570,7 @@ module internal ResponsesSocket =
                 model: RequestModel,
                 session: string,
                 headers: (string * string) list,
-                body: string,
+                request: ResponsesDialect.Request,
                 onEvent: JsonElement -> Next,
                 completed: unit -> ResponsesDialect.Continuation option,
                 cancellation: CancellationToken
@@ -580,14 +586,13 @@ module internal ResponsesSocket =
                             model
                             (RequestModel.endpoint model "/responses")
                             headers
-                            body
+                            (ResponsesDialect.httpBody request)
                             onEvent
                             cancellation
                 else
-                    let key: Key =
-                        model.configuration.baseUrl, model.configuration.keyEnvironment, session
+                    let key: Key = model.configuration.baseUrl, model.configuration.auth, session
 
-                    let connection, failures, leased = lease key headers
+                    let connection, failures, leased = lease key headers cancellation
                     let mutable outcome = SocketOutcome.NotUsed
 
                     try
@@ -596,7 +601,7 @@ module internal ResponsesSocket =
                                 model
                                 headers
                                 (Fallback.httpOnly failures)
-                                body
+                                request
                                 onEvent
                                 completed
                                 cancellation
@@ -612,7 +617,9 @@ module internal ResponsesSocket =
                 lock gate (fun () ->
                     disposed <- true
 
-                    for _, connection in idle do
+                    sweep.Dispose()
+
+                    for _, connection, _ in idle do
                         (connection :> IDisposable).Dispose()
 
                     for connection in active do

@@ -205,7 +205,7 @@ let tests =
                   (appFixture "Tools")
                   "App.Tools"
                   "Galatea.Protocol"
-                  "let lines = Galatea.Protocol.LineReader(stream, maximumBytes)"
+                  "let request = Galatea.Protocol.Protocol.decode maximumBytes input"
           testCase "namespace segments must match at the start of the reference"
           <| fun _ ->
               let body =

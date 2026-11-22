@@ -51,7 +51,9 @@ let private sessions (events: JsonElement list) =
     events
     |> List.find (fun item -> item.GetProperty("kind").GetString() = "sessions")
     |> _.GetProperty("items").GetProperty("entries").EnumerateArray()
-    |> Seq.map (fun item -> item.GetProperty("selector").GetString(), item.GetProperty("binding"))
+    |> Seq.map (fun item ->
+        let snapshot = item.GetProperty("snapshot")
+        snapshot.GetProperty("selector").GetString(), snapshot.GetProperty("binding"))
     |> Map.ofSeq
 
 let private projCase name action =
@@ -202,16 +204,15 @@ let tests =
                           resumed
                           |> List.exists (fun item ->
                               item.GetProperty("kind").GetString() = kind
-                              && item.GetProperty("id").GetString() = id)
+                              && Galatea.Tui.ClientJson.notificationId item = Some id)
 
                       Expect.isTrue (hasEvent "accepted" "first") "redelivery does not reread configuration"
 
                       let explicitKinds =
                           resumed
                           |> List.choose (fun item ->
-                              match item.TryGetProperty "id" with
-                              | true, id when id.GetString() = "explicit" ->
-                                  Some(item.GetProperty("kind").GetString())
+                              match Galatea.Tui.ClientJson.notificationId item with
+                              | Some "explicit" -> Some(item.GetProperty("kind").GetString())
                               | _ -> None)
 
                       Expect.equal

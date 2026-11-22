@@ -39,12 +39,6 @@ let tests =
                     Expect.equal editor.Text "land 中" "undo restores the deletion"
                     editor <- editor.Undo()
                     Expect.equal editor.Text "" "undo removes the whole typed run"
-                    editor <- editor.Redo()
-                    Expect.equal editor.Text "land 中" "redo restores it"
-                    editor <- editor.Replace ""
-                    editor <- editor.Undo()
-                    Expect.equal editor.Text "land 中" "clearing is undoable"
-
                 testCase "moving the cursor ends a typing run"
                 <| fun () ->
                     let mutable editor = TextEditor()
@@ -55,7 +49,16 @@ let tests =
                     editor <- editor.Undo()
                     Expect.equal editor.Text "ab" "only the second run is undone"
 
-                testCase "a long typing run undoes and redoes as one change"
+                testCase "cursor commands at the current position end typing without changing the text version"
+                <| fun () ->
+                    let typed = TextEditor().Insert "a"
+
+                    for ended in [ typed.MoveLineEnd(); typed.MoveRight() ] do
+                        Expect.equal ended.Version typed.Version "a cursor operation keeps the text version"
+                        Expect.equal ended.Cursor typed.Cursor "the cursor stays in the same position"
+                        Expect.equal (ended.Insert("b").Undo()).Text "a" "Undo removes only the second typing run"
+
+                testCase "a long typing run undoes as one change"
                 <| fun () ->
                     let prefix = String.replicate 8192 "p"
                     let mutable editor = TextEditor prefix
@@ -63,13 +66,9 @@ let tests =
                     for _ in 1..4096 do
                         editor <- editor.Insert "x"
 
-                    let completed = editor.Text
                     editor <- editor.Undo()
                     Expect.equal editor.Text prefix "one undo removes the complete typed run"
-                    Expect.isFalse editor.CanUndo "the run used one history step"
-                    editor <- editor.Redo()
-                    Expect.equal editor.Text completed "redo replays the complete run"
-
+                    Expect.isTrue (obj.ReferenceEquals(editor, editor.Undo())) "the run used one history step"
                     let repositioned = (TextEditor "abcd").SetCursor(1).Insert "X"
                     let relocated = repositioned.Replace repositioned.Text
                     let afterRelocation = relocated.Insert "Y"
@@ -113,8 +112,6 @@ let tests =
                     editor <- editor.DeleteToLineEnd()
                     Expect.equal editor.Text "first\n" "after the cursor on this line only"
                     Expect.equal editor.Cursor 5 "the cursor stays"
-                    editor <- editor.DeleteLine()
-                    Expect.equal editor.Text "" "the whole line and its break"
 
                 testCase "word-left selection crosses a long word in one movement"
                 <| fun () ->
@@ -201,9 +198,6 @@ let tests =
                     Expect.equal undone.Text original.Text "undo restores the original text"
                     Expect.equal (undone.MoveLeft()).Cursor 0 "old text has its own boundaries"
 
-                    let redone = undone.Redo()
-                    Expect.equal redone.Text combined.Text "redo restores the combined grapheme"
-                    Expect.equal (redone.MoveRight()).Cursor 4 "right crosses the full emoji"
                     Expect.equal original.Text "e👍" "the original editor snapshot stays independent"
 
                 testCase "edits that join following graphemes place the cursor after the complete character"
@@ -217,10 +211,6 @@ let tests =
                     let undone = joined.Undo()
                     Expect.equal undone.Text original.Text "undo restores the exact insertion range"
                     Expect.equal undone.Cursor original.Cursor "undo restores the original boundary"
-                    let redone = undone.Redo()
-                    Expect.equal redone.Text joined.Text "redo restores the joined character"
-                    Expect.equal redone.Cursor joined.Cursor "redo retains a valid boundary"
-
                     let flags = (TextEditor "🇨X🇳").SetCursor 2
                     let removed = flags.DeleteForward()
                     Expect.equal removed.Text "🇨🇳" "removing a separator can join two flags"
@@ -241,22 +231,69 @@ let tests =
                         editor <- editor.Undo()
 
                     Expect.equal editor.Text (initial + String.replicate 4 "\n") "history keeps the latest 256 edits"
-                    Expect.isFalse editor.CanUndo "older steps were dropped"
-
-                    for _ in 1..256 do
-                        editor <- editor.Redo()
-
-                    Expect.equal editor.Text (initial + String.replicate 260 "\n") "redo restores all retained edits"
-
+                    Expect.isTrue (obj.ReferenceEquals(editor, editor.Undo())) "older steps were dropped"
                     let selected = (TextEditor "abcdef").SetCursor(2).MoveRight(true)
                     let edited = selected.Insert "Z"
                     let moved = edited.MoveDocumentStart()
                     let undone = moved.Undo()
                     Expect.equal undone.Text selected.Text "undo restores the selected text"
                     Expect.equal undone.Selection selected.Selection "undo restores the original selection"
-                    let redone = undone.Redo()
-                    Expect.equal redone.Text edited.Text "redo reapplies the replacement"
-                    Expect.equal redone.Cursor moved.Cursor "redo restores the cursor at undo time"
+                testCase "no-op commands return the same editor and revision"
+                <| fun () ->
+                    let finish = TextEditor "a👍"
+                    let start = finish.SetCursor 0
+                    let boundary = finish.SetCursor 1
+                    let vertical = finish.SetVerticalCursor(finish.Cursor, 3)
+
+                    for before, after, command in
+                        [ start, start.DeleteBackward(), "backspace at the start"
+                          start, start.DeleteWordBackward(), "word deletion at the start"
+                          start, start.DeleteToLineStart(), "deletion to the start"
+                          start, start.MoveLeft(), "left at the start"
+                          start, start.MoveWordLeft(), "word left at the start"
+                          start, start.MoveLineStart(), "home at the start"
+                          start, start.MoveDocumentStart(), "document start at the start"
+                          start, start.SetCursor(-1), "clamped cursor placement"
+                          boundary, boundary.SetCursor 2, "cursor placement within the same grapheme"
+                          finish, finish.DeleteForward(), "delete at the end"
+                          finish, finish.DeleteWordForward(), "word deletion at the end"
+                          finish, finish.DeleteToLineEnd(), "deletion to the end"
+                          finish, finish.MoveRight(), "right at the end"
+                          finish, finish.MoveWordRight(), "word right at the end"
+                          finish, finish.MoveLineEnd(), "end at the end"
+                          finish, finish.MoveDocumentEnd(), "document end at the end"
+                          finish, finish.Insert "", "empty insertion"
+                          finish, finish.Replace finish.Text, "identical replacement"
+                          finish, finish.ClearSelection(), "no selection to clear"
+                          finish, finish.Undo(), "empty undo"
+                          vertical, vertical.SetVerticalCursor(vertical.Cursor, 3), "same vertical placement" ] do
+                        Expect.isTrue (obj.ReferenceEquals(before, after)) command
+                        Expect.equal after.Version before.Version command
+
+                testCase "empty edits preserve consecutive typing history"
+                <| fun () ->
+                    let original = TextEditor()
+                    let typed = original.Insert "a"
+                    let same = typed.Insert ""
+                    Expect.isTrue (obj.ReferenceEquals(typed, same)) "no changes after typing"
+
+                    let edited = same.Insert "b"
+                    let undone = edited.Undo()
+                    Expect.equal undone.Text original.Text "the two characters undo together"
+                    Expect.isTrue (obj.ReferenceEquals(undone, undone.Undo())) "there is no empty undo step"
+                testCase "replacing a selection with identical text only collapses the selection"
+                <| fun () ->
+                    let selected = (TextEditor "a👍").SelectAll()
+                    let collapsed = selected.Insert selected.SelectedText
+                    Expect.equal collapsed.Text selected.Text "text is unchanged"
+                    Expect.equal collapsed.Version selected.Version "the revision is unchanged"
+                    Expect.equal collapsed.Cursor selected.Length "the cursor goes to the end"
+                    Expect.isFalse collapsed.HasSelection "the selection collapses"
+                    Expect.isTrue (obj.ReferenceEquals(collapsed, collapsed.Undo())) "undo is still empty"
+
+                    let deleted = selected.Insert ""
+                    Expect.equal deleted.Text "" "empty insertion deletes a nonempty selection"
+                    Expect.isGreaterThan deleted.Version selected.Version "deletion advances the revision"
 
                 testCase "editing returns independent snapshots and advances the version; cursor moves do not"
                 <| fun () ->
@@ -273,10 +310,15 @@ let tests =
                     Expect.isGreaterThan inserted before "an edit advances the version"
                     Expect.isGreaterThan editor.Version inserted "undo advances the version"
 
-                    Expect.notEqual
-                        (TextEditor "text").Version
-                        (TextEditor "text").Version
-                        "a replacement editor never repeats another editor's revision"
+                    let replacement = TextEditor "text"
+                    let branched = original.Replace "different text"
+                    Expect.isGreaterThan replacement.Version editor.Version "a new editor advances the global revision"
+
+                    Expect.isGreaterThan
+                        branched.Version
+                        replacement.Version
+                        "editing an older editor advances it again"
+
 
                 testCase "double-click word selection covers words and punctuation runs"
                 <| fun () ->

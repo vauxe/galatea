@@ -6,16 +6,6 @@ open System.Text.Json
 open Galatea.Terminal
 open Galatea.Protocol
 
-/// Panel drafts are client editing state; accepted execution facts remain in ClientState.
-type TerminalPanelActions =
-    { target: string
-      current: unit -> ClientSnapshot
-      dispatch: ClientAction -> unit
-      palette: unit -> TerminalPalette
-      reconnect: unit -> unit
-      openLink: string -> unit
-      revealResult: HistoryTarget -> unit }
-
 type SessionListRow =
     { id: string
       label: string
@@ -74,14 +64,6 @@ module TerminalHelp =
 
 module SessionListPresentation =
     let rows (state: ClientSnapshot) (loaded: SessionListEntry list) (expanded: Set<string>) =
-        let callsBySession =
-            state.calls
-            |> Map.toSeq
-            |> Seq.map snd
-            |> Seq.groupBy _.session
-            |> Seq.map (fun (session, calls) -> session, Seq.toList calls)
-            |> Map.ofSeq
-
         let latestItems =
             state.conversations
             |> Map.fold
@@ -105,7 +87,7 @@ module SessionListPresentation =
             match state.sessions |> Map.tryFind id with
             | None -> item
             | Some snapshot ->
-                let sessionCalls = callsBySession.TryFind id |> Option.defaultValue []
+                let sessionCalls = ClientState.activeCalls id state
 
                 let active =
                     sessionCalls
@@ -242,68 +224,12 @@ module TerminalPanelState =
                             | Some current when obj.ReferenceEquals(current, value) -> readers
                             | _ -> readers.Add(key, value)) } }
 
-type private ToolDetailsRenderCache =
-    { detailsItem: ClientItem
-      detailsCall: CallSnapshot option
-      detailsRecords: ClientItem list
-      detailsRecordsLoaded: bool
-      detailsProjection: ToolDetailsProjection
-      renderedBody: string }
-
-type internal PanelDetailsCache() =
-    let mutable toolDetailsCache: ToolDetailsRenderCache option = None
-
-    let sameCall left right =
-        match left, right with
-        | Some first, Some second -> obj.ReferenceEquals(first, second)
-        | None, None -> true
-        | _ -> false
-
-    let readableToolDetails item call records recordsLoaded =
-        match toolDetailsCache with
-        | Some cached when
-            obj.ReferenceEquals(cached.detailsItem, item)
-            && sameCall cached.detailsCall call
-            && obj.ReferenceEquals(cached.detailsRecords, records)
-            && cached.detailsRecordsLoaded = recordsLoaded
-            ->
-            cached.detailsProjection, cached.renderedBody
-        | _ ->
-            let projection = ToolPresentation.detailProjection item records
-
-            let text =
-                ToolPresentation.detailText
-                    item
-                    projection
-                    recordsLoaded
-                    (call |> Option.bind _.result)
-                    (call |> Option.bind _.problem)
-
-            toolDetailsCache <-
-                Some
-                    { detailsItem = item
-                      detailsCall = call
-                      detailsRecords = records
-                      detailsRecordsLoaded = recordsLoaded
-                      detailsProjection = projection
-                      renderedBody = text }
-
-            projection, text
-
-    member _.Read(item, call, records, recordsLoaded) =
-        readableToolDetails item call records recordsLoaded
-
-    member _.Clear() = toolDetailsCache <- None
-
 type internal PanelRenderFrame =
     { state: ClientSnapshot
       panel: ClientPanel
-      pageId: int64
       width: int
-      height: int option
-      unread: bool option
-      prepareReader: (ReaderKey -> TranscriptState -> unit) option
+      height: int
+      prepareReader: ReaderKey -> TranscriptState -> unit
+      currentReader: ReaderKey -> TranscriptState
       palette: TerminalPalette
-      actions: TerminalPanelActions
-      details: PanelDetailsCache
-      rows: ResizeArray<Element> }
+      dispatch: ClientAction -> unit }

@@ -3,7 +3,6 @@ namespace Galatea.App.Backend
 open System
 open System.IO
 open System.Text
-open Galatea.Agent
 open Galatea.App
 open Galatea.App.Common
 
@@ -61,8 +60,7 @@ module internal AgentInstructions =
         else
             [ working ]
 
-    let build (directory: string) (config: HostConfiguration) (session: Session) =
-        let working = session.settings.directory
+    let build (directory: string) (config: HostConfiguration) (working: string) =
         let root = config.localRoot |> Option.defaultValue working
 
         [ operating.Value

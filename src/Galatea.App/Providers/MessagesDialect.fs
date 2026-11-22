@@ -5,7 +5,6 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
 open ProviderJson
-open JsonWrite
 open Galatea.App.Common.ResultWorkflow
 
 /// Anthropic Messages requests and streams.
@@ -127,7 +126,7 @@ module internal MessagesDialect =
         | MessageBody.Assistant turn ->
             match Native.matching model turn.native with
             | Some(NativeData.MessagesContent saved) ->
-                saved |> List.map (fun raw -> "assistant", JsonNode.Parse raw |> nonNull)
+                saved |> List.map (fun item -> "assistant", valueNode item |> nonNull)
             | Some(NativeData.ResponsesItems _)
             | Some(NativeData.ChatReasoning _)
             | None ->
@@ -227,93 +226,41 @@ module internal MessagesDialect =
         | "max_tokens" -> StopReason.OutputLimit
         | other -> StopReason.Other other
 
-    [<RequireQualifiedAccess>]
-    type private Contribution =
-        | Text of string * raw: string
-        | Call of id: string * name: string * arguments: string * raw: string
-        | Thinking of summary: string option * raw: string
-        | Rejected of string
-        | Ignored
-
-    type private Accumulated =
-        { parts: string list
-          calls: Calls
-          summaries: string list
-          native: string list }
-
     let private contribution (item: JsonElement) =
         result {
             let! kind = Json.text "type" item
-            let raw = item.GetRawText()
+            let native = Some item
 
             match kind with
             | "text" ->
                 let! value = Json.text "text" item
-                return Contribution.Text(value, raw)
+                return TurnContribution.Text([ value ], native)
             | "tool_use" ->
                 let! id = Json.text "id" item
                 let! name = Json.text "name" item
                 let! input = Json.required "input" item
-                return Contribution.Call(id, name, input.GetRawText(), raw)
+                return TurnContribution.Call(id, name, input.GetRawText(), native)
             | "thinking" ->
                 let! value = Json.text "thinking" item
-                return Contribution.Thinking(Some value, raw)
-            | "redacted_thinking" -> return Contribution.Thinking(None, raw)
-            | "invalid" -> return Contribution.Rejected "an incomplete content block was discarded."
-            | _ -> return Contribution.Ignored
+                return TurnContribution.Reasoning([ value ], native)
+            | "redacted_thinking" -> return TurnContribution.Reasoning([], native)
+            | "invalid" -> return TurnContribution.Rejected "an incomplete content block was discarded."
+            | _ -> return TurnContribution.Ignored
         }
         |> Result.defaultWith (fun failure ->
-            Contribution.Rejected $"a malformed content block was discarded (%s{failure.message})")
-
-    let private accumulate (acc: Accumulated) =
-        function
-        | Contribution.Text(value, raw) ->
-            { acc with
-                parts = value :: acc.parts
-                native = raw :: acc.native }
-        | Contribution.Call(id, name, arguments, raw) ->
-            match Calls.add id name arguments acc.calls with
-            | calls, true ->
-                { acc with
-                    calls = calls
-                    native = raw :: acc.native }
-            | calls, false -> { acc with calls = calls }
-        | Contribution.Thinking(summary, raw) ->
-            { acc with
-                summaries = Option.toList summary @ acc.summaries
-                native = raw :: acc.native }
-        | Contribution.Rejected reason ->
-            { acc with
-                calls = Calls.reject reason acc.calls }
-        | Contribution.Ignored -> acc
+            TurnContribution.Rejected $"a malformed content block was discarded (%s{failure.message})")
 
     let decode (model: RequestModel) (root: JsonElement) =
         result {
-            do! Failures.check root
+            do! ProviderErrors.check root
             let! content = Json.items "content" root
             let! reason = Json.text "stop_reason" root
 
             let acc =
                 content
-                |> List.map contribution
-                |> List.fold
-                    accumulate
-                    { parts = []
-                      calls = Calls.empty
-                      summaries = []
-                      native = [] }
+                |> List.fold (fun acc item -> TurnAccumulator.add acc (contribution item)) TurnAccumulator.empty
 
-            return
-                { model = model.model
-                  parts = (List.rev acc.parts |> List.map Part.Text) @ Calls.notes acc.calls
-                  calls = Calls.toList acc.calls
-                  reasoning = Presentation.visibleReasoning (List.rev acc.summaries)
-                  native =
-                    match acc.native with
-                    | [] -> None
-                    | values -> Some(Native.encode model (NativeData.MessagesContent(List.rev values)))
-                  usage = usage root
-                  stop = stopReason reason }
+            return TurnAccumulator.toTurn model NativeData.MessagesContent [] (usage root) (stopReason reason) acc
         }
 
     /// One streamed content block. Fragment lists are newest first.
@@ -401,7 +348,7 @@ module internal MessagesDialect =
     /// Applies one stream event.
     let step (model: RequestModel) (state: State) (event: JsonElement) =
         result {
-            do! Failures.check event
+            do! ProviderErrors.check event
             let! kind = Json.text "type" event
 
             match kind with

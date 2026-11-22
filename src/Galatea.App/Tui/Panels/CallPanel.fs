@@ -7,17 +7,15 @@ open Galatea.Protocol
 open PanelControls
 
 module internal CallPanel =
-    let view (frame: PanelRenderFrame) =
+    let view (frame: PanelRenderFrame) selectedCall =
 
         let state = frame.state
-        let rows = frame.rows
         let view = ClientState.conversation state
-        let panelState = ClientState.panelState state
-
-        let selectedCall = panelState.selectedCall
         let display = renderDisplay frame
 
-        let call = state.calls.TryFind selectedCall
+        let call =
+            view.session
+            |> Option.bind (fun session -> ClientState.call session selectedCall state)
 
         let retained =
             view.items
@@ -25,72 +23,61 @@ module internal CallPanel =
             |> List.map snd
             |> List.filter (fun item -> item.call = Some selectedCall)
 
-        let blockedBySession =
-            ClientState.selectedSession state
-            |> Option.exists (fun selected -> List.contains selectedCall (ClientState.blockedCalls selected state))
-
-        let blocked =
-            match call with
-            | Some current -> current.state = CallRunState.Blocked
-            | None -> blockedBySession
+        let blocked = call |> Option.exists _.awaitingApproval
 
         let targetName =
-            call |> Option.map _.target.name |> Option.defaultValue "Unavailable"
+            call |> Option.map _.target.name |> optionalValue (attention "Unavailable")
 
-        let stateLabel =
-            call
-            |> Option.map _.state.key
-            |> Option.defaultValue (
-                if blocked then
-                    "blocked (Session snapshot)"
-                else
-                    "Unavailable"
-            )
+        let stateValue =
+            match call with
+            | Some call ->
+                let tone =
+                    match call.state with
+                    | CallRunState.Blocked -> PanelTone.Attention
+                    | _ -> PanelTone.Accent
+
+                panelValue tone call.state.key
+            | None -> attention "Unavailable"
 
         let approvalLabel =
             call
             |> Option.filter _.awaitingApproval
             |> Option.map (fun _ -> TranscriptPresentation.awaitingApproval)
 
-        rows.Add(
-            renderKvGrid
-                frame
-                [ yield "Call", selectedCall
-                  yield "Target", targetName
-                  yield "State", stateLabel
-                  yield
-                      "Session",
-                      (call
-                       |> Option.map _.session
-                       |> Option.defaultValue (
-                           ClientState.selectedSession state
-                           |> Option.map _.session
-                           |> Option.defaultValue "Unavailable"
-                       ))
-                  match approvalLabel with
-                  | Some label -> yield "Approval", label
-                  | None -> () ]
-        )
+        [ yield
+              (renderKvGrid
+                  frame
+                  [ yield "Call", emphasized selectedCall
+                    yield "Target", targetName
+                    yield "State", stateValue
+                    yield
+                        "Session",
+                        (call
+                         |> Option.map _.session
+                         |> Option.orElseWith (fun () -> ClientState.selectedSession state |> Option.map _.session)
+                         |> optionalValue (attention "Unavailable"))
+                    match approvalLabel with
+                    | Some label -> yield "Approval", emphasized label
+                    | None -> () ])
 
-        rows.Add(renderSectionHeader frame "Details")
+          yield (renderSectionHeader frame "Details")
 
-        let facts =
-            [ match call |> Option.bind _.problem with
-              | Some problem -> yield "Problem: " + problem
-              | None -> ()
-              yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]
+          let facts =
+              [ match call |> Option.bind _.problem with
+                | Some problem -> yield "Problem: " + problem
+                | None -> ()
+                yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]
 
-        let retainedText =
-            retained
-            |> List.map (fun item -> item.label + " · " + item.state.key + "\n" + item.text)
+          let retainedText =
+              retained
+              |> List.map (fun item -> item.label + " · " + item.state.key + "\n" + item.text)
 
-        rows.Add(display ReaderSlot.Call "Call" (String.concat "\n" (facts @ retainedText)))
+          yield (display ReaderSlot.Call "Call" (String.concat "\n" (facts @ retainedText)))
 
-        if call.IsNone && retained.IsEmpty then
-            rows.Add(text "Loading retained Call details, or the source is unavailable.")
+          if call.IsNone && retained.IsEmpty then
+              yield (text "Loading retained Call details, or the source is unavailable.")
 
-        if blocked then
-            rows.Add(
-                text
-                    "The original outcome remains unknown. Describe new observations in a message or request a new inspection tool call."
-            )
+          if blocked then
+              yield
+                  (text
+                      "The original outcome remains unknown. Describe new observations in a message or request a new inspection tool call.") ]

@@ -17,17 +17,15 @@ module internal Maintenance =
         | :? ArgumentException as failure -> Error failure.Message
         | :? NotSupportedException as failure -> Error failure.Message
 
-    let private storeDirectory directory = Path.Combine(directory, "agent")
-
     /// Copies the store; workspaces, configuration, credentials, processes, and remote state are not part of a backup.
     let backup directory destination =
-        guardIO (fun () -> Galatea.Agent.Backup.create (storeDirectory directory) (Path.GetFullPath destination))
+        guardIO (fun () -> Galatea.Agent.Backup.create (Config.storeDirectory directory) (Path.GetFullPath destination))
 
     let restore directory source =
         guardIO (fun () ->
             result {
                 let source = Path.GetFullPath source
-                do! Galatea.Agent.Backup.restore source (storeDirectory directory)
+                do! Galatea.Agent.Backup.restore source (Config.storeDirectory directory)
 
                 // A restore is an explicit new installation. Use the credential-free
                 // profile until the operator configures providers and integrations.

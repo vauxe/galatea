@@ -92,7 +92,6 @@ module ConversationView =
             else
                 row.Background
 
-        // Only web addresses become terminal hyperlinks; file links open in the reader.
         let link =
             if
                 cell.link.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
@@ -175,6 +174,12 @@ module ConversationView =
                 let x = max 0 ((painter.Width - measured) / 2)
                 painter.Write(x, y, text, style) |> ignore
 
+    let internal transcriptHeight hasTip height (reader: TranscriptState) =
+        if hasTip && reader.Follow && not reader.Entries.IsEmpty && height > 1 then
+            height - 1
+        else
+            height
+
     let private draw
         (palette: TerminalPalette)
         (emptySigil: string option)
@@ -187,13 +192,6 @@ module ConversationView =
         let hasActiveTip =
             spineTip |> Option.exists (fun spans -> not spans.IsEmpty && state.Follow)
 
-        let transcriptHeight =
-            if hasActiveTip && not state.Entries.IsEmpty && painter.Height > 1 then
-                painter.Height - 1
-            else
-                painter.Height
-
-        let state = state.Layout(painter.Width, transcriptHeight)
         let rows = state.VisibleRows
 
         match emptySigil with
@@ -300,17 +298,6 @@ module ConversationView =
                     Attributes = TextAttributes.None }
             )
 
-            if row.style = InputPadding && palette.Surface = Color.Default then
-                painter.Write(
-                    0,
-                    y,
-                    String.replicate painter.Width "─",
-                    { rowStyle with
-                        Foreground = palette.Hairline
-                        Attributes = TextAttributes.Dim }
-                )
-                |> ignore
-
             let left = if row.horizontal then state.HorizontalOffset else 0
 
             for x, cell in row.VisibleCells(left, painter.Width) do
@@ -363,9 +350,6 @@ module ConversationView =
                             elif row.style = Quote && cell.sourceStart < 0 && x < 6 then
                                 { normal with
                                     Foreground = palette.Accent }
-                            elif row.kind = Source && cell.sourceStart < 0 then
-                                { normal with
-                                    Foreground = palette.Hairline }
                             elif secondary && row.style = DetailHeader && cell.sourceStart < 0 && x < 3 then
                                 { normal with
                                     Foreground =
@@ -494,8 +478,8 @@ module ConversationView =
 
 
     let private configurePointer
-        (snapshot: TranscriptState)
-        (current: unit -> TranscriptState)
+        (displayed: unit -> TranscriptState)
+        (current: int -> int -> TranscriptState)
         onChange
         onCopy
         onCopySelection
@@ -508,20 +492,16 @@ module ConversationView =
         let mutable pressedLink: (int * int * string * TranscriptPosition) option = None
         let mutable completedLink: (int * int * string * TranscriptPosition) option = None
 
-        // Pointer coordinates belong to the frame that was drawn, even if a
-        // newer transcript has been committed but has not been painted yet.
-        let displayed () =
-            snapshot.Layout(bindings.Bounds.Width, bindings.Bounds.Height)
-
         let state () =
-            (current ()).Layout(bindings.Bounds.Width, bindings.Bounds.Height)
+            current bindings.Bounds.Width bindings.Bounds.Height
 
         let sourceStillAt (column: int) (row: int) (position: TranscriptPosition) =
             let before =
-                snapshot.Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
+                (displayed ()).Entries
+                |> List.tryFind (fun entry -> entry.id = position.EntryId)
 
             let after =
-                (current ()).Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
+                (state ()).Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
 
             match before, after with
             | Some original, Some latest when
@@ -615,7 +595,7 @@ module ConversationView =
                         { Move =
                             fun moved ->
                                 pressedLink <- None
-                                let initial = (current ()).Layout(moved.Bounds.Width, moved.Bounds.Height)
+                                let initial = current moved.Bounds.Width moved.Bounds.Height
 
                                 let vertical =
                                     if moved.LocalRow < 0 then -1
@@ -689,9 +669,10 @@ module ConversationView =
 
 
     /// A focusable reading surface for a transcript with optional zero-state sigil and active spine tip.
-    let elementWithChrome
+    let private readingElement
         (key: string)
         (palette: TerminalPalette)
+        (snapshot: TranscriptState)
         (current: unit -> TranscriptState)
         (onChange: TranscriptState -> unit)
         (onCopy: string -> unit)
@@ -718,17 +699,24 @@ module ConversationView =
                 then
                     onExpand id)
 
-        let snapshot = current ()
+        let hasTip = spineTip |> Option.exists (fun spans -> not spans.IsEmpty)
+
+        let layout width height =
+            let reader = current ()
+            reader.Layout(width, transcriptHeight hasTip height reader)
+
+        // Pointer coordinates refer to the painted frame even after a new reader is committed.
+        let mutable displayed = snapshot
 
         let configure (bindings: Bindings) =
             let state () =
-                (current ()).Layout(bindings.Bounds.Width, bindings.Bounds.Height)
+                layout bindings.Bounds.Width bindings.Bounds.Height
 
             configureReadingKeys state onChange expand onLoadEarlier bindings
 
             configurePointer
-                snapshot
-                current
+                (fun () -> displayed)
+                layout
                 onChange
                 onCopy
                 onCopySelection
@@ -741,17 +729,21 @@ module ConversationView =
             configureKeys bindings
 
         Ui.canvas
-            { Draw = draw palette emptySigil spineTip oscilloscope rewindScrub snapshot
+            { Draw =
+                fun painter ->
+                    displayed <- layout painter.Width painter.Height
+                    draw palette emptySigil spineTip oscilloscope rewindScrub displayed painter
               Measure = fun _ -> 0
               Focusable = true }
         |> Ui.key key
         |> Ui.bind configure
 
-    /// A focusable reading surface for a transcript. The caller supplies
-    /// clipboard behavior; completing a pointer selection copies it.
-    let element
+    let elementWithChrome = readingElement
+
+    let elementFromSnapshot
         (key: string)
         (palette: TerminalPalette)
+        (snapshot: TranscriptState)
         (current: unit -> TranscriptState)
         (onChange: TranscriptState -> unit)
         (onCopy: string -> unit)
@@ -762,9 +754,10 @@ module ConversationView =
         (onBlankClick: unit -> unit)
         (configureKeys: Bindings -> unit)
         : Element =
-        elementWithChrome
+        readingElement
             key
             palette
+            snapshot
             current
             onChange
             onCopy
@@ -778,3 +771,7 @@ module ConversationView =
             None
             (ChoreographyState.Idle, 0)
             None
+
+
+    let element key palette current =
+        elementFromSnapshot key palette (current ()) current

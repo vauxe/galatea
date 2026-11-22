@@ -69,6 +69,7 @@ let private message id parent body : Message =
 let private task id callId state : TaskRecord =
     { id = TaskId id
       session = session
+      turn = None
       callId = callId
       name = "run"
       arguments = ""
@@ -80,7 +81,8 @@ let private task id callId state : TaskRecord =
 let private stateGen =
     Gen.elements
         [ TaskState.Pending
-          TaskState.Waiting
+          TaskState.WaitingForPermission "/work"
+          TaskState.WaitingForAnswer
           TaskState.Running
           TaskState.Done(Outcome.Returned []) ]
 
@@ -145,7 +147,8 @@ let tests =
                         gen {
                             let! states = Gen.listOfLength 4 stateGen
                             let! answered = Gen.listOfLength 4 (Gen.elements [ true; false ])
-                            return List.zip states answered
+                            let! notified = Gen.listOfLength 4 (Gen.elements [ true; false ])
+                            return List.zip3 states answered notified
                         }
                         |> Arb.fromGen
 
@@ -159,7 +162,8 @@ let tests =
                                       name = "run"
                                       arguments = "" })
 
-                            let tasks = specs |> List.mapi (fun i (state, _) -> task $"t%d{i}" $"c%d{i}" state)
+                            let tasks =
+                                specs |> List.mapi (fun i (state, _, _) -> task $"t%d{i}" $"c%d{i}" state)
 
                             let assistant =
                                 MessageBody.Assistant
@@ -173,7 +177,7 @@ let tests =
 
                             let results =
                                 specs
-                                |> List.mapi (fun i (_, answered) -> i, answered)
+                                |> List.mapi (fun i (_, answered, _) -> i, answered)
                                 |> List.filter snd
                                 |> List.map (fun (i, _) ->
                                     message
@@ -184,8 +188,17 @@ let tests =
                                             TaskReply.Started(TaskId $"t%d{i}", FileRef "x")
                                         )))
 
-                            let path = message "a" None assistant :: results
-                            let plan = Recovery.plan tasks path
+                            let reports =
+                                specs
+                                |> List.mapi (fun i (_, answered, notified) -> i, (answered && notified))
+                                |> List.filter snd
+                                |> List.map (fun (i, _) ->
+                                    message
+                                        $"n%d{i}"
+                                        (Some "a")
+                                        (MessageBody.Input(Source.Task(TaskId $"t%d{i}"), [])))
+
+                            let plan = Recovery.plan tasks (message "a" None assistant :: (results @ reports))
 
                             let unfinished =
                                 tasks
@@ -198,22 +211,35 @@ let tests =
 
                             let answeredCalls =
                                 specs
-                                |> List.mapi (fun i (_, answered) -> $"c%d{i}", answered)
+                                |> List.mapi (fun i (_, answered, _) -> $"c%d{i}", answered)
                                 |> List.filter snd
                                 |> List.map fst
                                 |> Set.ofList
 
+                            let notices =
+                                specs
+                                |> List.mapi (fun i (_, answered, notified) ->
+                                    TaskId $"t%d{i}", answered && not notified)
+                                |> List.filter snd
+                                |> List.map fst
+
+                            let realResults =
+                                List.zip tasks specs
+                                |> List.choose (fun (task, (state, answered, _)) ->
+                                    match state with
+                                    | TaskState.Done outcome when not answered -> Some(task.callId, outcome)
+                                    | _ -> None)
+
                             Set.ofList (List.map fst plan.settle) = unfinished
                             && Set.ofList (List.map fst plan.results) = (Set.ofList (
                                                                              calls
-                                                                             |> List.map (fun (c: ToolCall) -> c.id)
+                                                                             |> List.map (fun (call: ToolCall) ->
+                                                                                 call.id)
                                                                          )
                                                                          - answeredCalls)
                             && List.length plan.results = Set.count (Set.ofList (List.map fst plan.results))
-                            && plan.notices
-                               |> List.forall (fun (id, _) ->
-                                   unfinished.Contains id
-                                   && (tasks |> List.exists (fun t -> t.id = id && answeredCalls.Contains t.callId))))
+                            && List.map fst plan.notices = notices
+                            && List.forall (fun pair -> List.contains pair plan.results) realResults)
                     )
 
                 testCase "large text results are saved with a preview and small ones stay inline"

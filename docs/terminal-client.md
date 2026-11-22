@@ -39,7 +39,7 @@ Explicit effects:
 Drafts and recovery:
 
 - Preserve local drafts and reading positions through navigation, refresh, resize, and shared Session updates. Invalidate a source selection only when its source changes or disappears.
-- Submission clears only the draft revision it sent. Rejection or uncertainty restores it only while that editor is untouched; otherwise offer separate recovery that keeps both drafts.
+- Submission clears the draft revision it sent. A refusal or uncertain admission restores the prompt if the composer is empty. If newer typing occupies the composer, Alerts offers the earlier prompt for copying or restoring to an empty composer.
 - Unresolved recoveries and unconfirmed history changes prevent guarded keyboard exit; **Quit** (`Ctrl+P`) remains available.
 
 Content and sources:
@@ -74,10 +74,10 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 
 | key | effect |
 |---|---|
-| Enter | run the selected `/` or omni-palette command, otherwise send a message or execute in Shell mode; confirm and save staged option values or panel actions |
+| Enter | run the selected `/` or omni-palette command, otherwise send a message or execute in Shell mode; commit an inline setting or confirm a panel action |
 | Alt+Enter, Shift+Enter | insert a newline inside the editor (when the terminal reports the chord) |
 | `/` at composer start | open the dual-pane command menu inline above the composer (`Ctrl+P` also toggles the omni-palette while keeping a non-slash draft) |
-| Esc, Ctrl+C | Inside menus, cancel an uncommitted field edit, staged option, or focused non-empty filter, or step back one menu level (returning to the composer from a top-level panel). In the composer, `Esc` clears a bare `/` command prefix, dismisses `/query` completion while keeping literal text, interrupts running work without clearing the draft, leaves idle Shell mode, or (pressed twice when empty and idle) edits a previous prompt; `Ctrl+C` interrupts execution, clears composer text, or exits an empty eligible composer. |
+| Esc, Ctrl+C | Inside menus, clear a focused non-empty filter, cancel an inline edit, or step back to the covered panel or conversation. In the composer, `Esc` clears a bare `/` command prefix, dismisses `/query` completion while keeping literal text, interrupts the current model step or local Shell command without clearing the draft, leaves idle Shell mode, or (pressed twice when empty and idle) edits a previous prompt; `Ctrl+C` interrupts execution, clears composer text, or exits an empty eligible composer. |
 | Ctrl+D | Leave from an empty, focused conversation composer with no open picker, asking first when Sessions are running. Otherwise, delete the character at the cursor in a focused editor. |
 | Tab, Shift+Tab | autocomplete the selected `/` command or insert the selected `@` path; move between visible controls and reading areas |
 | Up, Down | Select a `/` or omni-palette command when open; inside menus, navigate list items or move vertically between rows (tabs, filter, list, editor, and action buttons); browse history from an empty composer. |
@@ -101,9 +101,7 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 | `Enter` / trailing `\` | `Enter` submits the message; a trailing `\` stays literal text. Use `Shift+Enter` or `Alt+Enter` to insert a newline. |
 | bracketed paste | one literal undoable insertion, including `/`, `!`, `@`, and newlines |
 
-Ctrl+C and Esc inside any menu cancel an uncommitted field edit, staged option, or focused non-empty filter, or step back one menu level (returning to the conversation from a top-level panel)
-without interrupting execution or discarding composer drafts. In the conversation, Ctrl+C interrupts the selected agent
-or local Shell command. While interruption is pending it cannot clear or exit.
+In Sessions, Search, Tools, and Config, Ctrl+C and Esc clear a focused non-empty filter first. The next press steps back if the filter is empty. Inside an inline settings editor, either key cancels the edit. In the composer, Ctrl+C interrupts the current model step or local Shell command. While interruption is pending it cannot clear or exit.
 When idle it clears focused composer text with undo, or exits an empty eligible composer.
 Ctrl+D exits only from an empty focused conversation composer without an open interaction;
 otherwise it deletes forward. Neither is a copy shortcut. No double-press exit gesture exists.
@@ -119,7 +117,12 @@ Message and Shell histories remain separate.
   and local-shell interruption. Keep them in the supporting row or owning panel, with the full
   list in Help. Omit unavailable hints; the `Ctrl+P` command palette retains unavailable actions with reasons while `/` omits them.
 - Chrome separates a borderless single-row top header (`◇` emblem, Session identity breadcrumb, problems, history sync progress, waiting, closed, or read-only badge, active subagent count, working directory, Git branch, host mode, and `!N` attention count) from a full-width composer horizon gauge showing active progress while scrolled, a segmented context bar whose full width is the point where automatic compaction runs, context percentage, model, active reasoning effort, and charged/budgeted token counts without currency estimates. Routine `Idle` and zero-token states remain silent, and `Answer question` appears in the supporting row when a structured `Question` cannot dock.
-- No panel uses a centered scrim modal. Structured `Question`, `Rewind`, `Rename`, and `Close` actions dock inline below the visible conversation transcript (`DockedGate`), keeping timeline context readable; user-mode tool approvals display an `Approval required` interlock rejecting bare single-digit shortcuts while confirming via `Up`/`Down` + `Enter`, and `Rewind` highlights the selected prompt, dims subsequent turns, warns that workspace files are not reverted, and offers `Fork before prompt` directly below the list (`Down` + `Enter`). All control, status, and search menus (`Status`, `Settings`/`Config`, `Tools`, `Budget`, `Model`, `Setup`, `Help`, `Notice`, `Sessions`, `Search`, `Call`, `Item`, `Diagnostics`) open in one unified `74`-column centered sheet (`BottomSheet`) beneath the top header, replacing the conversation splash/composer and footer cleanly without unreachable controls below, with keys aligned on the left and values right-aligned in semantic colors across both read-only tables and interactive lists. `Config` presents all `Session` and `Global` settings on one flat filterable list with full-width titled rounded input boxes (`Filter` and inline field editors), a live contextual description of the focused option, and no extra batch-save buttons: `Up`/`Down` move vertically between rows, `Left`/`Right` switch submenu tabs (`Status · Config · Tools · Budget`) or cycle and immediately apply option values (`Provider`/`Model`/`Reasoning`), `Enter` opens a bordered inline input box beneath the visible list (and `Enter` inside the box saves directly), and `Esc`/`Ctrl+C` cancel uncommitted inline edits or step back one level. Galatea always reuses the native terminal background across all surfaces out of the box, selecting vivid dark or light RGB foregrounds when `OSC 11` reports a background and named ANSI 16 semantic foregrounds when `OSC 11` is absent. On wide screens (`>= 116` columns) when no sheet is open and child Sessions exist, a borderless right Live Rack surfaces them alongside the `74`-column prose lane; `@` `Reference` completion and `/` command completion (filtering out unavailable commands) open as centered popups anchored above the composer (`>= 76` columns showing dual-pane live preview).
+- Question, Rewind, Rename, and Close dock below the transcript so the conversation stays visible. Question approvals require a focused choice and Enter. Rewind highlights the selected prompt, dims later turns, and offers **Fork before prompt**.
+- Inspector and browser panels open in a centered sheet beneath the header. Covering a panel preserves its filters and focus. A dismissed browser starts fresh when reopened. Cycling the Sessions state filter refreshes the host list for All, Running, Waiting, or Idle.
+- Config lists Session and Global settings together. Up and Down move between rows. Left and Right cycle a choice and apply that field immediately. Enter opens the selected field and commits it from the inline editor. Blank working directories are refused. Saved global defaults take effect after restarting the host.
+- The horizon shows the root's spend whenever it shows a shared token limit. Status labels child charges and root charges separately.
+- Galatea uses the terminal's native background and selects foreground colors from the reported background. It uses ANSI 16 colors when the terminal does not report a background. On wide screens the Live Rack shows child Sessions beside the conversation.
+- The `@` and `/` pickers open above the composer. Dismissing `@` completion or choosing a path restores any gate it covered.
 
 ### Slash and omni-palette commands
 
@@ -135,7 +138,7 @@ Type `/` at the start of the composer (or press `Ctrl+P` to keep an existing dra
 | `Tools` (`access`) | inspect selected tools, available capabilities, activation sources, and access scope |
 | `Warnings` (`alerts`) | inspect unresolved notices and failures |
 | `Search` | search the current conversation |
-| `Model` | choose and filter a model and supported reasoning effort |
+| `Model` | open Config with **Session · Model** selected. The next row edits reasoning effort |
 | `Settings` (`config`) | filter, cycle (`Left`/`Right`), and edit `Session` (including token budget) and `Global` (including provider, credentials, and endpoint) settings on one flat screen |
 | `Copy reply` | copy the latest completed agent reply in the current Session |
 | `Shell` / `Message` | switch between local Shell mode and agent messages |
@@ -149,7 +152,7 @@ Type `/` at the start of the composer (or press `Ctrl+P` to keep an existing dra
 | `Quit agent` | shut down the connected host and all its Sessions |
 | `Quit` | leave the client; the host keeps running, and running work stays or stops as chosen in the prompt |
 
-Backend rules remain authoritative after selection, including controls for idle Sessions and Sessions another host runs. Read-only Status and Warnings remain usable offline.
+A retained-text copy completes for its originating item even after switching Sessions. Reconnecting refreshes metadata against the connected host instance. Backend rules remain authoritative after selection, including controls for idle Sessions and Sessions another host runs. Read-only Status and Warnings remain usable offline.
 **New session** does not erase scrollback, cancel execution, or request a model.
 **Copy reply** copies committed agent Markdown without reasoning, tool output, or decoration, and reports
 absent, unfinished, or failed output without claiming success.

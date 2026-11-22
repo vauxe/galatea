@@ -1,5 +1,6 @@
 module Galatea.App.RequestDecodingTests
 
+open Galatea.App.Common
 open System
 open System.IO
 open System.Text.Json
@@ -15,15 +16,9 @@ let private message target extra : Request =
           target = target
           text = "hello"
           attachments = [ "a.txt" ]
-          context_only = false
-          capture = None }
+          context_only = false }
         |> extra
     )
-
-let private context =
-    { ShellCapture.empty with
-        command = Some "printf hi"
-        exit_code = Some 0 }
 
 let private binding model effort workdir tools : Request =
     Request.Control(
@@ -41,10 +36,8 @@ let private binding model effort workdir tools : Request =
 let private conversation: ConversationQuery =
     { query = Some "needle"
       around = Some(RecordId.create "around")
-      record = Some(RecordId.create "record")
       cursor = Some "next"
       after = Some 3L
-      through = Some 9L
       pageSize = 7 }
 
 let private history view : Request =
@@ -77,11 +70,7 @@ let private requests: (string * Request) list =
       "message selector", message (MessageTarget.Selector("main", Some directory, Some "model", Some "high")) id
       "message selector bare", message (MessageTarget.Selector("main", None, None, None)) id
       "message session", message (MessageTarget.Session "s") id
-      "message capture",
-      message (MessageTarget.Session "s") (fun value ->
-          { value with
-              context_only = true
-              capture = Some context })
+      "context-only message", message (MessageTarget.Session "s") (fun message -> { message with context_only = true })
       "control cancel", Request.Control("c", ControlRequest.Cancel "s")
       "control close", Request.Control("c", ControlRequest.Close "s")
       "control compact", Request.Control("c", ControlRequest.Compact "s")
@@ -102,8 +91,7 @@ let private requests: (string * Request) list =
           )
       )
       "history draft", history (HistoryReadView.InputDraft(RecordId.create "input"))
-      "history bytes", history (HistoryReadView.ContentBytes("digest", slice))
-      "history text", history (HistoryReadView.RecordText(RecordId.create "r", Some "e", RecordField.Part 2, slice))
+      "history text", history (HistoryReadView.RecordText(RecordId.create "r", RecordField.Reasoning, slice))
       "history conversation", history (HistoryReadView.Conversation conversation)
       "history conversation bare", history (HistoryReadView.Conversation ConversationQuery.empty)
       "settings get", Request.Settings("s", SettingsRequest.Get None)
@@ -113,7 +101,7 @@ let private requests: (string * Request) list =
           "s",
           SettingsRequest.SetDefaults(
               "version",
-              [ SettingEdit.Kind(Some Galatea.Protocol.ProviderKind.Responses)
+              [ SettingEdit.Kind(Some Galatea.App.Common.ProviderKind.Responses)
                 SettingEdit.Model None
                 SettingEdit.BaseUrl(Some "https://example.test")
                 SettingEdit.KeyEnvironment(Some "KEY")
@@ -170,7 +158,7 @@ let tests =
 
               refuses
                   (Some "h")
-                  "$.digest is required"
+                  "$.view must be one of: input_draft, record_text, conversation"
                   """{"kind":"history","id":"h","view":"content_bytes","session_id":"s"}"""
 
               refuses
@@ -182,6 +170,11 @@ let tests =
           <| fun () ->
               refuses (Some "q") "$.extra is not a known field" """{"kind":"quit_agent","id":"q","extra":1}"""
               refuses (Some "s") "$.extra is not a known field" """{"kind":"sessions","id":"s","extra":0}"""
+
+              refuses
+                  (Some "h")
+                  "$.through is not a known field"
+                  """{"kind":"history","id":"h","session_id":"s","view":"conversation","through":9}"""
 
               refuses
                   (Some "c")
@@ -254,6 +247,21 @@ let tests =
 
               Expect.isError (decode ",\"reasoning_effort\":3") "other types are refused"
 
+          testCase "wire framing counts actual UTF-8 bytes at the limit"
+          <| fun () ->
+              let raw = """{"kind":"message","id":"m","session":"main","text":"界🐱"}"""
+              let size = System.Text.Encoding.UTF8.GetByteCount raw
+
+              Expect.isOk (Protocol.decode size raw) "the exact byte limit is accepted"
+              Expect.isError (Protocol.decode (size - 1) raw) "a multibyte frame exceeds a smaller limit"
+
+              let malformed = raw.Replace("界", string (char 0xD800))
+
+              Expect.equal
+                  (problem malformed).text
+                  "Input is not valid UTF-8 text."
+                  "the fast size path still rejects malformed text"
+
           testCase "the request id is read first and only a valid id correlates"
           <| fun () ->
               refuses None "$.id is required" """{"kind":"quit_agent"}"""
@@ -290,13 +298,32 @@ let tests =
 
               refuses
                   (Some "m")
-                  "$.capture requires context_only."
+                  "$.capture is not a known field"
                   """{"kind":"message","id":"m","session":"main","text":"x","capture":{}}"""
 
               refuses
                   (Some "h")
                   "$.page_size is outside its supported range."
                   """{"kind":"history","id":"h","view":"conversation","session_id":"s","page_size":33}"""
+
+          testCase "selector and bind requests reject blank model and effort overrides"
+          <| fun () ->
+              for name in [ "model"; "reasoning_effort" ] do
+                  let value = JsonSerializer.Serialize(" \t ")
+                  let field = JsonSerializer.Serialize name + ":" + value
+                  let error = "$." + name + " must be nonempty."
+
+                  refuses
+                      (Some "m")
+                      error
+                      ("""{"kind":"message","id":"m","session":"main","text":"hello",""" + field + "}")
+
+                  refuses
+                      (Some "b")
+                      error
+                      ("""{"kind":"control","id":"b","control":"bind","session":"main","""
+                       + field
+                       + "}")
 
           testCase "line limits and invalid text refuse before decoding"
           <| fun () ->

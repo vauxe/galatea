@@ -3,10 +3,10 @@
 #include <stdio.h>
 
 typedef struct Renderer Renderer;
-extern Renderer *avatar_gpu_create_v2(const char *, int, int,
+extern Renderer *avatar_gpu_create(const char *, int, int,
                                       const char *, char *, int);
 extern void avatar_gpu_destroy(Renderer *);
-extern int avatar_gpu_lighting_v2(Renderer *, const float *);
+extern int avatar_gpu_lighting(Renderer *, const float *);
 
 typedef struct {
   const char *shaders;
@@ -17,7 +17,7 @@ typedef struct {
 static void *run(void *argument) {
   Check *check = argument;
   char error[4096] = "";
-  Renderer *renderer = avatar_gpu_create_v2(
+  Renderer *renderer = avatar_gpu_create(
       check->shaders, 0, 1, check->gpu, error, sizeof(error));
   if (!renderer) {
     fprintf(stderr, "Renderer creation failed: %s\n", error);
@@ -25,13 +25,13 @@ static void *run(void *argument) {
   }
   float lighting[16] = {-0.35f,0.45f,-0.82f,1.1f,0.4f,0.08f,0.65f,1.f,
                               0.f,1.f,0.f,2.f,0.9f,0.2f,0.f,0.f};
-  int lit = avatar_gpu_lighting_v2(renderer, lighting);
+  int lit = avatar_gpu_lighting(renderer, lighting);
   if(lit) {
     lighting[13]=0.f;
-    lit=avatar_gpu_lighting_v2(renderer,lighting);
+    lit=avatar_gpu_lighting(renderer,lighting);
   }
-  if(lit) { lighting[6]=0.f;lit=avatar_gpu_lighting_v2(renderer,lighting); }
-  if(lit) { lighting[6]=0.65f;lighting[13]=0.2f;lit=avatar_gpu_lighting_v2(renderer,lighting); }
+  if(lit) { lighting[6]=0.f;lit=avatar_gpu_lighting(renderer,lighting); }
+  if(lit) { lighting[6]=0.65f;lighting[13]=0.2f;lit=avatar_gpu_lighting(renderer,lighting); }
   avatar_gpu_destroy(renderer);
   if (!lit) {
     fputs("Studio lighting allocation or transition failed\n", stderr);

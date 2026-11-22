@@ -1,10 +1,57 @@
 namespace Galatea.App.Providers
 
 open System
-open System.IO
 open System.Net.Http
 open System.Text.Json
 open Galatea.Agent
+open Galatea.App.Common
+
+/// A failed request before the core learns whether output started.
+type internal Fault =
+    { kind: ProviderErrorKind
+      message: string
+      retryAfter: TimeSpan option
+      requestId: string option
+      submitted: bool }
+
+module internal Fault =
+    let bounded limit (value: string) =
+        if value.Length <= limit then
+            value
+        else
+            let n =
+                if Char.IsHighSurrogate value[limit - 1] then
+                    limit - 1
+                else
+                    limit
+
+            value.Substring(0, n) + "…"
+
+    let create kind message =
+        { kind = kind
+          message = message
+          retryAfter = None
+          requestId = None
+          submitted = false }
+
+    let malformed detail =
+        create ProviderErrorKind.Other ("Invalid provider response: " + detail)
+
+    let toProviderError generated (failure: Fault) : ProviderError =
+        { kind = failure.kind
+          message =
+            [ match failure.requestId with
+              | Some id -> yield "request_id=" + bounded 100 id
+              | None -> ()
+              yield failure.message
+              match failure.retryAfter with
+              | Some delay -> yield $"Suggested retry delay: %g{delay.TotalSeconds} seconds."
+              | None -> () ]
+            |> String.concat " "
+          started =
+            (generated || failure.submitted)
+            && failure.kind <> ProviderErrorKind.ContextLimit
+          retryAfter = failure.retryAfter }
 
 /// Classification of provider and credential-service failures into the core's `ProviderError`. The provider
 /// adapters and the ChatGPT credential modules share it.
@@ -56,7 +103,7 @@ module internal ProviderErrors =
     let private anyOf (values: Set<string>) = Option.exists values.Contains
 
     /// Quota exhaustion is not retried: waiting does not restore credit.
-    let classify (status: int option) (code: string option) (kind: string option) (message: string) =
+    let private classify (status: int option) (code: string option) (kind: string option) (message: string) =
         if
             code = Some "context_length_exceeded"
             || (kind = Some "invalid_request_error"
@@ -113,119 +160,186 @@ module internal ProviderErrors =
 
     let isInvalidGrant code = grantCodes.Contains code
 
-    let private bounded limit (value: string) =
-        if value.Length <= limit then
-            value
-        else
-            let n =
-                if Char.IsHighSurrogate value[limit - 1] then
-                    limit - 1
-                else
-                    limit
+    let private usageLimit = "subscription_sharing_usage_limit_exceeded"
 
-            value.Substring(0, n) + "…"
-
-    let describe status code kind requestId (retryAfter: TimeSpan option) (message: string) =
-        [ requestId |> Option.map (fun id -> "request_id=" + bounded 100 id)
-          status |> Option.map (fun value -> $"provider HTTP %d{value}:")
-          code |> Option.map (fun value -> "code=" + bounded 128 value)
-          kind |> Option.map (fun value -> "type=" + bounded 128 value)
-          retryAfter
-          |> Option.map (fun delay -> $"Suggested retry delay: %g{delay.TotalSeconds} seconds.")
-          if code = Some "subscription_sharing_usage_limit_exceeded" then
-              Some "Manage usage: https://chatgpt.com/settings/usage."
-          else
-              None
-          Some(bounded 300 message) ]
-        |> List.choose id
-        |> String.concat " "
-
-    let private create kind message started =
-        { kind = kind
-          message = message
-          started = started
-          retryAfter = None }
+    let private refusal status code kind parameter requestId retryAfter detail : Fault =
+        { Fault.create
+              (classify status code kind detail)
+              ([ match status with
+                 | Some value -> yield $"provider HTTP %d{value}:"
+                 | None -> ()
+                 match code with
+                 | Some value -> yield "code=" + Fault.bounded 128 value
+                 | None -> ()
+                 match kind with
+                 | Some value -> yield "type=" + Fault.bounded 128 value
+                 | None -> ()
+                 match parameter with
+                 | Some value -> yield "param=" + Fault.bounded 128 value
+                 | None -> ()
+                 if code = Some usageLimit then
+                     yield "Manage usage: https://chatgpt.com/settings/usage."
+                 yield Fault.bounded 300 detail ]
+               |> String.concat " ") with
+            requestId = requestId
+            retryAfter = if code = Some usageLimit then None else retryAfter }
 
     /// A refusal decided locally, before any request was sent.
-    let local message =
-        Failure(create ProviderErrorKind.Authentication (bounded 300 message) false, None)
+    let localError message =
+        Fault.create ProviderErrorKind.Authentication (Fault.bounded 300 message)
+        |> Fault.toProviderError false
 
-    let private requestIdOf (response: HttpResponseMessage) =
-        [ "request-id"; "x-request-id" ]
-        |> List.tryPick (fun name ->
-            match response.Headers.TryGetValues name with
-            | true, values -> nonNull values |> Seq.tryFind (String.IsNullOrWhiteSpace >> not)
-            | _ -> None)
+    let local message = Failure(localError message, None)
 
-    let private retryAfterOf (response: HttpResponseMessage) =
-        match response.Headers.RetryAfter |> Option.ofObj with
-        | Some value when value.Delta.HasValue -> Some(max TimeSpan.Zero value.Delta.Value)
-        | Some value when value.Date.HasValue -> Some(max TimeSpan.Zero (value.Date.Value - DateTimeOffset.UtcNow))
+    let private nonBlank value =
+        value |> Option.filter (String.IsNullOrWhiteSpace >> not)
+
+    let private headerValue (headers: Headers.HttpResponseHeaders) name =
+        match headers.TryGetValues name with
+        | true, values -> nonNull values |> Seq.tryFind (String.IsNullOrWhiteSpace >> not)
         | _ -> None
 
-    /// The error object of an error body: `error`, `response.error`, or a root whose `type` is `error`.
-    let private errorFields (details: string) =
-        let text (element: JsonElement) (name: string) =
-            match element.TryGetProperty name with
-            | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
-            | _ -> None
-
-        let objectField (element: JsonElement) (name: string) =
-            match element.TryGetProperty name with
-            | true, value when value.ValueKind = JsonValueKind.Object -> Some value
-            | _ -> None
-
-        try
-            use document = JsonDocument.Parse details
-            let root = document.RootElement
-
-            if root.ValueKind <> JsonValueKind.Object then
-                None
+    let private requestId kind headers =
+        let primary, secondary =
+            if kind = ProviderKind.Anthropic then
+                "request-id", "x-request-id"
             else
-                objectField root "error"
-                |> Option.orElseWith (fun () ->
-                    objectField root "response" |> Option.bind (fun r -> objectField r "error"))
-                |> Option.orElseWith (fun () -> if text root "type" = Some "error" then Some root else None)
-                |> Option.map (fun error -> text error "code", text error "type", text error "message")
-        with :? JsonException ->
-            None
+                "x-request-id", "request-id"
 
-    /// The failure for an unsuccessful credential-service response and its bounded body. Client errors other
-    /// than a timeout mean the request was refused before any effect.
-    let statusFailure (response: HttpResponseMessage) (details: string) =
+        headerValue headers primary
+        |> Option.orElseWith (fun () -> headerValue headers secondary)
+
+    /// The delay a response suggests: `retry-after-ms`, then `Retry-After` seconds or date.
+    let retryAfter
+        (now: DateTimeOffset)
+        (milliseconds: string option)
+        (header: Headers.RetryConditionHeaderValue option)
+        =
+        milliseconds
+        |> Option.bind (fun value ->
+            match
+                Double.TryParse(value, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture)
+            with
+            | true, ms when ms >= 0. && ms < TimeSpan.MaxValue.TotalMilliseconds -> Some(TimeSpan.FromMilliseconds ms)
+            | _ -> None)
+        |> Option.orElseWith (fun () ->
+            header
+            |> Option.bind (fun value ->
+                if value.Delta.HasValue then
+                    Some(max TimeSpan.Zero value.Delta.Value)
+                elif value.Date.HasValue then
+                    Some(max TimeSpan.Zero (value.Date.Value - now))
+                else
+                    None))
+
+    let private responseDelay (headers: Headers.HttpResponseHeaders) =
+        retryAfter DateTimeOffset.UtcNow (headerValue headers "retry-after-ms") (Option.ofObj headers.RetryAfter)
+
+    let withStreamHeaders kind headers (failure: Fault) =
+        { failure with
+            requestId = failure.requestId |> Option.orElseWith (fun () -> requestId kind headers)
+            retryAfter =
+                match failure.kind with
+                | ProviderErrorKind.RateLimit
+                | ProviderErrorKind.Unavailable ->
+                    failure.retryAfter |> Option.orElseWith (fun () -> responseDelay headers)
+                | _ -> failure.retryAfter }
+
+    let private text name root =
+        ProviderJson.peekText name root |> nonBlank
+
+    let private responseStatus root =
+        let numeric name =
+            ProviderJson.field name root
+            |> Option.bind (fun value ->
+                match value.ValueKind with
+                | JsonValueKind.Number ->
+                    match value.TryGetInt32() with
+                    | true, status when status >= 100 && status <= 599 -> Some status
+                    | _ -> None
+                | _ -> None)
+
+        numeric "status" |> Option.orElseWith (fun () -> numeric "status_code")
+
+    let private errorObject root =
+        let objectField name value =
+            ProviderJson.field name value
+            |> Option.filter (fun found -> found.ValueKind = JsonValueKind.Object)
+
+        objectField "error" root
+        |> Option.orElseWith (fun () -> objectField "response" root |> Option.bind (objectField "error"))
+        |> Option.orElseWith (fun () -> if text "type" root = Some "error" then Some root else None)
+
+    let errorCode root =
+        errorObject root |> Option.bind (text "code")
+
+    let private bodyRequestId root error =
+        text "request_id" root
+        |> Option.orElseWith (fun () -> ProviderJson.field "response" root |> Option.bind (text "request_id"))
+        |> Option.orElseWith (fun () -> error |> Option.bind (text "request_id"))
+
+    let private fromBody (status: int option) headerId delay fallback root error =
+        let read name = error |> Option.bind (text name)
+        let code, kind, detail = read "code", read "type", read "message"
+
+        let requestId = headerId |> Option.orElseWith (fun () -> bodyRequestId root error)
+
+        let failure =
+            if
+                status.IsNone
+                && code.IsNone
+                && detail.IsNone
+                && (kind.IsNone || kind = Some "error")
+            then
+                { Fault.malformed "Provider error has no type, code, or message." with
+                    requestId = requestId }
+            else
+                refusal status code kind (read "param") requestId delay (Option.defaultValue fallback detail)
+
+        failure, code
+
+    let check root =
+        match errorObject root with
+        | Some error ->
+            let failure, _ =
+                fromBody (responseStatus root) None None "Provider returned an error." root (Some error)
+
+            Error failure
+        | None -> Ok()
+
+    let statusFailure kind (response: HttpResponseMessage) details =
+        let status = Some(int response.StatusCode)
+        let requestId = requestId kind response.Headers
+        let delay = responseDelay response.Headers
+
+        match StrictJson.parseObject "Provider error" details with
+        | Ok root -> fromBody status requestId delay details root (errorObject root)
+        | Error _ -> refusal status None None None requestId delay details, None
+
+    /// An unsuccessful credential-service response and its bounded body.
+    let credentialFailure (response: HttpResponseMessage) details =
+        let failure, code = statusFailure ProviderKind.ChatGpt response details
         let status = int response.StatusCode
-        let requestId = requestIdOf response
-        let retryAfter = retryAfterOf response
-
-        let code, kind, message =
-            errorFields details |> Option.defaultValue (None, None, None)
-
-        let detail = message |> Option.defaultValue details
-
-        Failure(
-            { kind = classify (Some status) code kind detail
-              message = describe (Some status) code kind requestId retryAfter detail
-              started = not (status >= 400 && status < 500 && status <> 408)
-              retryAfter = retryAfter },
-            code
-        )
+        let uncertain = status < 400 || status >= 500 || status = 408
+        Fault.toProviderError uncertain failure, code
 
     /// An OAuth refusal: only the safe string code is kept, because descriptions may echo secrets.
     let oauthError (response: HttpResponseMessage) (code: string) =
-        match statusFailure response (JsonSerializer.Serialize {| error = {| code = code |} |}) with
-        | Failure(error, code) -> error, code
-        | other -> raise other
+        let fault =
+            refusal
+                (Some(int response.StatusCode))
+                (Some code)
+                None
+                None
+                (requestId ProviderKind.ChatGpt response.Headers)
+                (responseDelay response.Headers)
+                "ChatGPT authentication request was rejected."
 
-    /// The same failure, known not to have reached the service.
-    let notStarted (error: exn) =
-        match error with
-        | Failure(error, code) -> Failure({ error with started = false }, code)
-        | :? HttpRequestException
-        | :? IOException
-        | :? TimeoutException
-        | :? OperationCanceledException ->
-            Failure(create ProviderErrorKind.Unavailable (bounded 300 error.Message) false, None)
-        | other -> other
+        Fault.toProviderError false fault, Some code
+
+    let notSentError (failure: exn) =
+        Fault.create ProviderErrorKind.Unavailable (Fault.bounded 300 failure.Message)
+        |> Fault.toProviderError false
 
     let describeException (error: exn) =
         match error with

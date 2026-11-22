@@ -2,6 +2,8 @@ module Galatea.App.ChatGptAuthTests
 
 open System
 open System.IO
+open System.Net
+open System.Net.Http
 open System.Security.AccessControl
 open System.Security.Principal
 open System.Security.Cryptography
@@ -54,6 +56,21 @@ let private rejection action =
 let private rejectionAsync action =
     Expect.throwsAsync (fun () -> action () |> Async.AwaitTask) "invalid authorization must be rejected"
     |> Async.StartAsTask
+
+let private valid outcome =
+    outcome
+    |> Result.defaultWith (fun reason -> failtestf "unexpected error: %A" reason)
+
+let private objectOf raw = ChatGptOAuth.objectOf raw |> valid
+
+let private createSourceWith refresh path =
+    ChatGptAuth.createSourceWith refresh path |> orRaise
+
+let private authorize (source: ChatGptAuth.Source) cancellation =
+    task {
+        let! outcome = source.authorize cancellation
+        return orRaise outcome
+    }
 
 let private keys (rsa: RSA) =
     let key = rsa.ExportParameters false
@@ -123,6 +140,7 @@ let private unitTests =
 
                     let client, code =
                         callback first ("?state=" + first.state + "&code=code&client_id=oaiapp_issued")
+                        |> valid
 
                     Expect.equal (client, code) ("oaiapp_issued", "code") "issued client is used for code exchange"
 
@@ -134,7 +152,7 @@ let private unitTests =
                           + "&state="
                           + first.state
                           + "&code=code&client_id=oaiapp_x" ] do
-                        rejection (fun () -> callback first query |> ignore)
+                        Expect.isError (callback first query) "invalid callback"
 
                     let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
                     let returning = attempt first.redirectUri (Some saved)
@@ -147,16 +165,17 @@ let private unitTests =
                     Expect.stringContains returningUrl "id_token_hint=id" "hint follows selected account"
 
                     Expect.equal
-                        (callback returning ("?state=" + returning.state + "&code=code") |> fst)
+                        (callback returning ("?state=" + returning.state + "&code=code") |> valid |> fst)
                         saved.clientId
                         "callback may omit saved client"
 
-                    rejection (fun () ->
-                        callback returning ("?state=" + returning.state + "&code=code&client_id=other")
-                        |> ignore)
+                    Expect.isError
+                        (callback returning ("?state=" + returning.state + "&code=code&client_id=other"))
+                        "callback cannot switch registration"
 
-                    Expect.throwsT<ConsentDenied>
-                        (fun () -> callback first ("?state=" + first.state + "&error=access_denied") |> ignore)
+                    Expect.equal
+                        (callback first ("?state=" + first.state + "&error=access_denied"))
+                        (Error ConsentDenied)
                         "denial stops verified attempt"
                 testCase "OIDC validates signature, issuer, audience, expiry, nonce and subject"
                 <| fun () ->
@@ -168,37 +187,39 @@ let private unitTests =
                     let verify body =
                         verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign rsa body)
 
-                    Expect.equal (verify (original.ToJsonString())).subject "subject" "verified identity"
+                    Expect.equal (verify (original.ToJsonString()) |> valid).subject "subject" "verified identity"
 
                     for field, value in
                         [ "iss", "\"https://other.test\""
                           "aud", "[\"other\"]"
+                          "aud", "[false]"
                           "exp", "1"
+                          "exp", "\"not a timestamp\""
                           "iat", "9999999999"
                           "nonce", "\"other\""
                           "sub", "\"\"" ] do
                         let altered = original.DeepClone()
                         altered[field] <- System.Text.Json.Nodes.JsonNode.Parse value
-                        rejection (fun () -> verify (altered.ToJsonString()) |> ignore)
+                        Expect.isError (verify (altered.ToJsonString())) "invalid claim"
 
                     use other = RSA.Create 2048
 
-                    rejection (fun () ->
-                        verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign other (original.ToJsonString()))
-                        |> ignore)
+                    Expect.isError
+                        (verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign other (original.ToJsonString())))
+                        "wrong signing key"
 
-                    rejection (fun () ->
-                        verify (original.ToJsonString().Replace("\"sub\":", "\"sub\":\"duplicate\",\"sub\":"))
-                        |> ignore)
+                    Expect.isError
+                        (verify (original.ToJsonString().Replace("\"sub\":", "\"sub\":\"duplicate\",\"sub\":")))
+                        "duplicate claim"
 
-                    rejection (fun () ->
-                        verifyIdentity
+                    Expect.isError
+                        (verifyIdentity
                             jwks
                             "oaiapp_test"
                             (Some "nonce")
                             now
-                            ("eyJhbGciOiJub25lIn0." + base64 (Utf8.encode (original.ToJsonString())) + ".")
-                        |> ignore)
+                            ("eyJhbGciOiJub25lIn0." + base64 (Utf8.encode (original.ToJsonString())) + "."))
+                        "unsigned token"
                 testCaseTask "missing plan consent retains identity but cannot authorize inference"
                 <| fun () ->
                     task {
@@ -215,13 +236,12 @@ let private unitTests =
                                                 |> Option.map (fun token -> { token with scopes = [ "openid" ] }) }
 
                                     let source =
-                                        ChatGptAuth.createSourceWith (fun _ _ _ -> failtest "must not refresh") path
-                                        |> Option.get
+                                        createSourceWith (fun _ _ _ -> failtest "must not refresh") path |> Option.get
 
                                     do!
                                         rejectionAsync (fun () ->
                                             task {
-                                                let! _ = source.authorize CancellationToken.None
+                                                let! _ = authorize source CancellationToken.None
                                                 return ()
                                             })
 
@@ -265,15 +285,15 @@ let private unitTests =
                                                         expiresAt = DateTimeOffset.UtcNow.AddHours 1. }
                                         }
 
-                                    let one = ChatGptAuth.createSourceWith refresh path |> Option.get
-                                    let two = ChatGptAuth.createSourceWith refresh path |> Option.get
-                                    let first = one.authorize cancellation.Token
+                                    let one = createSourceWith refresh path |> Option.get
+                                    let two = createSourceWith refresh path |> Option.get
+                                    let first = authorize one cancellation.Token
 
                                     let! awaited1 =
                                         Galatea.TestSupport.TestWait.ForTask(entered.Task, TimeSpan.FromSeconds 5.)
 
                                     awaited1 |> fun result -> Expect.isTrue result "refresh entered"
-                                    let second = two.authorize CancellationToken.None
+                                    let second = authorize two CancellationToken.None
                                     cancellation.Cancel()
                                     release.SetResult()
 
@@ -318,7 +338,7 @@ let private unitTests =
                                     ChatGptCredentials.write path saved
 
                                     let source =
-                                        ChatGptAuth.createSourceWith
+                                        createSourceWith
                                             (fun _ _ _ ->
                                                 Task.FromResult(
                                                     ChatGptAuth.Rejected(
@@ -335,7 +355,7 @@ let private unitTests =
                                     do!
                                         rejectionAsync (fun () ->
                                             task {
-                                                let! _ = source.authorize CancellationToken.None
+                                                let! _ = authorize source CancellationToken.None
                                                 return ()
                                             })
 
@@ -355,7 +375,7 @@ let private unitTests =
                                     ChatGptCredentials.write path saved
 
                                     let source =
-                                        ChatGptAuth.createSourceWith
+                                        createSourceWith
                                             (fun _ _ _ ->
                                                 Task.FromResult(
                                                     ChatGptAuth.Rejected(
@@ -370,7 +390,7 @@ let private unitTests =
                                         |> Option.get
 
                                     try
-                                        let! awaited6 = source.authorize CancellationToken.None |> run
+                                        let! awaited6 = authorize source CancellationToken.None |> run
                                         awaited6 |> ignore
                                         failtest "Expected temporary refresh failure"
                                     with ProviderErrors.Failure(error, _) ->
@@ -400,7 +420,7 @@ let private unitTests =
                                     let mutable count = 0
 
                                     let source =
-                                        ChatGptAuth.createSourceWith
+                                        createSourceWith
                                             (fun _ _ _ ->
                                                 count <- count + 1
 
@@ -413,7 +433,7 @@ let private unitTests =
                                     do!
                                         rejectionAsync (fun () ->
                                             task {
-                                                let! _ = source.authorize CancellationToken.None
+                                                let! _ = authorize source CancellationToken.None
                                                 return ()
                                             })
 
@@ -421,7 +441,7 @@ let private unitTests =
                                     do!
                                         rejectionAsync (fun () ->
                                             task {
-                                                let! _ = source.authorize CancellationToken.None
+                                                let! _ = authorize source CancellationToken.None
                                                 return ()
                                             })
 
@@ -445,13 +465,13 @@ let private unitTests =
                                     let mutable count = 0
 
                                     let source =
-                                        ChatGptAuth.createSourceWith
+                                        createSourceWith
                                             (fun _ _ _ ->
                                                 count <- count + 1
 
                                                 Task.FromResult(
                                                     ChatGptAuth.NotSent(
-                                                        ProviderErrors.notStarted (
+                                                        ProviderErrors.notSentError (
                                                             Net.Http.HttpRequestException "name resolution failed"
                                                         )
                                                     )
@@ -461,7 +481,7 @@ let private unitTests =
 
                                     for _ in 1..2 do
                                         try
-                                            let! awaited = source.authorize CancellationToken.None |> run
+                                            let! awaited = authorize source CancellationToken.None |> run
                                             awaited |> ignore
                                             failtest "Expected refresh transport failure"
                                         with ProviderErrors.Failure(error, _) ->
@@ -487,7 +507,7 @@ let private unitTests =
                         cancelled.Cancel()
 
                         match! grant [ "grant_type", "refresh_token"; "refresh_token", "secret" ] cancelled.Token with
-                        | NotSent(ProviderErrors.Failure(error, _)) when not error.started -> ()
+                        | NotSent error when not error.started -> ()
                         | other -> failtestf "Expected an unsent grant, got %A" other
                     }
                 testCaseTask "running source cannot silently adopt a different account"
@@ -500,15 +520,14 @@ let private unitTests =
                                     ChatGptCredentials.write path saved
 
                                     let source =
-                                        ChatGptAuth.createSourceWith (fun _ _ _ -> failtest "no refresh") path
-                                        |> Option.get
+                                        createSourceWith (fun _ _ _ -> failtest "no refresh") path |> Option.get
 
                                     ChatGptCredentials.write path { saved with subject = "other" }
 
                                     return!
                                         rejectionAsync (fun () ->
                                             task {
-                                                let! _ = source.authorize CancellationToken.None
+                                                let! _ = authorize source CancellationToken.None
                                                 return ()
                                             })
 
@@ -626,10 +645,13 @@ let private unitTests =
                             + attempt.state
                             + "&code=code&client_id=oaiapp_test HTTP/1.1\r\nHost: 127.0.0.1:1455\r\n\r\n"
 
-                        let receive text ct =
+                        let receive maxRead text ct =
                             task {
                                 use stream =
                                     { new MemoryStream(Utf8.encode text) with
+                                        override this.ReadAsync(buffer: Memory<byte>, cancellation: CancellationToken) =
+                                            base.ReadAsync(buffer.Slice(0, min maxRead buffer.Length), cancellation)
+
                                         override _.WriteAsync(_: ReadOnlyMemory<byte>, _: CancellationToken) =
                                             ValueTask.FromException(IOException "browser disconnected") }
 
@@ -645,15 +667,25 @@ let private unitTests =
 
                             }
 
-                        let! awaited17 = receive request CancellationToken.None
+                        let! awaited17 = receive (request.Length - 1) request CancellationToken.None
 
                         Expect.equal
                             (awaited17)
                             (Some(Ok("oaiapp_test", "code")))
-                            "accepted code survives reply failure"
+                            "a split header terminator is recognized and accepted code survives reply failure"
 
-                        let! awaited18 = receive (request.TrimEnd()) CancellationToken.None
+                        let! awaited18 = receive Int32.MaxValue (request.TrimEnd()) CancellationToken.None
                         Expect.isNone (awaited18) "EOF before complete headers is ignored"
+
+                        let padding = request.Substring(0, request.Length - 2) + "X-Padding: "
+                        let fill = String('a', 16 * 1024 - padding.Length - 4)
+                        let exact = padding + fill + "\r\n\r\n"
+                        let! limit = receive Int32.MaxValue (exact + "extra bytes") CancellationToken.None
+                        Expect.equal limit (Some(Ok("oaiapp_test", "code"))) "accepts headers ending at 16 KiB"
+
+                        let! tooLarge = receive Int32.MaxValue (padding + fill + "a\r\n\r\n") CancellationToken.None
+                        Expect.isNone tooLarge "rejects headers ending beyond 16 KiB"
+
                         use canceled = new CancellationTokenSource()
                         canceled.Cancel()
 
@@ -661,11 +693,26 @@ let private unitTests =
                             (Galatea.TestSupport.throwsTask<OperationCanceledException>
                                 (fun () ->
                                     task {
-                                        let! _ = receive request canceled.Token
+                                        let! _ = receive Int32.MaxValue request canceled.Token
                                         return ()
                                     })
                                 "caller cancellation still stops login")
                     }
+                testCase "OAuth refusals share provider diagnostics and retry delays"
+                <| fun () ->
+                    use response = new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                    response.Headers.Add("x-request-id", "oauth_request")
+                    response.Headers.Add("Retry-After", "5")
+                    response.Headers.Add("retry-after-ms", "1250")
+
+                    let error, code = ProviderErrors.oauthError response "slow_down"
+                    Expect.equal code (Some "slow_down") "OAuth code"
+                    Expect.equal error.kind Galatea.Agent.ProviderErrorKind.RateLimit "rate limit"
+                    Expect.equal error.retryAfter (Some(TimeSpan.FromMilliseconds 1250.)) "milliseconds take precedence"
+                    Expect.stringContains error.message "request_id=oauth_request" "header request ID"
+                    Expect.stringContains error.message "code=slow_down" "safe native code"
+                    Expect.isFalse error.started "grant was refused"
+
                 testCaseTask "sign-out clears tokens after revocation failure and prevents new inference"
                 <| fun () ->
                     task {
@@ -676,9 +723,7 @@ let private unitTests =
                                     ChatGptCredentials.write path saved
 
                                     let source =
-                                        ChatGptAuth.createSourceWith
-                                            (fun _ _ _ -> failtest "must not refresh after sign-out")
-                                            path
+                                        createSourceWith (fun _ _ _ -> failtest "must not refresh after sign-out") path
                                         |> Option.get
 
                                     let mutable revocations = 0
@@ -708,7 +753,7 @@ let private unitTests =
                                     return!
                                         rejectionAsync (fun () ->
                                             task {
-                                                let! _ = source.authorize CancellationToken.None
+                                                let! _ = authorize source CancellationToken.None
                                                 return ()
                                             })
 
@@ -749,7 +794,7 @@ let private browserLogin validIdentity idleConnection =
 
                     let services: ChatGptLogin.Services =
                         { hostId = fun _ -> Task.FromResult "urn:uuid:fixture"
-                          signingKeys = fun _ -> Task.FromResult(keys rsa)
+                          signingKeys = fun _ -> Task.FromResult(Ok(keys rsa))
                           openBrowser =
                             fun localUrl ->
                                 Expect.isTrue

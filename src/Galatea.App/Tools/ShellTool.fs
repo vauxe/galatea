@@ -224,12 +224,6 @@ module ShellTool =
 
             let! _ = Task.WhenAny(pumps, Task.Delay limit)
 
-            pumps.ContinueWith(
-                (fun (finished: Task) -> finished.Exception |> ignore),
-                TaskContinuationOptions.OnlyOnFaulted
-            )
-            |> ignore
-
             return
                 match pumps.Exception |> Option.ofObj with
                 | _ when not pumps.IsCompleted -> ShellCaptureEnd.PipeHeldOpen
@@ -246,11 +240,31 @@ module ShellTool =
             match start backend context.directory request.command with
             | Error reason -> return Outcome.Failed reason
             | Ok child ->
+                let release =
+                    lazy
+                        (try
+                            child.release ()
+                            None
+                         // boundary: Shell cleanup failures make the command outcome unknown.
+                         with failure ->
+                             Some failure.Message)
+
                 try
                     let capture = ShellCapture(capturedCharacters, context.write)
 
+                    let stdout = pump child.stdout capture.Add :> Task
+
                     let pumps =
-                        Task.WhenAll(pump child.stdout capture.Add, pump child.stderr capture.Add)
+                        if obj.ReferenceEquals(child.stderr, Stream.Null) then
+                            stdout
+                        else
+                            Task.WhenAll(stdout, pump child.stderr capture.Add)
+
+                    pumps.ContinueWith(
+                        (fun (finished: Task) -> finished.Exception |> ignore),
+                        TaskContinuationOptions.OnlyOnFaulted
+                    )
+                    |> ignore
 
                     use timeout = new CancellationTokenSource()
                     request.timeoutMs |> Option.iter timeout.CancelAfter
@@ -261,7 +275,7 @@ module ShellTool =
                     let stopped =
                         TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
 
-                    use _stop =
+                    use stopRegistration =
                         stopping.Token.Register(fun () ->
                             child.stop ()
                             stopped.TrySetResult() |> ignore)
@@ -269,25 +283,38 @@ module ShellTool =
                     let! _ = Task.WhenAny(child.completion :> Task, stopped.Task)
                     let stoppedFirst = not child.completion.IsCompleted
 
-                    if stoppedFirst then
-                        // The process owner bounds its own cleanup.
-                        let! _ = child.completion.WaitAsync ResourceCleanup.timeout
-                        ()
+                    let! ending =
+                        task {
+                            try
+                                let completion =
+                                    if stoppedFirst then
+                                        child.completion.WaitAsync ResourceCleanup.timeout
+                                    else
+                                        child.completion
 
-                    let! exit = child.completion
+                                match! completion with
+                                | Error reason -> return ShellEnd.OwnerFailed reason
+                                | Ok _ when stoppedFirst && timeout.IsCancellationRequested ->
+                                    return ShellEnd.TimedOut(request.timeoutMs.Value, child.conclusive)
+                                | Ok code -> return ShellEnd.Exited code
+                            with :? TimeoutException as failure ->
+                                return ShellEnd.OwnerFailed failure.Message
+                        }
+
+                    cancellation.ThrowIfCancellationRequested()
                     let! captured = drain pumps
+                    stopRegistration.Dispose()
 
                     let ending =
-                        match exit with
-                        | _ when stoppedFirst && timeout.IsCancellationRequested ->
-                            ShellEnd.TimedOut(request.timeoutMs |> Option.defaultValue 0, child.conclusive)
-                        | Ok code -> ShellEnd.Exited code
-                        | Error reason -> ShellEnd.OwnerFailed reason
+                        match ending, release.Value with
+                        | ShellEnd.OwnerFailed _, _
+                        | _, None -> ending
+                        | _, Some reason -> ShellEnd.OwnerFailed reason
 
                     cancellation.ThrowIfCancellationRequested()
                     return outcome capture.Text captured ending
                 finally
-                    child.release ()
+                    release.Value |> ignore
         }
 
     let create (backend: ShellBackend) : ToolAdapter =
@@ -307,6 +334,10 @@ module ShellTool =
                 + "with it, the process tree is terminated at the timeout."
               schema =
                 """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."}},"required":["command"],"additionalProperties":false}""" }
+          source =
+            match backend with
+            | ShellBackend.Host -> "Galatea"
+            | ShellBackend.DockerSandbox _ -> "Docker Sandbox"
           kind =
             match backend with
             | ShellBackend.DockerSandbox _ -> ToolKind.Sandboxed

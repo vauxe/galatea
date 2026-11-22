@@ -52,8 +52,8 @@ let private withHost start (work: IClientConnection -> Task<Result<unit, string>
 
         match endpoint with
         | Error detail -> return Error detail
-        | Ok _ ->
-            match! HttpClientConnection.Attach(directory, None, CancellationToken.None) with
+        | Ok endpoint ->
+            match! HttpClientConnection.AttachEndpoint(directory, endpoint, CancellationToken.None) with
             | Error detail -> return Error detail
             | Ok connection ->
                 let! outcome =
@@ -76,22 +76,35 @@ let private attach selector =
 /// Sends one request and waits for its correlated reply.
 let private request (connection: IClientConnection) (request: Request) =
     task {
-        let id = Request.id request
+        use stop = new CancellationTokenSource()
 
-        match! connection.Send(request, CancellationToken.None) with
-        | Error problem -> return Error problem.text
-        | Ok() ->
-            let mutable reply = None
+        let receiving =
+            task {
+                try
+                    let mutable reply = None
 
-            while reply.IsNone do
-                match! connection.Read CancellationToken.None with
-                | None -> reply <- Some(Error "The host closed the connection.")
-                | Some(Error detail) -> reply <- Some(Error detail)
-                | Some(Ok(Notification.Problem problem)) when problem.id = Some id -> reply <- Some(Error problem.text)
-                | Some(Ok notification) when Response.matches request notification -> reply <- Some(Ok notification)
-                | Some(Ok _) -> ()
+                    while reply.IsNone do
+                        match! connection.Read stop.Token with
+                        | None -> reply <- Some(Error "The host closed the connection.")
+                        | Some(Error detail) -> reply <- Some(Error detail)
+                        | Some(Ok(Notification.Problem problem)) when problem.id = Some(Request.id request) ->
+                            reply <- Some(Error problem.text)
+                        | Some(Ok notification) when Response.matches request notification ->
+                            reply <- Some(Ok notification)
+                        | Some(Ok _) -> ()
 
-            return reply.Value
+                    return reply.Value
+                with :? OperationCanceledException when stop.IsCancellationRequested ->
+                    return Error "The request was cancelled."
+            }
+
+        // The POST reply shares the event queue with initial Session snapshots.
+        try
+            match! connection.Send(request, stop.Token) with
+            | Error problem -> return Error problem.text
+            | Ok() -> return! receiving
+        finally
+            stop.Cancel()
     }
 
 let private listSessions () =
@@ -193,8 +206,6 @@ let private host background =
     let directory = AgentDirectory.defaultPath ()
 
     withShutdown (fun shutdown ->
-        AgentDirectory.initialize directory
-
         match BackendDiscovery.claimSupervisor directory with
         | Error detail ->
             eprintfn "galatea: %s" detail

@@ -8,15 +8,10 @@ open System.Threading.Tasks
 /// owner reports its specific failure before an outer wait expires with a generic one.
 module internal ResourceCleanup =
     let timeout = TimeSpan.FromSeconds 5.
-    let private within (outer: TimeSpan) = outer - TimeSpan.FromMilliseconds 500.
-    /// Shell backends inside the host cleanup.
-    let shellTimeout = within timeout
-    /// Commands inside one shell backend.
-    let commandTimeout = within shellTimeout
-    /// One owned process inside its command.
-    let processTimeout = within commandTimeout
+    /// The parent waits 3.5 seconds for the process owner.
+    let processTimeout = TimeSpan.FromSeconds 3.5
     /// Descendant cleanup inside the process-owner helper.
-    let descendantTimeout = within processTimeout
+    let descendantTimeout = processTimeout - TimeSpan.FromMilliseconds 500.
 
     let close (timeout: TimeSpan) (resources: (string * (unit -> unit)) list) =
         task {
@@ -54,9 +49,3 @@ module internal ResourceCleanup =
                             + ": cleanup did not finish within the wait limit; resource state is unknown."
                         ))
         }
-
-    let combine outcome failures =
-        match outcome, failures with
-        | _, [] -> outcome
-        | Ok(), failures -> Error(String.concat "\n" failures)
-        | Error primary, failures -> Error(String.concat "\n" (primary :: failures))

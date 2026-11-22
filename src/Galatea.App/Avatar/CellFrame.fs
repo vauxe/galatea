@@ -20,13 +20,17 @@ type CellFrame
     let mutable disposed = false
     let mutable buffer = ArrayPool<uint32>.Shared.Rent(columns * rows * 5)
     let mutable utf8Buf = defaultArg pooledPngBase64Utf8 Array.empty
-    let utf8Len = defaultArg pooledPngBase64Utf8Length 0
+    let mutable utf8Len = defaultArg pooledPngBase64Utf8Length 0
     let mutable cachedPayload = graphicsPngBase64
     let format = defaultArg graphicsFormat GraphicsFormat.KittyPng
 
     member _.Columns = columns
     member _.Rows = rows
     member _.GraphicsFormat = format
+
+    member internal _.SetGraphicsUtf8(bytes, length) =
+        utf8Buf <- bytes
+        utf8Len <- length
 
     member internal _.TryGetGraphicsUtf8() =
         ObjectDisposedException.ThrowIf(disposed, "CellFrame")

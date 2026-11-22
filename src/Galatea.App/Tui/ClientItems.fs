@@ -1,11 +1,33 @@
 namespace Galatea.Tui
 
-open System.Text.Json.Serialization
+open System
+open System.Text
 open Galatea.Protocol
 
 // Display values the client derives from stored messages and tasks. None of them travels on the protocol.
 
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+module internal DisplayText =
+    let sanitize preserveLayout replacement (text: string) =
+        let allowed c =
+            not (Char.IsControl c) || (preserveLayout && (c = '\n' || c = '\t'))
+
+        let rec allAllowed index =
+            index = text.Length || (allowed text[index] && allAllowed (index + 1))
+
+        if allAllowed 0 then
+            text
+        else
+            let output = StringBuilder(text.Length)
+
+            for c in text do
+                if allowed c then
+                    output.Append c |> ignore
+                else
+                    replacement |> Option.iter (fun value -> output.Append(value: char) |> ignore)
+
+            output.ToString()
+
+[<RequireQualifiedAccess>]
 type ItemKind =
     | Context
     | User
@@ -30,20 +52,12 @@ type ItemKind =
         | ItemKind.Summary -> "summary"
         | ItemKind.Notice -> "notice"
 
-    interface IWireValue<ItemKind> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<ItemKind> "is not a known item kind." value
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type ItemState =
     | None
     | Complete
     | Returned
-    | Settled
     | Admitted
-    | Pending
     | Included
     | Running
     | Streaming
@@ -56,20 +70,15 @@ type ItemState =
     | Interrupted
     | Failed
     | Blocked
-    | Waiting
     | Unknown
     | Refused
-    | Indeterminate
-    | NeedsAttention
 
     member this.key =
         match this with
         | ItemState.None -> ""
         | ItemState.Complete -> "complete"
         | ItemState.Returned -> "returned"
-        | ItemState.Settled -> "settled"
         | ItemState.Admitted -> "admitted"
-        | ItemState.Pending -> "pending"
         | ItemState.Included -> "included"
         | ItemState.Running -> "running"
         | ItemState.Streaming -> "streaming"
@@ -82,42 +91,22 @@ type ItemState =
         | ItemState.Interrupted -> "interrupted"
         | ItemState.Failed -> "failed"
         | ItemState.Blocked -> "blocked"
-        | ItemState.Waiting -> "waiting"
         | ItemState.Unknown -> "unknown"
         | ItemState.Refused -> "refused"
-        | ItemState.Indeterminate -> "indeterminate"
-        | ItemState.NeedsAttention -> "needs_attention"
 
-    interface IWireValue<ItemState> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<ItemState> "is not a known item state." value
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type ContentAvailability =
     | Exact
     | Chunked
-    | Provisional
-    | Unavailable
     | Partial
 
     member this.key =
         match this with
         | ContentAvailability.Exact -> "exact"
         | ContentAvailability.Chunked -> "chunked"
-        | ContentAvailability.Provisional -> "provisional"
-        | ContentAvailability.Unavailable -> "unavailable"
         | ContentAvailability.Partial -> "partial"
 
-    interface IWireValue<ContentAvailability> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<ContentAvailability> "is not a known content availability." value
-
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+[<RequireQualifiedAccess>]
 type CallRunState =
     | Admitted
     | Running
@@ -131,71 +120,216 @@ type CallRunState =
         | CallRunState.Settled -> "settled"
         | CallRunState.Blocked -> "blocked"
 
-    interface IWireValue<CallRunState> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<CallRunState> "is not a known Call state." value
-
-
 [<RequireQualifiedAccess>]
 type CallTargetView =
     | Model
-    | Compaction
     | Tool of name: string
 
     member this.name =
         match this with
         | CallTargetView.Model -> "model"
-        | CallTargetView.Compaction -> "compact"
         | CallTargetView.Tool name -> name
 
-    member this.isModel =
-        match this with
-        | CallTargetView.Model
-        | CallTargetView.Compaction -> true
-        | _ -> false
+    member this.isModel = this = CallTargetView.Model
 
+
+type ShellCompletion =
+    { command: string
+      outcome: string option
+      warnings: string list
+      outputRange: int * int }
+
+[<RequireQualifiedAccess>]
+type ShellMetadata =
+    | Running of command: string
+    | Completed of ShellCompletion
+    | Retained of outputRange: (int * int) option
 
 /// The facts a client needs about a displayed item.
 type ItemMetadata =
     {
         starts_turn: bool option
-        included_inputs: string list option
         /// The call waits for the user's permission answer.
         awaiting_approval: bool
-        shell: ShellCapture option
+        shell: ShellMetadata option
     }
 
 module ItemMetadata =
     let empty =
         { starts_turn = None
-          included_inputs = None
           awaiting_approval = false
           shell = None }
 
-/// A neutral retained conversation item.
-type HistoryItem =
+[<RequireQualifiedAccess>]
+type ClientText =
+    | Complete of string
+    | Segmented of newestFirst: string list * length: int * materialized: Lazy<string>
+
+module ClientText =
+    let private flatten (newestFirst: string list) (length: int) =
+        let result = StringBuilder(length)
+
+        for text in List.rev newestFirst do
+            result.Append(text) |> ignore
+
+        result.ToString()
+
+    let ofString (text: string) = ClientText.Complete text
+
+    let length content =
+        match content with
+        | ClientText.Complete text -> text.Length
+        | ClientText.Segmented(_, length, _) -> length
+
+    let append (text: string) content =
+        if String.IsNullOrEmpty text then
+            content
+        else
+            let newestFirst, length =
+                match content with
+                | ClientText.Complete previous when previous.Length = 0 -> [ text ], text.Length
+                | ClientText.Complete previous -> [ text; previous ], previous.Length + text.Length
+                | ClientText.Segmented(newestFirst, length, _) -> text :: newestFirst, length + text.Length
+
+            ClientText.Segmented(newestFirst, length, lazy (flatten newestFirst length))
+
+    let materialize content =
+        match content with
+        | ClientText.Complete text -> text
+        | ClientText.Segmented(_, _, materialized) -> materialized.Value
+
+    let internal sameSource expected actual =
+        obj.ReferenceEquals(expected, actual)
+        || match expected, actual with
+           | ClientText.Complete left, ClientText.Complete right -> obj.ReferenceEquals(left, right)
+           | ClientText.Complete text, ClientText.Segmented(_, _, materialized) when materialized.IsValueCreated ->
+               obj.ReferenceEquals(text, materialized.Value)
+           | _ -> false
+
+    let internal lastCharacter content =
+        let lastSegment =
+            match content with
+            | ClientText.Complete text -> text
+            | ClientText.Segmented(last :: _, _, _) -> last
+            | ClientText.Segmented([], _, _) -> ""
+
+        if lastSegment.Length = 0 then
+            None
+        else
+            Some lastSegment[lastSegment.Length - 1]
+
+    /// Prove an append from shared segment ancestry without reading either
+    /// revision's materialized string. An unrelated replacement is not proof,
+    /// even if its contents happen to have the same prefix.
+    let tryAppended previous current =
+        if obj.ReferenceEquals(previous, current) then
+            Some ""
+        else
+            match previous, current with
+            | ClientText.Complete before, ClientText.Complete after when obj.ReferenceEquals(before, after) -> Some ""
+            | _, ClientText.Segmented(chunks, total, _) when total >= length previous ->
+                let rec takeAdded (remaining: string list) added suffix =
+                    match remaining with
+                    | chunk :: tail when added > 0 && chunk.Length <= added ->
+                        takeAdded tail (added - chunk.Length) (chunk :: suffix)
+                    | _ -> remaining, added, suffix
+
+                let remaining, added, suffix = takeAdded chunks (total - length previous) []
+
+                let shared =
+                    match previous, remaining with
+                    | ClientText.Segmented(before, _, _), _ -> obj.ReferenceEquals(before, remaining)
+                    | ClientText.Complete "", [] -> true
+                    | ClientText.Complete before, [ retained ] -> obj.ReferenceEquals(before, retained)
+                    | _ -> false
+
+                if added = 0 && shared then
+                    Some(String.concat "" suffix)
+                else
+                    None
+            | _ -> None
+
+/// Merge authority: delivery ordering and retained record positions are separate domains.
+[<RequireQualifiedAccess>]
+type ClientItemSource =
+    | Local
+    | Record of int64
+
+/// A displayed entry and the retained record that supplies its content.
+type RetainedEntry = { record: RecordId; entry: string }
+
+type ClientItem =
     { id: string
-      record: RecordId option
-      session: string
-      sequence: int64
-      recorded_at_ms: int64
       kind: ItemKind
       label: string
       tool: string option
-      text: string option
-      state: ItemState option
+      textContent: ClientText
+      source: ClientItemSource
+      state: ItemState
       call: string option
       turn: string option
 
-      source: string option
-      parts: HistoryPart list
-      part_count: int
+      record: RecordId option
       arguments: string option
       summary: ToolSummary option
-      metadata: ItemMetadata option
-      availability: ContentAvailability }
+      parts: HistoryPart list
+      availability: ContentAvailability option
+      partCount: int64 option
+      fullText: Map<RecordField, string>
+      metadata: ItemMetadata option }
+
+    member this.text = ClientText.materialize this.textContent
+
+    member this.retained =
+        this.record |> Option.map (fun record -> { record = record; entry = this.id })
+
+    member this.recordPosition =
+        match this.source with
+        | ClientItemSource.Record position -> Some position
+        | _ -> None
+
+module ClientItem =
+    let textField (item: ClientItem) =
+        if item.kind = ItemKind.Reasoning then
+            RecordField.Reasoning
+        else
+            RecordField.Text
+
+    let isShell (item: ClientItem) =
+        item.kind = ItemKind.Shell
+        || (item.kind = ItemKind.Context
+            && item.metadata |> Option.bind _.shell |> Option.isSome)
+
+    /// Output coordinates count UTF-16 characters in the complete sourced message.
+    let outputText (item: ClientItem) (text: string) =
+        if item.kind = ItemKind.Shell then
+            Ok text
+        else
+            let range =
+                item.metadata
+                |> Option.bind _.shell
+                |> Option.bind (function
+                    | ShellMetadata.Completed capture -> Some capture.outputRange
+                    | ShellMetadata.Retained range -> range
+                    | ShellMetadata.Running _ -> None)
+
+            match range with
+            | Some(offset, length) when
+                offset >= 0
+                && length >= 0
+                && offset <= text.Length
+                && length <= text.Length - offset
+                ->
+                Ok(text.Substring(offset, length))
+            | _ -> Error "The complete command output is unavailable."
+
+    let displayText unavailable (item: ClientItem) =
+        let text = item.fullText.TryFind(textField item) |> Option.defaultValue item.text
+
+        if isShell item then
+            outputText item text |> Result.defaultValue unavailable
+        else
+            text
 
 /// A model step or tool call as the client tracks it, derived from tasks and streamed steps.
 type CallSnapshot =

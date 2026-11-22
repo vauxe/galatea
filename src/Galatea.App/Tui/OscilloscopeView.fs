@@ -38,19 +38,10 @@ module OscilloscopeView =
 
         let hasRunningTool =
             conversation.shellRunning.IsSome
-            || (match conversation.session with
-                | Some sessionId ->
-                    snapshot.calls
-                    |> Map.exists (fun _ call ->
-                        call.session = sessionId
-                        && call.state = CallRunState.Running
-                        && (match call.target with
-                            | CallTargetView.Model -> false
-                            | _ -> true))
-                | None -> false)
+            || (sessionOpt
+                |> Option.exists (fun session -> ClientState.runningCalls session snapshot > 0))
 
-        let isWorking =
-            sessionOpt |> Option.exists (fun s -> s.state = SessionRunState.Running)
+        let isWorking = sessionOpt |> Option.exists (fun s -> s.stepping)
 
         if hasQuestion then ChoreographyState.Question
         elif assistantStreaming then ChoreographyState.Streaming

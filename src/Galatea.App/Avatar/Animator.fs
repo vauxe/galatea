@@ -521,12 +521,7 @@ module Animator =
                         for bo in model.Morphs[m].BoneOffsets do
                             translations[bo.Bone] <- translations[bo.Bone] + bo.Translation * w
 
-                            let scaledRot =
-                                if w <= 1.f then
-                                    Quaternion.Slerp(Quaternion.Identity, bo.Rotation, w)
-                                else
-                                    bo.Rotation
-
+                            let scaledRot = scaleRotation bo.Rotation w
                             rotations[bo.Bone] <- Quaternion.Normalize(rotations[bo.Bone] * scaledRot)
 
             updateForwardKinematics ()

@@ -50,74 +50,102 @@ type Ownership private (root: SessionId, lock: FileStream) =
     interface IDisposable with
         member _.Dispose() = lock.Dispose()
 
-/// What recovery does for one Session: settle tasks, answer unpaired calls, and notify started tasks.
-type RecoveryPlan =
-    { settle: (TaskId * Outcome) list
-      results: (string * Outcome) list
-      notices: (TaskId * string) list }
-
 module Recovery =
     let interrupted = "The host stopped before this task finished."
 
-    /// Pure: settles a claimed Session's interrupted work without replaying it.
-    /// Running tasks become Unknown; pending and waiting tasks become Cancelled; unpaired calls of the latest
-    /// assistant turn receive their results; tasks whose call was already answered with a handle are notified.
     let plan (tasks: TaskRecord list) (path: Message list) =
-        let settle =
-            tasks
-            |> List.choose (fun task ->
-                match task.state with
-                | TaskState.Running -> Some(task, Outcome.Unknown interrupted)
-                | TaskState.Pending
-                | TaskState.Waiting -> Some(task, Outcome.Cancelled)
-                | TaskState.Done _ -> None)
+        let outcome (task: TaskRecord) =
+            match task.state with
+            | TaskState.Running -> Outcome.Unknown interrupted
+            | TaskState.Pending
+            | TaskState.WaitingForPermission _
+            | TaskState.WaitingForAnswer -> Outcome.Cancelled
+            | TaskState.Done result -> result
 
-        let paired =
-            path
+        let before, latest =
+            match
+                path
+                |> List.tryFindIndexBack (fun message ->
+                    match message.body with
+                    | MessageBody.Assistant _ -> true
+                    | _ -> false)
+            with
+            | Some index -> List.splitAt index path
+            | None -> path, []
+
+        let turnId, latestCalls =
+            match latest with
+            | { id = id
+                body = MessageBody.Assistant turn } :: _ -> Some id, turn.calls
+            | _ -> None, []
+
+        let pairedCalls messages =
+            messages
             |> List.choose (fun message ->
                 match message.body with
-                | MessageBody.Result(callId, _) -> Some callId
+                | MessageBody.Result(id, _) -> Some id
                 | _ -> None)
             |> Set.ofList
 
-        let latestCalls =
-            path
-            |> List.rev
-            |> List.tryPick (fun message ->
-                match message.body with
-                | MessageBody.Assistant turn -> Some turn.calls
-                | _ -> None)
-            |> Option.defaultValue []
+        let paired = pairedCalls latest
+        let earlierCalls = pairedCalls before
 
         let outcomes =
-            settle |> List.map (fun (task, outcome) -> task.callId, outcome) |> Map.ofList
+            tasks
+            |> List.filter (fun task ->
+                match task.turn with
+                | Some _ -> task.turn = turnId
+                | None -> not (earlierCalls.Contains task.callId))
+            |> List.map (fun task -> (task.callId, task.name, task.arguments), outcome task)
+            |> Map.ofList
 
-        { settle = settle |> List.map (fun (task, outcome) -> task.id, outcome)
+        let started =
+            path
+            |> List.choose (fun message ->
+                match message.body with
+                | MessageBody.Result(_, TaskReply.Started(task, _)) -> Some task
+                | _ -> None)
+            |> Set.ofList
+
+        let reported =
+            path
+            |> List.choose (fun message ->
+                match message.body with
+                | MessageBody.Input(Source.Task task, _) -> Some task
+                | _ -> None)
+            |> Set.ofList
+
+        { settle =
+            tasks
+            |> List.choose (fun task ->
+                match task.state with
+                | TaskState.Done _ -> None
+                | _ -> Some(task.id, outcome task))
           results =
             latestCalls
             |> List.filter (fun call -> not (paired.Contains call.id))
-            |> List.map (fun call -> call.id, outcomes |> Map.tryFind call.id |> Option.defaultValue Outcome.Cancelled)
+            |> List.map (fun call ->
+                let result = Map.tryFind (call.id, call.name, call.arguments) outcomes
+                call.id, Option.defaultValue Outcome.Cancelled result)
           notices =
-            settle
-            |> List.filter (fun (task, _) -> paired.Contains task.callId)
-            |> List.map (fun (task, outcome) ->
-                task.id,
-                match outcome with
-                | Outcome.Unknown reason -> reason
-                | _ -> "The task was cancelled before it started.") }
+            tasks
+            |> List.choose (fun task ->
+                if started.Contains task.id && not (reported.Contains task.id) then
+                    let parts =
+                        match task.state with
+                        | TaskState.Done result -> Loop.describeOutcome task result
+                        | TaskState.Running -> [ Part.Text interrupted ]
+                        | TaskState.Pending
+                        | TaskState.WaitingForPermission _
+                        | TaskState.WaitingForAnswer -> [ Part.Text "The task was cancelled before it started." ]
+
+                    Some(task.id, parts)
+                else
+                    None) }
 
     let apply (store: Store) (session: SessionId) (plan: RecoveryPlan) (now: DateTimeOffset) =
-        for task, outcome in plan.settle do
-            store.SetTaskState(task, TaskState.Done outcome, now) |> ignore
-
-        for callId, outcome in plan.results do
-            store.Append(session, MessageBody.Result(callId, TaskReply.Finished outcome), now)
-            |> ignore
-
-        for task, text in plan.notices do
-            store.Append(session, MessageBody.Input(Source.Task task, [ Part.Text text ]), now)
-            |> ignore
+        store.ApplyRecovery(session, plan, now)
 
     let recover (store: Store) (sessions: Session list) (now: DateTimeOffset) =
         for session in sessions do
-            apply store session.id (plan (store.Tasks session.id) (store.Path session.id)) now
+            store.Recover(session.id, plan, now)

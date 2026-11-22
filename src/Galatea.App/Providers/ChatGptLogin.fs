@@ -10,6 +10,7 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 open ChatGptOAuth
 
 module internal ChatGptLogin =
@@ -19,7 +20,9 @@ module internal ChatGptLogin =
         { hostId: CancellationToken -> Task<string>
           openBrowser: string -> unit
           grant: (string * string) list -> CancellationToken -> Task<GrantResult>
-          signingKeys: CancellationToken -> Task<System.Text.Json.JsonElement> }
+          signingKeys:
+              CancellationToken
+                  -> Task<Result<System.Text.Json.JsonElement, Galatea.Agent.ProviderError * string option>> }
 
     let internal receiveCallback
         attempt
@@ -38,21 +41,25 @@ module internal ChatGptLogin =
 
                 connectionDeadline.CancelAfter(TimeSpan.FromSeconds 5.0)
                 let ct = connectionDeadline.Token
-                let buffer = Array.zeroCreate<byte> 1
-                let builder = StringBuilder()
+                let buffer = Array.zeroCreate<byte> (16 * 1024)
+                let terminator = "\r\n\r\n"B
+                let mutable length = 0
+                let mutable headerEnd = -1
                 let mutable eof = false
 
-                while not eof
-                      && builder.Length < 16384
-                      && not (builder.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal)) do
-                    let! count = stream.ReadAsync(buffer.AsMemory(), ct)
+                while not eof && headerEnd < 0 && length < buffer.Length do
+                    let! count = stream.ReadAsync(buffer.AsMemory(length), ct)
+                    eof <- count = 0
 
-                    if count = 0 then
-                        eof <- true
-                    else
-                        builder.Append(if buffer[0] < 128uy then char buffer[0] else '?') |> ignore
+                    if not eof then
+                        let start = max 0 (length - (terminator.Length - 1))
+                        length <- length + count
+                        let offset = buffer.AsSpan(start, length - start).IndexOf(terminator.AsSpan())
 
-                let raw = builder.ToString()
+                        if offset >= 0 then
+                            headerEnd <- start + offset
+
+                let raw = Encoding.ASCII.GetString(buffer, 0, max 0 headerEnd)
                 let lines = raw.Split("\r\n", StringSplitOptions.None)
                 let start = lines[0].Split ' '
 
@@ -62,7 +69,7 @@ module internal ChatGptLogin =
 
                 let status, extra, message =
                     if
-                        not (raw.EndsWith("\r\n\r\n", StringComparison.Ordinal))
+                        headerEnd < 0
                         || start.Length <> 3
                         || start[0] <> "GET"
                         || validHost.Length <> 1
@@ -72,15 +79,14 @@ module internal ChatGptLogin =
                     elif start[1] = handoff then
                         "302 Found", $"Location: %s{authorization}\r\n", "Continue with ChatGPT."
                     elif start[1].StartsWith("/auth/callback?", StringComparison.Ordinal) then
-                        try
-                            let clientId, code = callback attempt (start[1].Substring "/auth/callback".Length)
+                        match callback attempt (start[1].Substring "/auth/callback".Length) with
+                        | Ok(clientId, code) ->
                             result <- Some(Ok(clientId, code))
                             "200 OK", "", "Authorization received. Return to Galatea to check the sign-in result."
-                        with
-                        | ConsentDenied ->
+                        | Error ConsentDenied ->
                             result <- Some(Error())
                             "400 Bad Request", "", "ChatGPT sign-in was declined or failed."
-                        | ProviderErrors.Failure _ ->
+                        | Error(InvalidCallback _) ->
                             // Wrong state cannot terminate the pending attempt or redeem a code.
                             "400 Bad Request",
                             "",
@@ -104,34 +110,33 @@ module internal ChatGptLogin =
             return result
         }
 
-    let loginWith services path consent (cancellation: CancellationToken) =
+    let private previousRegistration pendingPath registered =
+        match registered with
+        | Some _ -> Ok registered
+        | None when not (File.Exists pendingPath) -> Ok None
+        | None ->
+            let pending = ChatGptCredentials.readText pendingPath
+
+            if
+                String.IsNullOrWhiteSpace pending
+                || pending = dynamicClient
+                || pending.Length > 256
+            then
+                Error(localError "Invalid pending ChatGPT client registration.")
+            else
+                Ok(
+                    Some
+                        { clientId = pending
+                          subject = ""
+                          email = None
+                          tokens = None }
+                )
+
+    let private receiveAuthorization services host consent existing cancellation =
         task {
-            let! host = services.hostId cancellation
-            use! _held = ChatGptCredentials.acquire path cancellation
-            let pendingPath = path + ".pending-client"
-            let registered = ChatGptCredentials.read path
+            use deadline =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
 
-            let existing =
-                registered
-                |> Option.orElseWith (fun () ->
-                    if not (File.Exists pendingPath) then
-                        None
-                    else
-                        let pending = ChatGptCredentials.readText pendingPath
-
-                        ensure
-                            (not (String.IsNullOrWhiteSpace pending)
-                             && pending <> dynamicClient
-                             && pending.Length <= 256)
-                            "Invalid pending ChatGPT client registration."
-
-                        Some
-                            { clientId = pending
-                              subject = ""
-                              email = None
-                              tokens = None })
-
-            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             deadline.CancelAfter(TimeSpan.FromMinutes 5.0)
             use listener = new TcpListener(IPAddress.Loopback, 0)
             listener.Start 8
@@ -142,26 +147,24 @@ module internal ChatGptLogin =
             let handoff = "/continue/" + random ()
             services.openBrowser (origin + handoff)
 
-            let mutable result = None
+            let mutable received = None
 
-            while result.IsNone do
+            while received.IsNone do
                 use! client = listener.AcceptTcpClientAsync deadline.Token
                 use stream = client.GetStream()
-                let! received = receiveCallback attempt authority handoff authorization stream deadline.Token
-                result <- received
+                let! callback = receiveCallback attempt authority handoff authorization stream deadline.Token
+                received <- callback
 
-            listener.Stop()
+            return
+                match received.Value with
+                | Ok(clientId, code) -> Ok(attempt, clientId, code)
+                | Error() -> Error(localError "ChatGPT sign-in was declined or failed.")
+        }
 
-            let clientId, code =
-                match result.Value with
-                | Ok authorized -> authorized
-                | Error() -> fail "ChatGPT sign-in was declined or failed."
-
-            if registered.IsNone then
-                ChatGptCredentials.writeText pendingPath clientId
-
+    let private redeem services (attempt: Attempt) clientId code =
+        task {
             // Finish a started code exchange independently of cancellation, including durable credential storage.
-            use exchangeDeadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
+            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.0)
 
             match!
                 services.grant
@@ -171,41 +174,84 @@ module internal ChatGptLogin =
                       "code_verifier", attempt.verifier
                       "redirect_uri", attempt.redirectUri
                       "resource", resource ]
-                    exchangeDeadline.Token
+                    deadline.Token
             with
             | Rejected(error, code) ->
                 return
-                    raise (
-                        ProviderErrors.Failure(
-                            { error with
-                                started = false
-                                message = "ChatGPT sign-in was rejected. " + error.message },
-                            code
-                        )
+                    Error(
+                        { error with
+                            started = false
+                            message = "ChatGPT sign-in was rejected. " + error.message },
+                        code
                     )
-            | NotSent failure -> return raise failure
+            | InvalidReply reason -> return Error(localError reason)
+            | NotSent error -> return Error(error, None)
             | Granted root ->
-                let credentials = tokens DateTimeOffset.UtcNow None root
-                let! keys = services.signingKeys exchangeDeadline.Token
+                match tokens DateTimeOffset.UtcNow None root with
+                | Error reason -> return Error(localError reason)
+                | Ok credentials ->
+                    let! keys = services.signingKeys deadline.Token
 
-                let identity =
-                    verifyIdentity keys clientId (Some attempt.nonce) DateTimeOffset.UtcNow credentials.idToken
+                    return
+                        keys
+                        |> Result.bind (fun keys ->
+                            verifyIdentity keys clientId (Some attempt.nonce) DateTimeOffset.UtcNow credentials.idToken
+                            |> Result.mapError localError)
+                        |> Result.map (fun identity ->
+                            { clientId = clientId
+                              subject = identity.subject
+                              email = identity.email
+                              tokens = Some credentials })
+        }
 
-                ensure
-                    (registered
-                     |> Option.forall (fun saved -> saved.subject = identity.subject && saved.clientId = clientId))
-                    "ChatGPT returned a different account. Use a separate authentication file."
+    let private signIn services host path consent cancellation =
+        task {
+            let pendingPath = path + ".pending-client"
 
-                let registration =
-                    { clientId = clientId
-                      subject = identity.subject
-                      email = identity.email
-                      tokens = Some credentials }
+            let registrations =
+                result {
+                    let! registered = ChatGptCredentials.tryRead path
+                    let! existing = previousRegistration pendingPath registered
+                    return registered, existing
+                }
 
-                ChatGptCredentials.write path registration
-                File.Delete pendingPath
-                File.Delete(path + ".refreshing")
-                return registration
+            match registrations with
+            | Error error -> return Error error
+            | Ok(registered, existing) ->
+                match! receiveAuthorization services host consent existing cancellation with
+                | Error error -> return Error error
+                | Ok(attempt, clientId, code) ->
+                    if registered.IsNone then
+                        ChatGptCredentials.writeText pendingPath clientId
+
+                    match! redeem services attempt clientId code with
+                    | Ok registration when
+                        registered
+                        |> Option.exists (fun saved ->
+                            saved.subject <> registration.subject || saved.clientId <> clientId)
+                        ->
+                        return
+                            Error(
+                                localError "ChatGPT returned a different account. Use a separate authentication file."
+                            )
+                    | Ok registration ->
+                        ChatGptCredentials.write path registration
+                        File.Delete pendingPath
+                        File.Delete(path + ".refreshing")
+                        return Ok registration
+                    | Error error -> return Error error
+        }
+
+    let loginWith services path consent (cancellation: CancellationToken) =
+        task {
+            let! host = services.hostId cancellation
+
+            match! ChatGptCredentials.tryAcquire path cancellation with
+            | Error error -> return orRaise (Error error)
+            | Ok held ->
+                use _held = held
+                let! outcome = signIn services host path consent cancellation
+                return orRaise outcome
         }
 
     let login path consent cancellation =
@@ -252,6 +298,24 @@ module internal ChatGptLogin =
             consent
             cancellation
 
+    let private revocationEndpoint discovery =
+        result {
+            let! actual = required "issuer" discovery
+            do! check (actual = issuer) "ChatGPT discovery issuer did not match."
+            let! raw = required "revocation_endpoint" discovery
+
+            match Uri.TryCreate(raw, UriKind.Absolute) with
+            | true, NonNull endpoint when
+                endpoint.Scheme = "https"
+                && endpoint.Host = "auth.openai.com"
+                && endpoint.UserInfo = ""
+                && endpoint.Query = ""
+                && endpoint.Fragment = ""
+                ->
+                return endpoint
+            | _ -> return! Error "Invalid ChatGPT revocation endpoint."
+        }
+
     let private revoke (registration: Registration) refresh (cancellation: CancellationToken) =
         task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
@@ -265,38 +329,35 @@ module internal ChatGptLogin =
 
                 try
                     let! discovery = getJson (issuer + "/.well-known/openid-configuration") deadline.Token
-                    ensure (required "issuer" discovery = issuer) "ChatGPT discovery issuer did not match."
-                    let endpoint = Uri(required "revocation_endpoint" discovery)
 
-                    ensure
-                        (endpoint.Scheme = "https"
-                         && endpoint.Host = "auth.openai.com"
-                         && endpoint.UserInfo = ""
-                         && endpoint.Query = ""
-                         && endpoint.Fragment = "")
-                        "Invalid ChatGPT revocation endpoint."
+                    match discovery |> Result.bind (revocationEndpoint >> Result.mapError localError) with
+                    | Error _ -> retry <- false
+                    | Ok endpoint ->
+                        use request =
+                            new HttpRequestMessage(
+                                HttpMethod.Post,
+                                endpoint,
+                                Content =
+                                    form
+                                        [ "token", refresh
+                                          "token_type_hint", "refresh_token"
+                                          "client_id", registration.clientId ]
+                            )
 
-                    use request =
-                        new HttpRequestMessage(
-                            HttpMethod.Post,
-                            endpoint,
-                            Content =
-                                form
-                                    [ "token", refresh
-                                      "token_type_hint", "refresh_token"
-                                      "client_id", registration.clientId ]
-                        )
+                        use! response =
+                            ProviderClient.http.SendAsync(
+                                request,
+                                HttpCompletionOption.ResponseHeadersRead,
+                                deadline.Token
+                            )
 
-                    use! response =
-                        ProviderHttp.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
-
-                    confirmed <- response.StatusCode = HttpStatusCode.OK
-                    retry <- int response.StatusCode >= 500
+                        confirmed <- response.StatusCode = HttpStatusCode.OK
+                        retry <- int response.StatusCode >= 500
                 with
                 | :? HttpRequestException
                 | :? IOException -> retry <- true
-                // boundary: Non-transient discovery or endpoint validation failure stops revocation retries cleanly.
-                | _ -> retry <- false
+                | :? InvalidDataException
+                | :? OperationCanceledException -> retry <- false
 
                 if retry && attempts < 3 then
                     do! Task.Delay(attempts * 250)
@@ -330,18 +391,45 @@ module internal ChatGptLogin =
 
     let logout path cancellation = logoutWith revoke path cancellation
 
-    let models path cancellation =
+    let private visibleModels root =
+        result {
+            let! models = arrayField "models" root
+
+            let! visible =
+                models
+                |> traverse (fun model ->
+                    result {
+                        let! visibility = optional "visibility" model
+
+                        if visibility = Some "list" then
+                            let! slug = required "slug" model
+                            let! name = required "display_name" model
+                            return Some(slug, name)
+                        else
+                            return None
+                    })
+
+            return List.choose id visible
+        }
+
+    let private requestModels path cancellation =
         task {
             let source =
                 ChatGptAuth.createSource path
-                |> Option.defaultWith (fun () -> fail "Run galatea auth login first.")
+                |> Result.bind (ofOption (localError "Run galatea auth login first."))
 
-            let! headers = source.authorize cancellation
-            let! root = getJsonWith headers None (resource + "/models") cancellation
+            match source with
+            | Error error -> return Error error
+            | Ok source ->
+                match! source.authorize cancellation with
+                | Error error -> return Error error
+                | Ok headers ->
+                    let! root = getJsonWith headers None (resource + "/models") cancellation
+                    return root |> Result.bind (visibleModels >> Result.mapError localError)
+        }
 
-            return
-                root.GetProperty("models").EnumerateArray()
-                |> Seq.filter (fun model -> optional "visibility" model = Some "list")
-                |> Seq.map (fun model -> required "slug" model, required "display_name" model)
-                |> Seq.toList
+    let models path cancellation =
+        task {
+            let! outcome = requestModels path cancellation
+            return orRaise outcome
         }

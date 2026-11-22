@@ -130,7 +130,9 @@ let tests =
               "unit"
               [ testCase "a full frame reproduces every cell, style, link, and the cursor"
                 <| fun () ->
-                    let link = Style.Default |> Style.withLink "https://example.com/doc"
+                    let link =
+                        { Style.Default with
+                            Link = "https://example.com/doc" }
 
                     let cells =
                         written
@@ -265,14 +267,22 @@ let tests =
                 testCase "unsafe or disabled links are not emitted"
                 <| fun () ->
                     let unsafe =
-                        Style.Default |> Style.withLink "https://bad.example/\u001b]0;title\u0007"
+                        { Style.Default with
+                            Link = "https://bad.example/\u001b]0;title\u0007" }
 
                     let cells = written 4 1 [ 0, 0, "x", unsafe ]
                     let output = FrameOutput.render full ValueNone (frame cells ValueNone)
                     Expect.isFalse (output.Contains "]8;;") "a link with control characters is dropped"
 
                     let safe =
-                        written 4 1 [ 0, 0, "x", Style.Default |> Style.withLink "https://example.com" ]
+                        written
+                            4
+                            1
+                            [ 0,
+                              0,
+                              "x",
+                              { Style.Default with
+                                  Link = "https://example.com" } ]
 
                     let disabled =
                         FrameOutput.render { full with Hyperlinks = false } ValueNone (frame safe ValueNone)

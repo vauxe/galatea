@@ -8,12 +8,7 @@ open PanelControls
 
 module internal BudgetPanel =
     let view (frame: PanelRenderFrame) =
-        let fieldText =
-            (fun field fallback ->
-                ClientEditors.panelText frame.actions.target field fallback (frame.actions.current ()))
-
         let state = frame.state
-        let rows = frame.rows
         let dispatch = renderDispatch frame
         let draftFor = renderDraftFor frame
 
@@ -23,89 +18,72 @@ module internal BudgetPanel =
 
         let button = renderButton frame
         let entry = renderEntry frame
-        let control = renderControl frame
 
-        rows.Add(renderInspectorTabs frame)
+        [ yield (renderInspectorTabs frame)
 
-        match ClientState.selectedSession state with
-        | None when selectedMetadataMissing ->
-            rows.Add(mutedNote frame "Budget information is unavailable until Session details load.")
-        | None ->
-            rows.Add(renderSectionHeader frame "Token Allocation")
-            rows.Add(mutedNote frame "No Session budget exists for this local draft.")
-        | Some selected ->
-            let owner = selected.root
-            let isRoot = owner = selected.session
-            let metadataKnown = not (String.IsNullOrEmpty owner)
+          match ClientState.selectedSession state with
+          | None when selectedMetadataMissing ->
+              yield (mutedNote frame "Budget information is unavailable until Session details load.")
+          | None ->
+              yield (renderSectionHeader frame "Token Allocation")
+              yield (mutedNote frame "No Session budget exists for this local draft.")
+          | Some selected ->
+              let owner = selected.root
+              let isRoot = owner = selected.session
+              let root = ClientState.budgetOwner selected state
 
-            let limit =
-                if metadataKnown then
-                    selected.budget_limit
-                    |> Option.map string<int64>
-                    |> Option.defaultValue "No configured budget"
-                else
-                    "Unavailable"
+              let budgetValue show =
+                  match root with
+                  | Some snapshot -> show snapshot |> optionalValue (subdued "No configured budget")
+                  | None -> attention "Unavailable"
 
-            let balance =
-                if metadataKnown then
-                    ClientState.balance selected state
-                    |> Option.map string<int64>
-                    |> Option.defaultValue "No configured budget"
-                else
-                    "Unavailable"
+              let limit =
+                  budgetValue (fun snapshot -> snapshot.budget_limit |> Option.map string<int64>)
 
-            rows.Add(renderSectionHeader frame "Token Allocation")
+              let balance =
+                  budgetValue (fun _ -> ClientState.balance selected state |> Option.map string<int64>)
 
-            rows.Add(
-                renderKvGrid
-                    frame
-                    [ "Budget owner", (if metadataKnown then owner else "Unavailable")
-                      "Scope",
-                      (if not metadataKnown then
-                           "Unavailable"
-                       elif isRoot then
-                           "root and descendants"
-                       else
-                           "shared root budget; this child has no separate allocation")
-                      "Token limit", limit
-                      "Charged tokens", string<int64> selected.tokens_charged
-                      "Remaining balance", balance ]
-            )
+              yield (renderSectionHeader frame "Token Allocation")
 
-            if metadataKnown && not isRoot then
-                rows.Add(
-                    buttons
-                        [ button "Open root budget" (fun () ->
-                              dispatch (ClientAction.VisitSession(owner, ClientAction.OpenPanel PanelKind.Budget))) ]
-                )
-            elif metadataKnown && selected.state <> SessionRunState.Closed then
-                rows.Add(renderSectionHeader frame "Adjust Limit")
-                rows.Add(entry "New total token budget" PanelField.TokenBudget (draftFor PanelField.TokenBudget))
+              yield
+                  (renderKvGrid
+                      frame
+                      [ "Budget owner", emphasized owner
+                        "Scope",
+                        emphasized (
+                            if isRoot then
+                                "root and descendants"
+                            else
+                                "shared root budget"
+                        )
+                        "Token limit", limit
+                        "Charged tokens",
+                        (root
+                         |> Option.map (fun snapshot -> string<int64> snapshot.tokens_charged)
+                         |> optionalValue (attention "Unavailable"))
+                        "Remaining balance", balance ])
 
-                let pending =
-                    state.pending
-                    |> Map.exists (fun _ request ->
-                        request.target = state.selected
-                        && (match request.request with
-                            | Request.Control(_, ControlRequest.Budget _) -> true
-                            | _ -> false))
+              if not isRoot then
+                  yield
+                      (buttons
+                          [ button PanelButton.OpenRootBudget "Open root budget" (fun () ->
+                                dispatch (ClientAction.VisitSession(owner, SessionDestination.Panel PanelKind.Budget))) ])
+              elif selected.state <> SessionRunState.Closed then
+                  yield (renderSectionHeader frame "Adjust Limit")
+                  yield (entry "New total token budget" PanelField.TokenBudget (draftFor PanelField.TokenBudget))
 
-                if pending then
-                    rows.Add(text "Budget change pending; the balance above is the last recorded value.")
+                  let pending =
+                      state.pending
+                      |> Map.exists (fun _ request ->
+                          request.target = state.selected
+                          && (match request.request with
+                              | Request.Control(_, ControlRequest.Budget _) -> true
+                              | _ -> false))
 
-                rows.Add(
-                    buttons
-                        [ button "Apply new total" (fun () ->
-                              let proposed = fieldText PanelField.TokenBudget (draftFor PanelField.TokenBudget)
+                  if pending then
+                      yield (text "Budget change pending; the balance above is the last recorded value.")
 
-                              match Int64.TryParse proposed with
-                              | true, value when value >= 0L ->
-                                  control (fun session -> ControlRequest.Budget(session, value))
-                              | _ ->
-                                  dispatch (
-                                      ClientAction.ValidationFailed(
-                                          ClientOperation.Budget,
-                                          "Enter a nonnegative integer total token budget."
-                                      )
-                                  )) ]
-                )
+                  yield
+                      (buttons
+                          [ button PanelButton.ApplyBudget "Apply new total" (fun () ->
+                                dispatch ClientAction.SubmitTokenBudget) ]) ]

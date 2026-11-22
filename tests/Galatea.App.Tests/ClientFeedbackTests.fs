@@ -7,23 +7,20 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private act action state =
-    (ClientTransition.update 120 40) (ClientEvent.Act action) state |> fst
+    (ClientTransition.update) (ClientEvent.Act action) state |> fst
 
 let private event notification state =
-    (ClientTransition.update 120 40) (ClientEvent.Received notification) state
-    |> fst
+    (ClientTransition.update) (ClientEvent.Received notification) state |> fst
 
 let private query text state =
-    let action =
-        ClientAction.QueryHistory(
+    let state, effects =
+        ClientState.queryHistoryRequest
             { session = "s"
               view =
                 HistoryReadView.Conversation
                     { ConversationQuery.empty with
                         query = Some text } }
-        )
-
-    let state, effects = (ClientTransition.update 120 40) (ClientEvent.Act action) state
+            state
 
     let id =
         effects
@@ -48,17 +45,14 @@ let tests =
               "unit"
               [ testCase "typed feedback operations remain independent across conversation names"
                 <| fun () ->
-                    let first =
-                        ClientState.create "/project" "a:b"
-                        |> act (ClientAction.ValidationFailed(ClientOperation.Notice, "first"))
+                    let first = ClientState.create "/project" "a:b" |> act (ClientAction.Notice "first")
 
                     let second =
                         { first with
                             selected = "a"
                             conversations = first.conversations.Add("a", first.conversations["a:b"]) }
 
-                    let second =
-                        second |> act (ClientAction.ValidationFailed(ClientOperation.Notice, "second"))
+                    let second = second |> act (ClientAction.Notice "second")
 
                     Expect.equal
                         second.feedback.conditions.Count
@@ -89,27 +83,14 @@ let tests =
 
                     let ready =
                         { ready with
-                            activePanel = Some 1L
-                            viewSequence = 1L
-                            interaction =
-                                { ready.interaction with
-                                    navigation =
-                                        [ { owner = ready.selected
-                                            pageId = 0L
-                                            focus =
-                                              { key = None
-                                                region = FocusRegion.Panel } } ] }
-                            panels =
-                                Map.ofList
-                                    [ 0L, ClientPanel.create ready.selected PanelKind.Settings None
-                                      1L,
-                                      { saveOnClose = true
-                                        view = PanelViewState.Empty
-                                        viewIdentity = 0L
-                                        owner = ready.selected
-                                        state = PanelState.create PanelKind.Status |> PanelState.withData (None)
-                                        request = None
-                                        notice = Some "existing panel note" } ] }
+                            panel =
+                                Some
+                                    { ClientPanel.create ready.selected PanelState.Status with
+                                        notice = Some "existing panel note" }
+                            coveredPanels =
+                                [ ClientPanel.create ready.selected (PanelState.create PanelKind.Settings),
+                                  { key = None
+                                    region = FocusRegion.Panel } ] }
 
                     let receive session text state =
                         let wire =
@@ -132,7 +113,12 @@ let tests =
                         |> receive None "A backend-wide failure"
 
                     Expect.equal warned.panel ready.panel "uncorrelated failures do not alter the current panel"
-                    Expect.equal warned.panels[0L] ready.panels[0L] "uncorrelated failures do not alter idle panels"
+
+                    Expect.equal
+                        warned.coveredPanels
+                        ready.coveredPanels
+                        "uncorrelated failures do not alter idle panels"
+
                     Expect.equal warned.selected "B" "diagnostics do not navigate"
                     Expect.equal warned.feedback.conditions.Count 3 "independent failures do not overwrite each other"
 
@@ -158,7 +144,7 @@ let tests =
                 testCase "clipboard completion retains its owner and retry clears only its failure"
                 <| fun () ->
                     let update change state =
-                        (ClientTransition.update 120 40) change state |> fst
+                        (ClientTransition.update) change state |> fst
 
                     let initial = ClientState.create (absolutePath "/project") "A"
                     let started = initial |> update (ClientEvent.ClipboardStarted("one", "A", None))
@@ -217,8 +203,9 @@ let tests =
 
                     let failed =
                         initial
-                        |> act (ClientAction.ValidationFailed(ClientOperation.Binding, "Choose a model"))
-                        |> act (ClientAction.ValidationFailed(ClientOperation.Budget, "Enter a number"))
+                        |> ClientState.validationFailed ClientOperation.Binding "Choose a model"
+                        |> fst
+                        |> act ClientAction.SubmitTokenBudget
 
                     let retried = failed |> act (ClientAction.SetBinding(None, Some "fixture", None))
 
@@ -236,25 +223,27 @@ let tests =
                         ClientState.create (absolutePath "/project") "main"
                         |> act (ClientAction.Notice "unrelated issue")
 
-                    let invalid = initial |> act (ClientAction.RenameSession "title")
+                    let rename title state =
+                        state
+                        |> ClientEditors.setPanelText state.selected PanelField.SessionTitle title
+                        |> ClientTransition.update (ClientEvent.Act ClientAction.SubmitSessionTitle)
+
+                    let invalid = rename "title" initial |> fst
                     Expect.stringContains invalid.notice.Value "Send a message" "draft cannot be renamed"
 
                     let created =
-                        invalid
-                        |> act (ClientAction.SendMessage("first", "hello"))
+                        ClientDrafts.beginMessage invalid.selected "first" "hello" MessageOrigin.Composer invalid
+                        |> fst
                         |> event (Notification.Accepted("first", "session-real", "input-real", 1L))
 
                     Expect.isFalse
                         ((ClientState.noticeDetails created).Contains "Send a message")
                         "Session admission satisfies the prerequisite"
 
-                    let emptyTitle = created |> act (ClientAction.RenameSession "")
+                    let emptyTitle = rename "" created |> fst
                     Expect.stringContains emptyTitle.notice.Value "Enter a Session title" "empty title is rejected"
 
-                    let requested, effects =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Act(ClientAction.RenameSession "Title"))
-                            emptyTitle
+                    let requested, effects = rename "Title" emptyTitle
 
                     let id =
                         effects
@@ -275,8 +264,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let offline =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "wire lost") initial
-                        |> fst
+                        (ClientTransition.update) (ClientEvent.Disconnected "wire lost") initial |> fst
 
                     let copied = act (ClientAction.Progress "Copied.") offline
                     Expect.equal copied.notice offline.notice "unresolved failure wins over success"
@@ -285,12 +273,45 @@ let tests =
                     Expect.isNone dismissed.notice "dismissal hides announcement"
                     Expect.stringContains (ClientState.noticeDetails dismissed) "wire lost" "dismissal retains source"
 
-                    let reconnected =
-                        (ClientTransition.update 120 40) ClientEvent.Reconnected dismissed |> fst
+                    let reconnected = (ClientTransition.update) ClientEvent.Reconnected dismissed |> fst
 
                     Expect.isFalse
                         (reconnected.feedback.conditions.ContainsKey FeedbackOwner.Connection)
                         "reconnect resolves condition"
+
+                testCase "startup notices keep distinct identities and dismissal across reconnect"
+                <| fun _ ->
+                    let host =
+                        Notification.Host
+                            { instance = "host"
+                              mode = HostMode.Shared }
+
+                    let notice index text =
+                        Notification.StartupNotice("host", index, text)
+
+                    let connected =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> event host
+                        |> event (notice 0 "Optional server unavailable.")
+                        |> event (notice 1 "Plugin unavailable.")
+
+                    Expect.equal connected.notice (Some "Optional server unavailable.") "first notice is visible"
+                    let dismissed = act ClientAction.DismissNotice connected
+                    Expect.equal dismissed.notice (Some "Plugin unavailable.") "the second notice remains"
+
+                    let reconnected =
+                        (ClientTransition.update) ClientEvent.Reconnected dismissed
+                        |> fst
+                        |> event host
+                        |> event (notice 0 "Optional server unavailable.")
+                        |> event (notice 1 "Plugin unavailable.")
+
+                    Expect.equal reconnected.notice (Some "Plugin unavailable.") "replayed notices keep dismissal"
+                    Expect.hasLength reconnected.feedback.conditions 2 "reconnect preserves both notice identities"
+
+                    Expect.isTrue
+                        (reconnected.feedback.conditions[FeedbackOwner.StartupNotice("host", 0)].dismissed)
+                        "first remains dismissed"
 
                 testCase "obsolete query failures and successes cannot replace a newer failure"
                 <| fun _ ->
@@ -388,7 +409,7 @@ let tests =
                         "active query is tracked"
 
                     let offline =
-                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "wire lost") requested
+                        (ClientTransition.update) (ClientEvent.Disconnected "wire lost") requested
                         |> fst
 
                     Expect.isEmpty offline.pending "query no longer awaits a reply"

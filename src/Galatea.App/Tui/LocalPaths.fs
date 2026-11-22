@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open System
 open System.IO
+open System.Threading
 
 /// Local path completion for `@` references. The client and its host share the user's machine, so the client lists
 /// the working directory itself; the agent later reads the referenced file with its own tools and permissions.
@@ -15,7 +16,7 @@ module internal LocalPaths =
 
     /// Relative paths under `directory` that contain `query` (case-insensitive), breadth-first and bounded.
     /// An unreadable directory contributes nothing.
-    let find (directory: string) (query: string) =
+    let private findUnder (directory: string) (query: string) (cancellation: CancellationToken) =
         let results = ResizeArray<string>()
         let pending = Collections.Generic.Queue<string>()
         let mutable visited = 0
@@ -25,17 +26,24 @@ module internal LocalPaths =
             Path.GetRelativePath(directory, path).Replace('\\', '/')
 
         while pending.Count > 0 && visited < maximumVisited && results.Count < maximumResults do
+            cancellation.ThrowIfCancellationRequested()
             let current = pending.Dequeue()
 
             let entries =
                 try
-                    Directory.EnumerateFileSystemEntries current |> Seq.sort |> Seq.toArray
+                    Directory.EnumerateFileSystemEntries current
+                    |> Seq.map (fun entry ->
+                        cancellation.ThrowIfCancellationRequested()
+                        entry)
+                    |> Seq.sort
+                    |> Seq.toArray
                 with
                 | :? IOException
                 | :? UnauthorizedAccessException -> [||]
 
             for entry in entries do
                 if visited < maximumVisited && results.Count < maximumResults then
+                    cancellation.ThrowIfCancellationRequested()
                     visited <- visited + 1
                     let name = Path.GetFileName entry |> Option.ofObj |> Option.defaultValue ""
                     let isDirectory = Directory.Exists entry
@@ -48,3 +56,13 @@ module internal LocalPaths =
                         pending.Enqueue entry
 
         List.ofSeq results
+
+    let find (directory: string) query cancellation =
+        if
+            String.IsNullOrWhiteSpace directory
+            || not (Path.IsPathFullyQualified directory)
+            || not (Directory.Exists directory)
+        then
+            []
+        else
+            findUnder directory query cancellation

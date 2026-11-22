@@ -288,8 +288,6 @@ type private PtyBackend(directory: string) =
     let events =
         TaskCompletionSource<HttpListenerResponse>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    let mutable probed = false
-
     let endpoint =
         use reservation = new TcpListener(IPAddress.Loopback, 0)
         reservation.Start()
@@ -336,22 +334,8 @@ type private PtyBackend(directory: string) =
                     let request = document.RootElement.Clone()
                     let id = requireText request "id"
 
-                    if not probed then
-                        Expect.equal (requireText request "kind") "sessions" "readiness uses a read-only query"
-                        Expect.equal (request.GetProperty("page_size").GetInt32()) 1 "readiness limits its result"
-                        probed <- true
-
-                        respond
-                            context.Response
-                            (HostJson.serialize
-                                {| kind = "sessions"
-                                   id = id
-                                   items =
-                                    {| entries = Array.empty<obj>
-                                       cursor = (None: string option) |} |})
-                    else
-                        Expect.isTrue (pending.TryAdd(id, context.Response)) "request IDs are unique"
-                        requests.Enqueue request
+                    Expect.isTrue (pending.TryAdd(id, context.Response)) "request IDs are unique"
+                    requests.Enqueue request
                 else
                     context.Response.StatusCode <- 404
                     context.Response.Close()
@@ -391,9 +375,9 @@ type private PtyBackend(directory: string) =
         task {
             use document = JsonDocument.Parse packet
 
-            match document.RootElement.TryGetProperty "id" with
-            | true, _ ->
-                match pending.TryRemove(requireText document.RootElement "id") with
+            match Galatea.Tui.ClientJson.notificationId document.RootElement with
+            | Some id ->
+                match pending.TryRemove id with
                 | true, response -> return respond response packet
                 | _ -> return failtestf "No HTTP request awaits response: %s" packet
             | _ ->
@@ -413,16 +397,9 @@ type private PtyBackend(directory: string) =
                     Expect.equal (requireText request "kind") "history" "exit only leaves background history reads"
 
                     do!
-                        this.Emit(
-                            HostJson.serialize
-                                {| kind = "history"
-                                   view = "conversation"
-                                   id = requireText request "id"
-                                   items =
-                                    {| entries = Array.empty<obj>
-                                       snapshot = (None: string option)
-                                       cursor = (None: string option) |} |}
-                        )
+                        Notification.History(requireText request "id", HistoryResponseFixtures.page [] [] None)
+                        |> Protocol.encode
+                        |> this.Emit
 
                 | _ -> draining <- false
 
@@ -569,11 +546,9 @@ let private run () =
                             return! nextWorkRequest ()
                         | "history" ->
                             do!
-                                emit (
-                                    "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
-                                    + JsonSerializer.Serialize(requireText request "id")
-                                    + ",\"items\":{\"messages\":[],\"tasks\":[]}}"
-                                )
+                                Notification.History(requireText request "id", HistoryResponseFixtures.page [] [] None)
+                                |> Protocol.encode
+                                |> emit
 
                             return! nextWorkRequest ()
                         | _ -> return request
@@ -658,6 +633,7 @@ let private run () =
                                 selector = selected
                                 title = Some "Fix login"
                                 state = SessionRunState.Running
+                                stepping = true
                                 binding =
                                     { snapshot.binding with
                                         model = "fake"
@@ -673,14 +649,10 @@ let private run () =
             let draft = "中文草稿\nsecond line"
             write ("\u001b[200~" + draft + "\u001b[201~")
 
-            do!
-                emit (
-                    "{\"kind\":\"delta\",\"session\":\"s\",\"after\":\"turn\",\"content_kind\":\"text\",\"text\":"
-                    + JsonSerializer.Serialize(
-                        String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible"
-                    )
-                    + "}"
-                )
+            let streamed =
+                String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible"
+
+            do! Notification.Delta("s", Some "turn", false, streamed) |> Protocol.encode |> emit
 
             until (fun () -> screen.Contains "stream-visible") "stream while editing"
             let activeRows = screen.Rows
@@ -807,9 +779,9 @@ let private run () =
                 write (string character)
 
                 do!
-                    emit (
-                        $"{{\"kind\":\"delta\",\"session\":\"s\",\"after\":\"turn2\",\"content_kind\":\"text\",\"text\":\"background-{index}\"}}"
-                    )
+                    Notification.Delta("s", Some "turn2", false, $"background-{index}")
+                    |> Protocol.encode
+                    |> emit
 
                 pump false
 
@@ -878,11 +850,13 @@ let private run () =
             Expect.isTrue requests.IsEmpty "message waits for the creation receipt"
 
             do!
-                emit (
-                    "{\"kind\":\"problem\",\"id\":"
-                    + JsonSerializer.Serialize(requireText refused "id")
-                    + ",\"code\":\"refused\",\"text\":\"creation refused\"}"
-                )
+                Notification.Problem
+                    { id = Some(requireText refused "id")
+                      session = None
+                      code = ProblemCode.Refused
+                      text = "creation refused" }
+                |> Protocol.encode
+                |> emit
 
             until (fun () -> screen.Contains "creation refused") "creation refusal"
             shortWait ()
@@ -893,10 +867,10 @@ let private run () =
             write "\u0010warnings\r"
 
             until
-                (fun () -> screen.Contains "Restore recovered message" && screen.Contains "first draft")
+                (fun () -> screen.Contains "Restore to empty composer" && screen.Contains "first draft")
                 "separate recovered first draft"
 
-            clickTextButton "Restore recovered message"
+            clickTextButton "Restore to empty composer"
             until (fun () -> screen.Contains "Recovered message restored") "first message restored separately"
             write "\u0003"
 
@@ -1199,29 +1173,17 @@ let private runKeyboardWorkflow () =
                     && text "operation" request = "get"
                     && not (fst (request.TryGetProperty "workdir")))
 
-            until (fun () -> screen.Contains "Current model" && screen.Contains "Candidate") "model loading"
-            Expect.isFalse (screen.Contains "custom-model") "choices wait for the settings response"
+            until (fun () -> screen.Contains "Session · Model") "model settings loading"
             do! respond "settings" (text "id" modelQuery) settings
-            until (fun () -> screen.Contains "custom-model") "model choices"
 
-            write "\t"
-            pump false
+            let modelRow (value: string) =
+                screen.Rows
+                |> Array.exists (fun row -> row.Contains "Session · Model" && row.Contains value)
 
-            write "\u001b[B"
-            pump false
-            write "\r"
+            until (fun () -> modelRow "◂ fake ▸") "Session model choices loaded"
+            write "\u001b[C"
+            until (fun () -> modelRow "custom-model") "right arrow applies the Session model"
 
-            until
-                (fun () ->
-                    screen.Rows
-                    |> Array.exists (fun (row: string) -> row.Contains "Candidate" && row.Contains "custom-model"))
-                "model choice"
-
-            for _ in 1..3 do
-                write "\t"
-                pump false
-
-            write "\r"
             write "\u001b"
             settle ()
             // `@` completion lists the launch directory locally; Enter inserts the path as text.
@@ -1246,6 +1208,7 @@ let private runKeyboardWorkflow () =
                   preview = ""
                   parent = None
                   state = SessionRunState.Idle
+                  stepping = false
                   binding =
                     { model = "custom-model"
                       reasoning_effort = None
@@ -1288,6 +1251,19 @@ let private runKeyboardWorkflow () =
             Expect.isTrue (screen.Contains "Find in conversation") "search picker is visible before dismissal"
             write "\u001b"
 
+            let! cleared =
+                expectRequest "cleared conversation search" (fun request ->
+                    text "kind" request = "history"
+                    && (fst (request.TryGetProperty "query"))
+                    && text "query" request = "")
+
+            until
+                (fun () -> screen.Contains "Find in conversation" && screen.Contains "Type to filter")
+                "first Escape clears the filter"
+
+            do! respond "history" (text "id" cleared) """{"messages":[],"tasks":[]}"""
+            write "\u001b"
+
             untilStable
                 (fun () -> not (screen.Contains "Find in conversation"))
                 (TimeSpan.FromMilliseconds 250.)
@@ -1314,7 +1290,7 @@ let private runKeyboardWorkflow () =
             let! sessionList = expectRequest "session list" (fun request -> text "kind" request = "sessions")
 
             let sessionsBody =
-                SessionPage.encode
+                HostJson.serialize (
                     { entries =
                         [ { snapshot =
                               { snapshot with
@@ -1327,7 +1303,8 @@ let private runKeyboardWorkflow () =
                             priority = 2L
                             last_activity = 3L } ]
                       cursor = None }
-                |> fun page -> page.ToJsonString()
+                    : SessionPage
+                )
 
             sessionsResponse <- sessionsBody
             do! respond "sessions" (text "id" sessionList) sessionsBody
@@ -1376,13 +1353,7 @@ let private runKeyboardWorkflow () =
             do!
                 send (
                     Notification.Task(
-                        HistoryResponseFixtures.task
-                            "child-id"
-                            "t1"
-                            "tool-call"
-                            "demo.inspect"
-                            TaskRunState.Running
-                            None
+                        HistoryResponseFixtures.task "child-id" "t1" "tool-call" "demo.inspect" TaskRunState.Running
                     )
                 )
 

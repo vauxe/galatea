@@ -96,7 +96,6 @@ module ClientKeys =
         |> List.collect _.presses
         |> List.distinct
 
-    let reservedPresses = actions |> List.collect _.presses |> Set.ofList
 
 /// Shared key bindings for the composer and panel controls. Controls install
 /// their defaults before these configurators run.

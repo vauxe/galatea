@@ -59,8 +59,6 @@ module internal McpStdioTransport =
         }
         |> ignore
 
-        let strictUtf8 = UTF8Encoding(false, true)
-
         let lines =
             BoundedLineReader(proc.StandardOutput.BaseStream, maxMessageBytes, drainOversizedLine = false)
 
@@ -79,13 +77,16 @@ module internal McpStdioTransport =
         // Calls may overlap, and a timed-out call can leave its deliberately unawaited send in flight. Serialize raw
         // UTF-8 writes so the process boundary has one explicit encoding and preserves line framing.
         let sendGate = new SemaphoreSlim(1, 1)
+        let lifetime = McpLifetime("MCP stdio transport", sendGate.Dispose)
 
         { send =
             fun line ->
                 task {
+                    use _active = lifetime.Enter()
+
                     let bytes =
                         try
-                            strictUtf8.GetBytes line
+                            Utf8.encode line
                         with :? EncoderFallbackException as error ->
                             raise (InvalidDataException("mcp stdio message is not valid UTF-8", error))
 
@@ -95,6 +96,7 @@ module internal McpStdioTransport =
                     do! sendGate.WaitAsync()
 
                     try
+                        ObjectDisposedException.ThrowIf(lifetime.IsClosed, "MCP stdio transport")
                         do! proc.StandardInput.BaseStream.WriteAsync(bytes.AsMemory())
                         do! proc.StandardInput.BaseStream.WriteAsync([| byte '\n' |].AsMemory())
                         do! proc.StandardInput.BaseStream.FlushAsync()
@@ -104,18 +106,15 @@ module internal McpStdioTransport =
           receive = receive
           dispose =
             fun () ->
-                try
+                lifetime.Close(fun () ->
                     match owner with
                     | Some owner -> owner.close ()
                     | None ->
-                        if not proc.HasExited then
-                            proc.Kill true
+                        try
+                            if not proc.HasExited then
+                                proc.Kill true
 
-                        if not (proc.WaitForExit 5000) then
-                            raise (TimeoutException "MCP stdio process did not stop after it was killed")
-
-                finally
-                    if owner.IsNone then
-                        proc.Dispose()
-
-                    sendGate.Dispose() }
+                            if not (proc.WaitForExit 5000) then
+                                raise (TimeoutException "MCP stdio process did not stop after it was killed")
+                        finally
+                            proc.Dispose()) }

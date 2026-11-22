@@ -1,6 +1,7 @@
 module AvatarGlyphs
 
 open System
+open System.Collections.Generic
 open System.IO
 open System.Text
 open System.Text.Json
@@ -9,6 +10,16 @@ open Galatea.Terminal
 
 let private invalid message = raise (InvalidDataException message)
 
+let private fields (allowed: string list) (element: JsonElement) =
+    let remaining = HashSet<string>(allowed, StringComparer.Ordinal)
+
+    for field in element.EnumerateObject() do
+        if not (remaining.Remove field.Name) then
+            invalid ("Unknown or duplicate glyph source field: " + field.Name)
+
+    if remaining.Count <> 0 then
+        invalid "Missing glyph source field."
+
 /// Compile selected 8x16 templates without changing their coverage or repertoire.
 let compile (path: string) =
     if FileInfo(path).Length > int64 (GlyphAtlas.MaximumBytes * 8) then
@@ -16,13 +27,13 @@ let compile (path: string) =
 
     use document = JsonDocument.Parse(File.ReadAllText path)
     let root = document.RootElement
+    fields [ "width"; "height"; "source"; "glyphs" ] root
 
     if
-        root.GetProperty("version").GetInt32() <> 2
-        || root.GetProperty("width").GetInt32() <> 8
+        root.GetProperty("width").GetInt32() <> 8
         || root.GetProperty("height").GetInt32() <> 16
     then
-        invalid "Glyph source requires version 2 and an 8x16 grid."
+        invalid "Glyph source requires an 8x16 grid."
 
     let source = root.GetProperty("source").GetString() |> nonNull
 
@@ -31,12 +42,13 @@ let compile (path: string) =
 
     let entries = root.GetProperty("glyphs")
 
-    if entries.GetArrayLength() > (GlyphAtlas.MaximumBytes - 16) / GlyphAtlas.Stride then
+    if entries.GetArrayLength() > GlyphAtlas.MaximumGlyphs then
         invalid "Glyph source exceeds the atlas resource budget."
 
     let glyphs =
         entries.EnumerateArray()
         |> Seq.map (fun entry ->
+            fields [ "codepoint"; "coverage" ] entry
             let cp = Convert.ToInt32(entry.GetProperty("codepoint").GetString() |> nonNull, 16)
 
             if

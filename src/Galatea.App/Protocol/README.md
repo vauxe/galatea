@@ -9,15 +9,15 @@ Wire snapshots carry client data without exposing database records.
 
 | file | responsibility |
 |---|---|
-| [WireValue.fs](WireValue.fs) | Define `IWireValue` and the one JSON converter for protocol values written as their key. |
+| [WireValue.fs](../Common/WireValue.fs) | Define `IWireValue` and the one JSON converter for protocol values written as their key. |
 | [ClientValues.fs](ClientValues.fs) | Define protocol value types, their keys and parsing, and host JSON options. |
-| [ClientContracts.fs](ClientContracts.fs) | Define typed controls, history reads, Session-query filters, retained conversation items, and their codecs. |
-| [SessionSnapshots.fs](SessionSnapshots.fs) | Define Session snapshots and list pages; validate synchronization, ordering, and parent relationships. |
-| [HistoryResponse.fs](HistoryResponse.fs) | Define history result variants, request matching, and codecs. |
-| [CapabilityPage.fs](CapabilityPage.fs) | Define capability pages and validate entries, bindings, and pagination data. |
-| [HistorySlices.fs](HistorySlices.fs) | Validate retained text and content responses and expose typed byte slices to clients. |
+| [ClientContracts.fs](ClientContracts.fs) | Define typed controls, history reads, Session-query filters, and their request codecs. |
+| [SessionSnapshots.fs](SessionSnapshots.fs) | Define Session snapshots and list pages. |
+| [HistoryResponse.fs](HistoryResponse.fs) | Define history result variants, retained text slices, and view matching. |
+| [CapabilityPage.fs](CapabilityPage.fs) | Define capability pages and entries. |
+| [ConversationRecords.fs](ConversationRecords.fs) | Define stored messages, sources, parts, and task states. |
 | [SettingsContracts.fs](SettingsContracts.fs) | Define settings requests, edits, snapshots, and capability-query arguments. |
-| [Protocol.fs](Protocol.fs) | Define shared request operations, response matching, notifications, and the injected client communication interface. Decode requests and encode notifications. Read bounded UTF-8 lines. |
+| [Protocol.fs](Protocol.fs) | Define shared request operations, response matching, notifications, and the injected client communication interface. Decode requests and encode notifications. |
 | [ClientProtocol.fs](ClientProtocol.fs) | Encode client requests and decode notifications. |
 
 ```text
@@ -26,10 +26,10 @@ Client Notification <- ClientProtocol.decode <- JSON line <- Protocol.encode <- 
 ```
 
 Start with `Request` and `Notification`, then follow their codecs.
-`LineReader` separates incoming bytes into bounded UTF-8 lines.
+Callers use [`BoundedLineReader`](../Common/BoundedIO.fs) to split incoming bytes into bounded UTF-8 lines.
 Callers own connections and request execution. App validates domain preconditions after decoding typed requests.
 
-When changing a wire message, update its types and both sides of the codec.
+Host JSON encodes and decodes the same notification types. Request codecs validate client input before passing it to the backend.
 Exact fields and behavior belong to the [client protocol](../../../docs/client.md).
 [Galatea.App.fsproj](../Galatea.App.fsproj) lists compilation order
 and project dependencies.

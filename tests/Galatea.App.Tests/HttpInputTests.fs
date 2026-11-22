@@ -108,7 +108,7 @@ let private post (client: HttpClient) raw =
 let private events (client: HttpClient) =
     task { return! client.GetAsync("events", HttpCompletionOption.ResponseHeadersRead) }
 
-let private receive (reader: LineReader) predicate =
+let private receive (reader: BoundedLineReader) predicate =
     task {
         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
         let items = ResizeArray<JsonElement>()
@@ -143,7 +143,8 @@ let tests =
 
                         try
                             use transport =
-                                HttpInput.createWithReadTimeout directory 2 (TimeSpan.FromMilliseconds 100.) ignore
+                                new HttpInput.HttpTransport(directory, 2, TimeSpan.FromMilliseconds 100., ignore)
+                                :> ClientTransport
 
                             let handlers =
                                 { request =
@@ -301,7 +302,7 @@ let tests =
 
                                     let apply event =
                                         task {
-                                            let next, effects = (ClientTransition.update 120 40) event state
+                                            let next, effects = (ClientTransition.update) event state
                                             state <- next
 
                                             for effect in effects do
@@ -549,7 +550,7 @@ let tests =
                                         "event quota is bounded"
 
                                     use streamA = eventsA.Content.ReadAsStream()
-                                    let readerA = LineReader(streamA, 1_048_576)
+                                    let readerA = BoundedLineReader(streamA, 1_048_576)
 
                                     let! _, missing =
                                         post
@@ -580,10 +581,12 @@ let tests =
                                         "all local clients share durable identity"
 
                                     let! notices = receive readerA (fun item -> kind item = "reply")
-                                    let host = notices |> List.find (fun item -> kind item = "host")
+
+                                    let host =
+                                        (notices |> List.find (fun item -> kind item = "host")).GetProperty "host"
 
                                     Expect.equal
-                                        (host.GetProperty("mode").GetString())
+                                        (host.GetProperty("mode").GetProperty("kind").GetString())
                                         "shared"
                                         "HTTP clients attach to a shared host"
 
@@ -592,11 +595,14 @@ let tests =
                                         endpoint.instance
                                         "mode and snapshots identify the same host"
 
-                                    let initial = notices |> List.find (fun item -> kind item = "session")
+                                    let initial =
+                                        (notices |> List.find (fun item -> kind item = "session")).GetProperty
+                                            "snapshot"
+
                                     let! _, sessions = post second """{"kind":"sessions","id":"list"}"""
                                     let entries = sessions.GetProperty("items").GetProperty("entries")
                                     Expect.equal (entries.GetArrayLength()) 1 "all clients see the same Session"
-                                    let snapshot = entries[0]
+                                    let snapshot = (entries[0]).GetProperty "snapshot"
 
                                     Expect.equal
                                         (snapshot.GetProperty("instance").GetString())
@@ -907,6 +913,39 @@ let tests =
                         finally
                             Directory.Delete(directory, true)
                     }
+
+                testCaseTask "an abruptly closed event stream leaves the accept loop available"
+                <| fun () ->
+                    withBackend 1 (fun _ _ endpoint _ _ ->
+                        task {
+                            let uri = Uri endpoint.endpoint
+                            use disconnect = new TcpClient()
+                            do! disconnect.ConnectAsync(uri.Host, uri.Port)
+                            use stream = disconnect.GetStream()
+
+                            let request =
+                                Encoding.ASCII.GetBytes(
+                                    $"GET /events HTTP/1.1\r\nHost: %s{uri.Authority}\r\nAuthorization: Bearer %s{endpoint.accessKey}\r\n\r\n"
+                                )
+
+                            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                            do! stream.WriteAsync(request.AsMemory(), deadline.Token)
+                            let buffer = Array.zeroCreate<byte> 1024
+                            let! count = stream.ReadAsync(buffer.AsMemory(), deadline.Token)
+                            Expect.isGreaterThan count 0 "the event stream opened"
+                            disconnect.Client.LingerState <- LingerOption(true, 0)
+                            disconnect.Close()
+
+                            use caller = client endpoint endpoint.accessKey
+
+                            let! status, reply = post caller """{"kind":"sessions","id":"after-disconnect"}"""
+                            Expect.equal status HttpStatusCode.OK "the shared accept loop still answers"
+
+                            Expect.equal
+                                (reply.GetProperty("id").GetString())
+                                "after-disconnect"
+                                "the next request was served"
+                        })
 
                 testCaseTask "explicit shutdown closes pooled connections and removes discovery"
                 <| fun () ->

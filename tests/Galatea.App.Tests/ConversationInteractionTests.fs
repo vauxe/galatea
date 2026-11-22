@@ -719,8 +719,8 @@ let tests =
                         let refused =
                             toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Tui.ItemState.Refused "denied"
 
-                        let waiting =
-                            toolEntry "waiting" "Run" "test" "approval" Galatea.Tui.ItemState.Waiting "pending"
+                        let blocked =
+                            toolEntry "blocked" "Run" "test" "approval" Galatea.Tui.ItemState.Blocked "pending"
 
                         do!
                             withConversationActionsWithPalette
@@ -732,7 +732,7 @@ let tests =
                                   reason
                                   tool
                                   refused
-                                  waiting
+                                  blocked
                                   { entry "notice" Notice "" "# **Failure notice**" true with
                                       state = Galatea.Tui.ItemState.Failed } ]
                                 "approval"
@@ -803,9 +803,9 @@ let tests =
                                             "failure status overrides accent"
 
                                         Expect.equal
-                                            (cellAt "waiting").Foreground.Value
+                                            (cellAt "blocked").Foreground.Value
                                             (rgb palette.Attention)
-                                            "waiting status overrides accent"
+                                            "blocked status overrides accent"
 
                                         Expect.equal
                                             (cellAt "Failure notice").Foreground.Value
@@ -830,8 +830,8 @@ let tests =
                         let refused =
                             toolEntry "refused" "Read" "secret.txt" "denied" Galatea.Tui.ItemState.Refused "denied"
 
-                        let waiting =
-                            toolEntry "waiting" "Run" "test" "approval" Galatea.Tui.ItemState.Waiting "pending"
+                        let blocked =
+                            toolEntry "blocked" "Run" "test" "approval" Galatea.Tui.ItemState.Blocked "pending"
 
                         let answer = entry "answer" AssistantMessage "" "Done" true
 
@@ -840,7 +840,7 @@ let tests =
                                 palette
                                 40
                                 20
-                                [ user; reason; tool; refused; waiting; answer ]
+                                [ user; reason; tool; refused; blocked; answer ]
                                 "Done"
                                 false
                                 ignore
@@ -872,7 +872,7 @@ let tests =
                                         let target = cellAt "src/A.fs"
                                         let outcome = cellAt "1 result"
                                         let failure = cellAt "refused · Read"
-                                        let waitingStatus = cellAt "waiting · Run"
+                                        let blockedStatus = cellAt "blocked · Run"
                                         let _, requestY = findText presentation "Request"
                                         let prompt = presentation.Cell(0, requestY - 1) |> Option.get
                                         Expect.equal prompt.Text "▐" "unknown background keeps the vertical input beam"
@@ -900,13 +900,13 @@ let tests =
 
                                         Expect.isTrue (hasBold failure) "failure state remains emphasized"
 
-                                        Expect.isTrue (hasBold waitingStatus) "waiting state remains emphasized"
+                                        Expect.isTrue (hasBold blockedStatus) "blocked state remains emphasized"
 
                                         Expect.isFalse
                                             (hasBold (cellAt "secret.txt"))
                                             "failed tool target remains ordinary"
 
-                                        Expect.isFalse (hasBold (cellAt "approval")) "waiting outcome remains ordinary"
+                                        Expect.isFalse (hasBold (cellAt "approval")) "blocked outcome remains ordinary"
                                         let answerX, answerY = findText presentation "Done"
 
                                         do!

@@ -5,7 +5,6 @@ open System.ComponentModel
 open System.IO
 open System.Runtime.InteropServices
 open System.Text
-open System.Buffers.Binary
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
@@ -33,7 +32,7 @@ module internal BoundedIO =
             return exceeded
         }
 
-    let readStream maximum overflow (cancellation: CancellationToken) (stream: Stream) =
+    let readStreamWith maximum overflow (cancellation: CancellationToken) (stream: Stream) finish =
         task {
             use output = new MemoryStream()
 
@@ -47,8 +46,11 @@ module internal BoundedIO =
             if exceeded then
                 raise (overflow ())
 
-            return output.ToArray()
+            return finish output
         }
+
+    let readStream maximum overflow cancellation stream =
+        readStreamWith maximum overflow cancellation stream _.ToArray()
 
     // TextReader limits count UTF-16 characters, preserving the activation-output contract.
     let readText maximum (cancellation: CancellationToken) (reader: TextReader) =
@@ -76,60 +78,62 @@ module internal BoundedIO =
     let private tooLarge label maxBytes =
         InvalidDataException(sprintf "%s exceeds the configured limit of %d bytes" label maxBytes)
 
-    // A normal Unix FileStream open can wait indefinitely for a FIFO peer. Open local Unix inputs non-blocking, optionally
-    // refuse a final symlink for direct-entry boundaries, then accept only seekable handles. Windows retains its native
-    // FileStream path; callers separately validate the directory entry they expose.
-    let private openBoundedFile refuseFinalLink (path: string) =
-        if OperatingSystem.IsWindows() then
-            new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+    // A normal Unix FileStream open can wait indefinitely for a FIFO peer. Open non-blocking and optionally
+    // refuse a final symlink for direct-entry boundaries.
+    let private openUnixFile refuseFinalLink path =
+        let nonBlocking, noFollow, closeOnExec =
+            if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
+                0x800, 0x20000, 0x80000
+            elif OperatingSystem.IsMacOS() then
+                0x4, 0x100, 0x1000000
+            elif OperatingSystem.IsFreeBSD() then
+                0x4, 0x100, 0x100000
+            else
+                raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
+
+        let flags =
+            nonBlocking ||| closeOnExec ||| (if refuseFinalLink then noFollow else 0)
+
+        let descriptor = NativeFile.openFile (path, flags)
+
+        if descriptor < 0 then
+            let error = Marshal.GetLastPInvokeError()
+            raise (IOException("could not open bounded file input", Win32Exception error))
+
+        let handle = new SafeFileHandle(nativeint descriptor, true)
+
+
+        try
+            new FileStream(handle, FileAccess.Read)
+        with _ ->
+            handle.Dispose()
+            reraise ()
+
+    let private openFile refuseFinalLink (path: string) =
+        let stream =
+            if OperatingSystem.IsWindows() then
+                new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
+            else
+                openUnixFile refuseFinalLink path
+
+        if stream.CanSeek then
+            stream
         else
-            let nonBlocking, noFollow, closeOnExec =
-                if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
-                    0x800, 0x20000, 0x80000
-                elif OperatingSystem.IsMacOS() then
-                    0x4, 0x100, 0x1000000
-                elif OperatingSystem.IsFreeBSD() then
-                    0x4, 0x100, 0x100000
-                else
-                    raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
+            stream.Dispose()
+            raise (NotSupportedException "bounded file input must be seekable")
 
-            let flags =
-                nonBlocking ||| closeOnExec ||| (if refuseFinalLink then noFollow else 0)
+    let openBoundedFile path = openFile false path
 
-            let descriptor = NativeFile.openFile (path, flags)
-
-            if descriptor < 0 then
-                let error = Marshal.GetLastPInvokeError()
-                raise (IOException("could not open bounded file input", Win32Exception error))
-
-            let handle = new SafeFileHandle(nativeint descriptor, true)
-
-            try
-                let stream = new FileStream(handle, FileAccess.Read)
-
-                if stream.CanSeek then
-                    stream
-                else
-                    stream.Dispose()
-                    raise (NotSupportedException "bounded file input must be seekable")
-            with error ->
-                handle.Dispose()
-                raise error
-
-    let private readFileWith refuseFinalLink (maxBytes: int) (label: string) (path: string) : byte[] =
+    let readOpenFileWithPrefix (maxBytes: int) label (prefix: byte array) (input: FileStream) =
         validateLimit maxBytes
 
-        if String.IsNullOrWhiteSpace label then
-            invalidArg (nameof label) "a bounded input label must not be blank"
-
-        use input = openBoundedFile refuseFinalLink path
-
-        if input.Length > int64 maxBytes then
+        if prefix.Length > maxBytes || input.Length > int64 maxBytes then
             raise (tooLarge label maxBytes)
 
         use value = new MemoryStream(min 8192 maxBytes)
         let buffer = Array.zeroCreate<byte> (min 8192 maxBytes)
-        let mutable total = 0
+        value.Write(prefix)
+        let mutable total = prefix.Length
         let mutable reading = true
 
         while reading do
@@ -145,126 +149,22 @@ module internal BoundedIO =
 
         value.ToArray()
 
+    let readOpenFile maxBytes label input =
+        readOpenFileWithPrefix maxBytes label Array.empty input
+
+    let private readFileWith refuseFinalLink maxBytes label path =
+        use input = openFile refuseFinalLink path
+        readOpenFile maxBytes label input
+
     let readFile maxBytes label path = readFileWith false maxBytes label path
 
+    let readUtf8File maxBytes label path =
+        let bytes = readFile maxBytes label path
+        let bom = Encoding.UTF8.Preamble
+        let start = if bytes.AsSpan().StartsWith bom then bom.Length else 0
+        Utf8.decodeSpan (ReadOnlySpan(bytes, start, bytes.Length - start))
+
     let readDirectFile maxBytes label path = readFileWith true maxBytes label path
-
-    /// Reads `requestedBytes` from `offset`, or None when the offset is past EOF.
-    let readRange (input: FileStream) offset (requestedBytes: int) =
-        let fileLength = input.Length
-
-        if offset > fileLength then
-            None
-        else
-            let count = int (min (int64 requestedBytes) (fileLength - offset))
-            let bytes = Array.zeroCreate<byte> count
-            input.Position <- offset
-            input.ReadExactly bytes
-
-            if input.Length <> fileLength then
-                raise (IOException "the file length changed while it was read")
-
-            Some(fileLength, bytes)
-
-    let openDirectFile path = openBoundedFile true path
-
-    [<RequireQualifiedAccess>]
-    type BeneathFailure =
-        | Link
-        | Outside
-        | Missing
-        | NotRegularFile
-        | Unavailable of errno: int
-
-    /// Linux lookups bound to a directory descriptor. `openat2` with RESOLVE_BENEATH and
-    /// RESOLVE_NO_SYMLINKS refuses every symlink and escape below the root, even when another
-    /// process replaces a directory between an earlier path check and this open.
-    module Beneath =
-        module private Native =
-            [<DllImport("libc", EntryPoint = "syscall", SetLastError = true)>]
-            extern nativeint openat2(nativeint number, int directory, string path, uint64[] how, unativeint size)
-
-            [<DllImport("libc", SetLastError = true)>]
-            extern int statx(int descriptor, string path, int flags, uint32 mask, byte[] buffer)
-
-        /// Linux open(2) flags. Most values are shared across architectures, but arm, arm64, and ppc64le
-        /// redefine O_DIRECTORY; their generic value would mean O_DIRECT and make openat2 fail with EINVAL.
-        module private OpenFlags =
-            let path = 0x200000UL // O_PATH
-            let closeOnExec = 0x80000UL // O_CLOEXEC
-            let nonBlocking = 0x800UL // O_NONBLOCK
-
-            let directory =
-                match RuntimeInformation.ProcessArchitecture with
-                | Architecture.Arm
-                | Architecture.Arm64
-                | Architecture.Ppc64le -> 0x4000UL
-                | _ -> 0x10000UL
-
-        let private noMagicLinks = 0x02UL
-        let private noSymlinks = 0x04UL
-        let private beneath = 0x08UL
-
-        let private openHandle directory path flags resolve =
-            // 437 is openat2 on every Linux architecture.
-            let fd = Native.openat2 (437n, directory, path, [| flags; 0UL; resolve |], 24un)
-
-            if fd < 0n then
-                match Marshal.GetLastPInvokeError() with
-                | 40 -> Error BeneathFailure.Link // ELOOP
-                | 18 -> Error BeneathFailure.Outside // EXDEV
-                | 2
-                | 20 -> Error BeneathFailure.Missing // ENOENT, ENOTDIR
-                | errno -> Error(BeneathFailure.Unavailable errno)
-            else
-                Ok(new SafeFileHandle(fd, true))
-
-        let private kind (handle: SafeFileHandle) =
-            let status = Array.zeroCreate<byte> 256
-
-            // AT_EMPTY_PATH, STATX_TYPE
-            if Native.statx (int (handle.DangerousGetHandle()), "", 0x1000, 1u, status) <> 0 then
-                Error(BeneathFailure.Unavailable(Marshal.GetLastPInvokeError()))
-            else
-                Ok(BinaryPrimitives.ReadUInt16LittleEndian(status.AsSpan(28, 2)) &&& 0xf000us)
-
-        /// Opens the absolute `path` read-only beneath the absolute directory `root`, whose own
-        /// components must not be symlinks. A directory is returned only when `directory` is true;
-        /// otherwise the result is a regular file.
-        let openRead (root: string) (path: string) directory =
-            match
-                openHandle
-                    -100
-                    root
-                    (OpenFlags.path ||| OpenFlags.directory ||| OpenFlags.closeOnExec)
-                    (noMagicLinks ||| noSymlinks)
-            with
-            | Error failure -> Error failure
-            | Ok rootHandle ->
-                use rootHandle = rootHandle
-
-                let flags =
-                    OpenFlags.closeOnExec
-                    ||| OpenFlags.nonBlocking
-                    ||| (if directory then OpenFlags.directory else 0UL)
-
-                match
-                    openHandle
-                        (int (rootHandle.DangerousGetHandle()))
-                        (Path.GetRelativePath(root, path))
-                        flags
-                        (beneath ||| noSymlinks ||| noMagicLinks)
-                with
-                | Error failure -> Error failure
-                | Ok handle ->
-                    match kind handle with
-                    | Ok found when found = (if directory then 0x4000us else 0x8000us) -> Ok handle
-                    | outcome ->
-                        handle.Dispose()
-
-                        match outcome with
-                        | Error failure -> Error failure
-                        | Ok _ -> Error BeneathFailure.NotRegularFile
 
 /// Oversized lines drain by default so the next read starts at a frame boundary.
 /// With drainOversizedLine=false, the caller must stop reading after overflow.
@@ -272,7 +172,6 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int, ?drainOversiz
     let buffer = Array.zeroCreate<byte> 4096
     let mutable offset = 0
     let mutable available = 0
-    let utf8 = UTF8Encoding(false, true)
     let drainOversizedLine = defaultArg drainOversizedLine true
 
     do
@@ -297,18 +196,21 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int, ?drainOversiz
                         finished <- true
 
                 if not finished then
-                    let value = buffer[offset]
-                    offset <- offset + 1
+                    let newline = buffer.AsSpan(offset, available - offset).IndexOf(10uy)
+                    let count = if newline < 0 then available - offset else newline
+                    let retained = min count (maximumBytes - int line.Length)
 
-                    if value = 10uy then
+                    if retained > 0 then
+                        line.Write(buffer, offset, retained)
+
+                    overflow <- overflow || retained < count
+                    offset <- offset + count
+
+                    if newline >= 0 then
+                        offset <- offset + 1
                         finished <- true
-                    elif line.Length < int64 maximumBytes then
-                        line.WriteByte value
-                    else
-                        overflow <- true
-
-                        if not drainOversizedLine then
-                            finished <- true
+                    elif overflow && not drainOversizedLine then
+                        finished <- true
 
             if eof && line.Length = 0L && not overflow then
                 return None
@@ -316,7 +218,7 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int, ?drainOversiz
                 return Some(Error "Input line exceeds its byte limit.")
             else
                 try
-                    let decoded = utf8.GetString(line.ToArray())
+                    let decoded = Utf8.decodeSpan (ReadOnlySpan(line.GetBuffer(), 0, int line.Length))
 
                     let text =
                         if not eof && decoded.EndsWith('\r') then

@@ -4,7 +4,6 @@ open System
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.App.Common
 
 /// An owned MCP transport. Disposal is idempotent and stops its physical connection.
 type McpTransport =
@@ -26,6 +25,39 @@ type McpClient =
     interface IDisposable with
         member this.Dispose() = this.dispose ()
 
+/// Defers disposal of shared synchronization resources until admitted operations have finished.
+type internal McpLifetime(name: string, release: unit -> unit) =
+    let gate = obj ()
+    let mutable closed = 0
+    let mutable active = 0
+    let mutable stopped = false
+
+    member _.IsClosed = Volatile.Read(&closed) <> 0
+
+    member this.Enter() =
+        lock gate (fun () ->
+            ObjectDisposedException.ThrowIf(this.IsClosed, name)
+            active <- active + 1)
+
+        { new IDisposable with
+            member _.Dispose() =
+                lock gate (fun () ->
+                    active <- active - 1
+
+                    if active = 0 && stopped then
+                        release ()) }
+
+    member _.Close(stop: unit -> unit) =
+        if Interlocked.Exchange(&closed, 1) = 0 then
+            try
+                stop ()
+            finally
+                lock gate (fun () ->
+                    stopped <- true
+
+                    if active = 0 then
+                        release ())
+
 type internal McpSessionExpiredException(message: string) =
     inherit Exception(message)
 
@@ -46,27 +78,3 @@ type McpMountOptions =
       discoveryTimeout: TimeSpan
       callTimeout: TimeSpan
       transport: McpMountTransport }
-
-module McpMountOptions =
-    let private transportFields transport =
-        match transport with
-        | McpMountTransport.Stdio(maximum, command, arguments) ->
-            [ "stdio"; string<int> maximum; command; string<int> arguments.Length ]
-            @ arguments
-        | McpMountTransport.Http(maximum, url) -> [ "http"; string<int> maximum; url ]
-
-    let private authFields auth =
-        match auth with
-        | None -> [ "none" ]
-        | Some(McpAuth.Environment name) -> [ "environment"; name ]
-        | Some(McpAuth.File path) -> [ "file"; path ]
-
-    /// Stable text of every option that can change a mount's authority, for task-authorization identity.
-    let identityText (options: McpMountOptions) =
-        [ options.prefix
-          (if options.required then "required" else "optional")
-          string<int64> options.discoveryTimeout.Ticks
-          string<int64> options.callTimeout.Ticks ]
-        @ authFields options.auth
-        @ transportFields options.transport
-        |> Canonical.encodeFields

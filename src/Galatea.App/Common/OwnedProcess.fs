@@ -5,7 +5,9 @@ open System.Buffers.Binary
 open System.Diagnostics
 open System.IO
 open System.IO.Pipes
+open System.Runtime.InteropServices
 open System.Threading
+open System.Threading.Channels
 open System.Text
 open System.Threading.Tasks
 
@@ -15,6 +17,12 @@ module internal OwnedProcess =
     let private options = PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
     let private timeout = TimeSpan.FromSeconds 5.0
     let private exitTimeout = ResourceCleanup.processTimeout
+    // The build's macOS process helper needs a socket path below the Unix path limit.
+    let private pipePrefix =
+        if OperatingSystem.IsMacOS() then
+            "/private/tmp/galatea-process-"
+        else
+            "galatea-process-"
 
     let private observe (work: Task) =
         work.ContinueWith((fun (finished: Task) -> finished.Exception |> ignore), TaskContinuationOptions.OnlyOnFaulted)
@@ -67,16 +75,33 @@ module internal OwnedProcess =
                     if not stopping.IsCompleted then
                         commandRequested <- true
 
+                        let childExits = Channel.CreateBounded<unit>(1)
+
+                        use _childExit =
+                            PosixSignalRegistration.Create(
+                                PosixSignal.SIGCHLD,
+                                fun _ -> childExits.Writer.TryWrite(()) |> ignore
+                            )
+
                         started <- LinuxChildProcesses.startCommand child
 
                         if not started then
                             raise (IOException "Owned command did not start.")
 
 
-                        while not child.HasExited && not stopping.IsCompleted do
-                            // Reap adopted exits while the command is alive; zombie PIDs must not look like live work.
-                            LinuxChildProcesses.hasDescendants child |> ignore
-                            do! Task.Delay 20
+                        let exited = child.WaitForExitAsync()
+                        observe exited
+                        let finished = Task.WhenAny(exited, stopping)
+
+                        while not finished.IsCompleted do
+                            let changed = childExits.Reader.ReadAsync().AsTask()
+                            let! _ = Task.WhenAny(finished, changed)
+
+                            if not finished.IsCompleted then
+                                LinuxChildProcesses.hasDescendants child |> ignore
+
+                        let! completion = finished
+                        do! completion
 
                         let! cleared = clearChildren (Some child)
 
@@ -135,14 +160,7 @@ module internal OwnedProcess =
         if command.UseShellExecute || not (String.IsNullOrEmpty command.Arguments) then
             invalidArg (nameof command) "Owned processes require direct execution with ArgumentList."
 
-        let name = "galatea-process-" + Guid.NewGuid().ToString("N")
-
-        // macOS's per-user temp directory can exceed the Unix socket path limit before tests start.
-        let name =
-            if OperatingSystem.IsMacOS() then
-                Path.Combine("/private/tmp", name)
-            else
-                name
+        let name = pipePrefix + Guid.NewGuid().ToString("N")
 
         let control =
             new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, options)

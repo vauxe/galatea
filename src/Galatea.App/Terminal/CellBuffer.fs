@@ -119,10 +119,6 @@ type CellBuffer(width: int, height: int) =
             else
                 raise (ArgumentOutOfRangeException(nameof x, $"Cell (%d{x}, %d{y}) is outside %d{width}x%d{height}."))
 
-    member _.Clear() =
-        Array.Fill(cells, Cell.blank)
-        graphics <- ValueNone
-
     /// Place a validated glyph without repeating Unicode segmentation.
     member _.WriteGlyph(x, y, glyph: PreparedGlyph, style: Style) =
         if x < 0 && x + glyph.Width > 0 then

@@ -20,12 +20,24 @@ let private position entryId offset = { entryId = entryId; offset = offset }
 let private select (view: TranscriptState) first last =
     view.BeginSelection(first).ExtendSelection(last)
 
+let private selectedBodyRanges (view: TranscriptState) =
+    view.SelectionRegionRanges
+    |> List.choose (fun ((id, region), range) ->
+        if region = TranscriptRegion.Body then
+            Some(id, range)
+        else
+            None)
+
+let private selectedSource (view: TranscriptState) =
+    selectedBodyRanges view
+    |> List.map (fun (id, (start, finish)) -> view.Entry(id).Value.text.Substring(start, finish - start))
+    |> String.concat "\n\n"
+
 let private hostSummary action subject outcome : Galatea.Protocol.ToolSummary option =
     Some
         { action = action
           subject = subject
-          outcome = outcome
-          detail = None }
+          outcome = outcome }
 
 let tests =
     testList
@@ -67,42 +79,28 @@ let tests =
                         (selected.Layout(40, 4)).SelectedText
                         summary.text
                         "resize preserves the captured source"
-                testCase "shared glyph eviction preserves an older reading snapshot"
+                testCase "wide code reflows while preserving a reading snapshot"
                 <| fun _ ->
-                    let source id text = { entry id text with kind = Source }
+                    let fence = "```text\n"
+                    let code id text = entry id (fence + text + "```")
                     let body = String.replicate 6 (String.replicate 2000 "x" + "\n")
                     let content = "界é👩‍💻\n" + body
-                    let oldEntry = source "old" content
-                    let old = state 8 1 [ oldEntry ] |> fun view -> view.Scroll(-100)
-                    let selected = select old (position "old" 0) (position "old" content.Length)
+                    let oldEntry = code "old" content
+                    let old = state 8 1 [ oldEntry ] |> fun view -> view.Scroll(-100).Scroll(1)
+
+                    let selected =
+                        select old (position "old" fence.Length) (position "old" (fence.Length + content.Length))
 
                     let describe (row: TranscriptRow) =
                         row.text,
                         row.sourceStart,
                         row.sourceEnd,
                         row.DisplayWidth,
-                        (row.cells |> List.map (fun cell -> cell.text, cell.sourceStart, cell.sourceEnd))
+                        (row.cells |> Array.map (fun cell -> cell.text, cell.sourceStart, cell.sourceEnd))
 
                     let originalRows = selected.Rows |> Array.map describe
                     let originalCopy = selected.SelectedText
-                    let originalMarkdown = selected.SelectedMarkdown
                     let originalVisible = selected.VisibleRows[0].text
-
-                    // Each entry has six cacheable physical lines. Reading all
-                    // of them exceeds the shared 8 MiB budget while old stays live.
-                    for index in 1..12 do
-                        let transient = state 8 1 [ source (sprintf "evict-%d" index) body ]
-
-                        transient.Rows |> Array.iter (fun row -> ignore row.text)
-
-                    System.GC.Collect()
-                    System.GC.WaitForPendingFinalizers()
-                    System.GC.Collect()
-
-                    Expect.equal (selected.Rows |> Array.map describe) originalRows "old styled rows reconstruct"
-                    Expect.equal selected.SelectedText originalCopy "source copy survives eviction"
-                    Expect.equal selected.SelectedMarkdown originalMarkdown "Markdown copy survives eviction"
-                    Expect.equal selected.VisibleRows[0].text originalVisible "scroll anchor remains on old content"
 
                     let resized = selected.Layout(4, 1)
                     let fresh = state 4 1 [ oldEntry ]
@@ -115,9 +113,14 @@ let tests =
                     Expect.equal resized.SelectedText originalCopy "reflow preserves selected source"
                     Expect.equal resized.VisibleRows[0].text originalVisible "resize keeps the reading anchor"
 
-                    let changed = selected.SetEntries [ { oldEntry with text = "replacement" } ]
-                    Expect.equal selected.Rows[0].text originalVisible "new revisions cannot mutate the old snapshot"
-                    Expect.equal changed.Rows[0].text "replacement" "new revision shows its own source"
+                    let changed = selected.SetEntries [ code "old" "replacement\n" ]
+
+                    Expect.equal
+                        (selected.Rows |> Array.map describe)
+                        originalRows
+                        "new revisions cannot mutate the old snapshot"
+
+                    Expect.equal changed.Rows[1].text "replacement" "new revision shows its own source"
 
                 testCase "horizontal movement visits adjacent source glyphs across Unicode and Markdown decoration"
                 <| fun _ ->
@@ -125,15 +128,15 @@ let tests =
                         (state
                             8
                             1
-                            [ { entry "file" "a👩‍💻b" with
-                                  kind = Source } ])
+                            [ { entry "input" "a👩‍💻b" with
+                                  kind = UserMessage } ])
                             .MoveToStart()
 
                     let first = source.MoveHorizontal(1, true)
 
                     Expect.equal
                         first.Cursor
-                        (Some(TranscriptPosition.Text(position "file" 1)))
+                        (Some(TranscriptPosition.Text(position "input" 1)))
                         "first key reaches emoji"
 
                     Expect.equal first.SelectedText "a" "first key selects one glyph"
@@ -141,7 +144,7 @@ let tests =
 
                     Expect.equal
                         second.Cursor
-                        (Some(TranscriptPosition.Text(position "file" 6)))
+                        (Some(TranscriptPosition.Text(position "input" 6)))
                         "second key crosses joined emoji"
 
                     Expect.equal second.SelectedText "a👩‍💻" "emoji is selected whole"
@@ -178,18 +181,14 @@ let tests =
                         "a"
                         "left returns to the prior visible glyph"
 
-                testCase "wide rows materialize only visible complete graphemes"
+                testCase "wide rows clip to visible complete graphemes"
                 <| fun _ ->
-                    let view =
-                        state
-                            80
-                            2
-                            [ { entry "wide" (String.replicate 262144 "x" + "界é👩‍💻tail") with
-                                  kind = Source } ]
-
-                    let row = view.Rows[0]
-                    // Source entries at >= 16 cols carry a 5-column " 1 │ " decoration gutter.
-                    let visible = row.VisibleCells(262149, 5) |> Seq.toList
+                    let fence = "```text\n"
+                    let prefix = String.replicate 262144 "x"
+                    let firstVisible = fence.Length + prefix.Length
+                    let view = state 80 2 [ entry "wide" (fence + prefix + "界é👩‍💻tail\n```") ]
+                    let row = view.Rows[1]
+                    let visible = row.VisibleCells(prefix.Length, 5) |> Seq.toList
 
                     Expect.equal
                         (visible |> List.map (fun (x, cell) -> x, cell.text))
@@ -198,19 +197,15 @@ let tests =
 
                     Expect.equal
                         (visible |> List.map (fun (_, cell) -> cell.sourceStart))
-                        [ 262144; 262145; 262147 ]
+                        [ firstVisible; firstVisible + 1; firstVisible + 3 ]
                         "source offsets remain exact"
 
-                    System.GC.Collect()
-                    System.GC.WaitForPendingFinalizers()
-                    System.GC.Collect()
-                    let before = System.GC.GetAllocatedBytesForCurrentThread()
-
-                    for _ = 1 to 20 do
-                        row.VisibleCells(262049, 80) |> Seq.length |> ignore
-
-                    let allocated = System.GC.GetAllocatedBytesForCurrentThread() - before
-                    Expect.isLessThan allocated (1024L * 1024L) "offscreen glyphs do not become display cells"
+                    Expect.equal
+                        (row.VisibleCells(prefix.Length + 1, 3)
+                         |> Seq.map (fun (x, cell) -> x, cell.text)
+                         |> Seq.toList)
+                        [ 1, "é" ]
+                        "skip graphemes clipped at either viewport edge"
 
                 testCase "source bursts defer layout until a frame needs it"
                 <| fun _ ->
@@ -240,26 +235,57 @@ let tests =
                         (view.Layout(40, 4).VisibleRows |> Array.map _.text |> String.concat "\n")
                         "20"
                         "the final revision is presented"
-                testCase "reflow shares character data instead of reallocating the loaded history"
+                testCase "completed entries reuse their layout as another entry streams"
                 <| fun _ ->
-                    let entries =
-                        [ for index = 1 to 100 do
-                              entry (string index) (String.replicate 2048 "x") ]
+                    let history =
+                        [ { entry "prompt" "Run the check" with
+                              kind = UserMessage }
+                          { entry "check" "done" with
+                              kind = Tool
+                              summary = TranscriptSummary.plain "Check" }
+                          { entry "reply" "Done" with
+                              kind = AssistantMessage } ]
 
-                    let mutable view = state 80 10 entries
-                    let before = System.GC.GetAllocatedBytesForCurrentThread()
+                    let streamed =
+                        { entry "stream" "first" with
+                            complete = false }
 
-                    for index = 1 to 20 do
-                        view <- view.Layout((if index % 2 = 0 then 80 else 120), 10)
+                    let original = state 40 10 (history @ [ streamed ])
 
-                    let allocated = System.GC.GetAllocatedBytesForCurrentThread() - before
+                    let updated =
+                        original.SetEntries(history @ [ { streamed with text = "first second" } ])
 
-                    Expect.isLessThan
-                        allocated
-                        (32L * 1024L * 1024L)
-                        "reflow allocation follows rows, not repeated per-character parsing"
+                    for item in history do
+                        let content (view: TranscriptState) =
+                            view.Rows |> Array.filter (fun row -> row.entryId = item.id && not row.IsEmpty)
 
-                    Expect.equal view.Entries entries "reflow retains every source message"
+                        let before = content original
+                        let after = content updated
+                        Expect.isNonEmpty before "history includes the entry"
+                        Expect.equal after.Length before.Length "history keeps the same row count"
+
+                        Array.iter2
+                            (fun a b -> Expect.isTrue (obj.ReferenceEquals(a, b)) "completed rows are reused")
+                            before
+                            after
+
+                    Expect.equal (updated.Rows |> Array.last).text "first second" "stream displays the latest source"
+
+                    let adjacent =
+                        { entry "next-check" "pending" with
+                            kind = Tool
+                            summary = TranscriptSummary.plain "Another check" }
+
+                    let withAdjacent =
+                        updated.SetEntries [ history[0]; history[1]; adjacent; history[2]; streamed ]
+
+                    let toolHeader =
+                        withAdjacent.Rows
+                        |> Array.find (fun row -> row.entryId = "check" && row.style = DetailHeader)
+
+                    Expect.stringStarts toolHeader.text "╭─ " "a new neighbor updates the spine of the cached entry"
+
+
                 testCase "table prefix survives appended links while source mapping matches a fresh parse"
                 <| fun _ ->
                     let prefix =
@@ -270,7 +296,6 @@ let tests =
                             complete = false }
 
                     let first = state 20 5 [ initial ]
-                    let retained = first.Rows[0]
                     let mutable incremental = first
 
                     for suffix in
@@ -292,17 +317,13 @@ let tests =
                             (fresh.Rows |> Array.map describe)
                             "incremental and whole-document rendering agree"
 
-                        Expect.isTrue
-                            (obj.ReferenceEquals(retained, incremental.Rows[0]))
-                            "the independent table stays reusable"
-
                     let resized = incremental.Layout(7, 5)
                     let expected = state 7 5 incremental.Entries
 
                     Expect.equal
                         (resized.Rows |> Array.map _.text)
                         (expected.Rows |> Array.map _.text)
-                        "resize reparses the latest revision when needed"
+                        "resize lays out the latest revision at the new width"
                 testCase "growing table link and fence tails match final full rendering and source copy"
                 <| fun _ ->
                     let chunks =
@@ -338,7 +359,7 @@ let tests =
                         row.style,
                         row.sourceStart,
                         row.sourceEnd,
-                        (row.cells |> List.map (fun cell -> cell.sourceStart, cell.sourceEnd, cell.link))
+                        (row.cells |> Array.map (fun cell -> cell.sourceStart, cell.sourceEnd, cell.link))
 
                     Expect.equal
                         (view.Rows |> Array.map describe)
@@ -351,8 +372,8 @@ let tests =
                         select fresh (position "stream" 0) (position "stream" source.Length)
 
                     Expect.equal copied.SelectedText copiedFresh.SelectedText "display copy matches final full parse"
-                    Expect.equal copied.SelectedMarkdown source "retained Markdown copy keeps exact source"
-                testCase "incremental Markdown agrees with fresh parsing across block and reference boundaries"
+                    Expect.equal (selectedSource copied) source "retained Markdown copy keeps exact source"
+                testCase "streamed Markdown agrees with fresh parsing across block and reference boundaries"
                 <| fun _ ->
                     let samples =
                         [ "```text\nclosed\n```\n", "next paragraph"
@@ -389,29 +410,7 @@ let tests =
                         Expect.equal
                             ((incremental.SetEntries [ again ]).Rows |> Array.map describe)
                             ((state 20 5 [ again ]).Rows |> Array.map describe)
-                            "cached append summary remains valid across further appends"
-
-                testCase "closed Markdown prefixes retain rows after long stable paragraphs"
-                <| fun _ ->
-                    for prefix in [ "```text\nclosed\n```\n\n"; "[link][id]\n\n[id]: https://example.org\n\n" ] do
-                        let initial =
-                            { entry "stream" (prefix + String.replicate 8192 "x" + "\n\ntail") with
-                                complete = false }
-
-                        let original = state 80 3 [ initial ]
-                        let prefixRow = original.Rows[0]
-                        let middleRow = original.Rows[10]
-
-                        let changed =
-                            original.SetEntries
-                                [ { initial with
-                                      text = initial.text + " more" } ]
-
-                        Expect.isTrue (obj.ReferenceEquals(prefixRow, changed.Rows[0])) "the closed prefix is retained"
-
-                        Expect.isTrue
-                            (obj.ReferenceEquals(middleRow, changed.Rows[10]))
-                            "the independent long paragraph is retained"
+                            "later appends still agree with a fresh render"
 
                 testCase "pending projections coalesce without reviving invalidated selection"
                 <| fun _ ->
@@ -431,17 +430,25 @@ let tests =
                     Expect.equal pending.VisibleRows[0].text "intermediate" "older snapshots keep their own source"
                     Expect.equal original.VisibleRows[0].text "original" "reading does not change earlier snapshots"
                     let selected = select original (position "a" 0) (position "a" 8)
-                    let replaced = selected.SetEntriesDeferred(lazy [ entry "a" "replacement" ])
-                    let restored = replaced.SetEntriesDeferred(lazy [ entry "a" "original" ])
+
+                    let defer (reader: TranscriptState) text =
+                        let item = entry "a" text
+
+                        reader.SetEntriesDeferred(
+                            lazy [ item ],
+                            lookup = fun id -> if id = item.id then Some item else None
+                        )
+
+                    let replaced = defer selected "replacement"
+                    let restored = defer replaced "original"
                     Expect.isNone restored.Selection "a transient rewrite invalidates captured source immediately"
                 testCase "reading and replacement leave earlier transcript snapshots unchanged"
                 <| fun _ ->
                     let original = state 20 4 [ entry "a" "first"; entry "b" "second" ]
                     let expectedRows = original.Rows |> Array.map _.text
-                    let borrowedRows = original.Rows
-                    borrowedRows[0] <- borrowedRows[1]
-
-                    Expect.equal (original.Rows |> Array.map _.text) expectedRows "a caller cannot replace a saved row"
+                    let changed = original.SetEntries [ entry "a" "replacement"; entry "b" "second" ]
+                    Expect.equal changed.Rows[0].text "replacement" "the replacement has its own rows"
+                    Expect.equal (original.Rows |> Array.map _.text) expectedRows "the original keeps its rows"
 
                     let selected =
                         select original { entryId = "a"; offset = 1 } { entryId = "a"; offset = 3 }
@@ -452,16 +459,6 @@ let tests =
                     let resized = selected.Layout(3, 4)
                     Expect.equal (selected.Rows |> Array.map _.text) expectedRows "layout does not change its input"
                     Expect.equal resized.SelectedText "ir" "layout preserves the new selection"
-                testCase "file readers preserve literal source and selection through resize"
-                <| fun _ ->
-                    let text = "# source **not emphasis**\nlet value_name = \"中文\""
-                    let mutable view = state 12 8 [ { entry "file" text with kind = Source } ]
-
-                    view <- select view (position "file" 0) (position "file" text.Length)
-
-                    Expect.equal view.SelectedText text "file text is not parsed as Markdown"
-                    view <- view.Layout(60, 12)
-                    Expect.equal view.SelectedText text "source selection survives resizing"
                 testCase "relayout changes decoration without changing source selection"
                 <| fun _ ->
                     let item =
@@ -492,7 +489,7 @@ let tests =
                     Expect.equal narrow.Cursor (Some cursor) "relayout keeps the source cursor"
 
                     Expect.isTrue
-                        (narrow.Rows[0].cells |> List.sumBy _.width <= 10)
+                        (narrow.Rows[0].cells |> Array.sumBy _.width <= 10)
                         "header geometry uses the actual replacement width"
 
                     let tight = narrow.Layout(8, 8)
@@ -528,18 +525,18 @@ let tests =
                         indentedView.SetCursor(TranscriptPosition.Text(position "indented" (indented.IndexOf "one")))
 
                     Expect.equal atCode.CodeBlockAtCursor (Some "one\ntwo") "indented code is dedented without a fence"
-                testCase "tabs copy as source characters from files and fenced code"
+                testCase "tabs copy as source characters from user input and fenced code"
                 <| fun _ ->
-                    let file =
+                    let input =
                         state
                             12
                             4
-                            [ { entry "file" "\tX" with
-                                  kind = Source } ]
+                            [ { entry "input" "\tX" with
+                                  kind = UserMessage } ]
 
-                    let selectedFile = select file (position "file" 0) (position "file" 2)
-                    Expect.equal selectedFile.Rows[0].text "    X" "file tab remains expanded on screen"
-                    Expect.equal selectedFile.SelectedText "\tX" "file copy retains the source tab once"
+                    let selectedInput = select input (position "input" 0) (position "input" 2)
+                    Expect.equal selectedInput.Rows[0].text "▐     X" "input tab remains expanded on screen"
+                    Expect.equal selectedInput.SelectedText "\tX" "input copy retains the source tab once"
 
                     let code = state 12 4 [ entry "code" "```text\n\tX\n```" ]
                     let selectedCode = select code (position "code" 8) (position "code" 10)
@@ -548,13 +545,13 @@ let tests =
                     Expect.equal selectedCode.SelectedText "\tX" "fenced copy retains the source tab once"
                 testCase "tool outcome badges preserve failures and uncertainty states"
                 <| fun _ ->
-                    let states = [ "failed"; "waiting"; "unknown"; "refused"; "indeterminate" ]
+                    let states =
+                        [ Galatea.Tui.ItemState.Failed, "failed"
+                          Galatea.Tui.ItemState.Unknown, "unknown"
+                          Galatea.Tui.ItemState.Refused, "refused" ]
 
-                    for value in states do
-                        let policy =
-                            TranscriptPresentation.statePolicy (
-                                (Galatea.Protocol.WireCases.tryFind<Galatea.Tui.ItemState> value |> Option.get)
-                            )
+                    for state, value in states do
+                        let policy = TranscriptPresentation.statePolicy state
 
                         Expect.equal policy.badge (Some value) (value + " stays visible")
                         Expect.isTrue policy.needsAttention (value + " needs attention")
@@ -563,11 +560,6 @@ let tests =
                         (TranscriptPresentation.label "open · access denied" Galatea.Tui.ItemState.Refused).text
                         "open · access denied · refused"
                         "refused state is shown beside tool detail"
-
-                    Expect.equal
-                        (TranscriptPresentation.label "open · outcome unclear" Galatea.Tui.ItemState.Indeterminate).text
-                        "open · outcome unclear · indeterminate"
-                        "indeterminate state is shown beside tool detail"
 
                 testCase "local delivery labels do not duplicate their status"
                 <| fun _ ->
@@ -673,12 +665,6 @@ let tests =
                             (hostSummary "Read" (Some "secret.txt") (Some "outside permitted scope"))
                             Galatea.Tui.ItemState.Refused
 
-                    let waiting =
-                        TranscriptPresentation.toolSummary
-                            "shell"
-                            (hostSummary "Run" (Some "dotnet test") (Some "approval required"))
-                            Galatea.Tui.ItemState.Waiting
-
                     let unknown =
                         TranscriptPresentation.toolSummary
                             "shell"
@@ -689,11 +675,6 @@ let tests =
                         failed.text
                         "refused · Read · secret.txt · outside permitted scope"
                         "failure state leads the summary"
-
-                    Expect.equal
-                        waiting.text
-                        "waiting · Run · dotnet test · approval required"
-                        "waiting state leads the summary"
 
                     Expect.equal unknown.text "unknown · Run · first line second line" "unknown state leads the summary"
 
@@ -713,9 +694,16 @@ let tests =
                     let path = "src/sandboxed/workspaces/security/private/A.fs"
 
                     let cases =
-                        [ "refused", Some "outside permitted scope", None, "outside", "outside permitted scope"
-                          "waiting", Some "approval required", None, "approval", "approval required"
-                          "unknown", None, Some "response uncertain", "response", "response uncertain" ]
+                        [ Galatea.Tui.ItemState.Refused,
+                          Some "outside permitted scope",
+                          None,
+                          "outside",
+                          "outside permitted scope"
+                          Galatea.Tui.ItemState.Unknown,
+                          None,
+                          Some "response uncertain",
+                          "response",
+                          "response uncertain" ]
 
                     for width in [ 40; 80 ] do
                         for toolState, problem, result, narrowOutcome, wideOutcome in cases do
@@ -723,16 +711,13 @@ let tests =
                                 TranscriptPresentation.toolSummary
                                     "open"
                                     (hostSummary "Read" (Some path) (problem |> Option.orElse result))
-                                    ((Galatea.Protocol.WireCases.tryFind<Galatea.Tui.ItemState> toolState
-                                      |> Option.get))
+                                    toolState
 
                             let item =
                                 { entry "tool" "raw retained response with source anchors" with
                                     kind = Tool
                                     summary = label
-                                    state =
-                                        (Galatea.Protocol.WireCases.tryFind<Galatea.Tui.ItemState> toolState
-                                         |> Option.get)
+                                    state = toolState
                                     expanded = false }
 
                             let view = state width 1 [ item ]
@@ -741,7 +726,7 @@ let tests =
 
                             Expect.all rendered (fun row -> row.DisplayWidth <= width) "header rows fit the terminal"
 
-                            Expect.stringContains text toolState "failure or uncertainty is visible"
+                            Expect.stringContains text toolState.key "failure or uncertainty is visible"
                             Expect.stringContains text "Read" "action remains visible"
                             Expect.stringContains text "A.fs" "the target basename remains useful"
 
@@ -752,7 +737,7 @@ let tests =
 
                             Expect.isTrue
                                 (rendered
-                                 |> Array.collect (fun row -> row.cells |> List.toArray)
+                                 |> Array.collect (fun row -> row.cells)
                                  |> Array.exists (fun cell -> cell.sourceStart >= 0))
                                 "summary has its own selectable range"
 
@@ -818,7 +803,7 @@ let tests =
                     let mutable view = state 5 12 [ entry "mixed" mixed ]
 
                     Expect.isTrue
-                        (view.Rows |> Array.forall (fun row -> row.cells |> List.sumBy _.width <= 5))
+                        (view.Rows |> Array.forall (fun row -> row.cells |> Array.sumBy _.width <= 5))
                         "wide graphemes and long words respect the available width"
 
                     view <- select view (position "mixed" 0) (position "mixed" mixed.Length)
@@ -862,8 +847,12 @@ let tests =
 
                     view <- view.Layout(8, 4)
                     Expect.equal view.SelectedText "👩‍💻" "new code points complete selected grapheme"
-                    Expect.equal view.SelectedMarkdown "👩‍💻" "source range includes the completed grapheme"
-                    Expect.equal view.SelectionRanges (Map.ofList [ "stream", (0, 5) ]) "the next character is excluded"
+                    Expect.equal (selectedSource view) "👩‍💻" "source range includes the completed grapheme"
+
+                    Expect.equal
+                        (selectedBodyRanges view |> Map.ofList)
+                        (Map.ofList [ "stream", (0, 5) ])
+                        "the next character is excluded"
                 testCase "interior append keeps selected source and rendered text frozen"
                 <| fun _ ->
                     let original =
@@ -876,10 +865,10 @@ let tests =
 
                     Expect.equal appended.Selection selected.Selection "selection endpoints retain their identities"
                     Expect.equal appended.SelectedText "lpha\n\nbold\n\nom" "rendered copy excludes appended text"
-                    Expect.equal appended.SelectedMarkdown "lpha\n\n**bold**\n\nom" "source copy excludes appended text"
+                    Expect.equal (selectedSource appended) "lpha\n\n**bold**\n\nom" "source copy excludes appended text"
 
                     Expect.equal
-                        appended.SelectionRanges
+                        (selectedBodyRanges appended |> Map.ofList)
                         (Map.ofList [ "a", (1, 5); "b", (0, 8); "c", (0, 2) ])
                         "the interior source end remains frozen"
                 testCase "reverse selection freezes the interior entry on append"
@@ -894,8 +883,12 @@ let tests =
 
                     Expect.equal appended.Selection selected.Selection "reverse endpoints keep their direction"
                     Expect.equal appended.SelectedText "lpha\n\nmiddle\n\nom" "reverse copy excludes appended text"
-                    Expect.equal appended.SelectedMarkdown "lpha\n\nmiddle\n\nom" "reverse source copy stays frozen"
-                    Expect.equal appended.SelectionRanges["b"] (0, 6) "interior range retains its old end"
+                    Expect.equal (selectedSource appended) "lpha\n\nmiddle\n\nom" "reverse source copy stays frozen"
+
+                    Expect.equal
+                        (Map.find "b" (selectedBodyRanges appended |> Map.ofList))
+                        (0, 6)
+                        "interior range retains its old end"
                 testCase "entries inserted between selected endpoints stay outside the selection"
                 <| fun _ ->
                     let original =
@@ -913,10 +906,10 @@ let tests =
 
                     Expect.equal inserted.Selection selected.Selection "selection endpoints remain stable"
                     Expect.equal inserted.SelectedText "lpha\n\nmiddle\n\nom" "new entries are not copied"
-                    Expect.equal inserted.SelectedMarkdown "lpha\n\nmiddle\n\nom" "new source is not copied"
+                    Expect.equal (selectedSource inserted) "lpha\n\nmiddle\n\nom" "new source is not copied"
 
                     Expect.equal
-                        inserted.SelectionRanges
+                        (selectedBodyRanges inserted |> Map.ofList)
                         (Map.ofList [ "a", (1, 5); "b", (0, 6); "c", (0, 2) ])
                         "new entries have no selected ranges"
                 testCase "interior append completes only the selected final grapheme"
@@ -938,8 +931,12 @@ let tests =
                         "one\n\n👩‍💻\n\nt"
                         "completed grapheme is copied without the next character"
 
-                    Expect.equal appended.SelectedMarkdown "one\n\n👩‍💻\n\nt" "source copy follows the same boundary"
-                    Expect.equal appended.SelectionRanges["b"] (0, 5) "interior range extends through the grapheme"
+                    Expect.equal (selectedSource appended) "one\n\n👩‍💻\n\nt" "source copy follows the same boundary"
+
+                    Expect.equal
+                        (Map.find "b" (selectedBodyRanges appended |> Map.ofList))
+                        (0, 5)
+                        "interior range extends through the grapheme"
                 testCase "rewriting a completed selected grapheme invalidates selection and bookmark"
                 <| fun _ ->
                     let original =
@@ -959,7 +956,10 @@ let tests =
                         "one\n\n👩‍💻\n\nt"
                         "the first update completes the selected glyph"
 
-                    Expect.equal completed.SelectionRanges["b"] (0, 5) "completion extends the frozen source range"
+                    Expect.equal
+                        (Map.find "b" (selectedBodyRanges completed |> Map.ofList))
+                        (0, 5)
+                        "completion extends the frozen source range"
 
                     let saved = completed.Bookmark()
 
@@ -1032,12 +1032,12 @@ let tests =
                             "tool text remains the summary hit target"
 
                         Expect.equal
-                            (view.Rows[5].cells |> List.take 4 |> List.map _.sourceStart)
+                            (view.Rows[5].cells |> Array.take 4 |> Array.toList |> List.map _.sourceStart)
                             [ -1; -1; -1; -1 ]
                             "the tool branch is decoration"
 
                         Expect.equal
-                            (view.Rows[8].cells |> List.take 2 |> List.map _.sourceStart)
+                            (view.Rows[8].cells |> Array.take 2 |> Array.toList |> List.map _.sourceStart)
                             [ -1; -1 ]
                             "the assistant inset is decoration"
 
@@ -1161,7 +1161,7 @@ let tests =
                             let mutable column = 0
 
                             row.cells
-                            |> List.tryPick (fun cell ->
+                            |> Array.tryPick (fun cell ->
                                 let at = column
                                 column <- column + cell.width
 
@@ -1190,17 +1190,17 @@ let tests =
 
                     Expect.isTrue
                         (cells
-                         |> List.exists (fun cell -> cell.text = "s" && cell.emphasis.HasFlag InlineStyle.Strong))
+                         |> Array.exists (fun cell -> cell.text = "s" && cell.emphasis.HasFlag InlineStyle.Strong))
                         "valid strong text is styled"
 
                     Expect.isFalse
-                        (cells |> List.exists (fun cell -> cell.text = "[" && cell.link <> ""))
+                        (cells |> Array.exists (fun cell -> cell.text = "[" && cell.link <> ""))
                         "escaped link label remains literal"
 
                     view <- select view (position "escaped" 0) (position "escaped" markdown.Length)
 
                     Expect.equal view.SelectedText view.Rows[0].text "rendered copy follows displayed source spans"
-                    Expect.equal view.SelectedMarkdown markdown "Markdown copy retains escapes and delimiters"
+                    Expect.equal (selectedSource view) markdown "Markdown copy retains escapes and delimiters"
                 testCase "backslash escape pairs retain one slash per pair"
                 <| fun _ ->
                     for count in 1..4 do
@@ -1217,7 +1217,7 @@ let tests =
                         "a ` **b** and italic"
                         "matching double backticks enclose literal Markdown"
 
-                    let code = view.Rows[0].cells |> List.take 9
+                    let code = view.Rows[0].cells |> Array.take 9
                     Expect.all code (fun cell -> cell.emphasis.HasFlag InlineStyle.Code) "content carries code styling"
                 testCase "a different fence marker cannot close a code block"
                 <| fun _ ->
@@ -1239,31 +1239,31 @@ let tests =
 
                     Expect.isTrue
                         (code.Rows[1].cells
-                         |> List.exists (fun cell -> cell.text = "l" && cell.token = Keyword))
+                         |> Array.exists (fun cell -> cell.text = "l" && cell.token = Keyword))
                         "language keyword receives its lexical role"
 
                     Expect.isTrue
                         (code.Rows[1].cells
-                         |> List.exists (fun cell -> cell.text = "x" && cell.token = Literal))
+                         |> Array.exists (fun cell -> cell.text = "x" && cell.token = Literal))
                         "string content receives its lexical role"
 
                     let diffText = "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new"
 
-                    let mutable diff =
-                        state
-                            80
-                            6
-                            [ { entry "changes" diffText with
-                                  kind = Source } ]
+                    let fence = "```diff\n"
+                    let diff = state 80 6 [ entry "changes" (fence + diffText + "\n```") ]
 
-                    Expect.equal diff.Rows[2].text "-old" "removed sign remains visible"
-                    Expect.equal diff.Rows[3].text "+new" "added sign remains visible"
-                    Expect.all diff.Rows[2].cells (fun cell -> cell.token = Removed) "removed line has its token"
-                    Expect.all diff.Rows[3].cells (fun cell -> cell.token = Added) "added line has its token"
+                    Expect.equal diff.Rows[3].text "-old" "removed sign remains visible"
+                    Expect.equal diff.Rows[4].text "+new" "added sign remains visible"
+                    Expect.all diff.Rows[3].cells (fun cell -> cell.token = Removed) "removed line has its token"
+                    Expect.all diff.Rows[4].cells (fun cell -> cell.token = Added) "added line has its token"
 
-                    diff <- select diff (position "changes" 0) (position "changes" diffText.Length)
+                    let selected =
+                        select
+                            diff
+                            (position "changes" fence.Length)
+                            (position "changes" (fence.Length + diffText.Length))
 
-                    Expect.equal diff.SelectedText diffText "diff selection copies signs and real newlines"
+                    Expect.equal selected.SelectedText diffText "diff selection copies signs and real newlines"
                 testCase "block and inline spans render setext headings and reference links"
                 <| fun _ ->
                     let text = "Title\n=====\n\nSee [site][id].\n\n[id]: https://example.org"
@@ -1281,10 +1281,10 @@ let tests =
 
                     Expect.isTrue
                         (view.Rows
-                         |> Array.collect (fun row -> row.cells |> List.toArray)
+                         |> Array.collect (fun row -> row.cells)
                          |> Array.exists (fun cell -> cell.text = "s" && cell.link = "https://example.org"))
                         "reference destination resolves from the whole document"
-                testCase "stream append reuses completed rows and keeps source selection"
+                testCase "stream append keeps source selection and absolute offsets"
                 <| fun _ ->
                     let initial = "Intro\n\npartial"
 
@@ -1295,7 +1295,6 @@ let tests =
                             [ { entry "stream" initial with
                                   complete = false } ]
 
-                    let retained = view.Rows[0]
                     view <- select view { entryId = "stream"; offset = 7 } { entryId = "stream"; offset = 14 }
 
                     view <-
@@ -1303,10 +1302,9 @@ let tests =
                             [ { entry "stream" "Intro\n\npartial more" with
                                   complete = false } ]
 
-                    Expect.isTrue (obj.ReferenceEquals(retained, view.Rows[0])) "finished block keeps its row object"
                     Expect.equal view.SelectedText "partial" "append does not extend selected source"
-                    Expect.equal view.Rows[2].cells.Head.sourceStart 7 "tail source offset remains absolute"
-                testCase "plain streamed paragraph appends reuse earlier wrapped rows"
+                    Expect.equal view.Rows[2].cells[0].sourceStart 7 "tail source offset remains absolute"
+                testCase "a growing paragraph keeps wrapping and source offsets"
                 <| fun _ ->
                     let initial = String.replicate 4096 "x"
 
@@ -1315,7 +1313,6 @@ let tests =
                             complete = false }
 
                     let mutable incremental = state 32 4 [ first ]
-                    let retained = incremental.Rows[0]
 
                     let describe (row: TranscriptRow) =
                         row.text, row.sourceStart, row.sourceEnd, row.hardBreakAfter, row.style, row.cells
@@ -1331,11 +1328,8 @@ let tests =
                         Expect.equal
                             (incremental.Rows |> Array.map describe)
                             (fresh.Rows |> Array.map describe)
-                            "the direct tail geometry matches a full Markdown parse"
+                            "wrapped geometry matches a fresh render"
 
-                        Expect.isTrue
-                            (obj.ReferenceEquals(retained, incremental.Rows[0]))
-                            "rows before the mutable wrapped tail keep their geometry"
                 testCase "assistant stream append keeps one marker and the same source copy"
                 <| fun _ ->
                     let first =
@@ -1379,7 +1373,7 @@ let tests =
                         "confirmation keeps the same visible hierarchy"
 
                     Expect.equal completed.SelectedText first.text "confirmation does not expand the source selection"
-                testCase "plain stream tail rewinds to a complete Unicode text element"
+                testCase "streaming partial Unicode produces complete graphemes as they arrive"
                 <| fun _ ->
                     let prefix = String.replicate 160 "x"
 
@@ -1413,7 +1407,7 @@ let tests =
                     append "💻"
                     append "🇺"
                     append "🇸"
-                testCase "unclosed plain code fence appends glyph chunks without replacing its header"
+                testCase "growing open code keeps horizontal geometry through fence completion"
                 <| fun _ ->
                     let initial = "```text\n" + String.replicate 4096 "x"
 
@@ -1423,7 +1417,6 @@ let tests =
                             summary = TranscriptSummary.plain "Assistant" }
 
                     let mutable incremental = state 32 4 [ first ]
-                    let opener = incremental.Rows[0]
                     let body = incremental.Rows |> Array.last
                     Expect.equal body.style Code "the unfinished fence body stays code"
                     Expect.isTrue body.horizontal "the body remains one unwrapped physical line"
@@ -1432,23 +1425,6 @@ let tests =
                         row.text, row.sourceStart, row.sourceEnd, row.horizontal, row.style, row.cells
 
                     let mutable text = initial
-
-                    for index = 1 to 256 do
-                        text <- text + "a"
-                        let changed = { first with text = text }
-                        incremental <- incremental.SetEntries [ changed ]
-
-                        if index % 64 = 0 then
-                            let fresh = state 32 4 [ changed ]
-
-                            Expect.equal
-                                (incremental.Rows |> Array.map describe)
-                                (fresh.Rows |> Array.map describe)
-                                "composed source metrics match an unclosed fenced block after repeated deltas"
-
-                        Expect.isTrue
-                            (obj.ReferenceEquals(opener, incremental.Rows[0]))
-                            "the visible header is retained while body text streams"
 
                     let appendAndCompare suffix =
                         text <- text + suffix
@@ -1461,6 +1437,7 @@ let tests =
                             (fresh.Rows |> Array.map describe)
                             "tab, whitespace, newline, and carriage return handling matches a fresh parse"
 
+                    appendAndCompare "more"
                     appendAndCompare "  "
                     appendAndCompare "\t  z"
                     appendAndCompare "\n  next"
@@ -1474,43 +1451,6 @@ let tests =
                         (finished.Rows |> Array.map describe)
                         (fresh.Rows |> Array.map describe)
                         "closing a fence replaces the open preview"
-                testCase "coalesced code appends reuse the last presented prefix"
-                <| fun _ ->
-                    let initial =
-                        { entry "stream" ("```text\n" + String.replicate 1024 "x") with
-                            complete = false
-                            summary = TranscriptSummary.plain "Assistant" }
-
-                    let original = state 40 6 [ initial ]
-
-                    let first =
-                        { initial with
-                            text = initial.text + "a" }
-
-                    let last = { initial with text = first.text + "b" }
-
-                    let pending =
-                        original.SetEntriesDeferred(
-                            lazy [ first ],
-                            sourceChange = fun _ -> TranscriptSourceChange.Append(initial.text.Length, "a")
-                        )
-
-                    let consumed =
-                        pending
-                            .SetEntriesDeferred(
-                                lazy [ last ],
-                                sourceChange = fun _ -> TranscriptSourceChange.Append(first.text.Length, "b")
-                            )
-                            .Layout(40, 6)
-
-                    Expect.isTrue
-                        (obj.ReferenceEquals(original.Rows[0], consumed.Rows[0]))
-                        "coalescing preserves the cached header"
-
-                    Expect.equal
-                        (consumed.Rows |> Array.last |> _.text)
-                        (String.replicate 1024 "x" + "ab")
-                        "all deferred fragments are rendered"
                 testCase "container prefixes remain hidden in an unfinished quoted fence"
                 <| fun _ ->
                     let view = state 40 6 [ entry "quoted" "> ```text\n> body" ]
@@ -1525,50 +1465,6 @@ let tests =
                         select view (position "quoted" body.sourceStart) (position "quoted" body.sourceEnd)
 
                     Expect.equal copied.SelectedText "body" "quote rail stays out of copied source"
-                testCase "joined glyph slices preserve nonzero leaf offsets"
-                <| fun _ ->
-                    let glyph text start : TranscriptCell =
-                        { text = text
-                          copyText = text
-                          width = 1
-                          sourceStart = start
-                          sourceEnd = start + text.Length
-                          emphasis = InlineStyle.None
-                          token = Plain
-                          link = "" }
-
-                    let values = [| glyph "a" 10; glyph "b" 11; glyph "c" 12; glyph "d" 13 |]
-                    let mutable column = 0
-
-                    let metrics =
-                        values
-                        |> Array.map (fun value ->
-                            column <- column + value.width
-
-                            { sourceStart = value.sourceStart
-                              sourceEnd = value.sourceEnd
-                              width = value.width
-                              columnAndSpace = column <<< 1 })
-
-                    let slice =
-                        TranscriptSlice(
-                            metrics,
-                            1,
-                            2,
-                            fun () -> TranscriptGlyphView(values.Length, fun index -> values[index])
-                        )
-
-                    let row = TranscriptRow("stream", Message, slice, 0, false, true, Code, 11, 13)
-                    let joined = row.AppendCode("xy", 15)
-
-                    Expect.equal joined.text "bcxy" "the slice begins at the requested source glyph"
-
-                    Expect.equal
-                        (joined.cells |> List.map (fun cell -> cell.sourceStart, cell.sourceEnd))
-                        [ 11, 12; 12, 13; 13, 14; 14, 15 ]
-                        "joined source metrics keep absolute offsets"
-
-                    Expect.equal (joined.ColumnAtSource 14 |> fst) 3 "cached subtree columns support indexed lookup"
                 testCase "new reference definition reparses earlier link text"
                 <| fun _ ->
                     let initial = "See [site][id].\n\npending"
@@ -1580,34 +1476,13 @@ let tests =
                             [ { entry "stream" initial with
                                   complete = false } ]
 
-                    let prior = view.Rows[0]
-
                     view <-
                         view.SetEntries
                             [ { entry "stream" (initial + "\n\n[id]: https://example.org") with
                                   complete = false } ]
 
-                    Expect.isFalse (obj.ReferenceEquals(prior, view.Rows[0])) "new reference invalidates prior layout"
+                    Expect.equal (view.LinkAt(4, 0)) (Some "https://example.org") "the earlier label is now clickable"
                     Expect.equal view.Rows[0].text "See site." "new definition resolves prior reference"
-                testCase "container-like prefix disables incremental row reuse"
-                <| fun _ ->
-                    let initial = "- first\n\n  second"
-
-                    let mutable view =
-                        state
-                            80
-                            8
-                            [ { entry "stream" initial with
-                                  complete = false } ]
-
-                    let prior = view.Rows[0]
-
-                    view <-
-                        view.SetEntries
-                            [ { entry "stream" (initial + " more") with
-                                  complete = false } ]
-
-                    Expect.isFalse (obj.ReferenceEquals(prior, view.Rows[0])) "list may continue across a blank line"
                 testCase "source change clears a touching selection"
                 <| fun _ ->
                     let mutable view = state 20 5 [ entry "a" "abc" ]
@@ -1679,7 +1554,7 @@ let tests =
 
                     Expect.isTrue
                         (view.Rows[0].cells
-                         |> List.exists (fun cell -> cell.text = "A" && cell.emphasis.HasFlag InlineStyle.Strong))
+                         |> Array.exists (fun cell -> cell.text = "A" && cell.emphasis.HasFlag InlineStyle.Strong))
                         "emphasis inside a cell uses the inline AST"
 
                     view <- select view (position "table" 0) (position "table" source.Length)
@@ -1792,7 +1667,7 @@ let tests =
                         "expansion reveals the trace body"
 
                     Expect.equal
-                        (view.Rows[0].cells |> List.map _.sourceStart)
+                        (view.Rows[0].cells |> Array.map _.sourceStart |> Array.toList)
                         [ -1; -1; -1; -1; -1; 0; 1; 2; 3; 4; 5; 6; 7; 8 ]
                         "header text stays selectable after the decorative spine and disclosure"
                 testCase "active tool and reasoning show a rolling four-row window and fold when complete"
@@ -1868,7 +1743,7 @@ let tests =
                         Expect.equal expanded.Rows[21].text expandedFinalRow "last source row is reachable"
                 testCase "preview limit counts wrapped rows and retains source across stream append"
                 <| fun _ ->
-                    // One plain paragraph exercises cached suffix appends as it grows.
+                    // One plain paragraph crosses the preview limit as it grows.
                     let lines count = String.replicate count "abcd"
 
                     let item =
@@ -1954,7 +1829,6 @@ let tests =
 
                     let selected = view.BeginSelectionAt(summary 0).ExtendSelectionAt(summary 4)
                     Expect.equal selected.SelectedText "Read" "summary has its own copy range"
-                    Expect.equal selected.SelectedMarkdown "Read" "summary copy does not read hidden source"
 
                     Expect.isNone
                         (selected.SetEntries
@@ -1997,7 +1871,9 @@ let tests =
                     Expect.equal narrow.Rows.Length 2 "short tool output follows the summary"
 
                     let visible =
-                        narrow.Rows[0].cells |> List.filter (fun cell -> cell.sourceStart >= 0)
+                        narrow.Rows[0].cells
+                        |> Array.filter (fun cell -> cell.sourceStart >= 0)
+                        |> Array.toList
 
                     let expected = visible |> List.map _.copyText |> String.concat ""
 
@@ -2054,7 +1930,12 @@ let tests =
                         + "\n\nans"
 
                     Expect.equal selected.SelectedText expected "copy contains only rendered rolling-window source"
-                    Expect.equal selected.SelectedMarkdown expected "hidden earlier source stays outside Markdown copy"
+
+                    Expect.equal
+                        (selectedSource selected)
+                        (String.concat "\n\n" [ tailFour "reason"; tailFour "result"; "ans" ])
+                        "the selected body ranges exclude hidden output"
+
                     Expect.isFalse (selected.SelectedText.Contains "reason01") "omitted earlier reasoning is excluded"
                     Expect.isFalse (selected.SelectedText.Contains "result01") "omitted earlier result is excluded"
 
@@ -2081,8 +1962,8 @@ let tests =
                         "user beam renders directly without blank padding rows"
 
                     Expect.all
-                        [ yield! message.Rows[0].cells |> List.take 2
-                          yield! message.Rows[1].cells |> List.take 2 ]
+                        [ yield! message.Rows[0].cells |> Array.take 2
+                          yield! message.Rows[1].cells |> Array.take 2 ]
                         (fun cell -> cell.sourceStart = -1 && cell.sourceEnd = -1)
                         "beam has no source characters"
 
@@ -2104,7 +1985,7 @@ let tests =
                         "clicking the left beam margin anchors to the start of the row"
 
                     Expect.all
-                        (wrapped.Rows[0].cells |> List.take 2)
+                        (wrapped.Rows[0].cells |> Array.take 2)
                         (fun cell -> cell.sourceStart = -1 && cell.sourceEnd = -1)
                         "beam cells remain synthetic decoration"
 
@@ -2256,8 +2137,12 @@ let tests =
                     let restored = appended.ClearSelection().RestoreBookmark(saved)
                     Expect.equal restored.Selection selected.Selection "bookmark restores its endpoints"
                     Expect.equal restored.SelectedText "lpha\n\nbold\n\nom" "bookmark restores rendered content"
-                    Expect.equal restored.SelectedMarkdown "lpha\n\n**bold**\n\nom" "bookmark restores source content"
-                    Expect.equal restored.SelectionRanges["b"] (0, 8) "bookmark restores the old interior end"
+                    Expect.equal (selectedSource restored) "lpha\n\n**bold**\n\nom" "bookmark restores source content"
+
+                    Expect.equal
+                        (Map.find "b" (selectedBodyRanges restored |> Map.ofList))
+                        (0, 8)
+                        "bookmark restores the old interior end"
 
                     let rewritten =
                         selected.SetEntries [ entry "a" "alpha"; entry "b" "changed"; entry "c" "omega" ]

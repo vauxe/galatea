@@ -1,12 +1,11 @@
 // IWireValue declares a static abstract member; this file is the only place that declares one.
 #nowarn "3535"
 
-namespace Galatea.Protocol
+namespace Galatea.App.Common
 
 open System
 open System.Text.Json
 open System.Text.Json.Serialization
-open Galatea.App.Common
 
 /// A protocol value that is written as its `key` text.
 /// `parse` decides which texts are valid: open sets keep unknown text, closed sets reject it.

@@ -1,12 +1,13 @@
 module Galatea.App.SettingsFixtures
 
+open Galatea.App.Common
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
 
 let defaults: SettingsSnapshot =
     let provider: ProviderSettings =
-        { kind = Galatea.Protocol.ProviderKind.Stub
+        { kind = Galatea.App.Common.ProviderKind.Stub
           model = "echo"
           base_url = ""
           key_env = None
@@ -21,7 +22,6 @@ let defaults: SettingsSnapshot =
       project = None
       model_choices = []
       reasoning_choices = []
-      reasoning_free_text = true
       local =
         { saved_root = None
           effective_root = None }
@@ -41,7 +41,7 @@ let snapshot (overrides: JsonElement) =
 
     merge (root.AsObject()) overrides
 
-    SettingsSnapshot.decode (JsonSerializer.SerializeToElement root)
+    HostJson.decode<SettingsSnapshot> (JsonSerializer.SerializeToElement root)
     |> Result.defaultWith failwith
 
 let json (overrides: string) =

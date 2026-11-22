@@ -6,7 +6,6 @@ open System.Threading.Tasks
 open Galatea.Protocol
 open Galatea.Terminal
 open TerminalClientRuntime
-open TerminalClientView
 
 module TerminalClient =
     let internal eventHandler = TerminalClientRuntime.eventHandler
@@ -52,8 +51,7 @@ module TerminalClient =
             run.LoadConfiguration()
             let receive = run.Receive()
 
-            let ui =
-                run.CreateUi(fun () -> run.PrepareFrame(fun snapshot -> PreparedFrame(run, snapshot).Render()))
+            let ui = run.CreateUi(fun () -> run.PrepareFrame TerminalClientView.render)
 
             run.Attach(ui, attach)
             use _gitClock = run.CreateGitClock()

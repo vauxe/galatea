@@ -711,7 +711,7 @@ static WGPUPipelineLayout compute_layout(Renderer *r, const uint32_t *bindings, 
 API int avatar_gpu_texture(Renderer *r, int index, int width, int height,
                            const unsigned char *rgba);
 
-API Renderer *avatar_gpu_create_v2(const char *directory, int textures,
+API Renderer *avatar_gpu_create(const char *directory, int textures,
                                 int materials, const char *selection,
                                 char *error, int capacity) {
   Renderer *r = calloc(1, sizeof(*r));
@@ -1091,8 +1091,8 @@ API int avatar_gpu_mesh(Renderer *r, int vertices, const int *indices,
 }
 
 /* Upload immutable skinning inputs once. Morph entries are CSR lists per vertex (position + UV). */
-API int avatar_gpu_skinning_v2(Renderer *r, const uint32_t *rest, int vertex_count,
-                           const uint32_t *morphs, int entries, int bones, int morph_count) {
+API int avatar_gpu_skinning(Renderer *r, const uint32_t *rest, int vertex_count,
+                            const uint32_t *morphs, int entries, int bones, int morph_count) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
   if (!rest || !morphs || vertex_count != r->vertex_count || bones < 1 || bones > 1000000 ||
       morph_count < 0 || morph_count > 10000 || entries < 0)
@@ -1909,7 +1909,7 @@ static int resize(Renderer *r, int width, int height, int requested_scale, int o
   return !atomic_load(&r->lifecycle.failed);
 }
 
-API int avatar_gpu_lighting_v2(Renderer *r, const float *values) {
+API int avatar_gpu_lighting(Renderer *r, const float *values) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
   if (!values) return fail(r, "Missing studio lighting parameters.");
   for (int i = 0; i < 16; i++)

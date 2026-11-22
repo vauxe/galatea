@@ -28,99 +28,78 @@ module internal ClientState =
                | Request.Control(_, ControlRequest.Cancel _) -> true
                | _ -> false)
 
-    let isRestored id (state: ClientSnapshot) =
-        state.drafts.submitted.TryFind id |> Option.exists _.recoveryPresented
+    let admissionUnknown id (state: ClientSnapshot) =
+        state.pending.TryFind id
+        |> Option.exists (fun pending ->
+            match pending.request with
+            | Request.Message message when not message.context_only ->
+                match state.drafts.TryFind id with
+                | Some(PromptDraft.Submitted _) -> false
+                | _ -> true
+            | _ -> false)
 
     let metadataFailure target (state: ClientSnapshot) =
         state.feedback.conditions.TryFind(operationOwner target ClientOperation.SessionMetadata)
         |> Option.map _.text
 
-    let localAction =
+    let private localAction =
         function
-        | ClientAction.AnswerQuestion _ -> Some ClientOperation.Answer
-        | ClientAction.RenameSession _ -> Some ClientOperation.Rename
-        | ClientAction.SendMessage _
-        | ClientAction.SubmitDraft _ -> Some ClientOperation.Message
+        | ClientAction.AnswerQuestion _
+        | ClientAction.SubmitQuestionAnswer _ -> Some ClientOperation.Answer
+        | ClientAction.SubmitSessionTitle -> Some ClientOperation.Rename
         | ClientAction.CopyLatest
         | ClientAction.CopyItem _
         | ClientAction.CopySelection _
         | ClientAction.Copy _ -> Some ClientOperation.Copy
-        | ClientAction.SendControl(ControlRequest.Budget _) -> Some ClientOperation.Budget
-        | ClientAction.SendControl(ControlRequest.Bind _)
-        | ClientAction.SetBinding _
-        | ClientAction.CyclePermissionMode
-        | ClientAction.ClearEffort -> Some ClientOperation.Binding
+        | ClientAction.CyclePermissionMode -> Some ClientOperation.Binding
         | ClientAction.StopAgent
         | ClientAction.CompactContext
         | ClientAction.ForkConversation
-        | ClientAction.RewindPrompt _
-        | ClientAction.SendControl _ -> Some ClientOperation.Control
-        | ClientAction.RunShell _ -> Some ClientOperation.Shell
-        | ClientAction.RefreshSelectedSessionMetadata -> Some ClientOperation.SessionMetadata
-        | ClientAction.RefreshCapabilities _ -> Some(ClientOperation.Settings SettingsOperation.Capabilities)
-        | ClientAction.CompleteReference _ -> Some ClientOperation.References
+        | ClientAction.ForkBeforePrompt _
+        | ClientAction.ConfirmCloseSession
+        | ClientAction.RewindPrompt _ -> Some ClientOperation.Control
         | ClientAction.RetryPending _ -> Some ClientOperation.Retry
         | ClientAction.RestoreRecovered _
-        | ClientAction.ReturnNewerDraft _
         | ClientAction.CopyRecovered _ -> Some ClientOperation.Recovery
-        | ClientAction.LoadContentPart _ -> Some ClientOperation.ContentBytes
-        | ClientAction.QueryConfiguration -> Some ClientOperation.Configuration
-        | ClientAction.ApplyDefaults -> Some(ClientOperation.Settings SettingsOperation.SetDefaults)
-        | ClientAction.QuerySettings request -> Some(ClientOperation.Settings(SettingsRequest.operation request))
-        | ClientAction.QueryHistory request -> Some(ClientOperation.ofHistory request)
-        | ClientAction.SendRequest request -> Some(ClientOperation.ofRequest request)
         | _ -> None
+
+    let resolveLocal operation (state: ClientSnapshot) =
+        { state with
+            feedback = ClientFeedback.resolve (localOwner state.selected operation) state.feedback }
 
     let noticeDetails (state: ClientSnapshot) = ClientFeedback.details state.feedback
 
-    let panelState state =
-        state.panelStates.TryFind state.selected
-        |> Option.defaultValue ConversationPanelState.empty
-
-    let pageState (state: ClientSnapshot) =
-        state.panel |> Option.map _.view |> Option.defaultValue PanelViewState.Empty
-
-    let panelEditor field fallback (state: ClientSnapshot) =
-        ClientEditors.panelEditor state.selected field fallback state
+    let listSelections (state: ClientSnapshot) =
+        state.panel |> Option.map _.listSelections |> Option.defaultValue Map.empty
 
     let panelText field fallback (state: ClientSnapshot) =
         ClientEditors.panelText state.selected field fallback state
 
     let pageText field fallback (state: ClientSnapshot) =
         state.panel
-        |> Option.map (fun panel -> ClientEditors.pageText panel field fallback state)
+        |> Option.map (fun panel -> ClientEditors.pageText panel field fallback)
         |> Option.defaultValue fallback
-
-    let panelDefaultValues (state: ClientSnapshot) =
-        ClientEditors.defaultValues state.selected (panelState state) state
 
     let create workdir selector =
         { selected = selector
           requestPrefix = Guid.NewGuid().ToString("N")
           requestSequence = 0L
           workdir = workdir
-          machineName = Environment.MachineName
           conversations = Map.ofList [ selector, fresh workdir ]
           presentationUpdates = Set.singleton selector
           sessionInstance = None
           host = None
           sessions = Map.empty
           records = Map.empty
-          calls = Map.empty
           pending = Map.empty
-          queued = Map.empty
           messageOrder = []
-          drafts = DraftRecoveryStore.empty
+          drafts = Map.empty
           metadataRefresh = []
-          shellInputs = Map.empty
           recordProgress = Map.empty
           pendingCopy = None
           conversationDefaults = None
-          capabilities = Map.empty
-          viewSequence = 0L
-          panels = Map.empty
-          activePanel = None
-          panelStates = Map.empty
+          panel = None
+          coveredPanels = []
           interaction = TerminalInteractionState.empty
           connected = true
           feedback = ClientFeedback.empty
@@ -157,29 +136,74 @@ module internal ClientState =
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
 
-    /// The tool Calls of a Session that are still running, from its tasks.
-    let runningCalls (snapshot: SessionSnapshot) (state: ClientSnapshot) =
-        state.calls
-        |> Map.toList
-        |> List.filter (fun (_, call) ->
-            call.session = snapshot.session
-            && call.state = CallRunState.Running
-            && not call.target.isModel)
-        |> List.length
+    let activeCalls session (state: ClientSnapshot) =
+        match state.records.TryFind session with
+        | None -> []
+        | Some records ->
+            [ match records.step with
+              | ModelStep.Streaming after ->
+                  yield
+                      RecordProjection.modelCall
+                          session
+                          (RecordProjection.turnAfter session after)
+                          (records.position + 1L)
+                          CallRunState.Running
+              | ModelStep.Inactive -> ()
 
-    /// The Calls of a Session that wait for a permission answer.
-    let blockedCalls (snapshot: SessionSnapshot) (state: ClientSnapshot) =
-        state.calls
-        |> Map.toList
-        |> List.filter (fun (_, call) -> call.session = snapshot.session && call.state = CallRunState.Blocked)
-        |> List.map fst
+              for id in records.liveTasks do
+                  yield SessionRecords.call records records.tasks[id] ]
+
+    let call session id state =
+        activeCalls session state
+        |> List.tryFind (fun call -> call.call = id)
+        |> Option.orElseWith (fun () ->
+            state.records.TryFind session
+            |> Option.bind (fun records ->
+                records.tasks
+                |> Map.values
+                |> Seq.filter (fun task -> task.state.settled)
+                |> Seq.map (SessionRecords.call records)
+                |> Seq.tryFind (fun call -> call.call = id)
+                |> Option.orElseWith (fun () ->
+                    SessionRecords.chain records
+                    |> List.tryPick (fun message ->
+                        if
+                            (match message.body with
+                             | MessageContent.Assistant _
+                             | MessageContent.Summary _ -> true
+                             | _ -> false)
+                            && RecordProjection.turnAfter session message.parent = id
+                        then
+                            Some(RecordProjection.modelCall session id message.sequence CallRunState.Settled)
+                        else
+                            None))))
+
+    let runningCalls (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        match state.records.TryFind snapshot.session with
+        | Some records ->
+            records.liveTasks
+            |> Seq.sumBy (fun id ->
+                if records.tasks[id].state = TaskRunState.Running then
+                    1
+                else
+                    0)
+        | None -> 0
+
+    let blockedCalls session state =
+        activeCalls session state |> List.filter _.awaitingApproval
+
+    let budgetOwner (snapshot: SessionSnapshot) (state: ClientSnapshot) =
+        if snapshot.root = snapshot.session then
+            Some snapshot
+        else
+            state.sessions.TryFind snapshot.root
 
     /// The tokens left in the budget that a Session charges: its root's limit less the root's spend.
-    let balance (snapshot: SessionSnapshot) (state: ClientSnapshot) =
-        let root = state.sessions.TryFind snapshot.root |> Option.defaultValue snapshot
-
-        root.budget_limit
-        |> Option.map (fun limit -> max 0L (limit - root.tokens_charged))
+    let balance snapshot state =
+        budgetOwner snapshot state
+        |> Option.bind (fun root ->
+            root.budget_limit
+            |> Option.map (fun limit -> max 0L (limit - root.tokens_charged)))
 
     /// Whether the host's head for a Session is a message this client has not read.
     let missingHead (snapshot: SessionSnapshot) (state: ClientSnapshot) =
@@ -242,9 +266,7 @@ module internal ClientState =
         && editor |> Option.forall (fun editor -> editor.Length = 0)
         && not (hasPendingCancel state.selected state)
         && selectedSession state
-           |> Option.exists (fun session ->
-               session.state <> SessionRunState.Running
-               && session.state <> SessionRunState.Closed)
+           |> Option.exists (fun session -> not session.stepping && session.state <> SessionRunState.Closed)
 
     let composerKey (state: ClientSnapshot) =
         EditorKey.composer state.selected (conversation state).shellMode
@@ -265,15 +287,13 @@ module internal ClientState =
             view.shellRunning.IsSome || view.shellPending
         else
             hasPendingCancel state.selected state
-            || selectedSession state
-               |> Option.exists (fun session -> session.state = SessionRunState.Running)
+            || selectedSession state |> Option.exists (fun session -> session.stepping)
 
     let omniPaletteVisible (state: ClientSnapshot) = state.interaction.omniPalette.IsSome
 
-    /// Admission belongs to the request, even after the shared question resolves or its panel closes.
     let userApprovalCall questionId (state: ClientSnapshot) =
-        state.calls.TryFind questionId
-        |> Option.filter (fun call -> call.awaitingApproval)
+        (conversation state).session
+        |> Option.bind (fun session -> blockedCalls session state |> List.tryFind (fun call -> call.call = questionId))
 
     let pendingAnswers (state: ClientSnapshot) =
         state.pending
@@ -294,9 +314,6 @@ module internal ClientState =
         { session = (conversation state).session |> Option.defaultValue ""
           view = HistoryReadView.Conversation query }
 
-    let queryHistory query state =
-        ClientAction.QueryHistory(historyRequest query state)
-
     let currentDefaults (pending: PendingRequest) state =
         pending.current
         && match pending.request with
@@ -307,22 +324,19 @@ module internal ClientState =
                    |> Option.exists (fun view -> view.session.IsNone && view.workdir = directory))
            | _ -> false
 
-    let sessionQuery (panel: ClientPanel) (state: ClientSnapshot) =
-        let model = panel.view
+    let sessionQuery (panel: ClientPanel) =
+        let model = panel.sessions |> Option.defaultValue SessionBrowserState.Empty
 
         { SessionsQuery.empty with
             include_ended = true
             attention_only = model.attentionOnly
-            query = Some(ClientEditors.pageText panel PanelField.SessionQuery "" state)
-            directory = nonempty (ClientEditors.pageText panel PanelField.DirectoryFilter "" state)
+            query = Some(ClientEditors.pageText panel PanelField.SessionQuery "")
+            directory = nonempty (ClientEditors.pageText panel PanelField.DirectoryFilter "")
             state = model.stateFilter }
 
     let controlRequest create state =
         let target = (conversation state).session |> Option.defaultValue state.selected
         create target
-
-    let control create state =
-        ClientAction.SendControl(controlRequest create state)
 
     let refreshGitBranch state =
         let view = state.conversations[state.selected]
@@ -348,29 +362,6 @@ module internal ClientState =
                 next,
             [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
 
-    let browserReply (pending: PendingRequest) id data before state =
-        let accepted =
-            pending.current && (ClientPanels.pending pending.target id before).IsSome
-
-        match pending.view with
-        | Some view when accepted ->
-            ClientPanels.update
-                view
-                (fun panel ->
-                    let updated = ClientPanel.applyResponse pending.request data panel
-
-                    { updated with
-                        request = if panel.request = Some id then None else panel.request
-                        notice = if panel.request = Some id then None else panel.notice })
-                state
-        | _ -> state
-
-    let requestContext request (state: ClientSnapshot) =
-        match request with
-        | Request.Settings(_, SettingsRequest.Get _) ->
-            RequestContext.SettingsRead(state.panel |> Option.map _.name |> Option.defaultValue PanelKind.Settings)
-        | _ -> RequestContext.Default
-
     let requestSessionMetadata initiatedByUser target session state =
         let id, next = requestId state
 
@@ -392,7 +383,7 @@ module internal ClientState =
             match request, context with
             | Request.Settings(_, SettingsRequest.SetDefaults _), _
             | _, RequestContext.Configuration -> None
-            | _ -> state.activePanel
+            | _ -> (state.panel |> Option.map _.scope)
 
         let next, effects = sendAs state.selected view context request state
 
@@ -402,7 +393,7 @@ module internal ClientState =
             let next =
                 match request with
                 | Request.Settings(_, SettingsRequest.SetDefaults _) ->
-                    ClientPanels.mapConfiguration (fun _ panel -> { panel with notice = None }) next
+                    ClientPanels.mapConfiguration (fun panel -> { panel with notice = None }) next
                 | _ -> next
 
             next, effects
@@ -473,7 +464,7 @@ module internal ClientState =
         |> Option.orElse (
             view.session
             |> Option.bind state.records.TryFind
-            |> Option.map SessionRecords.position
+            |> Option.map _.position
             |> Option.filter (fun position -> position > 0L)
         )
 
@@ -495,10 +486,8 @@ module internal ClientState =
                 None
                 { query = None
                   around = None
-                  record = None
                   cursor = None
                   after = Some known
-                  through = None
                   pageSize = 32 }
                 state
         | _ -> state, []
@@ -519,23 +508,10 @@ module internal ClientState =
                 around
                 { query = None
                   around = around |> Option.map _.record
-                  record = None
                   cursor = cursor
                   after = None
-                  through = None
                   pageSize = 32 }
                 state
-
-    let historySnapshot request (data: HistoryPage) =
-        match request with
-        | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) ->
-            match data.snapshot with
-            | None when query.through.IsNone -> Ok(query, None)
-            | None -> Error "History response omitted its snapshot boundary."
-            | Some position when query.through |> Option.exists ((<>) position) ->
-                Error "History response does not match the requested snapshot boundary."
-            | Some position -> Ok(query, Some position)
-        | _ -> Error "History response has no conversation request."
 
     let finishHistory target id state =
         match state.conversations.TryFind target with
@@ -575,15 +551,20 @@ module internal ClientState =
                 if shell then
                     item.metadata
                     |> Option.bind _.shell
-                    |> Option.bind _.command
+                    |> Option.bind (function
+                        | ShellMetadata.Running command -> Some command
+                        | ShellMetadata.Completed capture -> Some capture.command
+                        | ShellMetadata.Retained _ -> None)
                     |> Option.filter (String.IsNullOrWhiteSpace >> not)
                 elif item.kind = ItemKind.User then
                     item.fullText.TryFind RecordField.Text
                     |> Option.orElseWith (fun () ->
                         if
                             item.availability = Some ContentAvailability.Chunked
-                            || item.availability = Some ContentAvailability.Unavailable
-                            || (item.parts |> List.exists (fun part -> part.kind <> ContentPartKind.Text))
+                            || (item.parts
+                                |> List.exists (function
+                                    | HistoryPart.Text _ -> false
+                                    | _ -> true))
                         then
                             None
                         else
@@ -592,10 +573,7 @@ module internal ClientState =
                     None)
             |> Seq.toList
 
-        let local =
-            match state.interaction.shellHistory.TryFind state.selected with
-            | Some commands when shell -> commands
-            | _ -> []
+        let local = if shell then (conversation state).shellHistory else []
 
         local @ retained
         |> List.filter (String.IsNullOrEmpty >> not)
@@ -654,8 +632,8 @@ module internal ClientState =
                             else
                                 state.interaction.historyPositions } }
 
-    let applyTransition event transition (state: ClientSnapshot) =
-        let input =
+    let prepareEvent event (state: ClientSnapshot) =
+        let state =
             match event with
             | ClientEvent.Received(Notification.Settings(id, _))
             | ClientEvent.Received(Notification.Accepted(id, _, _, _))
@@ -669,75 +647,53 @@ module internal ClientState =
                         feedback = ClientFeedback.resolve (requestOwner pending) state.feedback }
                 | _ -> state
             | ClientEvent.Act action ->
-                match localAction action with
-                | Some owner ->
-                    { state with
-                        feedback = ClientFeedback.resolve (localOwner state.selected owner) state.feedback }
-                | None -> state
+                localAction action
+                |> Option.map (fun operation -> resolveLocal operation state)
+                |> Option.defaultValue state
             | _ -> state
 
-        let input =
-            match event with
-            | ClientEvent.Act ClientAction.BacktrackEscape
-            | ClientEvent.Act ClientAction.Escape
-            | ClientEvent.Act ClientAction.RefreshLayout -> input
-            | ClientEvent.Act _ ->
-                { input with
-                    interaction =
-                        { input.interaction with
-                            backtrackPrimed = false } }
-            | _ -> input
+        match event with
+        | ClientEvent.Act ClientAction.Escape -> state
+        | ClientEvent.Act _ when state.interaction.backtrackPrimed ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        backtrackPrimed = false } }
+        | _ -> state
 
-        let (next: ClientSnapshot), effects = transition input
-
-        let next =
-            if next.selected <> input.selected || next.activePanel <> input.activePanel then
-                { next with
-                    pending =
-                        next.pending
-                        |> Map.map (fun _ pending ->
-                            match pending.context with
-                            | RequestContext.PrepareRewind _ -> { pending with current = false }
-                            | _ -> pending) }
-            else
-                next
-
-        { next with
-            feedback = ClientFeedback.select next.selected next.feedback },
-        effects
-
-    /// Nested actions keep feedback and request invalidation around their direct handler call.
-    let applyAction action transition state =
-        applyTransition (ClientEvent.Act action) transition state
+    let selectFeedback (state: ClientSnapshot) =
+        { state with
+            feedback = ClientFeedback.select state.selected state.feedback }
 
     let validationFailed action text (state: ClientSnapshot) =
         { state with
             feedback = localFeedback action text state },
         []
 
-    let querySettings request (state: ClientSnapshot) =
-        let id, next = requestId state
+    let querySettings context request (state: ClientSnapshot) =
+        let id, next =
+            state
+            |> resolveLocal (ClientOperation.Settings(SettingsRequest.operation request))
+            |> requestId
 
-        let request = Request.Settings(id, request)
-        sendRequest (requestContext request next) request next
+        sendRequest context (Request.Settings(id, request)) next
 
     let queryHistoryRequest request (state: ClientSnapshot) =
         let operation = ClientOperation.ofHistory request
+        let state = resolveLocal operation state
 
         if String.IsNullOrWhiteSpace request.session then
-            applyAction
-                (ClientAction.ValidationFailed(operation, "History reads require a Session."))
-                (validationFailed operation ("History reads require a Session."))
-                state
+            validationFailed operation ("History reads require a Session.") state
         else
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.ReadHistory(id, request)) next
 
     let readHistory query state =
         let request = historyRequest query state
-        applyAction (ClientAction.QueryHistory request) (queryHistoryRequest request) state
+        queryHistoryRequest request state
 
     let queryConfiguration (state: ClientSnapshot) =
+        let state = resolveLocal ClientOperation.Configuration state
         let view = conversation state
         let directory = if view.session.IsNone then Some view.workdir else None
 
@@ -745,6 +701,14 @@ module internal ClientState =
         sendRequest RequestContext.Configuration (Request.Settings(id, SettingsRequest.Get directory)) next
 
     let sendControlRequest control (state: ClientSnapshot) =
+        let operation =
+            match control with
+            | ControlRequest.Budget _ -> ClientOperation.Budget
+            | ControlRequest.Bind _ -> ClientOperation.Binding
+            | _ -> ClientOperation.Control
+
+        let state = resolveLocal operation state
+
         let existing =
             match control with
             | ControlRequest.Fork(session, _, _) -> pendingFork session state
@@ -756,7 +720,7 @@ module internal ClientState =
             | Request.Control(_, ControlRequest.Fork(_, _, original)), ControlRequest.Fork(_, _, before) when
                 original = before
                 ->
-                sendAs pending.target state.activePanel pending.context pending.request state
+                sendAs pending.target (state.panel |> Option.map _.scope) pending.context pending.request state
             | _ ->
                 { state with
                     feedback =
@@ -771,14 +735,22 @@ module internal ClientState =
 
     let sendControl create state =
         let request = controlRequest create state
-        applyAction (ClientAction.SendControl request) (sendControlRequest request) state
+        sendControlRequest request state
 
     let refreshSelectedSessionMetadata initiatedByUser (state: ClientSnapshot) =
+        let state =
+            if initiatedByUser then
+                resolveLocal ClientOperation.SessionMetadata state
+            else
+                state
+
         match (conversation state).session with
         | None -> state, []
         | Some session when
             state.sessions.TryFind session
-            |> Option.exists (fun snapshot -> snapshot.state <> SessionRunState.Closed)
+            |> Option.exists (fun snapshot ->
+                snapshot.state <> SessionRunState.Closed
+                && state.sessionInstance = Some snapshot.instance)
             ->
             state, []
         | Some _ when not state.connected ->
@@ -810,9 +782,8 @@ module internal ClientState =
         let next =
             { next with
                 selected = key
-                pendingCopy = None
-                activePanel = None
                 feedback = { next.feedback with transient = None } }
+            |> ClientPanels.showConversation
 
         let next, historyEffects = history userOwned key None None next
 
@@ -825,11 +796,7 @@ module internal ClientState =
             then
                 next, historyEffects
             else
-                let loading, metadataEffects =
-                    applyAction
-                        ClientAction.RefreshSelectedSessionMetadata
-                        (refreshSelectedSessionMetadata userOwned)
-                        next
+                let loading, metadataEffects = refreshSelectedSessionMetadata userOwned next
 
                 loading, historyEffects @ metadataEffects
 
@@ -842,30 +809,43 @@ module internal ClientState =
         else
             result, effects
 
-    /// Local paths for the text typed after `@`; the runtime lists them and answers with `PathsFound`.
-    let searchReferences target (state: ClientSnapshot) =
-        if target <> state.selected then
-            state, []
-        else
-            let queryText = panelText PanelField.ReferenceQuery "" state
-            state, [ ClientEffect.SearchPaths(target, (conversation state).workdir, queryText) ]
+    let closePanel (state: ClientSnapshot) =
+        let next = if state.panel.IsSome then ClientPanels.pop state else state
 
-    /// Keeps found paths only while the reference popup still shows the query they answer.
-    let pathsFound target query paths (state: ClientSnapshot) =
-        match state.activePanel, state.panel with
-        | Some id, Some panel when
-            panel.name = PanelKind.Reference
-            && panel.owner = target
-            && panelText PanelField.ReferenceQuery "" state = query
-            ->
-            ClientPanels.update
-                id
-                (fun panel ->
+        match next.panel with
+        | Some panel when panel.owner <> state.selected ->
+            let selected, effects = selectSession true panel.owner next
+
+            { selected with
+                panel = next.panel
+                coveredPanels = next.coveredPanels
+                interaction =
+                    { selected.interaction with
+                        terminal = next.interaction.terminal
+                        focusReturns = next.interaction.focusReturns } },
+            effects
+        | _ -> next, []
+
+    let searchPaths delayMs query (state: ClientSnapshot) =
+        let id, state = requestId state
+
+        ClientPanels.update
+            (fun panel ->
+                { panel with
+                    state = PanelState.Reference(Some { id = id; query = query; paths = None }) })
+            state,
+        [ ClientEffect.SearchPaths(id, state.selected, (conversation state).workdir, query, delayMs) ]
+
+    let pathsFound id paths (state: ClientSnapshot) =
+        ClientPanels.map
+            (fun panel ->
+                match panel.referenceSearch with
+                | Some search when search.id = id && search.paths.IsNone ->
                     { panel with
-                        state = PanelState.Reference(Some { query = query; paths = paths }) })
-                state,
-            []
-        | _ -> state, []
+                        state = PanelState.Reference(Some { search with paths = Some paths }) }
+                | _ -> panel)
+            state,
+        []
 
 /// Leaving a background host while work runs offers to keep that work or stop it first.
 module internal LeaveChoices =

@@ -336,12 +336,12 @@ type internal IAvatarRenderer =
 /// Construction is pure; the render coordinator starts and initializes the child.
 /// The client process uses no native renderer, model loader, or GPU resource.
 type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessStartInfo, ?deadlines: WorkerDeadlines) =
-    do AvatarOptions.validate options |> ignore
     let deadlines = defaultArg deadlines WorkerProcess.deadlines
 
     let launch =
         defaultArg launch (fun pipe -> HelperProcess.startInfo [ WorkerProcess.argument; pipe ])
 
+    let lifecycle = obj ()
     let mutable metadata: WorkerCamera option = None
     let mutable pipe: NamedPipeServerStream option = None
     let mutable child: Process option = None
@@ -349,19 +349,27 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
     let mutable releaseHandle: unit -> unit = ignore
     let mutable cleanup: Task option = None
     let mutable disposed = false
+    let mutable rendering = false
 
-    let close force =
+    let requireOpen () =
+        ObjectDisposedException.ThrowIf(disposed || cleanup.IsSome, "WorkerRenderer")
+
+    let closeLocked force =
         match cleanup with
         | Some work -> work
         | None ->
+            let connection, workerProcess = pipe, child
+            let terminateWorker, releaseProcessHandle = terminate, releaseHandle
+            let graceful = not force && not rendering && metadata.IsSome
+
             let work =
                 Task.Run(
                     Func<Task>(fun () ->
                         task {
                             try
-                                match child, pipe with
+                                match workerProcess, connection with
                                 | Some workerProcess, Some connection ->
-                                    if not force && metadata.IsSome then
+                                    if graceful then
                                         let mutable stopped = false
 
                                         try
@@ -385,15 +393,15 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                                     connection.Dispose()
 
                                     if not workerProcess.HasExited then
-                                        terminate ()
+                                        terminateWorker ()
 
                                     use exitDeadline = new CancellationTokenSource(deadlines.Shutdown)
                                     do! workerProcess.WaitForExitAsync(exitDeadline.Token)
                                 | _ -> ()
                             finally
-                                pipe |> Option.iter _.Dispose()
-                                releaseHandle ()
-                                child |> Option.iter _.Dispose()
+                                connection |> Option.iter _.Dispose()
+                                releaseProcessHandle ()
+                                workerProcess |> Option.iter _.Dispose()
                         })
                 )
 
@@ -416,46 +424,61 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
     let start (token: CancellationToken) =
         task {
-            let name = "galatea-avatar-" + Guid.NewGuid().ToString("N")
+            let prefix =
+                if OperatingSystem.IsMacOS() then
+                    "/private/tmp/galatea-avatar-"
+                else
+                    "galatea-avatar-"
+
+            let name = prefix + Guid.NewGuid().ToString("N")
+
+            let info = launch name
 
             let connection =
-                new NamedPipeServerStream(
-                    name,
-                    PipeDirection.InOut,
-                    1,
-                    PipeTransmissionMode.Byte,
-                    WorkerProcess.pipeOptions
-                )
+                lock lifecycle (fun () ->
+                    requireOpen ()
+                    token.ThrowIfCancellationRequested()
 
-            pipe <- Some connection
-            let workerProcess = new Process(StartInfo = launch name)
+                    let connection =
+                        new NamedPipeServerStream(
+                            name,
+                            PipeDirection.InOut,
+                            1,
+                            PipeTransmissionMode.Byte,
+                            WorkerProcess.pipeOptions
+                        )
 
-            try
-                if not (workerProcess.Start()) then
-                    invalidOp "Avatar worker did not start."
-            with error ->
-                workerProcess.Dispose()
-                raise error
+                    pipe <- Some connection
+                    let workerProcess = new Process(StartInfo = info)
 
-            child <- Some workerProcess
+                    try
+                        if not (workerProcess.Start()) then
+                            invalidOp "Avatar worker did not start."
+                    with error ->
+                        workerProcess.Dispose()
+                        raise error
 
-            if OperatingSystem.IsLinux() then
-                match LinuxChildProcesses.capture workerProcess with
-                | Some handle ->
-                    terminate <- fun () -> LinuxChildProcesses.terminate handle
-                    releaseHandle <- handle.Dispose
-                | None -> raise (IOException "Avatar worker exited during startup.")
-            elif OperatingSystem.IsWindows() then
-                workerProcess.SafeHandle |> ignore
-                terminate <- workerProcess.Kill
-            // Other hosts use the child's pipe-loss watchdog; never signal a recycled PID.
-            workerProcess.StandardInput.Close()
+                    child <- Some workerProcess
 
-            workerProcess.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
-            |> WorkerProcess.observe
+                    if OperatingSystem.IsLinux() then
+                        match LinuxChildProcesses.capture workerProcess with
+                        | Some handle ->
+                            terminate <- fun () -> LinuxChildProcesses.terminate handle
+                            releaseHandle <- handle.Dispose
+                        | None -> raise (IOException "Avatar worker exited during startup.")
+                    elif OperatingSystem.IsWindows() then
+                        workerProcess.SafeHandle |> ignore
+                        terminate <- workerProcess.Kill
+                    // Other hosts use the child's pipe-loss watchdog; never signal a recycled PID.
+                    workerProcess.StandardInput.Close()
 
-            workerProcess.StandardError.BaseStream.CopyToAsync(Stream.Null)
-            |> WorkerProcess.observe
+                    workerProcess.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
+                    |> WorkerProcess.observe
+
+                    workerProcess.StandardError.BaseStream.CopyToAsync(Stream.Null)
+                    |> WorkerProcess.observe
+
+                    connection)
 
             use timeout = CancellationTokenSource.CreateLinkedTokenSource token
             timeout.CancelAfter deadlines.Startup
@@ -472,7 +495,11 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
                 do! WorkerProtocol.write connection WorkerProtocol.initialize body timeout.Token
                 let! body = receive connection WorkerProtocol.camera WorkerProtocol.controlLimit timeout.Token
-                Volatile.Write(&metadata, Some(WorkerProtocol.decodeCamera body))
+                let camera = WorkerProtocol.decodeCamera body
+
+                lock lifecycle (fun () ->
+                    requireOpen ()
+                    Volatile.Write(&metadata, Some camera))
             with :? OperationCanceledException when not token.IsCancellationRequested ->
                 raise (TimeoutException "Avatar worker initialization timed out.")
         }
@@ -491,17 +518,27 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         | None -> state
 
     member _.Render(request: FrameRequest, token: CancellationToken) =
-        ObjectDisposedException.ThrowIf(disposed || cleanup.IsSome, "WorkerRenderer")
+        lock lifecycle (fun () ->
+            requireOpen ()
+
+            if rendering then
+                invalidOp "The avatar renderer already has a frame in progress."
+
+            rendering <- true)
 
         let operation =
             task {
                 try
                     token.ThrowIfCancellationRequested()
 
-                    if metadata.IsNone then
+                    if (Volatile.Read(&metadata)).IsNone then
                         do! start token
 
-                    let connection = pipe.Value
+                    let connection =
+                        lock lifecycle (fun () ->
+                            requireOpen ()
+                            pipe.Value)
+
                     use timeout = CancellationTokenSource.CreateLinkedTokenSource token
                     timeout.CancelAfter deadlines.Frame
 
@@ -531,11 +568,14 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                     with :? OperationCanceledException when not token.IsCancellationRequested ->
                         return raise (TimeoutException "Avatar worker rendering timed out.")
                 with error ->
-                    close true |> ignore
+                    lock lifecycle (fun () -> closeLocked true |> ignore)
                     return raise error
             }
 
-        operation.GetAwaiter().GetResult()
+        try
+            operation.GetAwaiter().GetResult()
+        finally
+            lock lifecycle (fun () -> rendering <- false)
 
     interface IAvatarRenderer with
         member this.Description = this.Description
@@ -545,12 +585,17 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
     interface IDisposable with
         member _.Dispose() =
-            if not disposed then
-                disposed <- true
+            let work =
+                lock lifecycle (fun () ->
+                    if disposed then
+                        None
+                    else
+                        disposed <- true
+                        Some(closeLocked false))
 
-                close false
-                |> fun work ->
-                    work
-                        .WaitAsync(deadlines.Shutdown + deadlines.Shutdown + TimeSpan.FromSeconds 1.)
-                        .GetAwaiter()
-                        .GetResult()
+            work
+            |> Option.iter (fun task ->
+                task
+                    .WaitAsync(deadlines.Shutdown + deadlines.Shutdown + TimeSpan.FromSeconds 1.)
+                    .GetAwaiter()
+                    .GetResult())

@@ -206,12 +206,12 @@ let tests =
                     problem = None }
 
               let sharing, _ =
-                  (ClientTransition.update 120 40) (ClientEvent.ShellFinished("main", "local", true, result)) initial
+                  (ClientTransition.update) (ClientEvent.ShellFinished("main", "local", true, result)) initial
 
               let shell = sharing.conversations["main"].items["shell:local"]
 
               let loading, effects =
-                  (ClientTransition.update 120 40) (ClientEvent.Act(ClientAction.LoadHistory(None, None))) sharing
+                  (ClientTransition.update) (ClientEvent.Act(ClientAction.LoadHistory(None, None))) sharing
 
               let request =
                   effects
@@ -230,7 +230,7 @@ let tests =
                         availability = "exact" |} |]
 
               let loaded, _ =
-                  (ClientTransition.update 120 40)
+                  (ClientTransition.update)
                       (ClientEvent.Received(
                           HistoryResponseFixtures.notification (
                               request,
@@ -242,7 +242,7 @@ let tests =
               Expect.isTrue (loaded.conversations["main"].items.ContainsKey "input:record") "history arrived first"
 
               let accepted, _ =
-                  (ClientTransition.update 120 40)
+                  (ClientTransition.update)
                       (ClientEvent.Received(Notification.Accepted("shell-local", "session", "record", 20L)))
                       loaded
 
@@ -252,8 +252,8 @@ let tests =
               Expect.equal view.items["shell:local"].text shell.text "local output stays readable"
 
               Expect.equal
-                  view.items["shell:local"].metadata.Value.shell.Value.output_length
-                  shell.metadata.Value.shell.Value.output_length
+                  view.items["shell:local"].metadata.Value.shell
+                  shell.metadata.Value.shell
                   "output metadata stays attached"
 
               Expect.equal view.items["shell:local"].state ItemState.Shared "admission confirms sharing" ]

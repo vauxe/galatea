@@ -4,6 +4,7 @@ open System
 open System.Text
 open Galatea.Protocol
 open Galatea.Agent
+open Galatea.App
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
@@ -11,15 +12,11 @@ open Galatea.App.Common.ResultWorkflow
 /// `historyPosition` is the latest sequence of any of its messages. `pathPosition` is the latest sequence that
 /// left the active chain through a rewind, so it changes whenever a rewind abandons messages.
 type internal SessionView =
-    {
-        session: Session
-        chain: StoredMessage list
-        tasks: TaskRecord list
-        /// Sizes of the stored files the chain refers to.
-        files: Map<FileRef, int64>
-        historyPosition: int64
-        pathPosition: int64
-    }
+    { session: Session
+      chain: StoredMessage list
+      tasks: TaskRecord list
+      historyPosition: int64
+      pathPosition: int64 }
 
 /// Where the full text of an item field lives.
 [<RequireQualifiedAccess>]
@@ -33,30 +30,11 @@ type internal ProjectionContext =
         instance: string
         /// What a call acts on, for summaries: a path or command extracted by its tool.
         subject: string -> string -> string option
-        /// The allow rules an "always allow" answer would save for a call, by Session, tool, and arguments.
-        suggest: Session -> string -> string -> string list option
+        /// The allow rules for a call in the reviewed Session and working directory.
+        suggest: SessionId * string -> string -> string -> string list option
+        estimateContext: Session -> Message list -> int64 option
         contextWindow: int64
     }
-
-/// Pure mapping from core storage to protocol values.
-/// Short display text for a tool call's arguments.
-/// The wire names of the core permission modes.
-module internal PermissionModes =
-    let ofCore =
-        function
-        | PermissionMode.Default -> SessionPermissionMode.Default
-        | PermissionMode.AcceptEdits -> SessionPermissionMode.AcceptEdits
-        | PermissionMode.Plan -> SessionPermissionMode.Plan
-        | PermissionMode.Auto -> SessionPermissionMode.Auto
-        | PermissionMode.Bypass -> SessionPermissionMode.Bypass
-
-    let toCore =
-        function
-        | SessionPermissionMode.Default -> PermissionMode.Default
-        | SessionPermissionMode.AcceptEdits -> PermissionMode.AcceptEdits
-        | SessionPermissionMode.Plan -> PermissionMode.Plan
-        | SessionPermissionMode.Auto -> PermissionMode.Auto
-        | SessionPermissionMode.Bypass -> PermissionMode.Bypass
 
 module internal CallArguments =
     /// The command or path exactly as the call wrote it, when its arguments name one.
@@ -104,16 +82,8 @@ module internal BackendProjection =
         | MessageBody.Assistant turn -> turn.parts
         | _ -> []
 
-    /// Files the parts of a message refer to.
-    let fileRefs (message: Message) =
-        messageParts message
-        |> List.choose (function
-            | Part.Image(file, _)
-            | Part.Saved(file, _) -> Some file
-            | Part.Text _ -> None)
-
-    /// The view of a Session from its message log, its tasks, and the sizes of its stored files.
-    let ofLog (session: Session) (log: StoredMessage list) (tasks: TaskRecord list) (files: Map<FileRef, int64>) =
+    /// The view of a Session from its message log and tasks.
+    let ofLog (session: Session) (log: StoredMessage list) (tasks: TaskRecord list) =
         let byId =
             log
             |> List.filter (fun stored -> not stored.queued)
@@ -135,7 +105,6 @@ module internal BackendProjection =
         { session = session
           chain = attached @ queued
           tasks = tasks
-          files = files
           historyPosition = log |> List.fold (fun latest stored -> max latest stored.sequence) 0L
           pathPosition =
             log
@@ -149,9 +118,6 @@ module internal BackendProjection =
         | Some(MessageId id) -> id
         | None -> "start-" + sessionText session
 
-    let private turnOf (message: Message) =
-        turnAfter message.session message.parent
-
     /// A tool call's client identity: its assistant message and provider call ID.
     let callKey (assistant: MessageId) (callId: string) = messageText assistant + "/" + callId
 
@@ -163,29 +129,25 @@ module internal BackendProjection =
             | Part.Image _ -> None)
         |> String.concat ""
 
-    let private historyPart (files: Map<FileRef, int64>) (part: Part) : HistoryPart =
+    let private historyPart (fileLength: FileRef -> int64 option) (part: Part) =
         match part with
         | Part.Text text ->
-            { kind = ContentPartKind.Text
-              text = Some(fst (capped partTextBytes text))
-              digest = None
-              media_type = None
-              byte_length = None
-              preview = None }
+            let text, cut = capped partTextBytes text
+
+            HistoryPart.Text text, cut
         | Part.Saved(FileRef file as reference, preview) ->
-            { kind = ContentPartKind.Reference
-              text = None
-              digest = Some file
-              media_type = Some "text/plain; charset=utf-8"
-              byte_length = files.TryFind reference
-              preview = Some(fst (capped partTextBytes preview)) }
-        | Part.Image(FileRef file as reference, media) ->
-            { kind = ContentPartKind.Media
-              text = None
-              digest = Some file
-              media_type = Some media
-              byte_length = files.TryFind reference
-              preview = None }
+            let preview, cut = capped partTextBytes preview
+            HistoryPart.Saved(file, preview, fileLength reference), cut
+        | Part.Image(FileRef file as reference, media) -> HistoryPart.Image(file, media, fileLength reference), false
+
+    let private projectParts fileLength parts =
+        let projected, cuts =
+            parts
+            |> List.truncate maximumParts
+            |> List.map (historyPart fileLength)
+            |> List.unzip
+
+        projected, parts.Length <= maximumParts && not (List.exists id cuts)
 
     let private outcomeText =
         function
@@ -204,192 +166,147 @@ module internal BackendProjection =
             outcome
             |> Option.map (fun value ->
                 let line = (outcomeText value).ReplaceLineEndings " "
-                fst (capped 512L line))
-          detail = None }
+                fst (capped 512L line)) }
 
-    let private outcomeRecord (files: Map<FileRef, int64>) (outcome: Outcome) : OutcomeRecord =
-        let kind, parts =
+    let private outcomeRecord (outcome: Outcome) : OutcomeRecord =
+        let kind =
             match outcome with
-            | Outcome.Returned parts -> OutcomeKind.Returned, parts
-            | Outcome.Failed _ -> OutcomeKind.Failed, []
-            | Outcome.Denied _ -> OutcomeKind.Denied, []
-            | Outcome.Cancelled -> OutcomeKind.Cancelled, []
-            | Outcome.Unknown _ -> OutcomeKind.Unknown, []
+            | Outcome.Returned _ -> OutcomeKind.Returned
+            | Outcome.Failed _ -> OutcomeKind.Failed
+            | Outcome.Denied _ -> OutcomeKind.Denied
+            | Outcome.Cancelled -> OutcomeKind.Cancelled
+            | Outcome.Unknown _ -> OutcomeKind.Unknown
 
         let text, cut = capped partTextBytes (outcomeText outcome)
 
         { kind = kind
           text = text
-          parts = parts |> List.truncate maximumParts |> List.map (historyPart files)
-          complete = not cut && parts.Length <= maximumParts }
+          complete = not cut }
 
-    let private sourceText =
+    let private inputSource =
         function
-        | Source.User -> "user"
-        | Source.Agent(SessionId id) -> "agent:" + id
-        | Source.Task(TaskId id) -> "task:" + id
-        | Source.Harness name -> "harness:" + name
+        | Source.User -> InputSource.User
+        | Source.Agent(SessionId id) -> InputSource.Agent id
+        | Source.Task(TaskId id) -> InputSource.Task id
+        | Source.Harness name -> InputSource.Harness name
 
     /// A stored message as the protocol carries it, with text members cut at the record text limits.
-    let messageRecord (context: ProjectionContext) (files: Map<FileRef, int64>) (stored: StoredMessage) =
+    let messageRecord (context: ProjectionContext) fileLength (stored: StoredMessage) =
         let message = stored.message
-        let mutable complete = true
 
-        let cut maximum (text: string) =
-            let prefix, shortened = capped maximum text
+        let partsPreview parts =
+            let projected, complete = projectParts fileLength parts
 
-            if shortened then
-                complete <- false
+            { parts = projected
+              part_count = parts.Length
+              complete = complete }
 
-            prefix
+        let textPreview text =
+            let value, cut = capped itemTextBytes text
+            { text = value; complete = not cut }
 
-        let parts (values: Part list) =
-            values
-            |> List.iter (function
-                | Part.Text text when int64 (Encoding.UTF8.GetByteCount text) > partTextBytes -> complete <- false
-                | _ -> ())
-
-            if values.Length > maximumParts then
-                complete <- false
-
-            values |> List.truncate maximumParts |> List.map (historyPart files)
-
-        let empty: MessageSnapshot =
-            { session = sessionText message.session
-              id = messageText message.id
-              parent = message.parent |> Option.map messageText
-              sequence = stored.sequence
-              at_ms = message.at.ToUnixTimeMilliseconds()
-              queued = stored.queued
-              kind = MessageKind.Notice
-              source = None
-              parts = []
-              part_count = 0
-              text = None
-              reasoning = None
-              tool_calls = []
-              model = None
-              call_id = None
-              outcome = None
-              task = None
-              complete = true }
-
-        let record =
+        let body =
             match message.body with
-            | MessageBody.Input(source, values) ->
-                { empty with
-                    kind = MessageKind.Input
-                    source = Some(sourceText source)
-                    parts = parts values
-                    part_count = values.Length }
+            | MessageBody.Input(source, parts) ->
+                MessageContent.Input(inputSource source, partsPreview parts, stored.queued)
             | MessageBody.Assistant turn ->
-                { empty with
-                    kind = MessageKind.Assistant
-                    model = Some turn.model
-                    parts = parts turn.parts
-                    part_count = turn.parts.Length
-                    reasoning =
-                        turn.reasoning
-                        |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                        |> Option.map (cut itemTextBytes)
-                    tool_calls =
-                        turn.calls
-                        |> List.map (fun call ->
-                            let arguments, shortened = capped argumentBytes call.arguments
+                let content = partsPreview turn.parts
 
-                            { id = call.id
-                              name = call.name
-                              arguments = arguments
-                              arguments_complete = not shortened
-                              subject =
-                                context.subject call.name call.arguments
-                                |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " "))) }) }
+                let reasoning =
+                    turn.reasoning
+                    |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                    |> Option.map (capped itemTextBytes)
+
+                let calls =
+                    turn.calls
+                    |> List.map (fun call ->
+                        let arguments, cut = capped argumentBytes call.arguments
+
+                        { id = call.id
+                          name = call.name
+                          arguments = arguments
+                          arguments_complete = not cut
+                          subject =
+                            context.subject call.name call.arguments
+                            |> Option.map (fun text -> fst (capped 512L (text.ReplaceLineEndings " "))) })
+
+                let complete =
+                    content.complete
+                    && not (Option.exists snd reasoning)
+                    && List.forall _.arguments_complete calls
+
+                MessageContent.Assistant({ content with complete = complete }, reasoning |> Option.map fst, calls)
             | MessageBody.Result(callId, reply) ->
-                { empty with
-                    kind = MessageKind.Result
-                    call_id = Some callId
-                    outcome =
-                        match reply with
-                        | TaskReply.Finished outcome -> Some(outcomeRecord files outcome)
-                        | TaskReply.Started _ -> None
-                    task =
-                        match reply with
-                        | TaskReply.Started(id, _) -> Some(taskText id)
-                        | TaskReply.Finished _ -> None }
-            | MessageBody.Summary text ->
-                { empty with
-                    kind = MessageKind.Summary
-                    text = Some(cut itemTextBytes text) }
-            | MessageBody.Notice text ->
-                { empty with
-                    kind = MessageKind.Notice
-                    text = Some(cut itemTextBytes text) }
+                let projected =
+                    match reply with
+                    | TaskReply.Finished outcome -> ToolReply.Finished(outcomeRecord outcome)
+                    | TaskReply.Started(id, _) -> ToolReply.Started(taskText id)
 
-        { record with complete = complete }
+                MessageContent.Result(callId, projected)
+            | MessageBody.Summary text -> MessageContent.Summary(textPreview text)
+            | MessageBody.Notice text -> MessageContent.Notice(textPreview text)
+
+        { session = sessionText message.session
+          id = messageText message.id
+          parent = message.parent |> Option.map messageText
+          sequence = stored.sequence
+          body = body }
 
     /// A task as the protocol carries it, with its host-derived display summary.
-    let taskRecord (context: ProjectionContext) (files: Map<FileRef, int64>) (task: TaskRecord) : TaskSnapshot =
-        let outcome =
+    let taskRecord (context: ProjectionContext) (task: TaskRecord) : TaskSnapshot =
+        let state, outcome =
             match task.state with
-            | TaskState.Done outcome -> Some outcome
-            | _ -> None
-
-        let (FileRef output) = task.output
+            | TaskState.Pending -> TaskRunState.Pending, None
+            | TaskState.WaitingForPermission _
+            | TaskState.WaitingForAnswer -> TaskRunState.Waiting, None
+            | TaskState.Running -> TaskRunState.Running, None
+            | TaskState.Done outcome -> TaskRunState.Done(outcomeRecord outcome), Some outcome
 
         { session = sessionText task.session
           id = taskText task.id
           call_id = task.callId
           name = task.name
           arguments = fst (capped argumentBytes task.arguments)
-          state =
-            match task.state with
-            | TaskState.Pending -> TaskRunState.Pending
-            | TaskState.Waiting -> TaskRunState.Waiting
-            | TaskState.Running -> TaskRunState.Running
-            | TaskState.Done _ -> TaskRunState.Done
-          outcome = outcome |> Option.map (outcomeRecord files)
-          output = output
+          state = state
           started_at_ms = task.startedAt |> Option.map _.ToUnixTimeMilliseconds()
-          finished_at_ms = task.finishedAt |> Option.map _.ToUnixTimeMilliseconds()
           summary = summary context task.name task.arguments outcome }
 
-    /// The chain assistant turn that issued a task's call, newest first.
-    let private issuingTurn (view: SessionView) (task: TaskRecord) =
-        view.chain
-        |> List.tryFindBack (fun stored ->
-            match stored.message.body with
-            | MessageBody.Assistant turn -> turn.calls |> List.exists (fun call -> call.id = task.callId)
-            | _ -> false)
-
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
-    let questionId (view: SessionView) (task: TaskRecord) =
-        issuingTurn view task
-        |> Option.map (fun stored -> callKey stored.message.id task.callId)
+    let questionId (_: SessionView) (task: TaskRecord) =
+        task.turn
+        |> Option.map (fun turn -> callKey turn task.callId)
         |> Option.defaultValue ("task/" + taskText task.id)
 
-    let private question context (view: SessionView) (task: TaskRecord) : QuestionSnapshot =
-        let id = questionId view task
-
-        match Loop.askUser task.arguments with
-        | Ok(text, options) when task.name = "ask_user" ->
-            { id = id
-              text = text
-              options = options }
-        | _ ->
+    let private question context (view: SessionView) (task: TaskRecord) : QuestionSnapshot option =
+        match task.state with
+        | TaskState.WaitingForAnswer ->
+            Loop.askUser task.arguments
+            |> Result.toOption
+            |> Option.map (fun (text, options) ->
+                { id = questionId view task
+                  text = text
+                  options = options })
+        | TaskState.WaitingForPermission directory ->
             let arguments, _ = capped 24_576L task.arguments
 
-            let rules = context.suggest view.session task.name task.arguments
+            let rules = context.suggest (task.session, directory) task.name task.arguments
 
-            { id = id
-              text =
+            let text =
                 "Authorize "
                 + task.name
-                + "?\n"
+                + "?\nWorking directory: "
+                + directory
+                + "\n"
                 + arguments
                 + (match rules with
                    | Some rules -> "\n\nAlways allow adds: " + String.concat ", " rules
                    | None -> "")
-              options = [ denyAnswer; approveAnswer ] @ (if rules.IsSome then [ alwaysAnswer ] else []) }
+
+            Some
+                { id = questionId view task
+                  text = fst (capped (int64 ClientLimits.maxQuestionUtf8Bytes) text)
+                  options = [ denyAnswer; approveAnswer ] @ (if rules.IsSome then [ alwaysAnswer ] else []) }
+        | _ -> None
 
     let runState =
         function
@@ -408,7 +325,7 @@ module internal BackendProjection =
         |> Option.defaultValue ""
 
     /// The context the next request would carry, estimated from the active path.
-    let private estimate (view: SessionView) =
+    let private estimate (context: ProjectionContext) (view: SessionView) =
         let path =
             view.chain
             |> List.map _.message
@@ -424,18 +341,24 @@ module internal BackendProjection =
                 ([], false)
             |> fst
 
-        Context.estimate (Context.build view.session.settings "" [] path)
+        context.estimateContext view.session path
+
+    let binding (settings: Settings) : BindingSnapshot =
+        { model = settings.model
+          reasoning_effort = settings.effort
+          workdir = settings.directory
+          tools = Set.toList settings.tools
+          permission_mode = PermissionModes.ofCore settings.mode }
 
     let snapshot
         context
         (selector: string option)
         (state: SessionState)
+        stepping
         (owner: string option)
         (view: SessionView)
         : SessionSnapshot =
         let session = view.session
-
-        let waiting = view.tasks |> List.filter (fun task -> task.state = TaskState.Waiting)
 
         { instance = context.instance
           session = sessionText session.id
@@ -446,18 +369,14 @@ module internal BackendProjection =
           root = sessionText session.root
           head = session.head |> Option.map messageText
           state = runState state
-          question = waiting |> List.tryHead |> Option.map (question context view)
-          binding =
-            { model = session.settings.model
-              reasoning_effort = session.settings.effort
-              workdir = session.settings.directory
-              tools = Set.toList session.settings.tools
-              permission_mode = PermissionModes.ofCore session.settings.mode }
+          stepping = stepping
+          question = view.tasks |> List.tryPick (question context view)
+          binding = binding session.settings
           budget_limit = session.budget
           tokens_charged = Usage.spent session.spent
           owner_host = owner
           context =
-            { estimated_tokens = Some(estimate view)
+            { estimated_tokens = estimate context view
               window_tokens = context.contextWindow } }
 
     /// How a listing presents a Session: its activity text and priority (0 needs attention, 1 runs, 2 rests).
@@ -466,7 +385,7 @@ module internal BackendProjection =
         | SessionState.WaitingForUser _ ->
             let names =
                 view.tasks
-                |> List.filter (fun task -> task.state = TaskState.Waiting)
+                |> List.filter (fun task -> TaskState.isWaiting task.state)
                 |> List.map _.name
                 |> List.distinct
                 |> String.concat ", "
@@ -518,24 +437,16 @@ module internal BackendProjection =
             | MessageBody.Assistant turn -> turn.calls |> List.exists (fun call -> call.id = callId)
             | _ -> false)
 
-    /// A page of chain messages in `(after, snapshot]`, oldest first, with the tasks they refer to. A record
-    /// filter selects one message, or an assistant turn and the results of one of its calls; a search matches
-    /// message text and keeps the turn that issued a matching result. The cursor continues toward older messages.
-    let page context (view: SessionView) (query: ConversationQuery) : Result<ConversationPage, string> =
+    /// A page of chain messages in `(after, snapshot]`, oldest first, with the tasks they refer to.
+    /// A search matches message text and keeps each matching result's issuing turn.
+    let page context fileLength (view: SessionView) (query: ConversationQuery) : Result<ConversationPage, string> =
         result {
             let! cursor = query.cursor |> traverseOption decodeCursor
 
             let snapshot =
-                cursor
-                |> Option.map _.snapshot
-                |> Option.orElse query.through
-                |> Option.defaultValue view.historyPosition
+                cursor |> Option.map _.snapshot |> Option.defaultValue view.historyPosition
 
-            do!
-                check
-                    (snapshot <= view.historyPosition
-                     && (query.through |> Option.forall ((=) snapshot)))
-                    "History upper boundary is outside the Session history."
+            do! check (snapshot <= view.historyPosition) "History upper boundary is outside the Session history."
 
             do!
                 check
@@ -551,20 +462,6 @@ module internal BackendProjection =
                     && (query.after |> Option.forall (fun after -> stored.sequence > after)))
                 |> Array.ofList
 
-            let recordMatch (stored: StoredMessage) =
-                match query.record with
-                | None -> true
-                | Some record ->
-                    let id = messageText stored.message.id
-
-                    match record.value.Split('/', 2) with
-                    | [| assistant; callId |] ->
-                        id = assistant
-                        || (match stored.message.body with
-                            | MessageBody.Result(reply, _) -> reply = callId
-                            | _ -> false)
-                    | _ -> id = record.value
-
             let textMatch (stored: StoredMessage) =
                 match query.query with
                 | None -> true
@@ -575,7 +472,7 @@ module internal BackendProjection =
             let selected =
                 chain
                 |> Array.mapi (fun index stored ->
-                    if recordMatch stored && textMatch stored then
+                    if textMatch stored then
                         match stored.message.body with
                         | MessageBody.Result(callId, _) when query.query.IsSome ->
                             (issuer chain index callId |> Option.toList) @ [ stored ]
@@ -617,7 +514,7 @@ module internal BackendProjection =
 
                 view.tasks
                 |> List.filter (fun task -> started.Contains task.id || calls.Contains task.callId)
-                |> List.map (taskRecord context view.files)
+                |> List.map (taskRecord context)
 
             let rec build size =
                 let start = max 0 (ending - size)
@@ -625,7 +522,7 @@ module internal BackendProjection =
 
                 let candidate =
                     { snapshot = Some snapshot
-                      messages = messages |> List.map (messageRecord context view.files)
+                      messages = messages |> List.map (messageRecord context fileLength)
                       tasks = tasksOf messages
                       cursor =
                         if start > 0 then
@@ -633,13 +530,15 @@ module internal BackendProjection =
                         else
                             None }
 
-                if fits candidate || size <= 1 then
-                    candidate
+                let candidateFits = fits candidate
+
+                if candidateFits || size <= 1 then
+                    candidate, candidateFits
                 else
                     build (size / 2)
 
-            let built = build query.pageSize
-            do! check (fits built) "Conversation record cannot fit within the notification limit."
+            let built, builtFits = build query.pageSize
+            do! check builtFits "Conversation record cannot fit within the notification limit."
             return built
         }
 
@@ -670,9 +569,8 @@ module internal BackendProjection =
                     | _ -> None)
             | _ -> None)
 
-    /// The full text behind one display field, before any record cap. `entry` names the displayed item, which
-    /// tells a turn's reasoning from its text.
-    let fieldText (view: SessionView) (record: RecordId) (entry: string option) (field: RecordField) =
+    /// The full text behind one record field, before any record cap.
+    let fieldText (view: SessionView) (record: RecordId) (field: RecordField) =
         result {
             let! stored, callId = locate view record
 
@@ -685,9 +583,7 @@ module internal BackendProjection =
                 match callOutcome view stored callId with
                 | Some outcome -> return FieldText.Inline(outcomeText outcome)
                 | None -> return! Error "This call has no result yet."
-            | RecordField.Text, None, MessageBody.Assistant turn when
-                entry |> Option.exists _.EndsWith(":reasoning", StringComparison.Ordinal)
-                ->
+            | RecordField.Reasoning, None, MessageBody.Assistant turn ->
                 return FieldText.Inline(defaultArg turn.reasoning "")
             | RecordField.Text, None, MessageBody.Assistant turn -> return FieldText.Inline(textOf turn.parts)
             | RecordField.Text, None, MessageBody.Input(_, parts) -> return FieldText.Inline(textOf parts)
@@ -698,26 +594,13 @@ module internal BackendProjection =
                 match messageParts stored.message |> List.tryItem index with
                 | Some(Part.Text text) -> return FieldText.Inline text
                 | Some(Part.Saved(reference, _)) -> return FieldText.Stored reference
-                | Some(Part.Image _) -> return! Error "This field contains non-text media; open its content separately."
+                | Some(Part.Image _) -> return! Error "This field contains non-text media."
                 | None -> return! Error "Part index is invalid."
             | _ -> return! Error "This field has no retained text."
         }
 
-    /// The display entry a record read answers with: the one the client named, or the record's own item.
-    let entryOf (view: SessionView) (record: RecordId) (entry: string option) =
-        match entry with
-        | Some entry -> Ok entry
-        | None ->
-            locate view record
-            |> Result.map (fun (stored, callId) ->
-                match callId, stored.message.body with
-                | Some _, _ -> "call:" + record.value
-                | None, MessageBody.Assistant _
-                | None, MessageBody.Summary _ -> "stream:" + turnOf stored.message
-                | None, _ -> "input:" + record.value)
-
     /// A UTF-8 byte range of text that starts and ends on character boundaries.
-    let slice entry field (text: string) (offset: int64) (maximum: int) : Result<RecordTextSlice, string> =
+    let slice record field (text: string) (offset: int64) (maximum: int) : Result<RecordTextSlice, string> =
         result {
             do! check (offset >= 0L && maximum >= 1 && maximum <= 16_384) "Record text bounds are invalid."
             let bytes = Encoding.UTF8.GetBytes text
@@ -742,7 +625,7 @@ module internal BackendProjection =
                     ending <- ending + 1
 
             return
-                { entry = entry
+                { record = record
                   field = field
                   range_start = offset
                   range_end = int64 ending
@@ -750,33 +633,6 @@ module internal BackendProjection =
                   complete = int64 ending = total
                   text = Encoding.UTF8.GetString(bytes, start, ending - start) }
         }
-
-    /// A content reply for bytes read from a stored Session file of `length` bytes at `offset`.
-    let content (reference: string) (media: string) (offset: int64) (bytes: byte array) (length: int64) =
-        let ending = offset + bytes.LongLength
-
-        { ContentSlice.digest = reference
-          media_type = media
-          byte_length = length
-          range_start = offset
-          range_end = ending
-          complete = ending = length
-          text =
-            try
-                Some(UTF8Encoding(false, true).GetString bytes)
-            with :? DecoderFallbackException ->
-                None
-          base64 = Convert.ToBase64String bytes }
-
-    /// The media type of a stored image the chain refers to.
-    let mediaOf (view: SessionView) (reference: string) =
-        view.chain
-        |> List.tryPick (fun stored ->
-            messageParts stored.message
-            |> List.tryPick (function
-                | Part.Image(FileRef file, media) when file = reference -> Some media
-                | _ -> None))
-        |> Option.defaultValue "application/octet-stream"
 
     /// The text of a user input on the active chain, for restoring it to the composer.
     let inputDraft (view: SessionView) (record: RecordId) =

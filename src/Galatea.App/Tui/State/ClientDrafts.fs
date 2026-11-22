@@ -11,73 +11,29 @@ module internal ClientDrafts =
     open ClientState
 
     let recoverMessage target (message: Message) admission (state: ClientSnapshot) =
-        if message.context_only then
-            state
-        elif state.drafts.recovered.ContainsKey message.id then
-            { state with
-                drafts =
-                    { state.drafts with
-                        recovered =
-                            state.drafts.recovered
-                            |> Map.change message.id (Option.map (fun draft -> { draft with admission = admission })) } }
-        elif isRestored message.id state then
-            state
-        else
-            let submitted = state.drafts.submitted.TryFind message.id
+        let id = message.id
 
-            let editor, clearedVersion =
-                submitted
-                |> Option.bind _.editor
-                |> Option.defaultValue (TextEditor(message.text), -1L)
+        match state.drafts.TryFind id with
+        | Some(PromptDraft.Submitted(original, clearedVersion)) ->
+            let editor = original |> Option.defaultWith (fun () -> TextEditor message.text)
+            let key = EditorKey.Message target
+            let current = state.interaction.editor key
 
-            let markRecovered state =
-                { state with
-                    drafts =
-                        { state.drafts with
-                            submitted =
-                                state.drafts.submitted
-                                |> Map.change
-                                    message.id
-                                    (Option.map (fun draft -> { draft with recoveryPresented = true })) } }
-
-            let key = (EditorKey.composer target false)
-            let current = state.interaction.editors.TryFind key
-
-            let canRestore =
-                state.conversations.ContainsKey target
-                && (current
-                    |> Option.exists (fun value ->
-                        value.Version = clearedVersion && value.Text = "" && clearedVersion >= 0L))
-
-            if canRestore then
-                let interaction =
-                    { state.interaction with
-                        editors = state.interaction.editors.Add(key, editor) }
-
-                { state with interaction = interaction } |> markRecovered
+            if current.Length = 0 && (clearedVersion |> Option.forall ((=) current.Version)) then
+                { ClientEditors.set key editor state with
+                    drafts = state.drafts.Remove id }
             else
-                { state with
-                    drafts =
-                        { state.drafts with
-                            recovered =
-                                state.drafts.recovered.Add(
-                                    message.id,
-                                    { target = target
-                                      text = message.text
-                                      editor = editor
-                                      admission = admission }
-                                ) } }
-                |> markRecovered
+                let draft =
+                    { target = target
+                      editor = editor
+                      admission = admission }
 
-    let markRetainedAdmission id admission (drafts: Map<string, RetainedNewerDraft>) =
-        drafts
-        |> Map.change
-            id
-            (Option.map (fun retained ->
-                { retained with
-                    recovered =
-                        { retained.recovered with
-                            admission = admission } }))
+                { state with
+                    drafts = state.drafts.Add(id, PromptDraft.Recovered draft) }
+        | Some(PromptDraft.Recovered draft) ->
+            { state with
+                drafts = state.drafts.Add(id, PromptDraft.Recovered { draft with admission = admission }) }
+        | None -> state
 
     let messageReason target (state: ClientSnapshot) =
         if not state.connected then
@@ -90,14 +46,7 @@ module internal ClientDrafts =
         else
             None
 
-    let beginMessage
-        (target: string)
-        (id: string)
-        (text: string)
-        (origin: MessageOrigin)
-        (capture: ShellCapture option)
-        (state: ClientSnapshot)
-        =
+    let beginMessage (target: string) (id: string) (text: string) (origin: MessageOrigin) (state: ClientSnapshot) =
         let contextOnly = origin.shellDisplayId.IsSome
 
         match state.conversations.TryFind target, messageReason target state with
@@ -135,7 +84,7 @@ module internal ClientDrafts =
                  match pending.request with
                  | Request.Message _ -> 1
                  | _ -> 0))
-            + (state.queued |> Map.toSeq |> Seq.sumBy (snd >> List.length))
+            + (state.conversations |> Map.values |> Seq.sumBy (fun view -> view.queued.Length))
             >= messageAdmissionLimit
             ->
             { state with
@@ -171,8 +120,7 @@ module internal ClientDrafts =
                         )
                   text = text
                   attachments = []
-                  context_only = contextOnly
-                  capture = capture }
+                  context_only = contextOnly }
 
             let label =
                 if contextOnly then
@@ -191,10 +139,12 @@ module internal ClientDrafts =
 
             let next, effects =
                 if creating then
-                    let waiting = next.queued.TryFind target |> Option.defaultValue []
-
-                    { next with
-                        queued = next.queued.Add(target, waiting @ [ { message = message; origin = origin } ]) },
+                    change
+                        target
+                        (fun view ->
+                            { view with
+                                queued = view.queued @ [ { message = message; origin = origin } ] })
+                        next,
                     []
                 elif contextOnly then
                     sendBackground target None (RequestContext.Message origin) (Request.Message message) next
@@ -223,75 +173,47 @@ module internal ClientDrafts =
 
                 { next with
                     feedback = feedback
-                    drafts =
-                        { next.drafts with
-                            submitted =
-                                next.drafts.submitted.Add(
-                                    id,
-                                    { editor = None
-                                      recoveryPresented = false }
-                                ) } },
+                    drafts = next.drafts.Add(id, PromptDraft.Submitted(None, None)) },
                 effects
 
     let confirmAdmission id (pending: PendingRequest) (state: ClientSnapshot) =
-        let wasRestored = isRestored id state
+        let restored = admissionUnknown id state && not (state.drafts.ContainsKey id)
 
-        let state =
-            ClientPanels.reply pending id (fun panel -> { panel with request = None }) state
+        let next = ClientPanels.complete pending id state
 
-        let next =
-            { state with
-                pending = state.pending.Remove id
-                messageOrder = state.messageOrder |> List.filter ((<>) id)
-                drafts =
-                    { state.drafts with
-                        submitted = state.drafts.submitted.Remove id
-                        recovered =
-                            state.drafts.recovered
-                            |> Map.change
-                                id
-                                (Option.map (fun draft ->
-                                    { draft with
-                                        admission = AdmissionState.Accepted }))
-                        retainedNewer = markRetainedAdmission id AdmissionState.Accepted state.drafts.retainedNewer }
-                feedback =
-                    if wasRestored then
-                        ClientFeedback.progress
-                            "Admission confirmed. The restored draft remains in the composer; review it before sending again."
-                            state.feedback
-                    else
-                        state.feedback }
-
-        next
+        { next with
+            pending = next.pending.Remove id
+            messageOrder = next.messageOrder |> List.filter ((<>) id)
+            drafts = next.drafts.Remove id
+            feedback =
+                if restored then
+                    ClientFeedback.progress
+                        "Admission confirmed. Review the restored draft before sending again."
+                        next.feedback
+                else
+                    next.feedback }
 
     let submitDraft id target editorKey text editorVersion (state: ClientSnapshot) =
-        let next, effects = beginMessage target id text MessageOrigin.Composer None state
+        let state = resolveLocal ClientOperation.Message state
+        let next, effects = beginMessage target id text MessageOrigin.Composer state
 
         let accepted =
             next.pending.ContainsKey id
-            || (next.queued.TryFind target
-                |> Option.exists (List.exists (fun queued -> queued.message.id = id)))
+            || (next.conversations[target].queued
+                |> List.exists (fun queued -> queued.message.id = id))
 
         if accepted then
             let editor = state.interaction.editor editorKey
 
-            let next, submittedEditor =
+            let next, submittedEditor, clearedVersion =
                 if editor.Version = editorVersion && editor.Text = text then
-                    let cleared = updateEditor editorKey (fun current -> current.Replace "") next
-                    cleared, (editor, cleared.interaction.editors[editorKey].Version)
+                    let cleared = editor.Replace ""
+                    updateEditor editorKey (fun _ -> cleared) next, editor, Some cleared.Version
                 else
-                    next, (TextEditor(text), -1L)
+                    next, TextEditor text, None
 
             { next with
-                drafts =
-                    { next.drafts with
-                        submitted =
-                            next.drafts.submitted
-                            |> Map.change
-                                id
-                                (Option.map (fun draft ->
-                                    { draft with
-                                        editor = Some submittedEditor })) } },
+                drafts = next.drafts.Add(id, PromptDraft.Submitted(Some submittedEditor, clearedVersion)) },
             effects
         else
             next, effects
@@ -326,100 +248,26 @@ module internal ClientDrafts =
             []
 
     let restoreRecovered id (state: ClientSnapshot) =
-        match state.drafts.recovered.TryFind id with
-        | None ->
-            { state with
-                feedback = localFeedback ClientOperation.Recovery "Recovered message is unavailable." state },
-            []
-        | Some recovered when recovered.admission = AdmissionState.Accepted ->
-            { state with
-                feedback =
-                    ClientFeedback.progress
-                        ("Admission was confirmed. The message is already in the Session history.")
-                        state.feedback },
-            []
-        | Some recovered ->
-            let key = (EditorKey.composer recovered.target false)
+        match state.drafts.TryFind id with
+        | Some(PromptDraft.Recovered draft) ->
+            let key = EditorKey.Message draft.target
 
-            match state.conversations.TryFind recovered.target with
-            | None ->
-                { state with
-                    feedback =
-                        localFeedback ClientOperation.Recovery "The originating conversation is unavailable." state },
+            if (state.interaction.editor key).Length = 0 then
+                { ClientEditors.set key draft.editor state with
+                    drafts = state.drafts.Remove id
+                    feedback = ClientFeedback.progress "Recovered message restored." state.feedback },
                 []
-            | Some _ when
-                state.drafts.retainedNewer
-                |> Map.exists (fun _ retained -> retained.recovered.target = recovered.target)
-                ->
-                { state with
-                    feedback =
-                        localFeedback
-                            ClientOperation.Recovery
-                            ("Return the retained newer draft before restoring another message.")
-                            state },
-                []
-            | Some _ ->
-                let newer =
-                    { recovered = recovered
-                      editor = state.interaction.editor key }
-
-                { state with
-                    interaction =
-                        { state.interaction with
-                            editors = state.interaction.editors.Add(key, recovered.editor) }
-                    drafts =
-                        { state.drafts with
-                            recovered = state.drafts.recovered.Remove id
-                            retainedNewer = state.drafts.retainedNewer.Add(id, newer) }
-                    feedback =
-                        ClientFeedback.progress
-                            ("Recovered message restored. The newer draft can be returned.")
-                            state.feedback },
-                []
-
-    let returnNewerDraft id (state: ClientSnapshot) =
-        match state.drafts.retainedNewer.TryFind id with
-        | None ->
-            { state with
-                feedback = localFeedback ClientOperation.Recovery "The newer draft is unavailable." state },
-            []
-        | Some retained ->
-            let key = (EditorKey.composer retained.recovered.target false)
-
-            match state.conversations.TryFind retained.recovered.target with
-            | None ->
-                { state with
-                    feedback =
-                        localFeedback ClientOperation.Recovery "The originating conversation is unavailable." state },
-                []
-            | Some _ ->
-                let current = state.interaction.editor key
-
-                let recovered =
-                    { retained.recovered with
-                        text = current.Text
-                        editor = current }
-
-                let next = state
-
-                { next with
-                    interaction =
-                        { next.interaction with
-                            editors = next.interaction.editors.Add(key, retained.editor) }
-                    drafts =
-                        { next.drafts with
-                            recovered = next.drafts.recovered.Add(id, recovered)
-                            retainedNewer = next.drafts.retainedNewer.Remove id }
-                    feedback =
-                        ClientFeedback.progress
-                            ("Newer draft returned. The recovered message remains available.")
-                            next.feedback },
-                []
+            else
+                validationFailed
+                    ClientOperation.Recovery
+                    "The composer has a draft. Copy the recovered message or clear the composer first."
+                    state
+        | _ -> validationFailed ClientOperation.Recovery "Recovered message is unavailable." state
 
     let copyRecovered id (state: ClientSnapshot) =
-        match state.drafts.recovered.TryFind id with
-        | Some recovered -> state, [ ClientEffect.Copy recovered.text ]
-        | None ->
+        match state.drafts.TryFind id with
+        | Some(PromptDraft.Recovered draft) -> state, [ ClientEffect.Copy(draft.target, draft.editor.Text) ]
+        | _ ->
             { state with
                 feedback = localFeedback ClientOperation.Recovery "Recovered message is unavailable." state },
             []

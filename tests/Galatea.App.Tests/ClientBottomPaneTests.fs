@@ -77,8 +77,6 @@ let tests =
                 <| fun _ ->
                     let opened, _ =
                         ClientTransition.update
-                            80
-                            24
                             (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Help))
                             (draft "Question")
 

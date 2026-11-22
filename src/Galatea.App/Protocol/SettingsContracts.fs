@@ -1,8 +1,8 @@
 namespace Galatea.Protocol
 
 open System
+open System.Collections.Generic
 open System.Text.Json
-open System.Text.Json.Nodes
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
@@ -82,8 +82,7 @@ module SettingsWire =
           ``local.root``: JsonElement }
 
 module SettingEdit =
-    let private node name value =
-        name, JsonSerializer.SerializeToNode value
+    let private node name value = name, HostJson.serializeToNode value
 
     let field =
         function
@@ -138,7 +137,8 @@ module SettingEdit =
         | "context_window" -> nullable number |> Result.map SettingEdit.ContextWindow
         | "max_tokens" -> nullable number |> Result.map SettingEdit.MaxTokens
         | "reasoning_effort" -> nullable text |> Result.map SettingEdit.ReasoningEffort
-        | _ -> nullable text |> Result.map SettingEdit.LocalRoot
+        | "local.root" -> nullable text |> Result.map SettingEdit.LocalRoot
+        | _ -> Error(path + " is not a known field")
 
     /// Decodes the `values` object. Edits keep the order in which the document wrote them.
     let decode (values: JsonElement) : Result<SettingEdit list, string> =
@@ -199,30 +199,45 @@ module SettingsRequest =
             [ "get", get; "set_defaults", setDefaults; "capabilities", capabilities ]
             root
 
-    let toJson id request =
-        let root = JsonObject()
-        JsonOut.text root "kind" "settings"
-        JsonOut.text root "id" id
-        JsonOut.text root "operation" (operation request |> SettingsOperation.name)
+    let encode id request =
+        let kind = "settings"
+        let name = operation request |> SettingsOperation.name
 
         match request with
-        | SettingsRequest.Get workdir -> JsonOut.optText root "workdir" workdir
+        | SettingsRequest.Get workdir ->
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  operation = name
+                  workdir = workdir }
+                : SettingsWire.Get
+            )
         | SettingsRequest.SetDefaults(version, edits) ->
-            JsonOut.text root "expected_version" version
-            let values = JsonObject()
+            let values = Dictionary<_, _>(StringComparer.Ordinal)
 
             for edit in edits do
                 let name, value = SettingEdit.field edit
                 values.Add(name, value)
 
-            root["values"] <- values
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  operation = name
+                  expected_version = version
+                  values = HostJson.serializeToElement values }
+                : SettingsWire.SetDefaults
+            )
         | SettingsRequest.Capabilities query ->
-            JsonOut.text root "session_id" query.session_id
-            JsonOut.text root "query" query.query
-            JsonOut.int32 root "page_size" query.page_size
-            JsonOut.optText root "cursor" query.cursor
-
-        root
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  operation = name
+                  session_id = query.session_id
+                  query = Some query.query
+                  cursor = query.cursor
+                  page_size = Some(int64 query.page_size) }
+                : SettingsWire.Capabilities
+            )
 
 type ProviderSettings =
     { kind: ProviderKind
@@ -250,43 +265,5 @@ type SettingsSnapshot =
       project: ProjectSettings option
       model_choices: string list
       reasoning_choices: string list
-      reasoning_free_text: bool
       local: LocalSettings
       restart_required: bool }
-
-module SettingsSnapshot =
-    open ReplyChecks
-
-    let private positive (path: string) (name: string) (value: int64) =
-        check (value >= 1L) (at path name + " must be positive.")
-        |> Result.map (fun () -> value)
-
-    let private provider (path: string) (settings: ProviderSettings) : Result<ProviderSettings, string> =
-        result {
-            let! _ = nonBlank path "model" settings.model
-            let! _ = positive path "context_window" settings.context_window
-            let! _ = positive path "max_tokens" settings.max_tokens
-            return settings
-        }
-
-    let private snapshot (value: SettingsSnapshot) : Result<SettingsSnapshot, string> =
-        result {
-            let! _ = nonBlank "$" "version" value.version
-            let! _ = provider "$.saved" value.saved
-            let! _ = provider "$.effective" value.effective
-
-            let! _ =
-                value.project
-                |> traverseOption (fun project ->
-                    result {
-                        let! _ = nonBlank "$.project" "workdir" project.workdir
-                        let! _ = nonBlank "$.project" "model" project.model
-                        return project
-                    })
-
-            return value
-        }
-
-    /// Decodes a settings reply. Error paths start at `$`.
-    let decode (root: JsonElement) : Result<SettingsSnapshot, string> =
-        wire<SettingsSnapshot> "$" root |> Result.bind snapshot

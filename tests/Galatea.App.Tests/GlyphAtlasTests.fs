@@ -39,38 +39,50 @@ let tests =
                       Expect.isTrue (glyph.Coverage |> Array.exists ((<>) 0uy)) "visible selected character"
           testCase "format preserves lower rows and rejects incompatible or malformed records"
           <| fun _ ->
+              let headerSize = 12
+              let stride = 144
+              let secondRecord = headerSize + stride
               let encoded = GlyphAtlas.encode fixture
+
+              let headerWord offset =
+                  BinaryPrimitives.ReadUInt32LittleEndian(encoded.AsSpan(offset, 4))
+
+              Expect.equal (headerWord 0) 0x414C5447u "atlas magic"
+              Expect.equal (headerWord 4) (uint32 fixture.Length) "record count"
+              Expect.equal (headerWord 8) (uint32 stride) "record stride"
+              Expect.equal encoded.Length (headerSize + fixture.Length * stride) "12-byte header followed by records"
               Expect.sequenceEqual (GlyphAtlas.decode encoded) fixture "bottom row survives"
 
               for bytes in
                   [ [||]
-                    encoded[..14]
+                    encoded[.. headerSize - 2]
                     encoded[.. encoded.Length - 2]
                     Array.append encoded [| 0uy |]
+                    Array.concat [ encoded[..3]; [| 2uy; 0uy; 0uy; 0uy |]; encoded[4..] ]
                     Array.zeroCreate (GlyphAtlas.MaximumBytes + 1) ] do
                   rejects bytes
 
               for offset, value in
                   [ 0, 0u
+                    4, 0u
                     4, 1u
                     4, 3u
-                    8, 0u
-                    8, UInt32.MaxValue
-                    12, 80u
-                    16, 0u
-                    20, 2u
-                    24, 16u
-                    28, 8u
-                    160, 32u
-                    160, 0xd800u
-                    160, 0x200du
-                    160, 0x301u ] do
+                    4, UInt32.MaxValue
+                    8, 80u
+                    headerSize, 0u
+                    headerSize + 4, 2u
+                    headerSize + 8, 16u
+                    headerSize + 12, 8u
+                    secondRecord, 32u
+                    secondRecord, 0xd800u
+                    secondRecord, 0x200du
+                    secondRecord, 0x301u ] do
                   let changed = Array.copy encoded
                   BinaryPrimitives.WriteUInt32LittleEndian(changed.AsSpan(offset, 4), value)
                   rejects changed
 
               let changed = Array.copy encoded
-              changed[32] <- 1uy
+              changed[headerSize + 16] <- 1uy
               rejects changed
 
               for glyphs in
@@ -93,16 +105,13 @@ let tests =
                   Expect.isFalse (GlyphAtlas.isIndependentScalar cp) "not an independent character"
 
               Expect.isTrue (GlyphAtlas.isIndependentScalar (int 'A')) "letters remain valid scalars"
-          testCase "worker rejects unadmitted wide and combining codepoints"
+          testCase "worker frame decoding requires the requested cell count"
           <| fun _ ->
               let bytes = Array.zeroCreate<byte> 20
               BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), 0x2580u)
               use valid = WorkerProtocol.decodeFrame 1 1 bytes
-              Expect.equal valid.Words[0] 0x2580u "admitted character"
+              Expect.equal valid.Words[0] 0x2580u "packed glyph is preserved"
 
-              for cp in [ 0x004fu; 0x2584u; 0x4e00u; 0x301u; 0x200du; 0x1f600u ] do
-                  BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0, 4), cp)
-
-                  Expect.throwsT<InvalidDataException>
-                      (fun () -> use frame = WorkerProtocol.decodeFrame 1 1 bytes in ())
-                      "unadmitted frame character" ]
+              Expect.throwsT<InvalidDataException>
+                  (fun () -> use frame = WorkerProtocol.decodeFrame 1 2 bytes in ())
+                  "truncated cell data" ]

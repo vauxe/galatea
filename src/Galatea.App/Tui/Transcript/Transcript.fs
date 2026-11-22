@@ -12,12 +12,9 @@ type private SelectedSpan =
       region: TranscriptRegion
       start: int
       finish: int
-      source: string
+      source: ClientText
       visibleRanges: (int * int) list
-      displayCopy: string option
-      observedLength: int
-      appendedFragments: string list
-      trailingElement: string option }
+      displayCopy: string option }
 
 type private TranscriptSelection =
     { anchor: TranscriptPosition
@@ -34,13 +31,20 @@ type TranscriptBookmark =
           horizontal: int
           keyboardSelecting: bool }
 
+type private CachedTranscriptEntry =
+    { entry: TranscriptEntry
+      width: int
+      spineRole: SpineRole
+      prepared: TranscriptPrepared
+      rows: TranscriptRow list }
+
 /// Immutable reading snapshot. Layout rows and their cache are derived values.
 type private TranscriptSnapshot =
     { entries: TranscriptEntry list
       entryIndex: Map<string, TranscriptEntry>
       entryOrder: Map<string, int>
       rowIndex: IReadOnlyDictionary<string, struct (int * int)>
-      cache: Map<string, TranscriptEntry * int * TranscriptPrepared * TranscriptRow list * Lazy<TranscriptAppendState>>
+      cache: IReadOnlyDictionary<string, CachedTranscriptEntry>
       rows: TranscriptRow array
       width: int
       height: int
@@ -51,8 +55,7 @@ type private TranscriptSnapshot =
       cursor: TranscriptPosition option
       keyboardSelecting: bool
       horizontal: int
-      layoutDirty: bool
-      sourceChange: (string -> TranscriptSourceChange) option }
+      layoutDirty: bool }
 
 module private TranscriptSnapshot =
     let empty =
@@ -60,7 +63,7 @@ module private TranscriptSnapshot =
           entryIndex = Map.empty
           entryOrder = Map.empty
           rowIndex = Dictionary<string, struct (int * int)>()
-          cache = Map.empty
+          cache = Dictionary<string, CachedTranscriptEntry>()
           rows = [||]
           width = 80
           height = 20
@@ -71,30 +74,9 @@ module private TranscriptSnapshot =
           cursor = None
           keyboardSelecting = false
           horizontal = 0
-          layoutDirty = true
-          sourceChange = None }
+          layoutDirty = true }
 
-/// A short-lived update workspace; it never escapes a state transition.
-type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
-    let mutable entries = snapshot.entries
-    let mutable entryIndex = snapshot.entryIndex
-    let mutable entryOrder = snapshot.entryOrder
-    let mutable rowIndex = snapshot.rowIndex
-    let mutable cache = snapshot.cache
-    let mutable rows = snapshot.rows
-    let mutable width = snapshot.width
-    let mutable height = snapshot.height
-    let mutable top = snapshot.top
-    let mutable follow = snapshot.follow
-    let mutable anchor = snapshot.anchor
-    let mutable selection = snapshot.selection
-    let mutable cursor = snapshot.cursor
-    let mutable keyboardSelecting = snapshot.keyboardSelecting
-    let mutable horizontal = snapshot.horizontal
-    let mutable layoutDirty = snapshot.layoutDirty
-    let mutable sourceChange = snapshot.sourceChange
-
-    let findEntry id = entryIndex.TryFind id
+    let findEntry snapshot id = snapshot.entryIndex.TryFind id
 
     let rowPosition (row: TranscriptRow) =
         if row.sourceStart < 0 then
@@ -106,13 +88,13 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 { entryId = row.entryId
                   offset = row.FirstSource |> Option.defaultValue row.sourceStart }
 
-    let entryRows id =
-        match rowIndex.TryGetValue id with
-        | true, struct (first, count) -> ArraySegment(rows, first, count)
+    let entryRows snapshot id =
+        match snapshot.rowIndex.TryGetValue id with
+        | true, struct (first, count) -> ArraySegment(snapshot.rows, first, count)
         | _ -> ArraySegment.Empty
 
-    let findRow (position: TranscriptPosition) =
-        match rowIndex.TryGetValue position.EntryId with
+    let findRow snapshot (position: TranscriptPosition) =
+        match snapshot.rowIndex.TryGetValue position.EntryId with
         | false, _ -> None
         | true, struct (first, count) ->
             let mutable found = None
@@ -120,7 +102,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
             let mutable index = first
 
             while index < first + count && found.IsNone do
-                let row = rows[index]
+                let row = snapshot.rows[index]
 
                 if row.style = DetailHeader then
                     header <- Some index
@@ -129,7 +111,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 | TranscriptPosition.Summary source when
                     row.style = DetailHeader
                     && (row.cells
-                        |> List.exists (fun cell ->
+                        |> Array.exists (fun cell ->
                             cell.sourceStart <= source.offset && source.offset <= cell.sourceEnd))
                     ->
                     found <- Some index
@@ -145,23 +127,27 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
 
             found |> Option.orElse header
 
-    let relayout () =
-        if layoutDirty then
-            // Retire removed entries once per presented revision, not once
-            // for each source notification in a burst.
-            let ids = entries |> List.map _.id |> Set.ofList
-            cache <- cache |> Map.filter (fun id _ -> ids.Contains id)
+    let private latestTop rows height = max 0 (Array.length rows - height)
 
-            let oldAnchor =
-                if top >= 0 && top < rows.Length then
-                    Some(rowPosition rows[top])
-                else
-                    anchor
+    let private rowAnchor snapshot top =
+        if top < snapshot.rows.Length then
+            Some(rowPosition snapshot.rows[top])
+        else
+            None
+
+    let relayout snapshot =
+        if not snapshot.layoutDirty then
+            snapshot
+        else
+            let width = snapshot.width
+            let cache = Dictionary<string, CachedTranscriptEntry>(snapshot.entries.Length)
+
+            let oldAnchor = rowAnchor snapshot snapshot.top |> Option.orElse snapshot.anchor
 
             let isSpine (item: TranscriptEntry) =
                 item.kind = Tool || item.kind = Reasoning
 
-            let ordered = entries |> List.toArray
+            let ordered = snapshot.entries |> List.toArray
 
             let spineRole index =
                 if not (isSpine ordered[index]) then
@@ -176,105 +162,84 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                     | true, true -> SpineRole.Middle
                     | true, false -> SpineRole.End
 
-            rows <-
-                ordered
-                |> Array.mapi (fun index entry -> index, entry)
-                |> Array.toList
-                |> List.mapFold
-                    (fun previous (index, entry) ->
+            let conversationBlock (item: TranscriptEntry) =
+                match item.kind with
+                | AssistantMessage
+                | UserMessage
+                | Tool
+                | Reasoning -> true
+                | _ -> false
+
+            let rows = ResizeArray<TranscriptRow>(snapshot.rows.Length)
+            let rowIndex = Dictionary<string, struct (int * int)>(ordered.Length)
+
+            for index = 0 to ordered.Length - 1 do
+                let entry = ordered[index]
+                let role = spineRole index
+
+                let cached =
+                    match snapshot.cache.TryGetValue entry.id with
+                    | true, old when old.entry = entry && old.width = width && old.spineRole = role -> old
+                    | found, old ->
+                        let prepared =
+                            if found && old.entry.kind = entry.kind && old.entry.text = entry.text then
+                                old.prepared
+                            else
+                                TranscriptLayout.prepareCached entry
+
                         let rendered =
-                            match cache.TryFind entry.id with
-                            | Some(old, cachedWidth, _, rendered, _) when old = entry && cachedWidth = width ->
-                                rendered
-                            | cached ->
-                                let prepared, appendState =
-                                    match cached with
-                                    | Some(old, _, prepared, _, appendState) when
-                                        old.text = entry.text && old.kind = entry.kind
-                                        ->
-                                        prepared, appendState
-                                    | _ ->
-                                        TranscriptLayout.prepareCached entry,
-                                        lazy (TranscriptLayout.createAppendState entry.text)
+                            TranscriptLayout.layoutPrepared width entry prepared
+                            |> TranscriptLayout.presentRows width role entry
 
-                                let incremental =
-                                    match cached with
-                                    | Some(old, cachedWidth, _, rendered, oldAppendState) when
-                                        cachedWidth = width
-                                        && not old.complete
-                                        && old.kind <> Source
-                                        && old.kind <> UserMessage
-                                        && old.kind <> Shell
-                                        ->
-                                        TranscriptLayout.layoutAppended
-                                            width
-                                            old
-                                            oldAppendState.Value
-                                            (sourceChange |> Option.map (fun transition -> transition entry.id))
-                                            rendered
-                                            entry
-                                    | _ -> None
+                        { entry = entry
+                          width = width
+                          spineRole = role
+                          prepared = prepared
+                          rows = rendered }
 
-                                let rendered, appendState =
-                                    match incremental with
-                                    | Some(rendered, nextState) -> rendered, lazy nextState
-                                    | None -> TranscriptLayout.layoutPrepared width entry prepared, appendState
+                cache.Add(entry.id, cached)
 
-                                cache <- cache.Add(entry.id, (entry, width, prepared, rendered, appendState))
-                                rendered
+                match cached.rows with
+                | [] -> ()
+                | first :: _ ->
+                    let start = rows.Count
 
-                        let rendered = TranscriptLayout.presentRows width (spineRole index) entry rendered
+                    if index > 0 then
+                        let previous = ordered[index - 1]
 
-                        let conversationBlock (item: TranscriptEntry) =
-                            match item.kind with
-                            | AssistantMessage
-                            | UserMessage
-                            | Tool
-                            | Reasoning -> true
-                            | _ -> false
+                        if
+                            not (isSpine previous && isSpine entry)
+                            && (conversationBlock entry
+                                || conversationBlock previous
+                                || (not (String.IsNullOrWhiteSpace entry.label)
+                                    && not (String.IsNullOrWhiteSpace previous.label)))
+                        then
+                            rows.Add(first.Spacer())
 
-                        let adjacentSpine =
-                            match previous with
-                            | Some prior -> isSpine prior && isSpine entry
-                            | None -> false
+                    rows.AddRange cached.rows
+                    rowIndex.Add(entry.id, struct (start, rows.Count - start))
 
-                        let spaced =
-                            match previous, rendered with
-                            | Some prior, first :: _ when
-                                not adjacentSpine
-                                && (conversationBlock entry
-                                    || conversationBlock prior
-                                    || (not (String.IsNullOrWhiteSpace entry.label)
-                                        && not (String.IsNullOrWhiteSpace prior.label)))
-                                ->
-                                first.Spacer() :: rendered
-                            | _ -> rendered
+            let rows = rows.ToArray()
 
-                        spaced, Some entry)
-                    None
-                |> fst
-                |> List.concat
-                |> List.toArray
+            let laidOut =
+                { snapshot with
+                    rows = rows
+                    rowIndex = rowIndex
+                    cache = cache
+                    layoutDirty = false }
 
-            let index = Dictionary<string, struct (int * int)>()
+            let last = latestTop rows snapshot.height
 
-            for row = 0 to rows.Length - 1 do
-                let id = rows[row].entryId
+            let top =
+                if snapshot.follow then
+                    last
+                else
+                    oldAnchor
+                    |> Option.bind (findRow laidOut)
+                    |> Option.defaultValue snapshot.top
+                    |> min last
 
-                match index.TryGetValue id with
-                | true, struct (first, count) -> index[id] <- struct (first, count + 1)
-                | _ -> index[id] <- struct (row, 1)
-
-            rowIndex <- index
-
-            if follow then
-                top <- max 0 (rows.Length - height)
-            else
-                top <- oldAnchor |> Option.bind findRow |> Option.defaultValue top
-                top <- min top (max 0 (rows.Length - height))
-
-            layoutDirty <- false
-            sourceChange <- None
+            { laidOut with top = top }
 
     let textOf (entry: TranscriptEntry) region =
         match region with
@@ -296,8 +261,8 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
         | TranscriptRegion.Summary -> TranscriptPosition.Summary position
         | TranscriptRegion.Body -> TranscriptPosition.Text position
 
-    let sourcePosition (position: TranscriptPosition) =
-        findEntry position.EntryId
+    let private sourcePosition snapshot (position: TranscriptPosition) =
+        findEntry snapshot position.EntryId
         |> Option.map (fun entry ->
             let source = textOf entry (regionOf position)
             let value = textPosition position
@@ -307,17 +272,28 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 { value with
                     offset = max 0 (min source.Length value.offset) })
 
-    let validPosition (position: TranscriptPosition) =
-        findEntry position.EntryId
-        |> Option.exists (fun entry ->
-            match position with
-            | TranscriptPosition.Summary source ->
-                let summary = TranscriptSummaryLayout.summarySource entry
-                summary <> "" && source.offset >= 0 && source.offset <= summary.Length
-            | TranscriptPosition.Text source -> source.offset >= 0 && source.offset <= entry.text.Length)
+    let private regionSource lookup summaryLookup id region =
+        let lookup =
+            if region = TranscriptRegion.Summary then
+                summaryLookup
+            else
+                lookup
 
-    let captureSelection (anchor: TranscriptPosition) (active: TranscriptPosition) =
-        match sourcePosition anchor, sourcePosition active with
+        lookup id |> Option.map (fun entry -> textOf entry region)
+
+    let validPosition lookup summaryLookup (position: TranscriptPosition) =
+        let region = regionOf position
+
+        regionSource lookup summaryLookup position.EntryId region
+        |> Option.exists (fun source ->
+            (region = TranscriptRegion.Body || source <> "")
+            && position.Offset >= 0
+            && position.Offset <= source.Length)
+
+    let private captureSelection snapshot (anchor: TranscriptPosition) (active: TranscriptPosition) =
+        let entryOrder = snapshot.entryOrder
+
+        match sourcePosition snapshot anchor, sourcePosition snapshot active with
         | Some anchor, Some active ->
             let a, b = entryOrder[anchor.EntryId], entryOrder[active.EntryId]
 
@@ -336,7 +312,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                     active, anchor
 
             let spans =
-                entries
+                snapshot.entries
                 |> List.skip (min a b)
                 |> List.take (abs (a - b) + 1)
                 |> List.collect (fun entry ->
@@ -372,7 +348,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                             else
                                 let visibleSummary =
                                     if region = TranscriptRegion.Summary then
-                                        entryRows entry.id
+                                        entryRows snapshot entry.id
                                         |> Seq.filter (fun row -> row.style = DetailHeader)
                                         |> Seq.collect _.cells
                                         |> Seq.filter (fun cell ->
@@ -390,7 +366,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                             || entry.kind = Compacted)
                                         && not entry.expanded
                                     then
-                                        entryRows entry.id
+                                        entryRows snapshot entry.id
                                         |> Seq.filter (fun row -> row.sourceStart >= 0)
                                         |> Seq.map (fun row -> row.sourceStart, row.sourceEnd)
                                         |> Seq.fold
@@ -417,7 +393,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                               region = region
                                               start = lo
                                               finish = hi
-                                              source = source
+                                              source = ClientText.ofString source
                                               visibleRanges =
                                                 if region = TranscriptRegion.Summary then
                                                     visibleSummary
@@ -428,10 +404,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                                 if region = TranscriptRegion.Summary then
                                                     visibleSummary |> List.map _.copyText |> String.concat "" |> Some
                                                 else
-                                                    None
-                                              observedLength = source.Length
-                                              appendedFragments = []
-                                              trailingElement = None })))
+                                                    None })))
 
             Some
                 { anchor = anchor
@@ -439,386 +412,277 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                   spans = spans }
         | _ -> None
 
-    let trailingElement (text: string) =
-        let mutable offset = 0
-        let mutable last = 0
+    let reconcileSelection lookup summaryLookup validPosition tryAppend (selected: TranscriptSelection) =
+        let printableAscii c = c >= ' ' && c <= '~'
 
-        while offset < text.Length do
-            last <- offset
-            offset <- offset + StringInfo.GetNextTextElementLength(text, offset)
-
-        if last < text.Length then
-            Some(text.Substring last)
-        else
-            None
-
-    let appendSelectionSource (span: SelectedSpan) previousLength (suffix: string) =
-        if previousLength <> span.observedLength then
-            None
-        else
-            let mutable finish = span.finish
-            let mutable nextTrailingElement = None
-
-            if suffix.Length > 0 && span.finish = previousLength && previousLength > 0 then
-                let oldTrailing =
-                    span.trailingElement
-                    |> Option.orElseWith (fun () -> trailingElement span.source)
-
-                match oldTrailing with
-                | Some oldElement ->
-                    let joined = oldElement + suffix
-                    let oldBoundary = oldElement.Length
-                    let boundary = TranscriptMarkdown.snap joined oldBoundary
-
-                    if boundary < oldBoundary then
-                        let elementEnd = boundary + StringInfo.GetNextTextElementLength(joined, boundary)
-                        finish <- previousLength + max 0 (elementEnd - oldBoundary)
-
-                    if finish = previousLength + suffix.Length then
-                        nextTrailingElement <- trailingElement joined
-                | None -> ()
-
-            Some
-                { span with
-                    finish = finish
-                    observedLength = previousLength + suffix.Length
-                    appendedFragments =
-                        if suffix.Length = 0 then
-                            span.appendedFragments
-                        else
-                            suffix :: span.appendedFragments
-                    trailingElement = nextTrailingElement }
-
-    let matchesObservedSource (candidate: string) (span: SelectedSpan) =
-        if
-            candidate.Length < span.observedLength
-            || span.source.Length > span.observedLength
-        then
-            false
-        else
-            let mutable offset = 0
-
-            let mutable matches =
-                String.CompareOrdinal(candidate, offset, span.source, 0, span.source.Length) = 0
-
-            offset <- span.source.Length
-
-            for fragment in List.rev span.appendedFragments do
-                if matches then
-                    matches <-
-                        candidate.Length - offset >= fragment.Length
-                        && String.CompareOrdinal(candidate, offset, fragment, 0, fragment.Length) = 0
-
-                    offset <- offset + fragment.Length
-
-            matches && offset = span.observedLength
-
-    // Keep the original source snapshot and record trusted append fragments.
-    // Unknown transitions use this history for one exact comparison, rather
-    // than rebuilding a full source string on each streamed delta.
-    let reconcileSelectionWith
-        (transition: string -> TranscriptSourceChange)
-        (lookup: string -> TranscriptEntry option)
-        (summaryLookup: string -> TranscriptEntry option)
-        (selected: TranscriptSelection)
-        =
         let spans =
             selected.spans
             |> List.choose (fun span ->
-                if span.region = TranscriptRegion.Summary then
-                    summaryLookup span.entryId
-                    |> Option.filter (fun entry -> TranscriptSummaryLayout.summarySource entry = span.source)
-                    |> Option.map (fun _ -> span)
-                else
-                    match transition span.entryId with
-                    | TranscriptSourceChange.Unchanged -> Some span
-                    | TranscriptSourceChange.Append(previousLength, suffix) ->
-                        appendSelectionSource span previousLength suffix
-                    | TranscriptSourceChange.Unknown ->
-                        lookup span.entryId
-                        |> Option.filter (fun entry -> matchesObservedSource entry.text span)
-                        |> Option.bind (fun entry ->
-                            appendSelectionSource span span.observedLength (entry.text.Substring span.observedLength)))
+                let appended =
+                    if span.region = TranscriptRegion.Body then
+                        tryAppend span.entryId span.source
+                    else
+                        None
 
-        let validEndpoint (position: TranscriptPosition) =
-            match position with
-            | TranscriptPosition.Summary value ->
-                summaryLookup value.entryId
-                |> Option.exists (fun entry ->
-                    let summary = TranscriptSummaryLayout.summarySource entry
-                    summary <> "" && value.offset >= 0 && value.offset <= summary.Length)
-            | TranscriptPosition.Text value ->
-                match transition value.entryId with
-                | TranscriptSourceChange.Unchanged ->
-                    findEntry value.entryId
-                    |> Option.exists (fun entry -> value.offset >= 0 && value.offset <= entry.text.Length)
-                | TranscriptSourceChange.Append(previousLength, _) ->
-                    value.offset >= 0 && value.offset <= previousLength
-                | TranscriptSourceChange.Unknown ->
-                    lookup value.entryId
-                    |> Option.exists (fun entry -> value.offset >= 0 && value.offset <= entry.text.Length)
+                match appended with
+                | Some(next, suffix) when
+                    span.finish < ClientText.length span.source
+                    || String.IsNullOrEmpty suffix
+                    || (printableAscii suffix[0]
+                        && (ClientText.lastCharacter span.source |> Option.exists printableAscii))
+                    ->
+                    Some { span with source = next }
+                | _ ->
+                    let previous = ClientText.materialize span.source
+
+                    match regionSource lookup summaryLookup span.entryId span.region with
+                    | Some source when source = previous -> Some span
+                    | Some source when
+                        span.region = TranscriptRegion.Body
+                        && source.StartsWith(previous, StringComparison.Ordinal)
+                        ->
+                        let finish =
+                            if span.finish = previous.Length then
+                                let boundary = TranscriptMarkdown.snap source span.finish
+
+                                if boundary = span.finish then
+                                    span.finish
+                                else
+                                    boundary + StringInfo.GetNextTextElementLength(source, boundary)
+                            else
+                                span.finish
+
+                        Some
+                            { span with
+                                source = ClientText.ofString source
+                                finish = finish }
+                    | _ -> None)
 
         if
-            validEndpoint selected.anchor
-            && validEndpoint selected.active
-            && spans.Length = selected.spans.Length
+            spans.Length = selected.spans.Length
+            && validPosition selected.anchor
+            && validPosition selected.active
         then
             Some { selected with spans = spans }
         else
             None
 
-    let reconcileSelection (selected: TranscriptSelection) =
-        reconcileSelectionWith (fun _ -> TranscriptSourceChange.Unknown) findEntry findEntry selected
-
-    let selectedSpans () =
-        selection
+    let private selectedSpans snapshot =
+        snapshot.selection
         |> Option.toList
         |> List.collect _.spans
-        |> List.choose (fun span -> findEntry span.entryId |> Option.map (fun entry -> entry, span))
+        |> List.choose (fun span -> findEntry snapshot span.entryId |> Option.map (fun entry -> entry, span))
 
-    let extendSelection position =
-        selection <- selection |> Option.bind (fun saved -> captureSelection saved.anchor position)
+    let private keepCursorInHorizontalView snapshot =
+        match snapshot.cursor with
+        | Some cursor ->
+            match findRow snapshot cursor with
+            | Some index when snapshot.rows[index].horizontal ->
+                let row = snapshot.rows[index]
+                let column, cellWidth = row.ColumnAtSource cursor.Offset
+                let right = column + cellWidth
 
-    let keepCursorInHorizontalView () =
-        match
-            cursor
-            |> Option.bind (fun cur -> findRow cur |> Option.map (fun index -> cur, index))
-        with
-        | Some(cur, index) when rows[index].horizontal ->
-            let row = rows[index]
-            let position = cur.Offset
-            let extent = row.DisplayWidth
-            let column, cellWidth = row.ColumnAtSource position
-            horizontal <- min horizontal (max 0 (max extent (column + cellWidth) - width))
+                let left =
+                    min snapshot.horizontal (max 0 (max row.DisplayWidth right - snapshot.width))
 
-            if column < horizontal then
-                horizontal <- column
-            elif column + cellWidth > horizontal + width then
-                horizontal <- max 0 (column + cellWidth - width)
-        | Some _ -> horizontal <- 0
-        | None -> ()
+                let horizontal =
+                    if column < left then
+                        column
+                    elif right > left + snapshot.width then
+                        max 0 (right - snapshot.width)
+                    else
+                        left
 
-    member _.Entries = entries
+                { snapshot with
+                    horizontal = horizontal }
+            | Some _ -> { snapshot with horizontal = 0 }
+            | None -> snapshot
+        | None -> snapshot
 
-    member _.Rows =
-        relayout ()
-        rows
+    let visibleRows snapshot =
+        Array.sub snapshot.rows snapshot.top (min snapshot.height (snapshot.rows.Length - snapshot.top))
 
-    member _.VisibleRows =
-        relayout ()
-        Array.sub rows top (min height (rows.Length - top))
-
-    member _.Top =
-        relayout ()
-        top
-
-    member _.Follow = follow
-
-    member _.HasNewContent =
-        relayout ()
-        not follow && top + height < rows.Length
-
-    member _.Selection = selection |> Option.map (fun saved -> saved.anchor, saved.active)
-
-    member _.SelectionRanges =
-        selectedSpans ()
-        |> List.choose (fun (entry, span) ->
-            if span.region = TranscriptRegion.Body then
-                Some(entry.id, (span.start, span.finish))
-            else
-                None)
-        |> Map.ofList
-
-    member _.SelectionRegionRanges =
-        selectedSpans ()
+    let selectionRegionRanges snapshot =
+        selectedSpans snapshot
         |> List.collect (fun (entry, span) ->
             if span.region = TranscriptRegion.Summary then
                 span.visibleRanges |> List.map (fun range -> (entry.id, span.region), range)
             else
                 [ (entry.id, span.region), (span.start, span.finish) ])
 
-    member _.Cursor = cursor
-    member _.KeyboardSelecting = keyboardSelecting
-    member _.HorizontalOffset = horizontal
-
-    member _.FocusedEntryId =
-        relayout ()
-
-        cursor
+    let focusedEntryId snapshot =
+        snapshot.cursor
         |> Option.map _.EntryId
-        |> Option.orElseWith (fun () -> if top < rows.Length then Some rows[top].entryId else None)
-
-    member _.AtStart =
-        relayout ()
-        top = 0
-
-    member _.Bookmark() =
-        relayout ()
-
-        { topAnchor =
-            if top < rows.Length then
-                Some(rowPosition rows[top])
+        |> Option.orElseWith (fun () ->
+            if snapshot.top < snapshot.rows.Length then
+                Some snapshot.rows[snapshot.top].entryId
             else
-                anchor
-          cursor = cursor
-          selection = selection
-          follow = follow
-          horizontal = horizontal
-          keyboardSelecting = keyboardSelecting }
+                None)
 
-    member _.RestoreBookmark(saved: TranscriptBookmark) =
-        relayout ()
+    let bookmark snapshot =
+        { topAnchor = rowAnchor snapshot snapshot.top |> Option.orElse snapshot.anchor
+          cursor = snapshot.cursor
+          selection = snapshot.selection
+          follow = snapshot.follow
+          horizontal = snapshot.horizontal
+          keyboardSelecting = snapshot.keyboardSelecting }
 
-        follow <- saved.follow
-        horizontal <- saved.horizontal
-        cursor <- saved.cursor |> Option.filter validPosition
-        selection <- saved.selection |> Option.bind reconcileSelection
+    let restoreBookmark (saved: TranscriptBookmark) snapshot =
+        let snapshot = relayout snapshot
+        let lookup = findEntry snapshot
+        let valid = validPosition lookup lookup
 
-        keyboardSelecting <- saved.keyboardSelecting && selection.IsSome
+        let selection =
+            saved.selection
+            |> Option.bind (reconcileSelection lookup lookup valid (fun _ _ -> None))
 
-        top <-
-            if follow then
-                max 0 (rows.Length - height)
+        let last = latestTop snapshot.rows snapshot.height
+
+        let top =
+            if saved.follow then
+                last
             else
                 saved.topAnchor
-                |> Option.bind findRow
-                |> Option.defaultValue top
+                |> Option.bind (findRow snapshot)
+                |> Option.defaultValue snapshot.top
                 |> max 0
-                |> min (max 0 (rows.Length - height))
+                |> min last
 
-        anchor <-
-            if top < rows.Length then
-                Some(rowPosition rows[top])
-            else
-                None
+        { snapshot with
+            follow = saved.follow
+            horizontal = saved.horizontal
+            cursor = saved.cursor |> Option.filter valid
+            selection = selection
+            keyboardSelecting = saved.keyboardSelecting && selection.IsSome
+            top = top
+            anchor = rowAnchor snapshot top }
+        |> keepCursorInHorizontalView
 
-        keepCursorInHorizontalView ()
-
-    member _.SetEntries(next: TranscriptEntry list, ?reconcileSources: bool) =
-        if next <> entries then
+    let setEntries (next: TranscriptEntry list) snapshot =
+        if next = snapshot.entries then
+            snapshot
+        else
             let sameOrder =
-                List.length next = List.length entries
+                List.length next = List.length snapshot.entries
                 && List.forall2
                     (fun (before: TranscriptEntry) (after: TranscriptEntry) -> before.id = after.id)
-                    entries
+                    snapshot.entries
                     next
 
-            entries <- next
-            entryIndex <- next |> List.map (fun entry -> entry.id, entry) |> Map.ofList
+            let updated =
+                { snapshot with
+                    entries = next
+                    entryIndex = next |> List.map (fun entry -> entry.id, entry) |> Map.ofList
+                    entryOrder =
+                        if sameOrder then
+                            snapshot.entryOrder
+                        else
+                            next |> List.mapi (fun index entry -> entry.id, index) |> Map.ofList
+                    layoutDirty = true }
 
-            if not sameOrder then
-                entryOrder <- next |> List.mapi (fun index entry -> entry.id, index) |> Map.ofList
+            let lookup = findEntry updated
+            let valid = validPosition lookup lookup
 
-            if defaultArg reconcileSources true then
-                selection <- selection |> Option.bind reconcileSelection
+            { updated with
+                selection =
+                    snapshot.selection
+                    |> Option.bind (reconcileSelection lookup lookup valid (fun _ _ -> None))
+                cursor = snapshot.cursor |> Option.filter valid }
 
-            cursor <- cursor |> Option.filter validPosition
-            layoutDirty <- true
-            sourceChange <- None
-
-    member _.SetSourceChange(change: (string -> TranscriptSourceChange) option) = sourceChange <- change
-
-    member _.ReconcileSourceChanges
-        (
-            transition: string -> TranscriptSourceChange,
-            lookup: string -> TranscriptEntry option,
-            summaryLookup: string -> TranscriptEntry option
-        ) =
-        selection <-
-            selection
-            |> Option.bind (reconcileSelectionWith transition lookup summaryLookup)
-
-    member _.Layout(columns, lines) =
+    let layout columns lines snapshot =
         let columns = max 1 columns
         let lines = max 1 lines
-        let widthChanged = width <> columns
-        let heightChanged = height <> lines
+        let widthChanged = snapshot.width <> columns
+        let heightChanged = snapshot.height <> lines
 
-        if widthChanged then
-            width <- columns
-            layoutDirty <- true
+        let sized =
+            { snapshot with
+                width = columns
+                height = lines
+                layoutDirty = snapshot.layoutDirty || widthChanged }
 
-        if heightChanged then
-            height <- lines
+        let positioned =
+            if heightChanged && not sized.layoutDirty then
+                let last = latestTop sized.rows lines
+                let top = if sized.follow then last else min sized.top last
 
-        if heightChanged && not layoutDirty then
-            top <-
-                if follow then
-                    max 0 (rows.Length - height)
-                else
-                    min top (max 0 (rows.Length - height))
-
-            anchor <-
-                if top < rows.Length then
-                    Some(rowPosition rows[top])
-                else
-                    None
-
-        relayout ()
-
-        if widthChanged then
-            keepCursorInHorizontalView ()
-
-    member _.Scroll(delta) =
-        relayout ()
-        top <- max 0 (min (max 0 (rows.Length - height)) (top + delta))
-        follow <- top + height >= rows.Length
-
-        anchor <-
-            if top < rows.Length then
-                Some(rowPosition rows[top])
+                { sized with
+                    top = top
+                    anchor = rowAnchor sized top }
             else
-                None
+                relayout sized
 
-    member _.JumpToLatest() =
-        relayout ()
-        follow <- true
-        top <- max 0 (rows.Length - height)
+        if widthChanged then
+            keepCursorInHorizontalView positioned
+        else
+            positioned
 
-    member _.Reveal(entryId: string) =
-        relayout ()
+    let scroll delta snapshot =
+        let snapshot = relayout snapshot
+
+        let top =
+            max 0 (min (latestTop snapshot.rows snapshot.height) (snapshot.top + delta))
+
+        { snapshot with
+            top = top
+            follow = top + snapshot.height >= snapshot.rows.Length
+            anchor = rowAnchor snapshot top }
+
+    let jumpToLatest snapshot =
+        let snapshot = relayout snapshot
+
+        { snapshot with
+            follow = true
+            top = latestTop snapshot.rows snapshot.height }
+
+    let reveal entryId snapshot =
+        let snapshot = relayout snapshot
 
         match
-            rows
+            snapshot.rows
             |> Array.tryFindIndex (fun row -> row.entryId = entryId && not (row.IsEmpty && row.sourceStart < 0))
         with
-        | None -> false
+        | None -> snapshot
         | Some index ->
-            top <- min index (max 0 (rows.Length - height))
-            follow <- top + height >= rows.Length
-            anchor <- Some(rowPosition rows[top])
-            cursor <- Some(rowPosition rows[index])
-            keepCursorInHorizontalView ()
-            true
+            let top = min index (latestTop snapshot.rows snapshot.height)
 
-    member _.ScrollHorizontal(delta) =
-        relayout ()
+            { snapshot with
+                top = top
+                follow = top + snapshot.height >= snapshot.rows.Length
+                anchor = rowAnchor snapshot top
+                cursor = Some(rowPosition snapshot.rows[index]) }
+            |> keepCursorInHorizontalView
+
+    let scrollHorizontal delta snapshot =
+        let snapshot = relayout snapshot
 
         let longest =
-            rows
-            |> Array.skip top
-            |> Array.truncate height
+            snapshot.rows
+            |> Array.skip snapshot.top
+            |> Array.truncate snapshot.height
             |> Array.filter _.horizontal
             |> Array.fold (fun longest row -> max longest row.DisplayWidth) 0
 
-        horizontal <- max 0 (min (max 0 (longest - width)) (horizontal + delta))
+        { snapshot with
+            horizontal = max 0 (min (max 0 (longest - snapshot.width)) (snapshot.horizontal + delta)) }
 
     /// Resolve a link from the displayed cell, not a nearby source offset or trailing blank.
-    member _.LinkAt(column, line) =
-        relayout ()
-        let index = top + line
+    let linkAt column line snapshot =
+        let index = snapshot.top + line
+        let rows = snapshot.rows
+        let width = snapshot.width
 
         if
             column < 0
             || column >= width
             || line < 0
-            || line >= height
+            || line >= snapshot.height
             || index >= rows.Length
         then
             None
         else
             let row = rows[index]
-            let left = if row.horizontal then horizontal else 0
+            let left = if row.horizontal then snapshot.horizontal else 0
 
             row.VisibleCells(left, width)
             |> Seq.tryPick (fun (x, cell) ->
@@ -827,9 +691,9 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 else
                     None)
 
-    member _.HitTest(column, line) =
-        relayout ()
-        let index = top + line
+    let hitTest column line snapshot =
+        let index = snapshot.top + line
+        let rows = snapshot.rows
 
         if index < 0 || index >= rows.Length then
             None
@@ -840,7 +704,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
             None
         elif rows[index].sourceStart < 0 then
             let row = rows[index]
-            let cells = row.cells |> List.toArray
+            let cells = row.cells
             let mutable x = 0
             let mutable hit = None
 
@@ -866,7 +730,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 hit
         else
             let row = rows[index]
-            let target = max 0 (column + if row.horizontal then horizontal else 0)
+            let target = max 0 (column + if row.horizontal then snapshot.horizontal else 0)
             let result = row.SourceAtColumn target
 
             Some(
@@ -875,11 +739,11 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                       offset = result }
             )
 
-    member this.HitTestAfter(column, line) =
-        this.HitTest(column, line)
+    let hitTestAfter column line snapshot =
+        hitTest column line snapshot
         |> Option.map (function
             | TranscriptPosition.Summary position ->
-                match findEntry position.entryId with
+                match findEntry snapshot position.entryId with
                 | None -> TranscriptPosition.Summary position
                 | Some entry ->
                     let summary = TranscriptSummaryLayout.summarySource entry
@@ -892,7 +756,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
 
                     TranscriptPosition.Summary { position with offset = finish }
             | TranscriptPosition.Text position ->
-                match findEntry position.entryId with
+                match findEntry snapshot position.entryId with
                 | None -> TranscriptPosition.Text position
                 | Some entry ->
                     let finish =
@@ -904,44 +768,57 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
 
                     TranscriptPosition.Text
                         { position with
-                            offset = min rows[top + line].sourceEnd finish })
+                            offset = min snapshot.rows[snapshot.top + line].sourceEnd finish })
 
-    member _.BeginSelectionAt(position) =
-        selection <- captureSelection position position
-        cursor <- sourcePosition position
-        follow <- false
+    let beginSelection position (snapshot: TranscriptSnapshot) =
+        { snapshot with
+            selection = captureSelection snapshot position position
+            cursor = sourcePosition snapshot position
+            follow = false }
 
-    member _.ExtendSelectionAt(position) =
-        extendSelection position
-        cursor <- sourcePosition position
+    let extendSelection position (snapshot: TranscriptSnapshot) =
+        { snapshot with
+            selection =
+                snapshot.selection
+                |> Option.bind (fun saved -> captureSelection snapshot saved.anchor position)
+            cursor = sourcePosition snapshot position }
 
-    member this.BeginSelection(position: TextPosition) =
-        this.BeginSelectionAt(TranscriptPosition.Text position)
+    let clearSelection (snapshot: TranscriptSnapshot) =
+        { snapshot with
+            selection = None
+            keyboardSelecting = false }
 
-    member this.ExtendSelection(position: TextPosition) =
-        this.ExtendSelectionAt(TranscriptPosition.Text position)
+    let setCursor position (snapshot: TranscriptSnapshot) =
+        let lookup = findEntry snapshot
 
-    member _.ClearSelection() =
-        selection <- None
-        keyboardSelecting <- false
+        { snapshot with
+            cursor = Some position |> Option.filter (validPosition lookup lookup) }
 
-    member _.SetCursor(position) =
-        cursor <- Some position |> Option.filter validPosition
-
-    member _.ToggleKeyboardSelection() =
-        if keyboardSelecting then
-            keyboardSelecting <- false
+    let private viewportPosition snapshot =
+        if snapshot.rows.Length = 0 then
+            None
         else
-            keyboardSelecting <- true
+            Some(rowPosition snapshot.rows[min snapshot.top (snapshot.rows.Length - 1)])
 
-            if cursor.IsNone && rows.Length > 0 then
-                cursor <- Some(rowPosition rows[min top (rows.Length - 1)])
+    let toggleKeyboardSelection snapshot =
+        if snapshot.keyboardSelecting then
+            { snapshot with
+                keyboardSelecting = false }
+        else
+            let cursor =
+                snapshot.cursor |> Option.orElseWith (fun () -> viewportPosition snapshot)
 
-            cursor |> Option.iter (fun pos -> selection <- captureSelection pos pos)
+            { snapshot with
+                keyboardSelecting = true
+                cursor = cursor
+                selection =
+                    match cursor with
+                    | Some position -> captureSelection snapshot position position
+                    | None -> snapshot.selection }
 
-    member _.SelectWord(position: TranscriptPosition) =
-        match findEntry position.EntryId with
-        | None -> ()
+    let selectWord (position: TranscriptPosition) snapshot =
+        match findEntry snapshot position.EntryId with
+        | None -> snapshot
         | Some entry ->
             let source = textOf entry (regionOf position)
             let mutable start = min source.Length (max 0 position.Offset)
@@ -953,21 +830,23 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
             while finish < source.Length && Char.IsLetterOrDigit source[finish] do
                 finish <- finish + 1
 
-            start <- TranscriptMarkdown.snap source start
-            finish <- TranscriptMarkdown.snap source finish
-
             let at offset =
                 atRegion
                     (regionOf position)
                     { entryId = position.EntryId
                       offset = offset }
 
-            selection <- captureSelection (at start) (at finish)
-            cursor <- Some(at finish)
+            let first = at (TranscriptMarkdown.snap source start)
+            let last = at (TranscriptMarkdown.snap source finish)
 
-    member _.HitDisclosure(column, line) =
-        relayout ()
-        let index = top + line
+            { snapshot with
+                selection = captureSelection snapshot first last
+                cursor = Some last }
+
+    let hitDisclosure column line snapshot =
+        let index = snapshot.top + line
+        let rows = snapshot.rows
+        let width = snapshot.width
 
         if column < 0 || index < 0 || index >= rows.Length then
             None
@@ -984,8 +863,8 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 row.style = DetailHeader
                 && row.kind = Compacted
                 && column < row.DisplayWidth
-                && entries
-                   |> List.exists (fun entry -> entry.id = row.entryId && not (String.IsNullOrEmpty entry.text))
+                && (findEntry snapshot row.entryId
+                    |> Option.exists (fun entry -> not (String.IsNullOrEmpty entry.text)))
             then
                 Some row.entryId
             elif
@@ -1016,88 +895,106 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
             else
                 None
 
-    member this.MoveToStart() =
-        relayout ()
-        follow <- false
-        top <- 0
+    let moveToStart snapshot =
+        let snapshot = relayout snapshot
+        let rows = snapshot.rows
 
-        if rows.Length > 0 then
+        let start =
+            { snapshot with
+                follow = false
+                top = 0 }
+
+        if rows.Length = 0 then
+            start
+        else
             let firstSelectable =
                 rows
-                |> Array.tryFind (fun r -> r.sourceStart >= 0 || r.FirstSource.IsSome)
+                |> Array.tryFind (fun row -> row.sourceStart >= 0 || row.FirstSource.IsSome)
                 |> Option.defaultValue rows[0]
 
-            cursor <- Some(rowPosition firstSelectable)
-            keepCursorInHorizontalView ()
+            { start with
+                cursor = Some(rowPosition firstSelectable) }
+            |> keepCursorInHorizontalView
 
-    member this.MoveToEnd() =
-        this.JumpToLatest()
+    let moveToEnd snapshot =
+        let snapshot = jumpToLatest snapshot
+        let rows = snapshot.rows
 
-        if rows.Length > 0 then
+        if rows.Length = 0 then
+            snapshot
+        else
             let row = rows[rows.Length - 1]
 
-            cursor <-
-                Some(
-                    if row.sourceEnd < 0 then
-                        TranscriptPosition.Summary
-                            { entryId = row.entryId
-                              offset =
-                                (findEntry row.entryId
-                                 |> Option.map (fun entry -> (TranscriptSummaryLayout.summarySource entry).Length)
-                                 |> Option.defaultValue 0) }
-                    else
-                        TranscriptPosition.Text
-                            { entryId = row.entryId
-                              offset = row.sourceEnd }
-                )
+            let position =
+                if row.sourceEnd < 0 then
+                    TranscriptPosition.Summary
+                        { entryId = row.entryId
+                          offset =
+                            findEntry snapshot row.entryId
+                            |> Option.map (fun entry -> (TranscriptSummaryLayout.summarySource entry).Length)
+                            |> Option.defaultValue 0 }
+                else
+                    TranscriptPosition.Text
+                        { entryId = row.entryId
+                          offset = row.sourceEnd }
 
-            keepCursorInHorizontalView ()
+            { snapshot with cursor = Some position } |> keepCursorInHorizontalView
 
-    member this.MoveHorizontal(delta, extend) =
-        relayout ()
+    let private scrollRowIntoView row snapshot =
+        if row < snapshot.top then
+            scroll (row - snapshot.top) snapshot
+        elif row >= snapshot.top + snapshot.height then
+            scroll (row - snapshot.top - snapshot.height + 1) snapshot
+        else
+            snapshot
+
+    let private scrollToPosition position snapshot =
+        match findRow snapshot position with
+        | Some row -> scrollRowIntoView row snapshot
+        | None -> snapshot
+
+    let private moveSelection extend current position snapshot =
+        let selection =
+            if extend || snapshot.keyboardSelecting then
+                captureSelection
+                    snapshot
+                    (snapshot.selection |> Option.map _.anchor |> Option.defaultValue current)
+                    position
+            else
+                snapshot.selection
+
+        { snapshot with
+            selection = selection
+            cursor = Some position }
+
+    let moveHorizontal delta extend snapshot =
+        let snapshot = relayout snapshot
 
         let current =
-            cursor
-            |> Option.orElseWith (fun () ->
-                if rows.Length > 0 then
-                    Some(rowPosition rows[min top (rows.Length - 1)])
-                else
-                    None)
+            snapshot.cursor |> Option.orElseWith (fun () -> viewportPosition snapshot)
 
         match current with
         | Some(TranscriptPosition.Summary source as currentPosition) when
-            (findEntry source.entryId
+            (findEntry snapshot source.entryId
              |> Option.exists (fun entry ->
                  source.offset < (TranscriptSummaryLayout.summarySource entry).Length
                  || delta < 0))
             ->
-            findEntry source.entryId
-            |> Option.iter (fun entry ->
-                let summary = TranscriptSummaryLayout.summarySource entry
-                let mutable offset = source.offset
+            let entry = snapshot.entryIndex[source.entryId]
+            let summary = TranscriptSummaryLayout.summarySource entry
+            let mutable offset = source.offset
 
-                for _ = 1 to abs delta do
-                    if delta > 0 && offset < summary.Length then
-                        offset <- offset + StringInfo.GetNextTextElementLength(summary, offset)
-                    elif delta < 0 && offset > 0 then
-                        offset <- TranscriptMarkdown.snap summary (offset - 1)
+            for _ = 1 to abs delta do
+                if delta > 0 && offset < summary.Length then
+                    offset <- offset + StringInfo.GetNextTextElementLength(summary, offset)
+                elif delta < 0 && offset > 0 then
+                    offset <- TranscriptMarkdown.snap summary (offset - 1)
 
-                let next = TranscriptPosition.Summary { source with offset = offset }
+            let next = TranscriptPosition.Summary { source with offset = offset }
 
-                if extend || keyboardSelecting then
-                    selection <-
-                        captureSelection (selection |> Option.map _.anchor |> Option.defaultValue currentPosition) next
-
-                cursor <- Some next
-
-                findRow next
-                |> Option.iter (fun row ->
-                    if row < top then
-                        this.Scroll(row - top)
-                    elif row >= top + height then
-                        this.Scroll(row - top - height + 1)))
+            snapshot |> moveSelection extend currentPosition next |> scrollToPosition next
         | Some current ->
-            let content = entryRows current.EntryId
+            let content = entryRows snapshot current.EntryId
             let mutable offset = current.Offset
 
             let mutable header =
@@ -1117,7 +1014,7 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
 
                     if row.sourceStart >= 0 then
                         if header then
-                            candidate <- row.SourceBoundaries |> Seq.tryHead
+                            candidate <- Some(defaultArg row.FirstSource row.sourceEnd)
                         elif
                             (direction > 0 && row.sourceEnd > offset)
                             || (direction < 0 && row.sourceStart < offset)
@@ -1132,59 +1029,46 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                     header <- false
                 | None -> ()
 
-            if not header then
+            if header then
+                snapshot
+            else
                 let position =
-                    { entryId = current.EntryId
-                      offset = offset }
+                    TranscriptPosition.Text
+                        { entryId = current.EntryId
+                          offset = offset }
 
-                if extend || keyboardSelecting then
-                    selection <-
-                        captureSelection
-                            (selection |> Option.map _.anchor |> Option.defaultValue current)
-                            (TranscriptPosition.Text position)
+                snapshot
+                |> moveSelection extend current position
+                |> keepCursorInHorizontalView
+                |> scrollToPosition position
+        | None -> snapshot
 
-                cursor <- Some(TranscriptPosition.Text position)
-                keepCursorInHorizontalView ()
+    let moveCursor delta extend snapshot =
+        let snapshot = relayout snapshot
 
-                findRow (TranscriptPosition.Text position)
-                |> Option.iter (fun row ->
-                    if row < top then
-                        this.Scroll(row - top)
-                    elif row >= top + height then
-                        this.Scroll(row - top - height + 1))
-        | None -> ()
-
-    member this.MoveCursor(delta, extend) =
-        relayout ()
-
-        if rows.Length > 0 then
+        if snapshot.rows.Length = 0 then
+            snapshot
+        else
             let current =
-                cursor |> Option.defaultValue (rowPosition rows[min top (rows.Length - 1)])
+                snapshot.cursor
+                |> Option.defaultValue (rowPosition snapshot.rows[min snapshot.top (snapshot.rows.Length - 1)])
 
-            let row = findRow current |> Option.defaultValue 0
-            let next = min (rows.Length - 1) (max 0 (row + delta))
-            let position = rowPosition rows[next]
+            let row = findRow snapshot current |> Option.defaultValue 0
+            let next = min (snapshot.rows.Length - 1) (max 0 (row + delta))
+            let position = rowPosition snapshot.rows[next]
 
-            if extend || keyboardSelecting then
-                selection <- captureSelection (selection |> Option.map _.anchor |> Option.defaultValue current) position
+            snapshot
+            |> moveSelection extend current position
+            |> keepCursorInHorizontalView
+            |> scrollRowIntoView next
 
-            cursor <- Some position
-            keepCursorInHorizontalView ()
-
-            if next < top then
-                this.Scroll(next - top)
-            elif next >= top + height then
-                this.Scroll(next - top - height + 1)
-
-    member _.SelectedText =
-        relayout ()
-
-        selectedSpans ()
+    let selectedText snapshot =
+        selectedSpans snapshot
         |> List.map (fun (entry, span) ->
             if span.region = TranscriptRegion.Summary then
                 span.displayCopy |> Option.defaultValue ""
             else
-                entryRows entry.id
+                entryRows snapshot entry.id
                 |> Seq.filter (fun row ->
                     row.sourceStart >= 0
                     && row.sourceEnd >= span.start
@@ -1201,60 +1085,19 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
         |> List.filter ((<>) "")
         |> String.concat "\n\n"
 
-    member _.SelectedMarkdown =
-        selectedSpans ()
-        |> List.map (fun (entry, span) ->
-            match span.displayCopy with
-            | Some display -> display
-            | None -> entry.text.Substring(span.start, span.finish - span.start))
-        |> String.concat "\n\n"
-
-    member _.Snapshot(?prepare: bool) =
-        if defaultArg prepare true then
-            relayout ()
-
-        { entries = entries
-          entryIndex = entryIndex
-          entryOrder = entryOrder
-          rowIndex = rowIndex
-          cache = cache
-          rows = rows
-          width = width
-          height = height
-          top = top
-          follow = follow
-          anchor = anchor
-          selection = selection
-          cursor = cursor
-          keyboardSelecting = keyboardSelecting
-          horizontal = horizontal
-          layoutDirty = layoutDirty
-          sourceChange = sourceChange }
-
 /// Per-conversation reading state. Each operation returns a replacement value;
 /// reading or drawing a snapshot never changes it.
-type TranscriptState
-    private
-    (
-        snapshot: TranscriptSnapshot,
-        pendingEntries: Lazy<TranscriptEntry list> option,
-        pendingSourceChange: (string -> TranscriptSourceChange) option
-    ) =
-    // Both projection and geometry are derived. Replacing a pending projection
-    // keeps the last prepared snapshot, not a chain of unpresented revisions.
+type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy<TranscriptEntry list> option) =
+    // Keep the last prepared snapshot across unpresented revisions.
     let source =
         lazy
             (match pendingEntries with
              | None -> snapshot
-             | Some entries ->
-                 let working = TranscriptUpdate(snapshot)
-                 working.SetEntries(entries.Value, reconcileSources = pendingSourceChange.IsNone)
-                 working.SetSourceChange pendingSourceChange
-                 working.Snapshot(prepare = false))
+             | Some entries -> TranscriptSnapshot.setEntries entries.Value snapshot)
 
-    let prepared = lazy (TranscriptUpdate(source.Value).Snapshot())
+    let prepared = lazy (TranscriptSnapshot.relayout source.Value)
 
-    new() = TranscriptState(TranscriptSnapshot.empty, None, None)
+    new() = TranscriptState(TranscriptSnapshot.empty, None)
 
     member private _.Basis =
         if prepared.IsValueCreated then prepared.Value
@@ -1267,12 +1110,10 @@ type TranscriptState
         else
             source.Value
 
-    member private _.Read = TranscriptUpdate(prepared.Value)
+    member private _.Read = prepared.Value
 
-    member private this.Change(action: TranscriptUpdate -> unit) =
-        let working = TranscriptUpdate(this.Current)
-        action working
-        TranscriptState(working.Snapshot(prepare = false), None, None)
+    member private this.Change update =
+        TranscriptState(update this.Current, None)
 
     member internal this.SetEntriesDeferred
         (
@@ -1280,109 +1121,53 @@ type TranscriptState
             ?lookup: string -> TranscriptEntry option,
             ?summaryLookup: string -> TranscriptEntry option,
             ?validCursor: TranscriptPosition -> bool,
-            ?sourceChange: string -> TranscriptSourceChange
+            ?tryAppend: string -> ClientText -> (ClientText * string) option
         ) =
         let basis = this.Basis
-        let lookupEntry = defaultArg lookup (fun _ -> None)
-        let lookupSummary = defaultArg summaryLookup lookupEntry
 
-        let pendingSourceChange =
-            sourceChange
-            |> Option.map (fun getChange ->
-                let changes = Dictionary<string, TranscriptSourceChange>()
+        match lookup with
+        | Some lookup ->
+            let lookupSummary = defaultArg summaryLookup lookup
 
-                fun id ->
-                    match changes.TryGetValue id with
-                    | true, change -> change
-                    | _ ->
-                        let change = getChange id
-                        changes.Add(id, change)
-                        change)
+            let valid =
+                defaultArg validCursor (TranscriptSnapshot.validPosition lookup lookupSummary)
 
-        match pendingSourceChange, validCursor with
-        | Some transition, _ when basis.selection.IsSome || basis.cursor.IsSome ->
-            let cursorIsValid position =
-                match validCursor, position with
-                | Some isValid, _ -> isValid position
-                | None, TranscriptPosition.Summary source ->
-                    lookupSummary source.entryId
-                    |> Option.exists (fun entry ->
-                        let summary = TranscriptSummaryLayout.summarySource entry
-                        summary <> "" && source.offset >= 0 && source.offset <= summary.Length)
-                | None, TranscriptPosition.Text source ->
-                    match transition source.entryId with
-                    | TranscriptSourceChange.Unchanged ->
-                        basis.entryIndex.TryFind source.entryId
-                        |> Option.exists (fun entry -> source.offset >= 0 && source.offset <= entry.text.Length)
-                    | TranscriptSourceChange.Append(previousLength, _) ->
-                        source.offset >= 0 && source.offset <= previousLength
-                    | TranscriptSourceChange.Unknown ->
-                        lookupEntry source.entryId
-                        |> Option.exists (fun entry -> source.offset >= 0 && source.offset <= entry.text.Length)
-
-            let working = TranscriptUpdate(basis)
-            working.ReconcileSourceChanges(transition, lookupEntry, lookupSummary)
-            let validated = working.Snapshot(prepare = false)
-
+            // Reconcile before coalescing, so a later revision cannot revive an invalidated selection.
             TranscriptState(
                 { basis with
-                    selection = validated.selection
-                    cursor = basis.cursor |> Option.filter cursorIsValid },
-                Some entries,
-                pendingSourceChange
+                    selection =
+                        basis.selection
+                        |> Option.bind (
+                            TranscriptSnapshot.reconcileSelection
+                                lookup
+                                lookupSummary
+                                valid
+                                (defaultArg tryAppend (fun _ _ -> None))
+                        )
+                    cursor = basis.cursor |> Option.filter valid },
+                Some entries
             )
-        | _, Some isValid when basis.selection.IsNone ->
-            TranscriptState(
-                { basis with
-                    cursor = basis.cursor |> Option.filter isValid },
-                Some entries,
-                pendingSourceChange
-            )
-        | _ when basis.selection.IsSome || basis.cursor.IsSome ->
-            match lookup with
-            | Some lookup ->
-                // Validate interaction sources immediately, without projecting unrelated history.
-                let ids =
-                    [ yield! basis.cursor |> Option.toList |> List.map _.EntryId
-                      match basis.selection with
-                      | Some selection ->
-                          yield selection.anchor.EntryId
-                          yield selection.active.EntryId
-                          yield! selection.spans |> List.map _.entryId
-                      | None -> () ]
-                    |> List.distinct
+        | None when basis.selection.IsSome || basis.cursor.IsSome -> this.SetEntries entries.Value
+        | None -> TranscriptState(basis, Some entries)
 
-                let working = TranscriptUpdate(basis)
-                working.SetEntries(ids |> List.choose lookup)
-                let validated = working.Snapshot(prepare = false)
+    member this.Entry(id) =
+        TranscriptSnapshot.findEntry this.Current id
 
-                TranscriptState(
-                    { basis with
-                        selection = validated.selection
-                        cursor = validated.cursor },
-                    Some entries,
-                    pendingSourceChange
-                )
-            | None -> this.SetEntries entries.Value
-        | _ -> TranscriptState(basis, Some entries, pendingSourceChange)
-
-    member this.Entry(id) = this.Current.entryIndex.TryFind id
     member this.Entries = this.Current.entries
-    member this.Rows = this.Read.Rows |> Array.copy
-    member this.VisibleRows = this.Read.VisibleRows
-    member this.Top = this.Read.Top
+    member this.Rows = this.Read.rows
+    member this.VisibleRows = TranscriptSnapshot.visibleRows this.Read
+    member this.Top = this.Read.top
     member this.Follow = this.Basis.follow
-    member this.HasNewContent = this.Read.HasNewContent
-    member this.Selection = this.Read.Selection
-    member this.SelectionRanges = this.Read.SelectionRanges
-    member this.SelectionRegionRanges = this.Read.SelectionRegionRanges
-    member this.Cursor = this.Read.Cursor
-    member this.KeyboardSelecting = this.Read.KeyboardSelecting
-    member this.HorizontalOffset = this.Read.HorizontalOffset
-    member this.FocusedEntryId = this.Read.FocusedEntryId
-    member this.AtStart = this.Read.AtStart
-    member this.SelectedText = this.Read.SelectedText
-    member this.SelectedMarkdown = this.Read.SelectedMarkdown
+
+    member this.Selection =
+        this.Read.selection |> Option.map (fun saved -> saved.anchor, saved.active)
+
+    member this.SelectionRegionRanges = TranscriptSnapshot.selectionRegionRanges this.Read
+    member this.Cursor = this.Read.cursor
+    member this.HorizontalOffset = this.Read.horizontal
+    member this.FocusedEntryId = TranscriptSnapshot.focusedEntryId this.Read
+    member this.AtStart = this.Read.top = 0
+    member this.SelectedText = TranscriptSnapshot.selectedText this.Read
 
     /// Parse only when a code-copy action is requested. Cursor positions are
     /// source offsets, so display decoration and wrapping do not affect lookup.
@@ -1391,8 +1176,7 @@ type TranscriptState
 
         match current.cursor with
         | Some(TranscriptPosition.Text position) ->
-            current.entries
-            |> List.tryFind (fun entry -> entry.id = position.entryId && entry.kind <> Source)
+            TranscriptSnapshot.findEntry current position.entryId
             |> Option.bind (fun entry ->
                 let parsed = Markdown.Parse(entry.text, TranscriptMarkdown.pipeline)
 
@@ -1412,20 +1196,31 @@ type TranscriptState
                 parsed |> Seq.tryPick find)
         | _ -> None
 
-    member this.Bookmark() = this.Read.Bookmark()
-    member this.LinkAt(column, line) = this.Read.LinkAt(column, line)
-    member this.HitTest(column, line) = this.Read.HitTest(column, line)
-    member this.HitTestAfter(column, line) = this.Read.HitTestAfter(column, line)
-    member this.HitDisclosure(column, line) = this.Read.HitDisclosure(column, line)
+    member this.Bookmark() = TranscriptSnapshot.bookmark this.Read
+
+    member this.LinkAt(column, line) =
+        TranscriptSnapshot.linkAt column line this.Read
+
+    member this.HitTest(column, line) =
+        TranscriptSnapshot.hitTest column line this.Read
+
+    member this.HitTestAfter(column, line) =
+        TranscriptSnapshot.hitTestAfter column line this.Read
+
+    member this.HitDisclosure(column, line) =
+        TranscriptSnapshot.hitDisclosure column line this.Read
 
     member this.RestoreBookmark(saved) =
-        this.Change(fun working -> working.RestoreBookmark(saved))
+        this.Change(TranscriptSnapshot.restoreBookmark saved)
 
     member this.SetEntries(entries) =
-        if entries = this.Current.entries then
+        let current = this.Current
+        let updated = TranscriptSnapshot.setEntries entries current
+
+        if obj.ReferenceEquals(current, updated) then
             this
         else
-            this.Change(fun working -> working.SetEntries(entries))
+            TranscriptState(updated, None)
 
     member this.Layout(columns, lines) =
         let current = this.Current
@@ -1437,34 +1232,34 @@ type TranscriptState
         then
             this
         else
-            this.Change(fun working -> working.Layout(columns, lines))
+            this.Change(TranscriptSnapshot.layout columns lines)
 
     member this.Scroll(delta) =
-        this.Change(fun working -> working.Scroll(delta))
+        this.Change(TranscriptSnapshot.scroll delta)
 
     member this.JumpToLatest() =
-        this.Change(fun working -> working.JumpToLatest())
+        this.Change(TranscriptSnapshot.jumpToLatest)
 
     member this.Reveal(entryId) =
-        this.Change(fun working -> working.Reveal(entryId) |> ignore)
+        this.Change(TranscriptSnapshot.reveal entryId)
 
     member this.ScrollHorizontal(delta) =
-        this.Change(fun working -> working.ScrollHorizontal(delta))
+        this.Change(TranscriptSnapshot.scrollHorizontal delta)
 
     member this.BeginSelection(position: TextPosition) =
-        this.Change(fun working -> working.BeginSelection(position))
+        this.Change(TranscriptSnapshot.beginSelection (TranscriptPosition.Text position))
 
     member this.ExtendSelection(position: TextPosition) =
-        this.Change(fun working -> working.ExtendSelection(position))
+        this.Change(TranscriptSnapshot.extendSelection (TranscriptPosition.Text position))
 
     member this.BeginSelectionAt(position: TranscriptPosition) =
-        this.Change(fun working -> working.BeginSelectionAt(position))
+        this.Change(TranscriptSnapshot.beginSelection position)
 
     member this.ExtendSelectionAt(position: TranscriptPosition) =
-        this.Change(fun working -> working.ExtendSelectionAt(position))
+        this.Change(TranscriptSnapshot.extendSelection position)
 
     member this.ClearSelection() =
-        this.Change(fun working -> working.ClearSelection())
+        this.Change(TranscriptSnapshot.clearSelection)
 
     /// Confirmation may release only the selection that initiated the copy.
     member this.ClearCopiedSelection(original: TranscriptState) =
@@ -1473,25 +1268,22 @@ type TranscriptState
         | _ -> this
 
     member this.SetCursor(position) =
-        this.Change(fun working -> working.SetCursor(position))
+        this.Change(TranscriptSnapshot.setCursor position)
 
     member this.ToggleKeyboardSelection() =
-        this.Change(fun working -> working.ToggleKeyboardSelection())
-
-    member this.SelectWord(position: TextPosition) =
-        this.Change(fun working -> working.SelectWord(TranscriptPosition.Text position))
+        this.Change(TranscriptSnapshot.toggleKeyboardSelection)
 
     member this.SelectWordAt(position: TranscriptPosition) =
-        this.Change(fun working -> working.SelectWord(position))
+        this.Change(TranscriptSnapshot.selectWord position)
 
     member this.MoveToStart() =
-        this.Change(fun working -> working.MoveToStart())
+        this.Change(TranscriptSnapshot.moveToStart)
 
     member this.MoveToEnd() =
-        this.Change(fun working -> working.MoveToEnd())
+        this.Change(TranscriptSnapshot.moveToEnd)
 
     member this.MoveHorizontal(delta, extend) =
-        this.Change(fun working -> working.MoveHorizontal(delta, extend))
+        this.Change(TranscriptSnapshot.moveHorizontal delta extend)
 
     member this.MoveCursor(delta, extend) =
-        this.Change(fun working -> working.MoveCursor(delta, extend))
+        this.Change(TranscriptSnapshot.moveCursor delta extend)

@@ -199,6 +199,7 @@ let tests =
                                       preview = "shared"
                                       parent = None
                                       state = SessionRunState.Running
+                                      stepping = true
                                       binding =
                                         { model = "echo"
                                           reasoning_effort = None

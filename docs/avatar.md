@@ -94,14 +94,16 @@ The conversation remains available.
 The renderer starts in a separate process when the first visible frame is requested.
 Model loading and GPU initialization do not block conversation input.
 The avatar reports loading until its first frame arrives.
+The PMX loader requires finite vertex attributes and skin weights, and computes height from the distance between the lowest and highest vertices.
+A model must have positive finite height.
+Repeated texture paths share one decoded image.
 
 ## Material profiles
 
-Profiles cannot exceed one MiB and require `"version": 2`, binding the configuration to exact PMX bytes and explicit material indices:
+Profiles bind to exact PMX bytes and explicit material indices. They cannot exceed one MiB.
 
 ```json
 {
-  "version": 2,
   "model": "Example character",
   "modelSha256": "<64 hexadecimal SHA-256 digits of the PMX file>",
   "lighting": {
@@ -122,7 +124,7 @@ Every material requires one unique zero-based index, its exact name, and a role.
 Repeated names are valid because indices identify materials.
 The digest binds PMX bytes; it does not bind external textures.
 Diagnostic manifests record texture hashes separately.
-Profiles reject unknown fields, duplicate fields, missing or unsupported versions, missing entries, and mismatched asset metadata.
+Profiles reject unknown fields, duplicate fields, missing entries, and mismatched asset metadata.
 
 Roles supply artistic starting values; they do not infer material names or generate control textures.
 Every role supplies defaults for physical and stylized parameters:
@@ -144,7 +146,7 @@ All values must be finite.
 Rotation defaults to zero; coat roughness defaults to 0.2.
 `authoredBlend` mixes the authored Toon/Sphere appearance into physical studio shading.
 
-Version 2 materials also accept optional stylized and microsurface controls:
+Materials also accept optional stylized and microsurface controls:
 - `normalSmooth` (`0` through `1`): blends deformed surface normals toward an eye-centered cranial proxy normal during diffuse and Toon evaluation, suppressing mesh-facet shadows across cheeks and nose bridges (`0.88` default on `face`).
 - `selfShadow` (`0` through `1`): scales shadow-map darkening on the receiver; `face` and `eye` materials additionally suppress coarse depth-map self-acne when a head bone is present so facial lighting relies on smooth SDF and bangs drop shadows.
 - `subsurface` (`0` through `1`) and `subsurfaceColor` (three sRGB components `0` through `1`): add a warm scattering band along the light-to-shade terminator and thin-surface backlight. `face` and `skin` default to `0.32` and `0.28` with `[0.94, 0.30, 0.24]`.
@@ -154,7 +156,7 @@ Version 2 materials also accept optional stylized and microsurface controls:
 - `outlineTint` (`0` through `1`): blends chroma-boosted local surface albedo into both 4× MSAA inverted-hull geometry outlines (extruded along position-welded smooth normals and PMX per-vertex `EdgeScale`) and eight-neighbor internal depth/material crease lines.
 - `seeThrough` (`false`/`true` or `0` through `1`, defaulting to `0` in explicit profiles and `0.28` when `true`): renders front-facing eyebrows and upper eyelashes occluded by front hair (`WGPUCompareFunction_Greater` inside the 4× MSAA pass without depth writes, gated by head-forward and surface-normal view cosines) at controlled premultiplied opacity.
 
-Version 2 materials optionally accept a `toon` object for animation-style diffuse shading:
+Materials optionally accept a `toon` object for animation-style diffuse shading:
 
 ```json
 "toon": {
@@ -219,11 +221,10 @@ Supplying an absolute `.vmd` path loads a bounded MMD Vocaloid Motion Data v1 or
 Alternatively, supplying an absolute JSON profile path binds explicit springs and capsules to exact PMX bytes and bone indices.
 Motion loads before GPU initialization.
 Without it, unbound bones retain their authored rest rotations.
-JSON profiles cannot exceed 128 KiB; unknown fields, duplicate fields, mismatched bone names, and unsupported versions fail loading.
+JSON profiles cannot exceed 128 KiB. Unknown fields, duplicate fields, and mismatched bone names fail loading.
 
 ```json
 {
-  "version": 1,
   "modelSha256": "<64 hexadecimal SHA-256 digits of the PMX file>",
   "springs": [
     { "bone": 2, "name": "Hair", "tip": [0, -1, 0],
@@ -304,6 +305,7 @@ By default the stage renders clean artwork without HUD text (`PAUSED · Space` o
 The rate counts GPU frames; it does not measure physical screen refresh.
 Render duration includes communication with the renderer process; the first frame also includes initialization.
 Set `GALATEA_FRAME_METRICS` to an output file before launch to record frame timing on exit.
+A metrics write failure does not prevent shutdown.
 The recorder retains the last 4096 observations of newly selected avatar frames that produce terminal output.
 Its timestamps end at write completion, not physical presentation.
 It reports median, P95, P99, and maximum durations, including intervals between completed writes.
@@ -355,8 +357,9 @@ Both formats carry pixels at the terminal's logical `CSI 16 t` cell-pixel dimens
 Hit-testing cells still come from the 8×16 sampling grid.
 `FrameOutput` closes DEC mode 2026 synchronized text updates before streaming graphics payloads so terminal sync buffers never overflow mid-frame, deletes Kitty image `42` or repaints uncovered cells to erase Sixel whenever a mode transition, resize, or modal scrim removes the graphic, and wraps bottom-edge Sixel output in `?8452h`/`?8452l` so full-height stages do not scroll the alternate screen.
 The child sends frames to the client through a private pipe restricted to the same user.
+On macOS the pipe uses a short absolute path under `/private/tmp` within the Unix socket address limit.
 Only one frame request can be outstanding; there is no frame request backlog.
-The client validates message lengths, Kitty Base64 or Sixel DCS byte ranges, and cell values before presentation.
+The client checks the frame kind, dimensions, and lengths, and requires each packed glyph to occupy one column. It verifies the PNG signature in Base64 Kitty payloads and requires a nonempty printable ASCII body within the Sixel DCS framing.
 
 Inside the renderer process, the bridge reads character frames asynchronously.
 Pending readback uses nonblocking driver polls with short native sleeps.
@@ -380,6 +383,7 @@ Client cancellation interrupts pipe waiting, including initialization.
 Timeouts, invalid responses, or child exit disable the avatar and initiate child cleanup.
 
 Shutdown cancels pending frame work before requesting renderer disposal.
+If disposal overlaps initialization or frame I/O, it closes the connection and cleans up the worker directly.
 Graceful child exit allows two seconds; forced termination allows another two seconds of exit waiting.
 The client limits its cleanup-task wait to five seconds and reports unsuccessful cleanup as a failure.
 Linux uses a stable pidfd; Windows retains the process handle before authorizing initialization.
@@ -434,7 +438,6 @@ Vertex Morphs apply before deformation.
 CPU camera bounds and GPU color, picking, and shadow passes use the same deformation contract.
 CPU bounds cache each required bone rotation once per pose and skip normal deformation.
 SDEF requires rigid bone transforms; scale, reflection, non-finite controls, and invalid weights fail explicitly.
-The native skinning interface uses a versioned entry point to reject incompatible older binaries.
 Rebuild the native renderer and App together after changing this interface.
 
 PMX uses clockwise front faces.
@@ -456,6 +459,7 @@ Enabled shadows use one 2048-square `Depth32Float` map (16 MiB) and one 2048-squ
 
 The native build generates `studio.bin` from `tools/Avatar/studio-assets.c`.
 App packages this asset beside its shaders.
+The header stores the fixed magic `0x31545347`, the mip-level count, and three zero bytes.
 The renderer loads prefiltered reflections and the BRDF table; it performs no runtime integration.
 The loader rejects missing, malformed, or non-finite data and disables the avatar through the existing failure path.
 Enabled environment textures and their BRDF table use less than 0.5 MiB, excluding driver overhead.
@@ -593,22 +597,21 @@ Unchanged samples reuse their output; material picking updates independently.
 Discrete scene resets and camera jumps exceeding 0.35 radians discard history, while continuous small camera drags retain temporal history.
 Animation, camera movement, and source pixels remain unchanged.
 
-`glyphs.bin` uses little-endian words and a versioned header.
-The header contains magic `0x414C5447`, version `2`, record count, and record stride `144`.
+`glyphs.bin` begins with three little-endian words. They contain magic `0x414C5447`, record count, and record stride `144`.
 Each record contains a Unicode scalar, origin (`0` geometric, `1` imported), width `8`, and height `16`.
 Its remaining 128 bytes contain row-major coverage.
-Both managed and native readers reject other atlas versions and grid dimensions.
+Both managed and native readers validate the header, file length, and grid dimensions.
 Records have strictly increasing codepoints; the first record is an empty U+0020 template.
 The one-MiB file budget bounds allocation and search work; GPU buffer limits also apply.
 
 Managed admission rejects control, format, combining, unassigned, and non-single-column characters.
 Width checks use the same rule as terminal layout.
-Frame decoding accepts only codepoints from the admitted atlas.
+The renderer builds its glyph candidates from the admitted atlas.
 An invalid atlas disables the avatar through the normal renderer failure path.
 
 To update the repertoire, edit `tools/Avatar/curated-font-samples.json`, then run `avatar-glyphs` and rebuild App.
 Restart clients that loaded an earlier atlas.
-The source requires version `2`, width `8`, height `16`, nonempty source attribution, and a `glyphs` array.
+The source requires width `8`, height `16`, nonempty source attribution, and a `glyphs` array.
 Each glyph supplies a hexadecimal `codepoint` and exactly 128 integer coverage values between 0 and 255.
 Records must be ordered and unique, starting with an all-zero U+0020 baseline.
 Other records must contain nonzero coverage and pass scalar, width, and private-use checks.

@@ -12,6 +12,7 @@ let snapshot session : SessionSnapshot =
       preview = ""
       parent = None
       state = SessionRunState.Idle
+      stepping = false
       binding =
         { model = "test"
           reasoning_effort = None
@@ -30,8 +31,6 @@ let snapshot session : SessionSnapshot =
 
 let capabilities session : CapabilityPage =
     { session_id = session
-      version = "fixture"
-      binding = (snapshot session).binding
       entries = []
       cursor = None }
 
@@ -40,39 +39,49 @@ let capabilities session : CapabilityPage =
 let private entryJson (data: JsonElement) =
     let node = (JsonNode.Parse(data.GetRawText()) |> nonNull).AsObject()
 
-    if not (node.ContainsKey "instance") then
-        let defaults =
-            (HostJson.serializeToNode (snapshot "fixture-session") |> nonNull).AsObject()
+    if node.ContainsKey "snapshot" then
+        data
+    else
+        if not (node.ContainsKey "instance") then
+            let defaults =
+                (HostJson.serializeToNode (snapshot "fixture-session") |> nonNull).AsObject()
 
-        for field in node do
-            if field.Key = "binding" && not (isNull field.Value) then
-                for binding in (nonNull field.Value).AsObject() do
-                    (nonNull defaults["binding"])[binding.Key] <- (nonNull binding.Value).DeepClone()
-            else
-                defaults[field.Key] <- (nonNull field.Value).DeepClone()
+            for field in node do
+                if field.Key = "binding" && not (isNull field.Value) then
+                    for binding in (nonNull field.Value).AsObject() do
+                        (nonNull defaults["binding"])[binding.Key] <- (nonNull binding.Value).DeepClone()
+                else
+                    defaults[field.Key] <- (nonNull field.Value).DeepClone()
 
-        node.Clear()
+            node.Clear()
 
-        for field in defaults do
-            node[field.Key] <- (nonNull field.Value).DeepClone()
+            for field in defaults do
+                node[field.Key] <- (nonNull field.Value).DeepClone()
 
-    if not (node.ContainsKey "priority") then
-        node["priority"] <- JsonValue.Create 2L
+        let entry = JsonObject()
 
-    if not (node.ContainsKey "last_activity") then
-        node["last_activity"] <- JsonValue.Create 0L
+        let extract name (fallback: JsonNode | null) =
+            entry[name] <-
+                if node.ContainsKey name then
+                    (nonNull node[name]).DeepClone()
+                else
+                    nonNull fallback
 
-    if not (node.ContainsKey "activity") then
-        node["activity"] <- JsonValue.Create "Idle"
+            node.Remove name |> ignore
 
-    JsonSerializer.SerializeToElement node
+        extract "priority" (JsonValue.Create 2L)
+        extract "last_activity" (JsonValue.Create 0L)
+        extract "activity" (JsonValue.Create "Idle")
+
+        entry["snapshot"] <- node
+        JsonSerializer.SerializeToElement entry
 
 let entry data =
     let value = entryJson data
 
     let page = HostJson.serializeToElement {| entries = [ value ] |}
 
-    match SessionPage.decode page with
+    match HostJson.decode<SessionPage> page with
     | Ok page -> List.exactlyOne page.entries
     | Error error -> failwith error
 
@@ -90,7 +99,7 @@ let sessionPage (data: JsonElement) =
 
         node["entries"] <- JsonArray entries
 
-    JsonSerializer.SerializeToElement node |> SessionPage.decode
+    JsonSerializer.SerializeToElement node |> HostJson.decode<SessionPage>
 
 let notification (kind, id, data: JsonElement) =
     let decoded =
@@ -98,10 +107,10 @@ let notification (kind, id, data: JsonElement) =
         | "sessions" -> sessionPage data |> Result.map (fun page -> Notification.Sessions(id, page))
         | "settings" ->
             if data.TryGetProperty("entries") |> fst then
-                CapabilityPage.decode data
+                HostJson.decode<CapabilityPage> data
                 |> Result.map (fun page -> Notification.Capabilities(id, page))
             else
-                SettingsSnapshot.decode data
+                HostJson.decode<SettingsSnapshot> data
                 |> Result.map (fun snapshot -> Notification.Settings(id, snapshot))
         | "renamed" ->
             match data.TryGetProperty "session" with

@@ -1,46 +1,15 @@
 namespace Galatea.App.Providers
 
 open System
+open System.Buffers
+open System.Globalization
+open System.Numerics
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
 open Galatea.App.Common
-
-/// JSON builders whose arrays hold non-null nodes.
-module internal JsonWrite =
-    let array (values: JsonNode list) : JsonNode =
-        let result = JsonArray()
-
-        for value in values do
-            result.Add value
-
-        result
-
-/// The wire format a provider kind speaks. The stub has none.
-[<RequireQualifiedAccess>]
-type internal Dialect =
-    | Responses
-    | Messages
-    | Chat
-
-module internal Dialect =
-    let ofKind (kind: ProviderKind) =
-        match kind with
-        | ProviderKind.Stub -> None
-        | ProviderKind.Responses
-        | ProviderKind.ChatGpt
-        | ProviderKind.DeepSeekResponses -> Some Dialect.Responses
-        | ProviderKind.Anthropic -> Some Dialect.Messages
-        | ProviderKind.Chat
-        | ProviderKind.DeepSeekChat -> Some Dialect.Chat
-
-    let path =
-        function
-        | Dialect.Responses -> "/responses"
-        | Dialect.Messages -> "/messages"
-        | Dialect.Chat -> "/chat/completions"
 
 /// The model and limits one request uses, resolved from the provider configuration and Session settings.
 type internal RequestModel =
@@ -74,7 +43,7 @@ module internal RequestModel =
                 configuration.model
             else
                 settings.model
-          effort = settings.effort |> Option.orElse configuration.reasoningEffort
+          effort = settings.effort
           maxEventBytes = eventBytes
           maxResponseBytes = totalBytes }
 
@@ -82,28 +51,6 @@ module internal RequestModel =
 
     let endpoint (model: RequestModel) path =
         model.configuration.baseUrl.TrimEnd('/') + path
-
-/// A failed request before the core learns whether output started.
-type internal Fault =
-    { kind: ProviderErrorKind
-      message: string
-      retryAfter: TimeSpan option }
-
-module internal Fault =
-    let create kind message =
-        { kind = kind
-          message = message
-          retryAfter = None }
-
-    let malformed detail =
-        create ProviderErrorKind.Other ("Invalid provider response: " + detail)
-
-    /// A context refusal never started generation, so the core may compact and retry it.
-    let toProviderError (generated: bool) (failure: Fault) : ProviderError =
-        { kind = failure.kind
-          message = failure.message
-          started = generated && failure.kind <> ProviderErrorKind.ContextLimit
-          retryAfter = failure.retryAfter }
 
 /// Streamed text for the core's delta callback.
 type internal Delta = { reasoning: bool; text: string }
@@ -113,30 +60,18 @@ module internal Json =
     let parse (raw: string) =
         StrictJson.parseObject "Provider JSON" raw |> Result.mapError Fault.malformed
 
-    let field (name: string) (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.Object then
-            match value.TryGetProperty name with
-            | true, found -> Some found
-            | _ -> None
-        else
-            None
+    let field = ProviderJson.field
 
     /// A field that is present and not JSON null.
     let present name value =
         field name value
         |> Option.filter (fun found -> found.ValueKind <> JsonValueKind.Null)
 
-    let private stringOf (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.String then
-            value.GetString() |> Option.ofObj
-        else
-            None
-
     let text name value =
         match field name value with
         | None -> Error(Fault.malformed ("Missing " + name))
         | Some found ->
-            stringOf found
+            StrictJson.text found
             |> Option.map Ok
             |> Option.defaultValue (Error(Fault.malformed (name + " must be a JSON string.")))
 
@@ -144,13 +79,12 @@ module internal Json =
         match present name value with
         | None -> Ok None
         | Some found ->
-            stringOf found
+            StrictJson.text found
             |> Option.map (Some >> Ok)
             |> Option.defaultValue (Error(Fault.malformed (name + " must be a JSON string.")))
 
     /// The string field when it is one; other shapes read as absent. Used for classification only.
-    let peekText name value =
-        present name value |> Option.bind stringOf
+    let peekText = ProviderJson.peekText
 
     let required name value =
         field name value
@@ -219,10 +153,10 @@ module internal Json =
 /// Replay data stored in `AssistantTurn.native`: the producing provider kind and model, and the dialect's data.
 [<RequireQualifiedAccess>]
 type internal NativeData =
-    /// Responses output items, each as raw JSON, in output order.
-    | ResponsesItems of string list
-    /// Messages content blocks, each as raw JSON, in order.
-    | MessagesContent of string list
+    /// Responses output items, in output order.
+    | ResponsesItems of JsonElement list
+    /// Messages content blocks, in order.
+    | MessagesContent of JsonElement list
     /// DeepSeek Chat plaintext reasoning.
     | ChatReasoning of string
 
@@ -232,10 +166,13 @@ type internal NativeEnvelope =
       data: NativeData }
 
 module internal Native =
-    let private rawArray (values: string list) =
-        values
-        |> List.map (fun value -> JsonNode.Parse value |> nonNull)
-        |> JsonWrite.array
+    let private rawArray (values: JsonElement list) : JsonNode =
+        let array = JsonArray()
+
+        for value in values do
+            array.Add(ProviderJson.valueNode value)
+
+        array
 
     let encode (model: RequestModel) data =
         let dialect, content =
@@ -251,9 +188,9 @@ module internal Native =
               "data", content ])
             .ToJsonString()
 
-    let private rawItems (value: JsonElement) =
+    let private items (value: JsonElement) =
         if value.ValueKind = JsonValueKind.Array then
-            Some(value.EnumerateArray() |> Seq.map _.GetRawText() |> Seq.toList)
+            Some(value.EnumerateArray() |> Seq.toList)
         else
             None
 
@@ -264,8 +201,8 @@ module internal Native =
         | Ok root ->
             let data =
                 match Json.peekText "dialect" root, Json.field "data" root with
-                | Some "responses", Some value -> rawItems value |> Option.map NativeData.ResponsesItems
-                | Some "messages", Some value -> rawItems value |> Option.map NativeData.MessagesContent
+                | Some "responses", Some value -> items value |> Option.map NativeData.ResponsesItems
+                | Some "messages", Some value -> items value |> Option.map NativeData.MessagesContent
                 | Some "chat", Some value when value.ValueKind = JsonValueKind.String ->
                     value.GetString() |> Option.ofObj |> Option.map NativeData.ChatReasoning
                 | _ -> None
@@ -524,109 +461,143 @@ module internal Calls =
         | :? JsonObject as value -> value
         | _ -> JsonObject()
 
+[<RequireQualifiedAccess>]
+type internal TurnContribution =
+    | Text of string list * native: JsonElement option
+    | Call of id: string * name: string * arguments: string * native: JsonElement option
+    | Reasoning of string list * native: JsonElement option
+    | Rejected of reason: string
+    | Ignored
+
+type internal TurnAccumulator =
+    { parts: string list
+      calls: Calls
+      summaries: string list
+      native: JsonElement list }
+
+module internal TurnAccumulator =
+    let empty =
+        { parts = []
+          calls = Calls.empty
+          summaries = []
+          native = [] }
+
+    let add (acc: TurnAccumulator) contribution =
+        let keep item = Option.toList item @ acc.native
+
+        match contribution with
+        | TurnContribution.Text(texts, item) ->
+            { acc with
+                parts = List.rev texts @ acc.parts
+                native = keep item }
+        | TurnContribution.Call(id, name, arguments, item) ->
+            let calls, accepted = Calls.add id name arguments acc.calls
+
+            { acc with
+                calls = calls
+                native = if accepted then keep item else acc.native }
+        | TurnContribution.Reasoning(summaries, item) ->
+            { acc with
+                summaries = List.rev summaries @ acc.summaries
+                native = keep item }
+        | TurnContribution.Rejected reason ->
+            { acc with
+                calls = Calls.reject reason acc.calls }
+        | TurnContribution.Ignored -> acc
+
+    let toTurnWithNative
+        (model: RequestModel)
+        native
+        fallbackReasoning
+        usage
+        stop
+        (acc: TurnAccumulator)
+        : AssistantTurn =
+        { model = model.model
+          parts = (List.rev acc.parts |> List.map Part.Text) @ Calls.notes acc.calls
+          calls = Calls.toList acc.calls
+          reasoning =
+            Presentation.visibleReasoning (List.rev acc.summaries)
+            |> Option.orElseWith (fun () -> Presentation.visibleReasoning fallbackReasoning)
+          native = native |> Option.map (Native.encode model)
+          usage = usage
+          stop = stop }
+
+    let toTurn model wrapNative fallbackReasoning usage stop (acc: TurnAccumulator) =
+        let native =
+            match acc.native with
+            | [] -> None
+            | items -> Some(wrapNative (List.rev items))
+
+        toTurnWithNative model native fallbackReasoning usage stop acc
+
 module internal Digest =
     let hex (value: string) =
         SHA256.HashData(Encoding.UTF8.GetBytes value) |> Convert.ToHexStringLower
 
-/// Error classification from native error objects, HTTP status, and response headers.
+    // Use exact decimal digits and an exponent so equivalent JSON numbers share a digest.
+    let private number (raw: string) =
+        let exponentIndex = raw.IndexOfAny([| 'E'; 'e' |])
+
+        let mantissa, exponent =
+            if exponentIndex < 0 then
+                raw, BigInteger.Zero
+            else
+                raw.Substring(0, exponentIndex),
+                BigInteger.Parse(raw.AsSpan(exponentIndex + 1), CultureInfo.InvariantCulture)
+
+        let negative = mantissa.StartsWith('-')
+        let separator = mantissa.IndexOf('.')
+        let fractionLength = if separator < 0 then 0 else mantissa.Length - separator - 1
+        let digits = mantissa.Replace(".", "").TrimStart('-', '0')
+        let significant = digits.TrimEnd('0')
+
+        if significant.Length = 0 then
+            "0"
+        else
+            let scale = exponent + bigint (digits.Length - significant.Length - fractionLength)
+            let sign = if negative then "-" else ""
+            sign + significant + "e" + scale.ToString(CultureInfo.InvariantCulture)
+
+    let rec private canonical (writer: Utf8JsonWriter) (node: JsonNode | null) =
+        match node with
+        | null -> writer.WriteNullValue()
+        | :? JsonObject as value ->
+            writer.WriteStartObject()
+
+            for entry in value |> Seq.sortWith (fun a b -> StringComparer.Ordinal.Compare(a.Key, b.Key)) do
+                writer.WritePropertyName entry.Key
+                canonical writer entry.Value
+
+            writer.WriteEndObject()
+        | :? JsonArray as value ->
+            writer.WriteStartArray()
+
+            for item in value do
+                canonical writer item
+
+            writer.WriteEndArray()
+        | value ->
+            match value.GetValueKind() with
+            | JsonValueKind.String -> writer.WriteStringValue(value.GetValue<string>())
+            | JsonValueKind.Number -> writer.WriteRawValue(number (value.ToJsonString()), skipInputValidation = true)
+            | _ -> value.WriteTo writer
+
+    let items (nodes: JsonNode array) =
+        let buffer = ArrayBufferWriter<byte>()
+        use writer = new Utf8JsonWriter(buffer)
+
+        nodes
+        |> Array.map (fun node ->
+            canonical writer node
+            writer.Flush()
+            let digest = SHA256.HashData(buffer.WrittenSpan) |> Convert.ToHexStringLower
+            buffer.ResetWrittenCount()
+            writer.Reset buffer
+            digest)
+
+
 module internal Failures =
-    let responseStatus root =
-        Json.count "status" root
-        |> Option.orElseWith (fun () -> Json.count "status_code" root)
-        |> Option.filter (fun v -> v >= 100L && v <= 599L)
-        |> Option.map int
-
-    let private errorObject (root: JsonElement) =
-        let objectField name value =
-            Json.field name value
-            |> Option.filter (fun found -> found.ValueKind = JsonValueKind.Object)
-
-        objectField "error" root
-        |> Option.orElseWith (fun () -> objectField "response" root |> Option.bind (objectField "error"))
-        |> Option.orElseWith (fun () ->
-            if Json.peekText "type" root = Some "error" then
-                Some root
-            else
-                None)
-
-    /// The failure an error document describes, if it carries an error object.
-    let ofDocument status (requestIdHeader: string option) retryAfter (root: JsonElement) =
-        errorObject root
-        |> Option.map (fun value ->
-            let code = Json.peekText "code" value
-            let kind = Json.peekText "type" value
-            let message = Json.peekText "message" value
-            let blank = Option.forall String.IsNullOrWhiteSpace
-
-            if
-                blank code
-                && blank message
-                && Option.forall (fun k -> String.IsNullOrWhiteSpace k || k = "error") kind
-            then
-                Fault.malformed "Provider error has no type, code, or message."
-            else
-                let detail = Option.defaultValue "Provider returned an error." message
-
-                let requestId =
-                    requestIdHeader
-                    |> Option.orElse (
-                        Json.peekText "request_id" root
-                        |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                    )
-
-                // A usage-limit refusal carries no assumed reset delay.
-                let retryAfter =
-                    if code = Some "subscription_sharing_usage_limit_exceeded" then
-                        None
-                    else
-                        retryAfter
-
-                { kind = ProviderErrors.classify status code kind detail
-                  message = ProviderErrors.describe status code kind requestId retryAfter detail
-                  retryAfter = retryAfter })
-
-    /// An error carried by a stream event or a complete response.
-    let check (root: JsonElement) =
-        match ofDocument (responseStatus root) None None root with
-        | Some failure -> Error failure
-        | None -> Ok()
-
-    /// The delay a response suggests: `retry-after-ms`, then `Retry-After` seconds or date.
-    let retryAfter
-        (now: DateTimeOffset)
-        (milliseconds: string option)
-        (header: Net.Http.Headers.RetryConditionHeaderValue option)
-        =
-        milliseconds
-        |> Option.bind (fun value ->
-            match
-                Double.TryParse(value, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture)
-            with
-            | true, ms when ms >= 0. -> Some(TimeSpan.FromMilliseconds ms)
-            | _ -> None)
-        |> Option.orElseWith (fun () ->
-            header
-            |> Option.bind (fun value ->
-                if value.Delta.HasValue then
-                    Some(max TimeSpan.Zero value.Delta.Value)
-                elif value.Date.HasValue then
-                    Some(max TimeSpan.Zero (value.Date.Value - now))
-                else
-                    None))
-
-    /// The failure for an unsuccessful HTTP status and its bounded body.
-    let status (status: int) (requestId: string option) (retryAfter: TimeSpan option) (details: string) =
-        let fallback () =
-            { kind = ProviderErrors.classify (Some status) None None ""
-              message = ProviderErrors.describe (Some status) None None requestId retryAfter details
-              retryAfter = retryAfter }
-
-        match Json.parse details with
-        | Error _ -> fallback ()
-        | Ok root ->
-            ofDocument (Some status) requestId retryAfter root
-            |> Option.defaultWith fallback
-
     /// Whether a stream event shows that generation produced output.
     let rec generated (value: JsonElement) =
         value.ValueKind = JsonValueKind.Object

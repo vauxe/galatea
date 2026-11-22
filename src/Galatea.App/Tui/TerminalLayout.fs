@@ -40,8 +40,6 @@ module TerminalLayout =
         | PanelKind.Item
         | PanelKind.Diagnostics
         | PanelKind.Settings
-        | PanelKind.Model
-        | PanelKind.Setup
         | PanelKind.Sessions
         | PanelKind.Search
         | PanelKind.Status
@@ -115,17 +113,6 @@ module TerminalLayout =
                     AvatarLayout.FullStage
                 else
                     AvatarLayout.Hidden
-
-    let avatarStageLayoutForMode
-        (mode: AvatarStageMode)
-        columns
-        rows
-        conversationRows
-        avatarEnabled
-        omniVisible
-        (panelOpt: PanelKind option)
-        =
-        avatarStageLayoutForModeWithDialog mode columns rows conversationRows avatarEnabled omniVisible panelOpt false
 
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.

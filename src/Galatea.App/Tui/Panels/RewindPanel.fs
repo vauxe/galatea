@@ -14,7 +14,7 @@ module internal RewindPanel =
                 match ClientState.pendingRewind state with
                 | Some(_, draft) -> Some draft.input
                 | None ->
-                    panel.view.listSelections.TryFind
+                    panel.listSelections.TryFind
                         { panel = PanelKind.Rewind
                           slot = PanelListSlot.Main }
                     |> Option.orElseWith (fun () ->
@@ -40,9 +40,7 @@ module internal RewindPanel =
     let view (frame: PanelRenderFrame) =
         let state = frame.state
         let panel = frame.panel
-        let rows = frame.rows
         let dispatch = renderDispatch frame
-        let control = renderControl frame
         let view = ClientState.conversation state
         let button = renderButton frame
         let list = renderList frame
@@ -58,7 +56,7 @@ module internal RewindPanel =
                 |> List.choose (fun item -> item.record |> Option.map (fun record -> record.value, item.text))
 
         let selected =
-            panel.view.listSelections.TryFind
+            panel.listSelections.TryFind
                 { panel = PanelKind.Rewind
                   slot = PanelListSlot.Main }
 
@@ -73,7 +71,7 @@ module internal RewindPanel =
             else
                 candidates |> List.tryHead
 
-        let laterTurns = max 0 (candidates.Length - 1 - selectedIndex)
+        let laterTurns = max 0 selectedIndex
 
         let blastHeadline =
             if pending.IsSome then
@@ -87,41 +85,40 @@ module internal RewindPanel =
             else
                 "Enter rewind & edit · ↓ fork before prompt"
 
-        if frame.height |> Option.exists (fun h -> h <= 11) then
-            rows.Add(text blastHeadline)
-        else
-            rows.Add(renderBlastRadiusBanner frame blastHeadline blastDetail)
+        [ if frame.height <= 11 then
+              yield (text blastHeadline)
+          else
+              yield (renderBlastRadiusBanner frame blastHeadline blastDetail)
 
-        rows.Add(renderSectionHeader frame "Select a prompt")
+          yield (renderSectionHeader frame "Select a prompt")
 
-        let forkBeforeSelected () =
-            match selectedCandidate with
-            | Some(input, _) when pending.IsNone ->
-                let selector = "fork-" + Guid.NewGuid().ToString("N")
-                control (fun session -> ControlRequest.Fork(session, selector, Some input))
-                dispatch ClientAction.ClosePanel
-            | _ -> ()
+          let forkBeforeSelected () =
+              match selectedCandidate with
+              | Some(input, _) when pending.IsNone ->
+                  renderDispatchMany frame [ ClientAction.ForkBeforePrompt input; ClientAction.ClosePanel ]
+              | _ -> ()
 
-        rows.Add(
-            list (
-                candidates
-                |> List.mapi (fun index (input, text) ->
-                    let marker = if index = selectedIndex then "◉ " else "○ "
+          yield
+              (list (
+                  candidates
+                  |> List.mapi (fun index (input, text) ->
+                      let marker = if index = selectedIndex then "◉ " else "○ "
 
-                    input, marker + text.Replace("\n", " "), fun () -> dispatch (ClientAction.RewindPrompt input))
-            )
-        )
+                      input, marker + text.Replace("\n", " "), fun () -> dispatch (ClientAction.RewindPrompt input))
+              ))
 
-        let actionsRow =
-            [ if pending.IsNone && selectedCandidate.IsSome then
-                  yield button "Fork before prompt" forkBeforeSelected
-              match view.cursor with
-              | Some cursor when pending.IsNone ->
-                  yield button "Load older turns" (fun () -> dispatch (ClientAction.LoadHistory(Some cursor, None)))
-              | _ -> () ]
+          let actionsRow =
+              [ if pending.IsNone && selectedCandidate.IsSome then
+                    yield button PanelButton.ForkBeforePrompt "Fork before prompt" forkBeforeSelected
+                match view.cursor with
+                | Some cursor when pending.IsNone ->
+                    yield
+                        button PanelButton.LoadOlderTurns "Load older turns" (fun () ->
+                            dispatch (ClientAction.LoadHistory(Some cursor, None)))
+                | _ -> () ]
 
-        if not actionsRow.IsEmpty then
-            rows.Add(buttons actionsRow)
+          if not actionsRow.IsEmpty then
+              yield (buttons actionsRow)
 
-        selectedCandidate
-        |> Option.iter (fun (_, text) -> rows.Add(display ReaderSlot.Help "Selected prompt" text))
+          for (_, text) in selectedCandidate |> Option.toList do
+              yield (display ReaderSlot.Help "Selected prompt" text) ]

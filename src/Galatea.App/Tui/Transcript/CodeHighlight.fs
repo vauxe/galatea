@@ -2,7 +2,6 @@ namespace Galatea.Tui
 
 open System
 open System.Collections.Generic
-open System.IO
 
 /// Inline Markdown emphasis on one displayed character.
 [<Flags>]
@@ -28,7 +27,7 @@ type TokenKind =
     | Hunk
     | Meta
 
-/// Lexical highlighting for code blocks and file previews. It recognizes
+/// Lexical highlighting for code blocks. It recognizes
 /// comments, strings, numbers, keywords, type-like and called names, and
 /// unified diff lines. It is a tokenizer, not a parser: unusual syntax may be
 /// colored plainly, but text is never changed.
@@ -46,7 +45,8 @@ module CodeHighlight =
         {
             Name: string
             Family: Family
-            Keywords: HashSet<string>
+            Keywords: Set<string>
+            CaseInsensitiveKeywords: bool
             /// Whether a capitalized name is shown as a type.
             Types: bool
         }
@@ -58,7 +58,8 @@ module CodeHighlight =
         | TripleString of string
 
     let private words (text: string) =
-        HashSet<string>(text.Split([| ' '; '\n' |], StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal)
+        text.Split([| ' '; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+        |> Set.ofArray
 
     let private fsharp =
         words
@@ -105,12 +106,8 @@ module CodeHighlight =
             "begin break catch continue do else elseif end exit filter finally for foreach function if in param process return switch throw trap try until while"
 
     let private sql =
-        HashSet<string>(
-            (words
-                "add all alter and as asc avg begin between by case commit count create delete desc distinct drop else end exists foreign from group having in index inner insert into is join key left like limit max min not null offset on or order outer primary references right rollback select set sum table then transaction union update values view when where with")
-            :> seq<string>,
-            StringComparer.OrdinalIgnoreCase
-        )
+        words
+            "add all alter and as asc avg begin between by case commit count create delete desc distinct drop else end exists foreign from group having in index inner insert into is join key left like limit max min not null offset on or order outer primary references right rollback select set sum table then transaction union update values view when where with"
 
     let private data = words "true false null yes no on off"
     let private none = words ""
@@ -119,6 +116,7 @@ module CodeHighlight =
         { Name = name
           Family = family
           Keywords = keywords
+          CaseInsensitiveKeywords = family = Sql
           Types = types }
 
     let private languages =
@@ -155,29 +153,6 @@ module CodeHighlight =
             languages
             |> List.tryFind (fun (names, _) -> List.contains name names)
             |> Option.map snd
-
-    /// The language for a file path, from its name or extension.
-    let forPath (path: string) =
-        let name =
-            (Path.GetFileName path |> Option.ofObj |> Option.defaultValue "").ToLowerInvariant()
-
-        match name with
-        | "dockerfile"
-        | "makefile" -> language name
-        | _ ->
-            let extension =
-                (Path.GetExtension name |> Option.ofObj |> Option.defaultValue "").TrimStart('.')
-
-            if extension = "" then None else language extension
-
-    /// Whether text reads as a unified diff.
-    let isDiff (text: string) =
-        text.StartsWith("diff --git", StringComparison.Ordinal)
-        || text.StartsWith("--- ", StringComparison.Ordinal)
-        || text.StartsWith("@@ ", StringComparison.Ordinal)
-        || text.Contains("\n@@ ", StringComparison.Ordinal)
-
-    let diffLanguage = define "diff" Diff none false
 
     let private isIdentifierStart (value: char) =
         Char.IsLetter value || value = '_' || value = '$'
@@ -379,7 +354,14 @@ module CodeHighlight =
                                 TypeName
                             else
                                 Plain
-                        elif language.Keywords.Contains word then
+                        elif
+                            language.Keywords.Contains(
+                                if language.CaseInsensitiveKeywords then
+                                    word.ToLowerInvariant()
+                                else
+                                    word
+                            )
+                        then
                             Keyword
                         elif next < text.Length && text[next] = '(' && language.Family <> Json then
                             Function

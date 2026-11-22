@@ -12,6 +12,43 @@ module internal McpDiscovery =
 
     open ResultWorkflow
 
+    // The MCP revision advertised in `initialize` is also sent as the `MCP-Protocol-Version` HTTP header.
+    [<Literal>]
+    let internal protocolVersion = "2025-11-25"
+
+    let private validateInitializeResult (initRes: JsonElement) =
+        result {
+            do! check (initRes.ValueKind = JsonValueKind.Object) "mcp initialize result must be a JSON object"
+
+            do!
+                match initRes.TryGetProperty "protocolVersion" with
+                | true, version when StrictJson.text version = Some protocolVersion -> Ok()
+                | _ -> Error(sprintf "mcp server did not negotiate protocol version %s" protocolVersion)
+
+            let objectField name =
+                match initRes.TryGetProperty(name: string) with
+                | true, value when value.ValueKind = JsonValueKind.Object -> Ok value
+                | false, _ -> Error(sprintf "mcp initialize result is missing object '%s'" name)
+                | true, _ -> Error(sprintf "mcp initialize result field '%s' must be an object" name)
+
+            let! capabilities = objectField "capabilities"
+            let! serverInfo = objectField "serverInfo"
+
+            for name in [ "name"; "version" ] do
+                do!
+                    match serverInfo.TryGetProperty name with
+                    | true, value when value.ValueKind = JsonValueKind.String -> Ok()
+                    | _ -> Error(sprintf "mcp initialize serverInfo.%s must be a string" name)
+
+            do!
+                match capabilities.TryGetProperty "tools" with
+                | false, _ -> Ok()
+                | true, value when value.ValueKind = JsonValueKind.Object -> Ok()
+                | true, _ -> Error "mcp initialize capability 'tools' must be an object"
+
+            return capabilities
+        }
+
     /// Largest advertised input schema accepted from an MCP server.
     let private schemaByteLimit = 65_536L
 
@@ -116,7 +153,7 @@ module internal McpDiscovery =
         }
 
     let private namespaced prefix serverName =
-        let publicName = prefix + "_" + serverName
+        let publicName = prefix + "__" + serverName
 
         if
             publicName.Length > 0
@@ -143,7 +180,7 @@ module internal McpDiscovery =
 
         let label =
             match advertisedName with
-            | Some name -> sprintf "MCP tool '%s_%s' declaration" prefix name
+            | Some name -> sprintf "MCP tool '%s__%s' declaration" prefix name
             | None -> sprintf "MCP tool declaration under prefix '%s'" prefix
 
         result {
@@ -236,12 +273,16 @@ module internal McpDiscovery =
                 return raise error
         }
 
-    let private handshake (client: McpClient) (cancellation: CancellationToken) =
+    let handshake
+        (call: string -> obj -> CancellationToken -> Task<JsonElement>)
+        notify
+        (cancellation: CancellationToken)
+        =
         task {
             let! initialized =
-                client.call
+                call
                     "initialize"
-                    {| protocolVersion = McpHandshake.protocolVersion
+                    {| protocolVersion = protocolVersion
                        capabilities = McpJsonRpcClient.emptyObj
                        clientInfo = {| name = "galatea"; version = "1" |} |}
                     cancellation
@@ -249,10 +290,10 @@ module internal McpDiscovery =
             cancellation.ThrowIfCancellationRequested()
 
             let capabilities =
-                McpHandshake.validateInitializeResult initialized
+                validateInitializeResult initialized
                 |> Result.defaultWith (InvalidDataException >> raise)
 
-            do! client.notify "notifications/initialized" McpJsonRpcClient.emptyObj
+            do! notify "notifications/initialized" McpJsonRpcClient.emptyObj cancellation
             return capabilities
         }
 
@@ -263,7 +304,7 @@ module internal McpDiscovery =
             client
             cancellation
             (task {
-                let! _ = handshake client cancellation
+                let! _ = handshake client.call (fun method parameters _ -> client.notify method parameters) cancellation
                 return ()
             })
 
@@ -278,7 +319,8 @@ module internal McpDiscovery =
             client
             cancellation
             (task {
-                let! capabilities = handshake client cancellation
+                let! capabilities =
+                    handshake client.call (fun method parameters _ -> client.notify method parameters) cancellation
 
                 let! values =
                     if capabilities.TryGetProperty("tools") |> fst then

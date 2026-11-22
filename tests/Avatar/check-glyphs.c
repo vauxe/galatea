@@ -52,19 +52,19 @@ static int accepts_atlas(const unsigned char *bytes,size_t size) {
 static int check_loader(void) {
   /* Fixed two-record fixture: malformed-input checks must not depend on the
    * supplied repertoire, which may contain only the mandatory blank glyph. */
-  const unsigned char valid[16+2*144]={
-    [0]=0x47,[1]=0x54,[2]=0x4c,[3]=0x41,[4]=2,[8]=2,[12]=144,
-    [16]=32,[24]=8,[28]=16,
-    [160]=33,[168]=8,[172]=16,[176]=255
+  const unsigned char valid[12+2*144]={
+    [0]=0x47,[1]=0x54,[2]=0x4c,[3]=0x41,[4]=2,[8]=144,
+    [12]=32,[20]=8,[24]=16,
+    [156]=33,[164]=8,[168]=16,[172]=255
   };
   const struct {unsigned offset;uint32_t value;} mutations[]={
-    {0,0},{4,3},{8,0},{8,1},{8,3},{12,16},{32,1},
-    {160,32},{28,8},{24,16},{20,2},{160,0xd800}
+    {0,0},{4,0},{4,1},{4,3},{4,UINT32_MAX},{8,16},{28,1},
+    {156,32},{24,8},{20,16},{16,2},{156,0xd800}
   };
   if(!accepts_atlas(valid,sizeof(valid)) || accepts_atlas(valid,sizeof(valid)-1)) return 0;
   unsigned char copy[sizeof(valid)];memcpy(copy,valid,sizeof(copy));
-  copy[8]=1;
-  if(!accepts_atlas(copy,16+144)) return 0;
+  copy[4]=1;
+  if(!accepts_atlas(copy,12+144)) return 0;
   for(unsigned m=0;m<sizeof(mutations)/sizeof(mutations[0]);m++) {
     unsigned offset=mutations[m].offset;
     if(offset>sizeof(copy)-4) return 0;
@@ -78,12 +78,12 @@ int main(int argc,char **argv) {
   if(argc<2 || argc>3){fprintf(stderr,"Usage: check-glyphs SHADER_DIRECTORY [GPU]\n");return 2;}
   if(!check_loader()){fprintf(stderr,"Atlas loader checks failed\n");return 1;}
   char error[4096];
-  Renderer *r=avatar_gpu_create_v2(argv[1],0,1,argc==3?argv[2]:"auto",error,sizeof(error));
+  Renderer *r=avatar_gpu_create(argv[1],0,1,argc==3?argv[2]:"auto",error,sizeof(error));
   if(!r){fprintf(stderr,"%s\n",error);return 1;}
   printf("GPU: %s\n",avatar_gpu_description(r));
   size_t size=0;unsigned char *bytes=file_data(r,argv[1],"glyphs.bin",&size);
   if(!bytes) return 1;
-  int glyph_count=(int)glyph_word(bytes+8);
+  int glyph_count=(int)glyph_word(bytes+4);
   size_t shader_size=0;unsigned char *original=file_data(r,argv[1],"adaptive.wgsl",&shader_size);
   char *code=malloc(shader_size+strlen(probe)+1);memcpy(code,original,shader_size);strcpy(code+shader_size,probe);free(original);
   WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;wgsl.code=S(code);
@@ -141,7 +141,8 @@ int main(int argc,char **argv) {
     if(state!=1){fprintf(stderr,"Readback failed: %s\n",avatar_gpu_error(r));return 1;}
     const uint32_t *data=wgpuBufferGetConstMappedRange(staging,0,out_size);
     for(int g=0;g<glyph_count;g++) {
-      const unsigned char *alpha=bytes+16+g*144+16;
+      const unsigned char *record=bytes+GLYPH_ATLAS_HEADER_BYTES+g*144;
+      const unsigned char *alpha=record+16;
       double actual=actual_error(alpha,samples,data[g*5+1],data[g*5+2]);
       double oracle=reference_error(alpha,samples);
       float reported,direct;memcpy(&reported,data+g*5+3,4);memcpy(&direct,data+g*5+4,4);
@@ -151,7 +152,7 @@ int main(int argc,char **argv) {
       /* Rounding a continuous minimizer adds <= 128*(0.5^2)*3 = 96 SSE.
        * Two extra units allow float arithmetic at a constrained optimum. */
       if(!isfinite(reported)||!isfinite(direct)||gap>98.||difference>8.||fabs(actual-direct)>4.) {
-        fprintf(stderr,"Mismatch fixture=%u U+%04X gap=%g score_difference=%g direct_difference=%g\n",fixture,glyph_word(bytes+16+g*144),gap,difference,fabs(actual-direct));return 1;
+        fprintf(stderr,"Mismatch fixture=%u U+%04X gap=%g score_difference=%g direct_difference=%g\n",fixture,glyph_word(record),gap,difference,fabs(actual-direct));return 1;
       }
     }
     wgpuBufferUnmap(staging);release_readback(readback);

@@ -63,7 +63,6 @@ let tests =
                 <| fun () ->
                     let decoder = InputDecoder()
                     Expect.equal (decoder.Feed(ReadOnlySpan [| 0x1buy |])) [] "an Escape alone is ambiguous"
-                    Expect.isTrue decoder.HasPending "the Escape is held"
                     Expect.isTrue decoder.HasAmbiguousEscape "a lone Escape needs a quiet-period timer"
                     Expect.equal (decoder.Flush()) [ press Key.Escape Modifiers.None ] "the quiet period resolves it"
 

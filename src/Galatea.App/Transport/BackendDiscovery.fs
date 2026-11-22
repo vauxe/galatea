@@ -487,6 +487,9 @@ module internal BackendDiscovery =
 
         new Publication(path, lockPath, held)
 
+    let supervisorBusy =
+        "A background host is already running for this application directory."
+
     /// Takes the application directory's supervisor lock, or refuses while another supervisor holds it.
     /// The operating system releases the lock when its holder exits.
     let claimSupervisor directory =
@@ -506,7 +509,7 @@ module internal BackendDiscovery =
                 try
                     Ok(new FileStream(Path.Combine(hosts, "supervisor.lock"), options))
                 with :? IOException ->
-                    Error "A background host is already running for this application directory."
+                    Error supervisorBusy
 
             return held :> IDisposable
         }

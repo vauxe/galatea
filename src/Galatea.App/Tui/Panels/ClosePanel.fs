@@ -9,11 +9,10 @@ open PanelControls
 module internal ClosePanel =
     let view (frame: PanelRenderFrame) =
         let state = frame.state
-        let rows = frame.rows
         let button = renderButton frame
-        let control = renderControl frame
+        let dispatch = renderDispatch frame
 
-        rows.Add(renderKvGrid frame [ "Session", ClientChrome.identity 48 state ])
-        rows.Add(renderMenuHint frame "Stops active work and child Sessions; conversation history stays saved.")
-        rows.Add(button "Close Session" (fun () -> control ControlRequest.Close))
-        rows.Add(renderMenuHint frame "Enter confirm · Esc cancel")
+        [ yield (renderKvGrid frame [ "Session", emphasized (ClientChrome.identity 48 state) ])
+          yield (renderMenuHint frame "Stops active work and child Sessions; conversation history stays saved.")
+          yield (button PanelButton.CloseSession "Close Session" (fun () -> dispatch ClientAction.ConfirmCloseSession))
+          yield (renderMenuHint frame "Enter confirm · Esc cancel") ]

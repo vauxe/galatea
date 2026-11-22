@@ -5,6 +5,7 @@ open System.ComponentModel
 open System.IO
 open System.IO.Pipes
 open System.Runtime.InteropServices
+open System.Security.Principal
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
@@ -51,9 +52,6 @@ type private CommandProcessInformation =
 module private WindowsCommandNative =
     [<Literal>]
     let GenericRead = 0x80000000u
-
-    [<Literal>]
-    let GenericWrite = 0x40000000u
 
     [<Literal>]
     let FileShareReadWrite = 3u
@@ -169,8 +167,38 @@ module private WindowsCommandNative =
         if handle <> 0n && handle <> nativeint -1 then
             CloseHandle(handle) |> ignore
 
+    let createOutputPipe () =
+        let name = "galatea-" + Guid.NewGuid().ToString("N")
+        let options = PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
+
+        let server =
+            new NamedPipeServerStream(name, PipeDirection.In, 1, PipeTransmissionMode.Byte, options)
+
+        try
+            // The parent reads with overlapped I/O. The child inherits a synchronous standard handle.
+            let client =
+                new NamedPipeClientStream(
+                    ".",
+                    name,
+                    PipeDirection.Out,
+                    PipeOptions.None,
+                    TokenImpersonationLevel.None,
+                    HandleInheritability.Inheritable
+                )
+
+            try
+                client.Connect(int ResourceCleanup.processTimeout.TotalMilliseconds)
+                server.WaitForConnection()
+                server, client
+            with _ ->
+                client.Dispose()
+                reraise ()
+        with _ ->
+            server.Dispose()
+            reraise ()
+
 [<Sealed>]
-type WindowsCommandProcess
+type internal WindowsCommandProcess
     private
     (
         standardOutput: NamedPipeServerStream,
@@ -210,33 +238,32 @@ type WindowsCommandProcess
             TaskScheduler.Default
         )
 
-    interface ICommandProcess with
-        member _.StandardOutput = standardOutput :> Stream
-        member _.StandardError = standardError :> Stream
+    member _.StandardOutput = standardOutput :> Stream
+    member _.StandardError = standardError :> Stream
+    member _.WaitForExitAsync(cancellation: CancellationToken) = exitTask.WaitAsync cancellation
 
-        member _.WaitForExitAsync(cancellation) =
-            if cancellation.CanBeCanceled then
-                exitTask.WaitAsync(cancellation)
-            else
-                exitTask
-
-        member _.Stop() =
-            if Interlocked.Exchange(&stopped, 1) = 0 then
-                terminateJob ()
-                disposeJob ()
+    member _.Stop() =
+        if Interlocked.Exchange(&stopped, 1) = 0 then
+            terminateJob ()
+            disposeJob ()
 
     interface IDisposable with
         member this.Dispose() =
-            (this :> ICommandProcess).Stop()
-            standardOutput.Dispose()
-            standardError.Dispose()
+            try
+                this.Stop()
+
+                exitTask.WaitAsync(ResourceCleanup.processTimeout).GetAwaiter().GetResult()
+                |> ignore
+            finally
+                standardOutput.Dispose()
+                standardError.Dispose()
 
     static member private QuoteExecutable(path: string) =
         let trimmed = path.TrimEnd([| '\\' |])
         let trailingSeparators = path.Length - trimmed.Length
         "\"" + trimmed + String('\\', trailingSeparators * 2) + "\""
 
-    static member Start(command: string, directory: string) : ICommandProcess =
+    static member Start(command: string, directory: string) =
         if not (OperatingSystem.IsWindows()) then
             raise (PlatformNotSupportedException("Windows command processes are available only on Windows."))
 
@@ -267,15 +294,8 @@ type WindowsCommandProcess
         let commandLine =
             WindowsCommandProcess.QuoteExecutable(commandProcessor) + " /d /c " + command
 
-        let pipeOptions = PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
-        let standardOutputName = "galatea-" + Guid.NewGuid().ToString("N")
-        let standardErrorName = "galatea-" + Guid.NewGuid().ToString("N")
         let mutable standardOutputPipe: NamedPipeServerStream option = None
         let mutable standardErrorPipe: NamedPipeServerStream option = None
-        let mutable standardOutputConnection: Task option = None
-        let mutable standardErrorConnection: Task option = None
-        let mutable standardOutputWrite = 0n
-        let mutable standardErrorWrite = 0n
         let mutable standardInput = 0n
         let mutable jobHandle = 0n
         let mutable processHandle = 0n
@@ -287,68 +307,19 @@ type WindowsCommandProcess
         let mutable ownsHandles = false
 
         try
-            let outputServer =
-                new NamedPipeServerStream(
-                    standardOutputName,
-                    PipeDirection.In,
-                    1,
-                    PipeTransmissionMode.Byte,
-                    pipeOptions,
-                    4096,
-                    4096
-                )
-
+            let outputServer, outputClient = WindowsCommandNative.createOutputPipe ()
             standardOutputPipe <- Some outputServer
-            standardOutputConnection <- Some(outputServer.WaitForConnectionAsync())
+            use outputClient = outputClient
+            let outputWrite = outputClient.SafePipeHandle.DangerousGetHandle()
 
-            let errorServer =
-                new NamedPipeServerStream(
-                    standardErrorName,
-                    PipeDirection.In,
-                    1,
-                    PipeTransmissionMode.Byte,
-                    pipeOptions,
-                    4096,
-                    4096
-                )
-
+            let errorServer, errorClient = WindowsCommandNative.createOutputPipe ()
             standardErrorPipe <- Some errorServer
-            standardErrorConnection <- Some(errorServer.WaitForConnectionAsync())
+            use errorClient = errorClient
+            let errorWrite = errorClient.SafePipeHandle.DangerousGetHandle()
 
             let mutable securityAttributes = Unchecked.defaultof<CommandSecurityAttributes>
             securityAttributes.Length <- uint32 (Marshal.SizeOf<CommandSecurityAttributes>())
             securityAttributes.InheritHandle <- true
-
-            standardOutputWrite <-
-                WindowsCommandNative.CreateFile(
-                    "\\\\.\\pipe\\" + standardOutputName,
-                    WindowsCommandNative.GenericWrite,
-                    0u,
-                    &securityAttributes,
-                    WindowsCommandNative.OpenExisting,
-                    WindowsCommandNative.FileAttributeNormal,
-                    0n
-                )
-
-            if standardOutputWrite = 0n || standardOutputWrite = nativeint -1 then
-                raise (WindowsCommandNative.lastError ())
-
-            standardErrorWrite <-
-                WindowsCommandNative.CreateFile(
-                    "\\\\.\\pipe\\" + standardErrorName,
-                    WindowsCommandNative.GenericWrite,
-                    0u,
-                    &securityAttributes,
-                    WindowsCommandNative.OpenExisting,
-                    WindowsCommandNative.FileAttributeNormal,
-                    0n
-                )
-
-            if standardErrorWrite = 0n || standardErrorWrite = nativeint -1 then
-                raise (WindowsCommandNative.lastError ())
-
-            standardOutputConnection.Value.GetAwaiter().GetResult()
-            standardErrorConnection.Value.GetAwaiter().GetResult()
 
             standardInput <-
                 WindowsCommandNative.CreateFile(
@@ -385,8 +356,8 @@ type WindowsCommandProcess
             attributeListInitialized <- true
             handlesPointer <- Marshal.AllocHGlobal(3 * IntPtr.Size)
             Marshal.WriteIntPtr(handlesPointer, 0, standardInput)
-            Marshal.WriteIntPtr(handlesPointer, IntPtr.Size, standardOutputWrite)
-            Marshal.WriteIntPtr(handlesPointer, 2 * IntPtr.Size, standardErrorWrite)
+            Marshal.WriteIntPtr(handlesPointer, IntPtr.Size, outputWrite)
+            Marshal.WriteIntPtr(handlesPointer, 2 * IntPtr.Size, errorWrite)
 
             WindowsCommandNative.require (
                 WindowsCommandNative.UpdateProcThreadAttribute(
@@ -404,8 +375,8 @@ type WindowsCommandProcess
             startup.StartupInfo.Size <- uint32 (Marshal.SizeOf<CommandStartupInfoEx>())
             startup.StartupInfo.Flags <- WindowsCommandNative.StartfUseStdHandles
             startup.StartupInfo.StandardInput <- standardInput
-            startup.StartupInfo.StandardOutput <- standardOutputWrite
-            startup.StartupInfo.StandardError <- standardErrorWrite
+            startup.StartupInfo.StandardOutput <- outputWrite
+            startup.StartupInfo.StandardError <- errorWrite
             startup.AttributeList <- attributeList
             let mutable processInfo = Unchecked.defaultof<CommandProcessInformation>
             commandPointer <- Marshal.StringToHGlobalUni(commandLine)
@@ -427,14 +398,12 @@ type WindowsCommandProcess
                 )
             )
 
-            WindowsCommandNative.closeHandle standardOutputWrite
-            standardOutputWrite <- 0n
-            WindowsCommandNative.closeHandle standardErrorWrite
-            standardErrorWrite <- 0n
-            WindowsCommandNative.closeHandle standardInput
-            standardInput <- 0n
             processHandle <- processInfo.Process
             threadHandle <- processInfo.Thread
+            outputClient.Dispose()
+            errorClient.Dispose()
+            WindowsCommandNative.closeHandle standardInput
+            standardInput <- 0n
 
             WindowsProcessJob.assign jobHandle processHandle
 
@@ -444,8 +413,6 @@ type WindowsCommandProcess
             WindowsCommandNative.closeHandle threadHandle
             threadHandle <- 0n
 
-            let outputServer = standardOutputPipe.Value
-            let errorServer = standardErrorPipe.Value
             let processSafeHandle = new SafeFileHandle(processHandle, true)
             let jobSafeHandle = new SafeFileHandle(jobHandle, true)
             processHandle <- 0n
@@ -454,7 +421,7 @@ type WindowsCommandProcess
             standardErrorPipe <- None
             ownsHandles <- true
 
-            new WindowsCommandProcess(outputServer, errorServer, processSafeHandle, jobSafeHandle) :> ICommandProcess
+            new WindowsCommandProcess(outputServer, errorServer, processSafeHandle, jobSafeHandle)
         finally
             if attributeListInitialized then
                 WindowsCommandNative.DeleteProcThreadAttributeList(attributeList)
@@ -478,25 +445,7 @@ type WindowsCommandProcess
                 WindowsCommandNative.closeHandle threadHandle
                 WindowsCommandNative.closeHandle processHandle
                 WindowsCommandNative.closeHandle jobHandle
-                WindowsCommandNative.closeHandle standardOutputWrite
-                WindowsCommandNative.closeHandle standardErrorWrite
                 WindowsCommandNative.closeHandle standardInput
 
                 standardOutputPipe |> Option.iter (fun pipe -> pipe.Dispose())
                 standardErrorPipe |> Option.iter (fun pipe -> pipe.Dispose())
-
-                standardOutputConnection
-                |> Option.iter (fun connection ->
-                    try
-                        connection.GetAwaiter().GetResult()
-                    // boundary: Best-effort join of stdout pipe connection after disposal.
-                    with _ ->
-                        ())
-
-                standardErrorConnection
-                |> Option.iter (fun connection ->
-                    try
-                        connection.GetAwaiter().GetResult()
-                    // boundary: Best-effort join of stderr pipe connection after disposal.
-                    with _ ->
-                        ())

@@ -35,21 +35,57 @@ module Backup =
             copyTree folder (Path.Combine(target, Path.GetFileName folder |> nonNull))
 
     let private empty (directory: string) =
-        not (Directory.Exists directory)
-        || Seq.isEmpty (Directory.EnumerateFileSystemEntries directory)
+        if Directory.Exists directory then
+            Seq.isEmpty (Directory.EnumerateFileSystemEntries directory)
+        else
+            not (File.Exists directory)
+
+    let rec private resolvedDirectory (directory: DirectoryInfo) =
+        match directory.Parent with
+        | null -> directory.FullName
+        | parent ->
+            let path = Path.Combine(resolvedDirectory parent, directory.Name)
+
+            match Directory.Exists path with
+            | true ->
+                match Directory.ResolveLinkTarget(path, true) with
+                | :? DirectoryInfo as target -> resolvedDirectory target
+                | _ -> path
+            | false -> path
+
+    let private overlap left right =
+        let withinEither left right =
+            Permissions.within left right || Permissions.within right left
+
+        let resolved path =
+            let full = resolvedDirectory (DirectoryInfo path)
+
+            if OperatingSystem.IsWindows() then
+                full.ToUpperInvariant()
+            else
+                full
+
+        withinEither left right || withinEither (resolved left) (resolved right)
 
     let private copyDatabase (source: string) (target: string) =
         use from =
-            new SqliteConnection($"Data Source=%s{source};Mode=ReadOnly;Pooling=False")
+            new SqliteConnection(
+                SqliteConnectionStringBuilder(DataSource = source, Mode = SqliteOpenMode.ReadOnly, Pooling = false)
+                    .ToString()
+            )
 
-        use into = new SqliteConnection($"Data Source=%s{target};Pooling=False")
+        use into =
+            new SqliteConnection(SqliteConnectionStringBuilder(DataSource = target, Pooling = false).ToString())
+
         from.Open()
         into.Open()
         from.BackupDatabase into
 
     /// Copies a store into an empty destination directory.
     let create (storeDirectory: string) (destination: string) =
-        if not (File.Exists(database storeDirectory)) then
+        if overlap storeDirectory destination then
+            Error "The store and backup directories must be separate."
+        elif not (File.Exists(database storeDirectory)) then
             Error "There is no store to back up."
         elif not (empty destination) then
             Error "The backup destination must be absent or empty."
@@ -68,22 +104,32 @@ module Backup =
 
                 Ok()
 
-    /// Restores a backup into a directory that holds no store yet.
+    /// Restores a backup into an absent or empty directory.
     let restore (source: string) (storeDirectory: string) =
-        if not (File.Exists(database source)) then
+        if overlap source storeDirectory then
+            Error "The backup and store directories must be separate."
+        elif not (File.Exists(database source)) then
             Error "The source is not a store backup."
-        elif File.Exists(database storeDirectory) then
-            Error "A store already exists here. Restore into a fresh application data directory."
+        elif not (empty storeDirectory) then
+            Error "The restore destination must be absent or empty."
         else
             match exclusive storeDirectory with
             | None -> Error "A host is using the store directory."
             | Some held ->
                 use _held = held
-                copyDatabase (database source) (database storeDirectory)
 
-                let sessions = Path.Combine(source, "sessions")
+                let others =
+                    Directory.EnumerateFileSystemEntries storeDirectory
+                    |> Seq.exists (fun entry -> Path.GetFileName entry <> "store.lock")
 
-                if Directory.Exists sessions then
-                    copyTree sessions (Path.Combine(storeDirectory, "sessions"))
+                if others then
+                    Error "The restore destination must be absent or empty."
+                else
+                    copyDatabase (database source) (database storeDirectory)
 
-                Ok()
+                    let sessions = Path.Combine(source, "sessions")
+
+                    if Directory.Exists sessions then
+                        copyTree sessions (Path.Combine(storeDirectory, "sessions"))
+
+                    Ok()

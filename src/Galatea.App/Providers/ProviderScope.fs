@@ -1,5 +1,6 @@
 namespace Galatea.App.Providers
 
+open Galatea.App.Common
 open System
 open System.IO
 open System.Text.Json
@@ -18,18 +19,12 @@ type internal Decoder =
 type internal StreamState = { decoder: Decoder; generated: bool }
 
 module internal Exchange =
-    let render dialect (model: RequestModel) (images: Images) (request: ModelRequest) =
-        match dialect with
-        | Dialect.Responses -> ResponsesDialect.render model images request
-        | Dialect.Messages -> MessagesDialect.render model images request
-        | Dialect.Chat -> ChatDialect.render model images request
-
     let initial dialect =
         { decoder =
             match dialect with
-            | Dialect.Responses -> Decoder.Responses ResponsesDialect.initial
-            | Dialect.Messages -> Decoder.Messages MessagesDialect.initial
-            | Dialect.Chat -> Decoder.Chat ChatDialect.initial
+            | ProviderDialect.Responses -> Decoder.Responses ResponsesDialect.initial
+            | ProviderDialect.Messages -> Decoder.Messages MessagesDialect.initial
+            | ProviderDialect.Chat -> Decoder.Chat ChatDialect.initial
           generated = false }
 
     let isTerminal =
@@ -148,43 +143,38 @@ type ProviderScope
         configuration: ProviderConfiguration,
         files: SessionId -> FileRef -> byte array,
         maximumIdleConnections: int,
-        createSource: string -> ChatGptAuth.Source option
+        createSource: string -> Result<ChatGptAuth.Source option, ProviderError * string option>
     ) =
     let connections = new ResponsesSocket.Pool(maximumIdleConnections)
     let gate = obj ()
     let mutable source: ChatGptAuth.Source option = None
 
-    let subscriptionSource () =
-        let path =
-            configuration.authFile
-            |> Option.defaultWith ChatGptCredentials.defaultAuthPath
-            |> Path.GetFullPath
-
+    let subscriptionSource path =
         lock gate (fun () ->
-            match source |> Option.orElseWith (fun () -> createSource path) with
-            | Some value ->
-                source <- Some value
-                Ok value
-            | None -> Error(Credentials.missingRegistration path))
+            match source with
+            | Some value -> Ok value
+            | None ->
+                match createSource path with
+                | Error(error, _) -> Error { error with started = false }
+                | Ok None -> Error(Credentials.missingRegistration path)
+                | Ok(Some value) ->
+                    source <- Some value
+                    Ok value)
 
     let authorize (cancellation: CancellationToken) : Task<Result<(string * string) list, ProviderError>> =
-        if ProviderKind.isSubscription configuration.kind then
-            match subscriptionSource () with
+        match configuration.auth with
+        | ProviderAuth.NoAuth -> Task.FromResult(Ok [])
+        | ProviderAuth.ChatGptAuthFile path ->
+            match subscriptionSource (Path.GetFullPath path) with
             | Error error -> Task.FromResult(Error error)
             | Ok source ->
                 task {
-                    try
-                        let! headers = source.authorize cancellation
-                        return Ok headers
-                    with ProviderErrors.Failure(error, _) ->
-                        // The credential source refused before any model request was sent.
-                        return Error { error with started = false }
+                    let! headers = source.authorize cancellation
+                    return headers |> Result.mapError (fun (error, _) -> { error with started = false })
                 }
-        else
-            let name = configuration.keyEnvironment |> Option.defaultValue ""
-
+        | ProviderAuth.ApiKeyEnv name ->
             match Environment.GetEnvironmentVariable name with
-            | NonNull key when name <> "" && not (String.IsNullOrWhiteSpace key) ->
+            | NonNull key when not (String.IsNullOrWhiteSpace key) ->
                 Task.FromResult(Ok(Credentials.apiKeyHeaders configuration.kind key))
             | _ -> Task.FromResult(Error(Credentials.missingKey name))
 
@@ -197,8 +187,6 @@ type ProviderScope
         (cancellation: CancellationToken)
         =
         task {
-            let body =
-                Exchange.render dialect model (ImageFiles.load files model request) request
             // Owned by this request: the decoder state the transport's events advance.
             let state = ref (Exchange.initial dialect)
 
@@ -224,25 +212,33 @@ type ProviderScope
                 match! authorize cancellation with
                 | Error error -> return Error error
                 | Ok headers ->
+                    let images = ImageFiles.load files model request
+
                     let! transported =
                         match dialect with
-                        | Dialect.Responses ->
+                        | ProviderDialect.Responses ->
                             connections.Read(
                                 model,
                                 ResponsesDialect.session request,
                                 headers,
-                                body,
+                                ResponsesDialect.prepare model images request,
                                 onEvent,
                                 (fun () -> Exchange.continuation state.Value.decoder),
                                 cancellation
                             )
-                        | Dialect.Messages
-                        | Dialect.Chat ->
+                        | ProviderDialect.Messages
+                        | ProviderDialect.Chat ->
+                            let render =
+                                if dialect = ProviderDialect.Messages then
+                                    MessagesDialect.render
+                                else
+                                    ChatDialect.render
+
                             ProviderHttpStream.read
                                 model
-                                (RequestModel.endpoint model (Dialect.path dialect))
+                                (RequestModel.endpoint model (ProviderDialect.path dialect))
                                 headers
-                                body
+                                (render model images request)
                                 onEvent
                                 cancellation
 
@@ -264,7 +260,7 @@ type ProviderScope
         =
         let model = RequestModel.resolve configuration settings
 
-        match Dialect.ofKind configuration.kind with
+        match ProviderKinds.dialect configuration.kind with
         | None ->
             let turn = Stub.reply model request
 
@@ -280,6 +276,8 @@ type ProviderScope
     new(configuration, files, maximumIdleConnections) =
         new ProviderScope(configuration, files, maximumIdleConnections, ChatGptAuth.createSource)
 
+    new(configuration, files) = new ProviderScope(configuration, files, 16)
+
     /// The adapter for one Session's settings; `settings.model` and `settings.effort` select the model.
     member _.Adapter(settings: Settings) : ModelAdapter = { stream = stream settings }
 
@@ -288,22 +286,3 @@ type ProviderScope
 
     interface IDisposable with
         member _.Dispose() = (connections :> IDisposable).Dispose()
-
-module ProviderAdapters =
-    /// Idle Responses connections retained by `create`, matching the host's task concurrency.
-    let defaultIdleConnections = 16
-
-    /// Adapters for one configured provider. The scope lives as long as the process; owners that
-    /// must close connections earlier construct and dispose a `ProviderScope` instead.
-    let create
-        (configuration: ProviderConfiguration)
-        (files: SessionId -> FileRef -> byte array)
-        : Settings -> ModelAdapter =
-        let scope = new ProviderScope(configuration, files, defaultIdleConnections)
-        scope.Adapter
-
-    /// The model context window, from the provider configuration.
-    let contextWindow (configuration: ProviderConfiguration) (_: Settings) = configuration.contextWindow
-
-    /// Output tokens each request reserves, from the provider configuration.
-    let reservedOutput (configuration: ProviderConfiguration) = configuration.maxOutputTokens

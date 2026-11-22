@@ -58,5 +58,3 @@ module Style =
     let withAttributes attributes (style: Style) =
         { style with
             Attributes = style.Attributes ||| attributes }
-
-    let withLink target (style: Style) = { style with Link = target }

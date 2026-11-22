@@ -381,58 +381,79 @@ let private completionTests =
                   [ { name = "Help"
                       description = "Help"
                       disabledReason = None
-                      run = ignore }
+                      action = ClientAction.OpenPanel PanelKind.Help }
                     { name = "Sessions"
                       description = "Sessions"
                       disabledReason = None
-                      run = ignore } ]
+                      action = ClientAction.OpenPanel PanelKind.Sessions } ]
 
-              let original = CommandCompletion().UpdateQuery("", choices)
-              let moved = original.Move 1
-              let narrowed = original.UpdateQuery("help", choices)
-
-              Expect.equal (original.Selected |> Option.map _.name) (Some "Help") "original keeps index 0"
-              Expect.equal (moved.Selected |> Option.map _.name) (Some "Sessions") "Move returns a new value"
+              let original = CommandCompletion.empty |> CommandCompletion.updateQuery "" choices
+              let moved = original |> CommandCompletion.move 1
+              let narrowed = original |> CommandCompletion.updateQuery "help" choices
 
               Expect.equal
-                  (narrowed.Matches |> Array.map _.name)
-                  [| "Help" |]
-                  "UpdateQuery returns independent filtered matches"
+                  (CommandCompletion.selected original |> Option.map _.name)
+                  (Some "Help")
+                  "original keeps index 0"
+
+              Expect.equal
+                  (CommandCompletion.selected moved |> Option.map _.name)
+                  (Some "Sessions")
+                  "moving returns a new value"
+
+              Expect.equal
+                  (CommandCompletion.matches narrowed |> List.map _.name)
+                  [ "Help" ]
+                  "querying returns independent filtered matches"
 
           testCase "completion keeps the selected command when choices reorder"
           <| fun _ ->
-              let mutable completion = CommandCompletion()
-
               let choice name =
                   { name = name
                     description = name
                     disabledReason = None
-                    run = fun () -> () }
+                    action = name }
 
-              completion <- completion.UpdateQuery("", [ choice "new"; choice "sessions"; choice "settings" ])
-              completion <- completion.Move 1
-              Expect.equal (completion.Selected |> Option.map _.name) (Some "sessions") "Down selects Sessions"
-              completion <- completion.UpdateQuery("", [ choice "settings"; choice "new"; choice "sessions" ])
-              Expect.equal (completion.Selected |> Option.map _.name) (Some "sessions") "reorder retains selection"
-              completion <- completion.UpdateQuery("", [ choice "settings"; choice "new" ])
+              let moved =
+                  CommandCompletion.empty
+                  |> CommandCompletion.updateQuery "" [ choice "new"; choice "sessions"; choice "settings" ]
+                  |> CommandCompletion.move 1
 
               Expect.equal
-                  (completion.Selected |> Option.map _.name)
+                  (CommandCompletion.selected moved |> Option.map _.name)
+                  (Some "sessions")
+                  "Down selects Sessions"
+
+              let reordered =
+                  moved
+                  |> CommandCompletion.updateQuery "" [ choice "settings"; choice "new"; choice "sessions" ]
+
+              Expect.equal
+                  (CommandCompletion.selected reordered |> Option.map _.name)
+                  (Some "sessions")
+                  "reorder retains selection"
+
+              let removed =
+                  reordered
+                  |> CommandCompletion.updateQuery "" [ choice "settings"; choice "new" ]
+
+              Expect.equal
+                  (CommandCompletion.selected removed |> Option.map _.name)
                   (Some "settings")
                   "removed choice resets selection"
           testCase "completion finds actions by name and description"
           <| fun _ ->
-              let mutable completion = CommandCompletion()
-
               let choices =
                   [ { name = "New session"
                       description = "Open a conversation"
                       disabledReason = None
-                      run = ignore } ]
+                      action = ClientAction.NewSession "" } ]
 
               for query in [ "SESSION"; "new"; "conversation" ] do
-                  completion <- completion.UpdateQuery(query, choices)
-                  Expect.equal (completion.Selected |> Option.map _.name) (Some "New session") query
+                  let completion =
+                      CommandCompletion.empty |> CommandCompletion.updateQuery query choices
+
+                  Expect.equal (CommandCompletion.selected completion |> Option.map _.name) (Some "New session") query
 
           testCase "new conversations have one command with an explicit purpose"
           <| fun _ ->
@@ -577,6 +598,7 @@ let tests =
                                                   preview = ""
                                                   parent = None
                                                   state = SessionRunState.Idle
+                                                  stepping = false
                                                   binding =
                                                     { model = "echo"
                                                       reasoning_effort = None
@@ -639,7 +661,8 @@ let tests =
                                                 notify (
                                                     Notification.Session
                                                         { session with
-                                                            state = SessionRunState.Running }
+                                                            state = SessionRunState.Running
+                                                            stepping = true }
                                                 )
 
                                             do! wait "Interrupt"
@@ -798,11 +821,11 @@ let tests =
                                                 "empty-composer exit preserves pending recovery"
 
                                             let! _ =
-                                                presentation.WaitForBounds("notice:button:Back", cancellation.Token)
+                                                presentation.WaitForBounds("notice:button:back", cancellation.Token)
 
                                             presentation.Push "\u001b"
 
-                                            do! presentation.WaitForNoBounds("notice:button:Back", cancellation.Token)
+                                            do! presentation.WaitForNoBounds("notice:button:back", cancellation.Token)
 
                                             do! presentation.TabToRegion("composer", cancellation.Token)
                                             presentation.Push "\u001b"
@@ -1070,7 +1093,13 @@ let tests =
 
                                 presentation.Push("\r")
                                 do! presentation.WaitFor("Edit · Model", cancellation.Token)
-                                do! presentation.WaitForFocusedMetric("settings:entry:model", cancellation.Token)
+
+                                do!
+                                    presentation.WaitForFocusedMetric(
+                                        "settings:entry:session:model",
+                                        cancellation.Token
+                                    )
+
                                 presentation.Push("\u001b[F")
 
                                 do! presentation.WaitForEditorCursor("inherited-model".Length, cancellation.Token)
@@ -1438,16 +1467,16 @@ let tests =
                                 do! presentation.WaitFor("▍ Rename session", cancellation.Token)
                                 presentation.Push("\r")
                                 do! presentation.WaitFor("╭─ Title ─", cancellation.Token)
-                                do! presentation.TabToMetric("rename:entry:Title", cancellation.Token)
+                                do! presentation.TabToMetric("rename:entry:title", cancellation.Token)
 
                                 let inlineBounds () =
                                     let backBounds =
-                                        presentation.Bounds "rename:button:Back"
+                                        presentation.Bounds "rename:button:back"
                                         |> Option.defaultWith (fun () ->
                                             failtestf "Rename form lacks Back button: %s" presentation.Screen)
 
                                     let submitBounds =
-                                        presentation.Bounds "rename:button:Rename"
+                                        presentation.Bounds "rename:button:rename"
                                         |> Option.defaultWith (fun () ->
                                             failtestf "Rename form lacks Rename button: %s" presentation.Screen)
 
@@ -1552,13 +1581,34 @@ let tests =
                                 do! presentation.WaitForFocusedRegion("panel", cancellation.Token)
 
                                 while presentation.FocusedNode |> Option.map _.MetricName
-                                      <> Some "sessions:button:State: all" do
+                                      <> Some "sessions:button:cycle-session-state" do
                                     presentation.Push("\t")
                                     do! Task.Delay(30, cancellation.Token)
 
-                                do! waitName "sessions:button:State: all"
+                                do! waitName "sessions:button:cycle-session-state"
                                 presentation.Push("\r")
-                                do! waitName "sessions:button:State: waiting"
+                                do! presentation.WaitFor("State: running", cancellation.Token)
+
+                                let! filtered =
+                                    expectRequest
+                                        reader
+                                        writer
+                                        presentation
+                                        cancellation.Token
+                                        "filtered sessions"
+                                        (function
+                                         | Request.Sessions(_, query) -> query.state = Some SessionRunState.Running
+                                         | _ -> false)
+
+                                do!
+                                    sendQuery
+                                        writer
+                                        "sessions"
+                                        (Request.id filtered)
+                                        "{\"entries\":[]}"
+                                        cancellation.Token
+
+                                do! waitName "sessions:button:cycle-session-state"
                                 presentation.Push("\u001b")
                                 do! presentation.WaitForFocusedRegion("composer", cancellation.Token)
 
@@ -1668,11 +1718,11 @@ let tests =
                                                     presentation.Screen
                                         }
 
-                                do! waitKvRow "Current model" "echo"
+                                do! waitKvRow "Session · Model" "◂ echo ▸"
 
                                 Expect.isTrue
                                     (presentation.ScreenContains "New conversation")
-                                    "the short model form names its target"
+                                    "the Settings panel names its target"
 
                                 let focusByKeyboard target key =
                                     task {
@@ -1694,24 +1744,18 @@ let tests =
                                                     presentation.FocusBounds)
                                     }
 
-                                do! focusByKeyboard "model:list:model-choices" "\t"
-                                presentation.Push("\u001b[B")
-                                do! Task.Delay(50, cancellation.Token)
-                                presentation.Push("\r")
-                                do! waitKvRow "Candidate" "review-model"
+                                do!
+                                    presentation.WaitForFocusedMetric(
+                                        "settings:list:settings-fields",
+                                        cancellation.Token
+                                    )
 
-                                Expect.isTrue
-                                    (presentation.Screen.Split('\n')
-                                     |> Array.exists (fun r -> r.Contains "Current model" && r.Contains "echo"))
-                                    "candidate is not effective yet"
+                                presentation.Push("\u001b[C")
 
-                                do! focusByKeyboard "model:button:Use for this conversation" "\t"
-                                presentation.Push("\r")
-
-                                do! waitKvRow "Current model" "review-model"
+                                do! waitKvRow "Session · Model" "review-model"
 
                                 presentation.Push("\u001b")
-                                do! presentation.WaitForAbsent("Active Binding", cancellation.Token)
+                                do! presentation.WaitForAbsent("Session & Global Configuration", cancellation.Token)
                                 presentation.Push("summarize the note\r")
 
                                 let! submitted =
@@ -1756,6 +1800,7 @@ let tests =
                                       preview = ""
                                       parent = None
                                       state = SessionRunState.Idle
+                                      stepping = false
                                       binding =
                                         { model = "review-model"
                                           reasoning_effort = None
@@ -1816,6 +1861,8 @@ let tests =
 
                                 do! presentation.WaitFor("Assistant · review answer", cancellation.Token)
                                 presentation.Push("\u001b")
+                                do! presentation.WaitFor("Type to filter", cancellation.Token)
+                                presentation.Push("\u001b")
                                 do! presentation.WaitForAbsent("Find in conversation", cancellation.Token)
 
                                 presentation.Push("\u0010copy\r")
@@ -1855,10 +1902,10 @@ let tests =
                                         cancellation.Token
 
 
-                                do! waitKvRow "Current model" "review-model"
+                                do! waitKvRow "Session · Model" "review-model"
 
                                 presentation.Push("\u001b")
-                                do! presentation.WaitForAbsent("Active Binding", cancellation.Token)
+                                do! presentation.WaitForAbsent("Session & Global Configuration", cancellation.Token)
                                 presentation.Push("!")
                                 do! presentation.WaitFor("Shell · local", cancellation.Token)
 
@@ -1950,7 +1997,7 @@ let tests =
                                     "conversation search does not filter the Sessions list"
 
                                 do! presentation.WaitFor("Show children", cancellation.Token)
-                                do! focusByKeyboard "sessions:button:Show children" "\t"
+                                do! focusByKeyboard "sessions:button:toggle-children" "\t"
                                 presentation.Push("\r")
                                 do! presentation.WaitFor("Child analysis · Idle", cancellation.Token)
                                 do! focusByKeyboard "sessions:list" "\t"
@@ -2015,7 +2062,6 @@ let tests =
                                                 "tool-call"
                                                 "demo.inspect"
                                                 TaskRunState.Running
-                                                None
                                         ))
                                         cancellation.Token
 

@@ -9,13 +9,14 @@ open Galatea.Protocol
 open PanelControls
 
 module internal SessionsPanel =
-    let renderSessionDetails (frame: PanelRenderFrame) (focusedSessionId: string option) (valueIds: Set<string>) =
+    let private renderSessionDetails
+        (frame: PanelRenderFrame)
+        (sessionRows: SessionListEntry list)
+        (focusedSessionId: string option)
+        (valueIds: Set<string>)
+        =
         let state = frame.state
-        let panel = frame.panel
         let width = frame.width
-
-        let sessionRows =
-            panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
 
         focusedSessionId
         |> Option.filter valueIds.Contains
@@ -38,14 +39,12 @@ module internal SessionsPanel =
                     |> Option.defaultValue (binding.workdir)
 
                 let activity =
-                    row.activity
-                    |> fun value ->
-                        if value <> "" then
-                            value
-                        else
-                            snapshot
-                            |> Option.map (fun session -> session.state.key)
-                            |> Option.defaultValue "Activity unavailable"
+                    if row.activity <> "" then
+                        panelValue (sessionState row.snapshot.state).tone row.activity
+                    else
+                        snapshot
+                        |> Option.map (fun session -> sessionState session.state)
+                        |> Option.defaultValue (attention "Activity unavailable")
 
                 let parent =
                     snapshot
@@ -60,9 +59,9 @@ module internal SessionsPanel =
 
                 let parent =
                     if parent = "" then
-                        "None (top-level Session)"
+                        subdued "None (top-level Session)"
                     else
-                        compactId parent
+                        emphasized (compactId parent)
 
                 let preview =
                     snapshot
@@ -72,8 +71,8 @@ module internal SessionsPanel =
                     |> fun value -> Regex.Replace(value, @"\s+", " ").Trim()
 
                 let pairs =
-                    [ "ID", compactId id
-                      "Directory", directory
+                    [ "ID", emphasized (compactId id)
+                      "Directory", plain directory
                       "Activity", activity
                       "Parent", parent
                       if preview <> "" then
@@ -81,7 +80,7 @@ module internal SessionsPanel =
 
                           let excerpt = ClientChrome.abbreviate columns preview
 
-                          "Excerpt", excerpt ]
+                          "Excerpt", plain excerpt ]
 
                 let card =
                     Ui.vertical
@@ -97,29 +96,11 @@ module internal SessionsPanel =
         sessionListHeight
         focusedSessionId
         =
-        let current = frame.actions.current
-
         let panel = frame.panel
         let dispatch = renderDispatch frame
-        let pageModel = renderPageModel frame
         let changePage = renderChangePage frame
 
         let rowsArray = List.toArray displayedValues
-
-        let openSession id =
-            let latest = current ()
-            let model = pageModel ()
-            let currentFocus = model.focusedSessionId |> Option.orElse focusedSessionId
-
-            if
-                id <> ""
-                && (latest.panel
-                    |> Option.bind _.sessionPage
-                    |> Option.exists (fun page ->
-                        page.entries |> List.exists (fun entry -> entry.snapshot.session = id)))
-                && currentFocus = Some id
-            then
-                dispatch (ClientAction.SelectSession id)
 
         let sessionList =
             if displayedValues.IsEmpty then
@@ -134,7 +115,7 @@ module internal SessionsPanel =
                 (text emptyMessage).FixedHeight(sessionListHeight)
             else
                 Ui.listBox
-                    { Items = displayedValues |> List.map _.label
+                    { Items = displayedValues |> List.map (fun row -> safeDisplay row.label)
                       ValueColumns = []
                       ActiveWhenUnfocused = false
                       ViewKey = Some(panel.listViewKey PanelListSlot.Main)
@@ -147,7 +128,7 @@ module internal SessionsPanel =
                         fun index ->
                             if index >= 0 && index < rowsArray.Length then
                                 let choice = rowsArray[index]
-                                openSession choice.id }
+                                dispatch (ClientAction.OpenBrowserSession(Some choice.id, focusedSessionId)) }
                 |> Ui.key
                     { panel = panel.name
                       slot = PanelListSlot.Main }
@@ -157,10 +138,7 @@ module internal SessionsPanel =
                 |> Ui.bind (fun bindings ->
                     bindings.Bind(
                         KeyPress.Of Key.Right,
-                        (fun () ->
-                            let model = pageModel ()
-                            let focused = model.focusedSessionId |> Option.orElse focusedSessionId
-                            focused |> Option.iter openSession)
+                        (fun () -> dispatch (ClientAction.OpenBrowserSession(None, focusedSessionId)))
                     ))
 
         sessionList
@@ -169,15 +147,7 @@ module internal SessionsPanel =
         let snapshot = state.sessions.TryFind id
         let listed = sessionRows |> List.tryFind (fun entry -> entry.snapshot.session = id)
 
-        let blocked =
-            snapshot
-            |> Option.bind (fun selected -> ClientState.blockedCalls selected state |> List.tryHead)
-            |> Option.orElseWith (fun () ->
-                state.calls
-                |> Map.toSeq
-                |> Seq.map snd
-                |> Seq.tryFind (fun call -> call.session = id && call.state = CallRunState.Blocked)
-                |> Option.map _.call)
+        let blocked = ClientState.blockedCalls id state |> List.tryHead |> Option.map _.call
 
         let needsAttention =
             blocked.IsSome
@@ -188,32 +158,26 @@ module internal SessionsPanel =
         if needsAttention then
             Some(
                 match blocked with
-                | Some call -> ClientAction.OpenCall call
-                | None -> ClientAction.OpenPanel PanelKind.Status
+                | Some call -> SessionDestination.Call call
+                | None -> SessionDestination.Panel PanelKind.Status
             )
         else
             None
 
-    let renderSessionFooter
+    let private renderSessionFooter
         (frame: PanelRenderFrame)
+        (sessionRows: SessionListEntry list)
+        (expandedSessions: Set<string>)
         (values: SessionListRow list)
         focusedSessionId
         (followUpParent: SessionSnapshot option)
         cursor
         fetch
         =
-        let current = frame.actions.current
-
         let state = frame.state
-        let panel = frame.panel
-        let rows = frame.rows
         let dispatch = renderDispatch frame
         let changePage = renderChangePage frame
 
-        let sessionRows =
-            panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
-
-        let expandedSessions = panel.view.expandedSessions
         let button = renderButton frame
 
         let footerButtons =
@@ -224,6 +188,7 @@ module internal SessionsPanel =
               | Some selected when selected.hasChildren ->
                   yield
                       button
+                          PanelButton.ToggleChildren
                           (if expandedSessions.Contains selected.id then
                                "Hide children"
                            else
@@ -238,16 +203,18 @@ module internal SessionsPanel =
               with
               | Some(id, destination) ->
                   yield
-                      button "Open attention reason" (fun () ->
+                      button PanelButton.OpenAttentionReason "Open attention reason" (fun () ->
                           if
                               id
-                              <> (ClientState.selectedSession (current ())
+                              <> (ClientState.selectedSession state
                                   |> Option.map _.session
                                   |> Option.defaultValue "")
                           then
                               dispatch (ClientAction.VisitSession(id, destination))
                           else
-                              dispatch destination)
+                              match destination with
+                              | SessionDestination.Call call -> dispatch (ClientAction.OpenCall call)
+                              | SessionDestination.Panel panel -> dispatch (ClientAction.OpenPanel panel))
               | None -> ()
 
               match
@@ -256,54 +223,44 @@ module internal SessionsPanel =
               with
               | Some(selected, parent) ->
                   yield
-                      button "Follow up in parent" (fun () ->
-                          dispatch (ClientAction.SelectSession parent)
-
-                          dispatch (
-                              ClientAction.AppendToComposer(
-                                  parent,
-                                  "Regarding child Session " + selected.session + ": "
-                              )
-                          ))
+                      button PanelButton.FollowUpParent "Follow up in parent" (fun () ->
+                          renderDispatchMany
+                              frame
+                              [ ClientAction.SelectSession parent
+                                ClientAction.AppendToComposer(
+                                    parent,
+                                    "Regarding child Session " + selected.session + ": "
+                                ) ])
               | None -> ()
 
               if cursor <> "" then
-                  yield button "More sessions" (fun () -> fetch (Some cursor)) ]
+                  yield button PanelButton.MoreSessions "More sessions" (fun () -> fetch (Some cursor)) ]
 
-        if not footerButtons.IsEmpty then
-            rows.Add(buttons footerButtons)
+        [ if not footerButtons.IsEmpty then
+              yield (buttons footerButtons)
 
-        rows.Add(renderMenuHint frame "Up/Down select · Enter open · Esc back")
+          yield (renderMenuHint frame "Up/Down select · Enter open · Esc back") ]
 
-    let view (frame: PanelRenderFrame) =
+    let view (frame: PanelRenderFrame) header (browser: SessionBrowserState) =
         let state = frame.state
         let panel = frame.panel
         let width = frame.width
         let height = frame.height
-        let rows = frame.rows
         let dispatch = renderDispatch frame
-        let pageModel = renderPageModel frame
-        let changePage = renderChangePage frame
 
-        let sessionRows =
-            panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
+        let sessionRows = browser.page |> Option.map _.entries |> Option.defaultValue []
 
-        let expandedSessions = panel.view.expandedSessions
-        let sessionQuery = ClientEditors.pageText panel PanelField.SessionQuery "" state
+        let expandedSessions = browser.expandedSessions
+        let sessionQuery = ClientEditors.pageText panel PanelField.SessionQuery ""
 
-        let directoryFilter =
-            ClientEditors.pageText panel PanelField.DirectoryFilter "" state
+        let directoryFilter = ClientEditors.pageText panel PanelField.DirectoryFilter ""
 
-        let stateFilter = panel.view.stateFilter
+        let stateFilter = browser.stateFilter
         let button = renderButton frame
-        let sessionPage = panel.sessionPage
+        let sessionPage = browser.page
 
-        let fetch (cursor: string option) =
-            dispatch (
-                ClientAction.QuerySessions
-                    { renderSessionQuery frame () with
-                        cursor = cursor }
-            )
+        let fetch cursor =
+            dispatch (ClientAction.SearchSessions cursor)
 
         let searchBox =
             renderPageEntryAccept frame "Search" PanelField.SessionQuery sessionQuery (fun () -> fetch None)
@@ -312,129 +269,121 @@ module internal SessionsPanel =
             renderPageEntryAccept frame "Directory (exact)" PanelField.DirectoryFilter directoryFilter (fun () ->
                 fetch None)
 
-        if width >= 52 then
-            rows.Add(
-                Ui.horizontal
-                    [ searchBox |> Ui.fillWidth
-                      Ui.text " " |> Ui.fixedWidth 2
-                      directoryBox |> Ui.fillWidth ]
-            )
-        else
-            rows.Add(searchBox)
-            rows.Add(directoryBox)
+        let controls =
+            [ if width >= 52 then
+                  yield
+                      (Ui.horizontal
+                          [ searchBox |> Ui.fillWidth
+                            Ui.text " " |> Ui.fixedWidth 2
+                            directoryBox |> Ui.fillWidth ])
+              else
+                  yield (searchBox)
+                  yield (directoryBox)
 
-        rows.Add(
-            buttons
-                [ button
-                      (if panel.view.attentionOnly then
-                           "Attention only: on"
-                       else
-                           "Attention only: off")
-                      (fun () ->
-                          changePage (PanelAction.SetAttentionOnly(not (pageModel ()).attentionOnly))
-                          dispatch (ClientAction.QuerySessions(renderSessionQuery frame ())))
-                  button ("State: " + (stateFilter |> Option.map _.key |> Option.defaultValue "all")) (fun () ->
-                      let choices =
-                          [ None
-                            Some SessionRunState.Waiting
-                            Some SessionRunState.Running
-                            Some SessionRunState.Idle
-                            Some SessionRunState.Closed ]
+              yield
+                  (buttons
+                      [ button
+                            PanelButton.ToggleAttention
+                            (if browser.attentionOnly then
+                                 "Attention only: on"
+                             else
+                                 "Attention only: off")
+                            (fun () -> dispatch ClientAction.ToggleSessionAttention)
+                        button
+                            PanelButton.CycleSessionState
+                            ("State: " + (stateFilter |> Option.map _.key |> Option.defaultValue "all"))
+                            (fun () -> dispatch ClientAction.CycleSessionState)
+                        button PanelButton.NewSession "New session" (fun () -> dispatch (ClientAction.NewSession(""))) ]) ]
 
-                      let index = choices |> List.findIndex ((=) (pageModel ()).stateFilter)
-                      changePage (PanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
-                  button "New session" (fun () -> dispatch (ClientAction.NewSession(Guid.NewGuid().ToString("N")))) ]
-        )
+        [ yield! controls
 
-        // The retained set records disclosures the user has opened.
-        let values =
-            SessionListPresentation.rows state sessionRows expandedSessions
-            |> List.map (fun row ->
-                { row with
-                    label = safeDisplay row.label })
+          // The retained set records disclosures the user has opened.
+          let values = SessionListPresentation.rows state sessionRows expandedSessions
 
-        let valueIds = values |> List.map _.id |> Set.ofList
 
-        let focusedSessionId =
-            panel.view.focusedSessionId
-            |> Option.orElseWith (fun () ->
-                ClientState.selectedSession state
-                |> Option.map _.session
-                |> Option.filter valueIds.Contains
-                |> Option.orElseWith (fun () -> values |> List.tryHead |> Option.map _.id))
+          let valueIds = values |> List.map _.id |> Set.ofList
 
-        let selectedRow =
-            focusedSessionId
-            |> Option.bind (fun id -> values |> List.tryFind (fun row -> row.id = id))
+          let focusedSessionId =
+              browser.focusedSessionId
+              |> Option.orElseWith (fun () ->
+                  ClientState.selectedSession state
+                  |> Option.map _.session
+                  |> Option.filter valueIds.Contains
+                  |> Option.orElseWith (fun () -> values |> List.tryHead |> Option.map _.id))
 
-        let showChildren = selectedRow |> Option.exists _.hasChildren
+          let selectedRow =
+              focusedSessionId
+              |> Option.bind (fun id -> values |> List.tryFind (fun row -> row.id = id))
 
-        let followUpParent =
-            ClientState.selectedSession state
-            |> Option.filter (fun selected -> selected.parent.IsSome && selected.state = SessionRunState.Closed)
+          let showChildren = selectedRow |> Option.exists _.hasChildren
 
-        let cursor = sessionPage |> Option.bind _.cursor |> Option.defaultValue ""
+          let followUpParent =
+              ClientState.selectedSession state
+              |> Option.filter (fun selected -> selected.parent.IsSome && selected.state = SessionRunState.Closed)
 
-        let selectedDetails = renderSessionDetails frame focusedSessionId valueIds
+          let cursor = sessionPage |> Option.bind _.cursor |> Option.defaultValue ""
 
-        let needsAttention =
-            focusedSessionId
-            |> Option.exists (fun id -> (attentionDestination state sessionRows id).IsSome)
+          let selectedDetails =
+              renderSessionDetails frame sessionRows focusedSessionId valueIds
 
-        let hasFooterButtons =
-            showChildren || needsAttention || followUpParent.IsSome || cursor <> ""
+          let needsAttention =
+              focusedSessionId
+              |> Option.exists (fun id -> (attentionDestination state sessionRows id).IsSome)
 
-        let footerRows = (if hasFooterButtons then 1 else 0) + 1
+          let hasFooterButtons =
+              showChildren || needsAttention || followUpParent.IsSome || cursor <> ""
 
-        let usedRows = rows |> Seq.sumBy (fun r -> UiMeasure.height r width)
-        let availableRows = defaultArg height 18 - usedRows - footerRows
+          let footerRows = (if hasFooterButtons then 1 else 0) + 1
 
-        let detailRows =
-            match selectedDetails with
-            | Some(_, count) when width < 100 && availableRows - count >= 4 -> count
-            | _ -> 0
+          let usedRows = (header @ controls) |> List.sumBy (fun r -> UiMeasure.height r width)
+          let availableRows = height - usedRows - footerRows
 
-        let sessionListHeight = max 1 (availableRows - detailRows)
+          let detailRows =
+              match selectedDetails with
+              | Some(_, count) when width < 100 && availableRows - count >= 4 -> count
+              | _ -> 0
 
-        let unavailable =
-            match focusedSessionId with
-            | Some id when not (Set.contains id valueIds) ->
-                [ { id = ""
-                    label = "Selected Session is unavailable. Move to a Session to continue."
-                    hasChildren = false } ]
-            | _ -> []
+          let sessionListHeight = max 1 (availableRows - detailRows)
 
-        let displayedValues = unavailable @ values
+          let unavailable =
+              match focusedSessionId with
+              | Some id when not (Set.contains id valueIds) ->
+                  [ { id = ""
+                      label = "Selected Session is unavailable. Move to a Session to continue."
+                      hasChildren = false } ]
+              | _ -> []
 
-        let focusedIndex =
-            match focusedSessionId with
-            | Some id when not (Set.contains id valueIds) -> 0
-            | Some id ->
-                values
-                |> List.tryFindIndex (fun row -> row.id = id)
-                |> Option.map (fun index -> index + unavailable.Length)
-                |> Option.defaultValue 0
-            | None -> 0
+          let displayedValues = unavailable @ values
 
-        let sessionList =
-            renderSessionList frame displayedValues focusedIndex sessionListHeight focusedSessionId
+          let focusedIndex =
+              match focusedSessionId with
+              | Some id when not (Set.contains id valueIds) -> 0
+              | Some id ->
+                  values
+                  |> List.tryFindIndex (fun row -> row.id = id)
+                  |> Option.map (fun index -> index + unavailable.Length)
+                  |> Option.defaultValue 0
+              | None -> 0
 
-        match selectedDetails with
-        | Some(details, _) when width >= 100 ->
-            let listWidth = max 44 (width / 2)
+          let sessionList =
+              renderSessionList frame displayedValues focusedIndex sessionListHeight focusedSessionId
 
-            rows.Add(
-                Ui.horizontal
-                    [ sessionList |> Ui.fixedWidth listWidth
-                      details
-                      |> Ui.scroll
-                      |> Ui.key (PanelControlKey.scroll panel.name "session-details")
-                      |> Ui.fillWidth ]
-                |> Ui.fixedHeight sessionListHeight
-            )
-        | Some(details, _) when detailRows > 0 ->
-            rows.Add(sessionList)
-            rows.Add(details.FixedHeight detailRows)
-        | _ -> rows.Add sessionList
+          match selectedDetails with
+          | Some(details, _) when width >= 100 ->
+              let listWidth = max 44 (width / 2)
 
-        renderSessionFooter frame values focusedSessionId followUpParent cursor fetch
+              yield
+                  (Ui.horizontal
+                      [ sessionList |> Ui.fixedWidth listWidth
+                        details
+                        |> Ui.scroll
+                        |> Ui.key (PanelControlKey.scroll panel.name PanelScroll.SessionDetails)
+                        |> Ui.fillWidth ]
+                   |> Ui.fixedHeight sessionListHeight)
+          | Some(details, _) when detailRows > 0 ->
+              yield (sessionList)
+              yield (details.FixedHeight detailRows)
+          | _ -> yield sessionList
+
+          yield!
+              renderSessionFooter frame sessionRows expandedSessions values focusedSessionId followUpParent cursor fetch ]

@@ -8,70 +8,76 @@ open System.Text.Json
 open Galatea.Terminal
 open Galatea.Protocol
 
+[<RequireQualifiedAccess>]
+type internal PanelTone =
+    | Accent
+    | SecondaryAccent
+    | Muted
+    | Attention
+    | Error
+    | Foreground
+
+type internal PanelValue = { text: string; tone: PanelTone }
+
+[<RequireQualifiedAccess>]
+type private PanelRowText =
+    | Plain of string
+    | WithValue of label: string * value: PanelValue
+
 module internal PanelControls =
-    let safeDisplay (value: string) =
-        let output = StringBuilder(value.Length)
-
-        for character in value do
-            if character = '\n' || character = '\t' || not (Char.IsControl character) then
-                output.Append character |> ignore
-            else
-                output.Append '�' |> ignore
-
-        output.ToString()
+    let safeDisplay = DisplayText.sanitize true (Some '�')
 
     let renderDispatchMany (frame: PanelRenderFrame) commands =
-        let dispatch = frame.actions.dispatch
-        dispatch (ClientAction.FromPage(frame.pageId, commands))
+        let dispatch = frame.dispatch
+        dispatch (ClientAction.PanelGesture(frame.panel.scope, commands))
 
     let renderDispatch (frame: PanelRenderFrame) action =
         let dispatchMany = renderDispatchMany frame
 
         dispatchMany [ action ]
 
-    let renderInvoke (frame: PanelRenderFrame) callback value =
-        let current = frame.actions.current
-
-        if ClientPanels.isActive frame.pageId (current ()) then
-            callback value
-
-    let renderActions (frame: PanelRenderFrame) =
-        let actions = frame.actions
-
-        let invoke callback value = renderInvoke frame callback value
-
-        { actions with
-            openLink = invoke actions.openLink
-            reconnect = invoke actions.reconnect
-            revealResult = invoke actions.revealResult }
-
     let kvLabelWidth = 22
 
-    let formatMenuRow (width: int) (label: string) (value: string) =
-        let cleanLabel = safeDisplay label
-        let cleanVal = safeDisplay value
-        let rowCols = max 32 (width - 2)
-        let maxValCols = max 10 (rowCols - TextWidth.measure cleanLabel - 4)
+    let panelValue tone text = { text = text; tone = tone }
+    let emphasized = panelValue PanelTone.Accent
+    let subdued = panelValue PanelTone.Muted
+    let attention = panelValue PanelTone.Attention
+    let plain = panelValue PanelTone.Foreground
 
-        let shownVal =
-            if TextWidth.measure cleanVal > maxValCols then
-                ClientChrome.abbreviate maxValCols cleanVal
-            else
-                cleanVal
+    let optionalValue fallback =
+        Option.map emphasized >> Option.defaultValue fallback
 
-        let gap =
-            max 3 (rowCols - TextWidth.measure cleanLabel - TextWidth.measure shownVal)
+    let sessionState state =
+        let tone =
+            match state with
+            | SessionRunState.Waiting -> PanelTone.Attention
+            | _ -> PanelTone.Accent
 
-        cleanLabel + String.replicate gap " " + shownVal
+        panelValue tone state.key
+
+    let private listTone =
+        function
+        | PanelTone.SecondaryAccent -> ListValueTone.SecondaryAccent
+        | PanelTone.Muted -> ListValueTone.Muted
+        | PanelTone.Attention
+        | PanelTone.Error -> ListValueTone.Attention
+        | PanelTone.Accent
+        | PanelTone.Foreground -> ListValueTone.Accent
+
+    let private formatListRow width =
+        function
+        | PanelRowText.Plain label -> safeDisplay label, None
+        | PanelRowText.WithValue(label, value) ->
+            let label = safeDisplay label
+            let rowCols = max 32 (width - 2)
+            let maxValCols = max 10 (rowCols - TextWidth.measure label - 4)
+            let text = ClientChrome.abbreviate maxValCols (safeDisplay value.text)
+            let gap = max 3 (rowCols - TextWidth.measure label - TextWidth.measure text)
+            label + String.replicate gap " " + text, Some(label.Length + gap, listTone value.tone)
 
     let renderConfigurePanelEditor (frame: PanelRenderFrame) editor onChange (bindings: Bindings) =
-        let current = frame.actions.current
-
-        let dispatch = renderDispatch frame
-
         let stepBack () =
-            if (current ()).panel.IsSome then
-                dispatch ClientAction.Escape
+            renderDispatch frame ClientAction.Escape
 
         TerminalKeys.configureEditing
             editor
@@ -86,70 +92,14 @@ module internal PanelControls =
 
         dispatch (ClientAction.SetReader(key, reader))
 
-    let renderPageModel (frame: PanelRenderFrame) () =
-        let current = frame.actions.current
-
-        (current ()).panels.TryFind frame.pageId
-        |> Option.map _.view
-        |> Option.defaultValue frame.panel.view
-
-    let renderLivePage (frame: PanelRenderFrame) () =
-        let current = frame.actions.current
-
-        (current ()).panels.TryFind frame.pageId |> Option.defaultValue frame.panel
-
-    let renderSessionQuery (frame: PanelRenderFrame) () =
-        let current = frame.actions.current
-
-        ClientState.sessionQuery (renderLivePage frame ()) (current ())
-
     let renderChangePage (frame: PanelRenderFrame) action =
         let dispatch = renderDispatch frame
-        dispatch (ClientAction.UpdatePanel(PanelOwner.Page frame.pageId, action))
+        dispatch (ClientAction.UpdatePanel(PanelOwner.Active, action))
 
     let renderChange (frame: PanelRenderFrame) action =
-        let current = frame.actions.current
-
-        let dispatch = renderDispatch frame
-        let actions = renderActions frame
-
-        if (current ()).selected = actions.target then
-            dispatch (ClientAction.UpdatePanel(PanelOwner.Conversation(actions.target), action))
-
-    let renderEditDefault (frame: PanelRenderFrame) name value =
-        let fieldEditor =
-            (fun field fallback ->
-                ClientEditors.panelEditor frame.actions.target field fallback (frame.actions.current ()))
-
-        let panel = frame.panel
-        let change = renderChange frame
-        let settings = panel.data |> Option.bind ClientPanelData.settings
-
-        let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
-
-        let existing = fieldEditor (PanelField.Default name) value
-
-        let editor =
-            if existing.Text = value then
-                existing
-            else
-                existing.Replace value
-
-        change (PanelAction.EditDefault(name, editor, settingsVersion))
-
-    let renderDefaultValue (frame: PanelRenderFrame) name fallback =
-        let actions = frame.actions
-
-        let state = frame.state
-        let panelState = ClientState.panelState state
-
-        let defaultValues = ClientEditors.defaultValues actions.target panelState state
-
-        defaultValues.TryFind name |> Option.defaultValue fallback
+        renderDispatch frame (ClientAction.UpdatePanel(PanelOwner.Conversation frame.panel.owner, action))
 
     let renderDraftFor (frame: PanelRenderFrame) field =
-        let actions = frame.actions
-
         let state = frame.state
 
         let fallback =
@@ -165,61 +115,16 @@ module internal PanelControls =
                 |> Option.defaultValue ""
             | _ -> ""
 
-        ClientEditors.panelText actions.target field fallback state
-
-    let renderSetDraft (frame: PanelRenderFrame) field value =
-        let fieldEditor =
-            (fun field fallback ->
-                ClientEditors.panelEditor frame.actions.target field fallback (frame.actions.current ()))
-
-        let change = renderChange frame
-        let editDefault = renderEditDefault frame
-
-        match field with
-        | PanelField.Default name -> editDefault name value
-        | key ->
-            let editor = fieldEditor key value
-            change (PanelAction.SetField(key, if editor.Text = value then editor else editor.Replace value))
-
-    let renderLiveDraft (frame: PanelRenderFrame) () =
-        let fieldText =
-            (fun field fallback ->
-                ClientEditors.panelText frame.actions.target field fallback (frame.actions.current ()))
-
-        let state = frame.state
-        let panel = frame.panel
-        let panelState = ClientState.panelState state
-        let selectedField = panelState.settings.ActiveField
-        let settingsScope = panelState.settings.scope
-        let draftFor = renderDraftFor frame
-
-        let fieldKey =
-            match panel.name with
-            | PanelKind.Settings ->
-                selectedField
-                |> Option.map (
-                    if settingsScope = SettingsScope.Defaults then
-                        PanelField.Default
-                    else
-                        PanelField.Session
-                )
-            | PanelKind.Rename -> Some PanelField.SessionTitle
-            | _ -> None
-
-        fieldKey
-        |> Option.map (fun key -> fieldText key (draftFor key))
-        |> Option.defaultValue ""
+        ClientEditors.panelText frame.panel.owner field fallback state
 
     let text value = Ui.text (safeDisplay value)
 
     let mutedNote (frame: PanelRenderFrame) (value: string) =
         Ui.spans Wrap [ [ TerminalTheme.secondary frame.palette (safeDisplay value) ] ]
 
-    let renderButton (frame: PanelRenderFrame) label action =
-        let invoke callback value = renderInvoke frame callback value
-
-        Ui.button (safeDisplay label) (invoke action)
-        |> Ui.key (PanelControlKey.button frame.panel.name label)
+    let renderButton (frame: PanelRenderFrame) control label action =
+        Ui.button (safeDisplay label) action
+        |> Ui.key (PanelControlKey.button frame.panel.name control)
         |> Ui.bind TerminalKeys.configureControl
 
     let buttons values = Ui.flow values
@@ -227,7 +132,7 @@ module internal PanelControls =
     let renderEditorRowWith
         (frame: PanelRenderFrame)
         (onAccept: (unit -> unit) option)
-        (keyLabel: string)
+        (field: PanelField)
         (displayLabel: string)
         (placeholder: string)
         editor
@@ -238,13 +143,9 @@ module internal PanelControls =
         let configurePanelEditor = renderConfigurePanelEditor frame
         let cleanLabel = (safeDisplay displayLabel).TrimEnd(':')
 
-        let isSearchLike =
-            keyLabel = "Filter"
-            || cleanLabel.StartsWith("Filter", StringComparison.OrdinalIgnoreCase)
-            || cleanLabel.StartsWith("Search", StringComparison.OrdinalIgnoreCase)
-            || cleanLabel.StartsWith("Find", StringComparison.OrdinalIgnoreCase)
+        let isSearchLike = field.searchLike
 
-        let effectivePlaceholder =
+        let placeholder =
             if placeholder <> "" then placeholder
             elif isSearchLike then "Type to filter…"
             else ""
@@ -257,11 +158,11 @@ module internal PanelControls =
                   OnChange = onChange
                   Prompt = innerPrompt
                   PromptStyle = TerminalTheme.foreground palette.Accent
-                  Placeholder = safeDisplay effectivePlaceholder
+                  Placeholder = safeDisplay placeholder
                   Wrap = false
                   Multiline = false
                   MaximumRows = 1 }
-            |> Ui.key (PanelControlKey.entry frame.panel.name keyLabel)
+            |> Ui.key (PanelControlKey.entry frame.panel.name field)
             |> Ui.fixedHeight 1
             |> Ui.bind (fun bindings ->
                 configurePanelEditor editor onChange bindings
@@ -269,7 +170,7 @@ module internal PanelControls =
                 onAccept
                 |> Option.iter (fun accept -> TerminalKeys.configureEditorAccept accept bindings))
 
-        if defaultArg frame.height 24 >= 7 && width >= 18 then
+        if frame.height >= 7 && width >= 18 then
             Ui.border
                 { Style = TerminalTheme.foreground palette.Muted
                   FocusedStyle =
@@ -287,135 +188,45 @@ module internal PanelControls =
             Ui.horizontal [ (text compact).FixedWidth(cellWidth); editorElement ]
             |> Ui.fixedHeight 1
 
-    let renderEditorRow (frame: PanelRenderFrame) (onAccept: (unit -> unit) option) (label: string) editor onChange =
-        renderEditorRowWith frame onAccept label label "" editor onChange
-
-    let renderEntryAcceptWithLabel (frame: PanelRenderFrame) keyLabel displayLabel key value onAccept =
-        let actions = frame.actions
-
-        let panel = frame.panel
+    let private renderField (frame: PanelRenderFrame) onAccept label field value =
+        let editor = ClientEditors.panelEditor frame.panel.owner field value frame.state
         let change = renderChange frame
 
-        let settings = panel.data |> Option.bind ClientPanelData.settings
+        renderEditorRowWith frame onAccept field label "" editor (fun next ->
+            change (PanelAction.SetField(field, next)))
 
-        let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
-        let editorRow = renderEditorRowWith frame (Some onAccept) keyLabel displayLabel ""
+    let renderEntryAccept frame label field value onAccept =
+        renderField frame (Some onAccept) label field value
 
-        let editor = ClientEditors.panelEditor actions.target key value frame.state
+    let renderEntry frame label field value =
+        renderField frame None label field value
 
-        editorRow editor (fun next ->
-            match key with
-            | PanelField.Default name when next.Text <> editor.Text ->
-                change (PanelAction.EditDefault(name, next, settingsVersion))
-            | _ -> change (PanelAction.SetField(key, next)))
+    let renderPanelEntry (frame: PanelRenderFrame) label field value onAccept =
+        let editor = ClientEditors.pageEditor frame.panel field value
+        let change = renderChangePage frame
 
-    let renderEntryAccept (frame: PanelRenderFrame) label key value onAccept =
-        renderEntryAcceptWithLabel frame label label key value onAccept
+        renderEditorRowWith frame onAccept field label "" editor (fun next ->
+            change (PanelAction.SetField(field, next)))
 
-    let renderEntryWithLabel (frame: PanelRenderFrame) keyLabel displayLabel key value =
-        let actions = frame.actions
+    let renderPageEntryAccept frame label field value onAccept =
+        renderPanelEntry frame label field value (Some onAccept)
 
-        let panel = frame.panel
-        let change = renderChange frame
-
-        let settings = panel.data |> Option.bind ClientPanelData.settings
-
-        let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
-        let editorRow = renderEditorRowWith frame None keyLabel displayLabel ""
-
-        let editor = ClientEditors.panelEditor actions.target key value frame.state
-
-        editorRow editor (fun next ->
-            match key with
-            | PanelField.Default name when next.Text <> editor.Text ->
-                change (PanelAction.EditDefault(name, next, settingsVersion))
-            | _ -> change (PanelAction.SetField(key, next)))
-
-    let renderEntry (frame: PanelRenderFrame) label key value =
-        renderEntryWithLabel frame label label key value
-
-    let renderFilterRow (frame: PanelRenderFrame) (key: PanelField) =
-        let actions = frame.actions
-        let change = renderChange frame
-        let editor = ClientEditors.panelEditor actions.target key "" frame.state
-
-        renderEditorRowWith frame None "Filter" "Filter" "Type to filter…" editor (fun next ->
-            change (PanelAction.SetField(key, next)))
-
-    let renderPageEntryAccept (frame: PanelRenderFrame) label key value onAccept =
-        let panel = frame.panel
-        let changePage = renderChangePage frame
-        let editorRow = renderEditorRow frame (Some onAccept)
-
-        editorRow label (ClientEditors.pageEditor panel key value frame.state) (fun next ->
-            changePage (PanelAction.SetField(key, next)))
-
-    let private classifyMenuValueTone (valPart: string) =
-        let trimmed = valPart.Trim()
-
-        if
-            trimmed.EndsWith(" *", StringComparison.Ordinal)
-            || trimmed.Contains("unavailable", StringComparison.OrdinalIgnoreCase)
-            || trimmed.Contains("blocked", StringComparison.OrdinalIgnoreCase)
-        then
-            ListValueTone.Attention
-        elif
-            trimmed = "not set"
-            || trimmed = "none"
-            || trimmed = "None"
-            || trimmed = "default"
-            || trimmed = "Default"
-            || trimmed = "No limit"
-            || trimmed = "Restore"
-            || trimmed = "select"
-        then
-            ListValueTone.Muted
-        elif trimmed.StartsWith("◂ ", StringComparison.Ordinal) then
-            ListValueTone.SecondaryAccent
-        else
-            ListValueTone.Accent
-
-    let private menuRowValueColumn (itemText: string) =
-        let mutable gapStart = -1
-        let mutable gapEnd = -1
-        let mutable i = 0
-
-        while i <= itemText.Length - 3 && gapStart < 0 do
-            if itemText[i] = ' ' && itemText[i + 1] = ' ' && itemText[i + 2] = ' ' then
-                gapStart <- i
-                let mutable j = i + 3
-
-                while j < itemText.Length && itemText[j] = ' ' do
-                    j <- j + 1
-
-                if j < itemText.Length then gapEnd <- j else gapStart <- -1
-                i <- j
-            else
-                i <- i + 1
-
-        if gapStart > 0 && gapEnd > gapStart then
-            Some(gapEnd, classifyMenuValueTone (itemText.Substring gapEnd))
-        else
-            None
-
-    let renderListNamed (frame: PanelRenderFrame) slot (values: (string * string * (unit -> unit)) list) =
+    let private renderRows (frame: PanelRenderFrame) slot (values: (string * PanelRowText * (unit -> unit)) list) =
         let panel = frame.panel
         let height = frame.height
-        let invoke callback value = renderInvoke frame callback value
         let changePage = renderChangePage frame
 
         let listHeight =
             match panel.name with
-            | PanelKind.Sessions -> max 1 (defaultArg height 18 - 9)
-            | PanelKind.Search -> max 1 (defaultArg height 18 - 6)
+            | PanelKind.Sessions -> max 1 (height - 9)
+            | PanelKind.Search -> max 1 (height - 6)
             | PanelKind.Settings ->
-                let ps = (ClientState.panelState frame.state).settings
-                let inlineOpen = ps.editingSessionBudget || ps.ActiveField.IsSome
+                let inlineOpen = panel.settingField.IsSome
                 let reserve = if inlineOpen then 14 else 11
-                max 3 (min 15 (defaultArg height 22 - reserve))
-            | _ -> max 1 (min 10 (defaultArg height 18 - 6))
+                max 3 (min 15 (height - reserve))
+            | _ -> max 1 (min 10 (height - 6))
 
-        let listSelections = panel.view.listSelections
+        let listSelections = panel.listSelections
         let rows = max 1 (min listHeight values.Length)
 
         if values.IsEmpty then
@@ -431,21 +242,12 @@ module internal PanelControls =
                     |> Option.defaultValue 0
                 | None -> 0
 
-            let displayItems = values |> List.map (fun (_, label, _) -> safeDisplay label)
+            let displayItems, columns =
+                values
+                |> List.map (fun (_, row, _) -> formatListRow frame.width row)
+                |> List.unzip
 
-            let valueColumns =
-                if
-                    List.contains
-                        panel.name
-                        [ PanelKind.Settings
-                          PanelKind.Model
-                          PanelKind.Setup
-                          PanelKind.Tools
-                          PanelKind.Status ]
-                then
-                    displayItems |> List.map menuRowValueColumn
-                else
-                    []
+            let valueColumns = if List.exists Option.isSome columns then columns else []
 
             let widget =
                 Ui.listBox
@@ -463,7 +265,7 @@ module internal PanelControls =
                         fun index ->
                             if index >= 0 && index < values.Length then
                                 let _, _, activate = values[index]
-                                invoke activate () }
+                                activate () }
                 |> Ui.key key.terminalKey
                 |> Ui.bind (fun bindings ->
                     TerminalKeys.configureControl bindings
@@ -475,93 +277,23 @@ module internal PanelControls =
 
             widget.FixedHeight(rows)
 
-    let renderList (frame: PanelRenderFrame) values =
-        let listNamed = renderListNamed frame
+    let renderListNamed frame slot values =
+        values
+        |> List.map (fun (id, label, activate) -> id, PanelRowText.Plain label, activate)
+        |> renderRows frame slot
 
-        listNamed PanelListSlot.Main values
+    let renderList frame values =
+        renderListNamed frame PanelListSlot.Main values
 
-    let renderQuery (frame: PanelRenderFrame) action =
-        let current = frame.actions.current
-
-        let dispatch = renderDispatch frame
-        let actions = renderActions frame
-
-        let state = current ()
-
-        if state.selected = actions.target then
-            dispatch (action state)
-
-    let renderControl (frame: PanelRenderFrame) create =
-        let current = frame.actions.current
-
-        let dispatch = renderDispatch frame
-        let actions = renderActions frame
-
-        let state = current ()
-
-        if state.selected = actions.target then
-            dispatch (ClientState.control create state)
-
-    let renderDefaultDraftControls (frame: PanelRenderFrame) () =
-        let actions = frame.actions
-
-        let state = frame.state
-        let panel = frame.panel
-        let rows = frame.rows
-        let change = renderChange frame
-        let panelState = ClientState.panelState state
-
-        let settings = panel.data |> Option.bind ClientPanelData.settings
-
-        let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
-        let defaultsDraft = panelState.settings.defaultsDraft
-        let defaultValues = ClientEditors.defaultValues actions.target panelState state
-        let savingDefaults = ClientRequests.savingDefaults state
-
-        let button = renderButton frame
-
-        if savingDefaults then
-            rows.Add(mutedNote frame "Saving defaults. New edits remain in the draft.")
-
-        match defaultsDraft with
-        | None -> ()
-        | Some draft ->
-            rows.Add(mutedNote frame (sprintf "%d edited default fields" defaultValues.Count))
-
-            for KeyValue(name, value) in defaultValues do
-                rows.Add(mutedNote frame ("Pending " + name.key + ": " + value))
-
-            if draft.version <> settingsVersion then
-                rows.Add(mutedNote frame "Configuration changed. Review the saved values before keeping these edits.")
-
-                for name in defaultValues.Keys do
-                    rows.Add(mutedNote frame ("Saved " + name.key + ": " + SettingFields.savedField name settings))
-
-                rows.Add(
-                    button "Keep edits against current version" (fun () ->
-                        change (PanelAction.ReviewDefaults settingsVersion))
-                )
-
-            rows.Add(button "Discard default edits" (fun () -> change PanelAction.DiscardDefaults))
-
-    let renderSettingsChoices (frame: PanelRenderFrame) select =
-        let panel = frame.panel
-        let settings = panel.data |> Option.bind ClientPanelData.settings
-
-        settings
-        |> Option.map (fun settings -> select settings)
-        |> Option.defaultValue []
+    let renderMenuList frame slot values =
+        values
+        |> List.map (fun (id, (label, value), activate) -> id, PanelRowText.WithValue(label, value), activate)
+        |> renderRows frame slot
 
     let renderClose (frame: PanelRenderFrame) () =
         renderDispatch frame ClientAction.ClosePanel
 
-    let renderRefresh (frame: PanelRenderFrame) () =
-        renderDispatch frame (ClientAction.OpenPanel frame.panel.name)
-
     let renderDisplay (frame: PanelRenderFrame) (slot: ReaderSlot) title content =
-        let savedReader =
-            (fun key -> (frame.actions.current ()).interaction.readers.TryFind key)
-
         let state = frame.state
         let panel = frame.panel
         let width = frame.width
@@ -569,11 +301,8 @@ module internal PanelControls =
         let prepareReader = frame.prepareReader
         let palette = frame.palette
         let dispatch = renderDispatch frame
-        let actions = renderActions frame
         let replaceReader = renderReplaceReader frame
-        let panelState = ClientState.panelState state
-
-        let contextId = panelState.item.itemId
+        let contextId = panel.inspection.itemId
         let slotOpt = Some slot
         let displayKey = PanelControlKey.display panel.name slotOpt
         let key = ReaderKey.Panel(state.selected, panel.name, slotOpt)
@@ -587,8 +316,8 @@ module internal PanelControls =
               state = ItemState.Complete
               expanded = true }
 
-        let reader () =
-            let saved = savedReader key |> Option.defaultWith (fun () -> TranscriptState())
+        let snapshot =
+            let saved = state.interaction.reader key
 
             let changedSource =
                 saved.Entries
@@ -598,21 +327,23 @@ module internal PanelControls =
             let next = saved.SetEntries [ entry ]
             if changedSource then next.Reveal entry.id else next
 
-        // Collect prepared view state once, before layout and drawing.
-        prepareReader |> Option.iter (fun prepare -> prepare key (reader ()))
+        let available = max 1 (height - 4)
+        let layout = snapshot.Layout(width, available)
+        prepareReader key layout
 
-        ConversationView.element
+        let reader () = frame.currentReader key
+
+        ConversationView.elementFromSnapshot
             displayKey
             palette
+            layout
             reader
             (replaceReader key)
             (ClientAction.Copy >> dispatch)
             (fun () -> dispatch (ClientAction.CopySelection key))
             ignore
             ignore
-            (fun target ->
-                if (actions.current ()).selected = state.selected then
-                    actions.openLink target)
+            (ClientAction.OpenLink >> dispatch)
             ignore
             (fun bindings ->
                 TerminalKeys.configureNavigation bindings
@@ -635,18 +366,14 @@ module internal PanelControls =
                                 replaceReader key after
                     )
 
-                if (reader ()).Selection.IsSome then
+                if snapshot.Selection.IsSome then
                     TerminalKeys.bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
                         replaceReader key ((reader ()).ClearSelection())))
-        |> fun widget ->
-            let available = max 1 (defaultArg height 18 - 4)
-            let layout = (reader ()).Layout(width, available)
-            widget.FixedHeight(max 1 (min available layout.Rows.Length))
+        |> fun widget -> widget.FixedHeight(max 1 (min available layout.Rows.Length))
 
     let renderMissingMetadata (frame: PanelRenderFrame) =
         let state = frame.state
         let panel = frame.panel
-        let rows = frame.rows
         let dispatch = renderDispatch frame
 
         let selectedMetadataMissing =
@@ -655,30 +382,28 @@ module internal PanelControls =
 
         let button = renderButton frame
 
-        if
-            selectedMetadataMissing
-            && List.contains panel.name [ PanelKind.Status; PanelKind.Budget; PanelKind.Tools ]
-        then
-            let status =
-                if ClientState.hasPendingMetadata (Some state.selected) state then
-                    "Session details are loading."
-                else
-                    ClientState.metadataFailure state.selected state
-                    |> Option.defaultValue "Session details are unavailable."
+        [ if
+              selectedMetadataMissing
+              && List.contains panel.name [ PanelKind.Status; PanelKind.Budget; PanelKind.Tools ]
+          then
+              let status =
+                  if ClientState.hasPendingMetadata (Some state.selected) state then
+                      "Session details are loading."
+                  else
+                      ClientState.metadataFailure state.selected state
+                      |> Option.defaultValue "Session details are unavailable."
 
-            rows.Add(
-                Ui.spans Wrap [ [ Ui.span (safeDisplay status) (TerminalTheme.foreground frame.palette.Attention) ] ]
-            )
+              yield
+                  (Ui.spans Wrap [ [ Ui.span (safeDisplay status) (TerminalTheme.foreground frame.palette.Attention) ] ])
 
-            if not (ClientState.hasPendingMetadata (Some state.selected) state) then
-                rows.Add(
-                    button "Refresh Session details" (fun () -> dispatch ClientAction.RefreshSelectedSessionMetadata)
-                )
+              if not (ClientState.hasPendingMetadata (Some state.selected) state) then
+                  yield
+                      (button PanelButton.RefreshMetadata "Refresh Session details" (fun () ->
+                          dispatch ClientAction.RefreshSelectedSessionMetadata)) ]
 
     let renderHeading (frame: PanelRenderFrame) =
         let state = frame.state
         let panel = frame.panel
-        let rows = frame.rows
         let palette = frame.palette
         let button = renderButton frame
         let close = renderClose frame
@@ -709,64 +434,60 @@ module internal PanelControls =
                           Ui.span ("✓ " + safeDisplay msg) (TerminalTheme.foreground palette.Accent) ]
                 | _ -> loadingSpans
 
-        if panel.name = PanelKind.Reference then
-            ()
-        else
-            let title =
-                match panel.name with
-                | PanelKind.Settings -> "Config"
-                | PanelKind.Setup -> "Provider setup"
-                | PanelKind.Notice -> "Alerts"
-                | PanelKind.Close -> "Close session"
-                | PanelKind.Leave -> "Leave"
-                | PanelKind.Item -> "Message actions"
-                | PanelKind.Call -> "Tool call"
-                | PanelKind.Rewind -> "Rewind prompt"
-                | _ -> panel.name.key.Substring(0, 1).ToUpperInvariant() + panel.name.key.Substring(1)
+        [ if panel.name <> PanelKind.Reference then
+              let title =
+                  match panel.name with
+                  | PanelKind.Settings -> "Config"
+                  | PanelKind.Notice -> "Alerts"
+                  | PanelKind.Close -> "Close session"
+                  | PanelKind.Leave -> "Leave"
+                  | PanelKind.Item -> "Message actions"
+                  | PanelKind.Call -> "Tool call"
+                  | PanelKind.Rewind -> "Rewind prompt"
+                  | _ -> panel.name.key.Substring(0, 1).ToUpperInvariant() + panel.name.key.Substring(1)
 
-            // Pending state and transient confirmations share the title row, so controls below keep their positions
-            // when responses arrive and a click cannot land on a shifted control.
-            let loading =
-                if panel.notice.IsNone && panel.request.IsSome then
-                    [ TerminalTheme.secondary
-                          palette
-                          (if panel.name = PanelKind.Question then
-                               " · Submitting…"
-                           else
-                               " · Loading…") ]
-                else
-                    []
+              // Pending state and transient confirmations share the title row, so controls below keep their positions
+              // when responses arrive and a click cannot land on a shifted control.
+              let loading =
+                  if panel.notice.IsNone && panel.request.IsSome then
+                      [ TerminalTheme.secondary
+                            palette
+                            (if panel.name = PanelKind.Question then
+                                 " · Submitting…"
+                             else
+                                 " · Loading…") ]
+                  else
+                      []
 
-            let statusSpans = feedbackSpans loading
+              let statusSpans = feedbackSpans loading
 
-            let emblem =
-                Ui.span
-                    "◇ "
-                    (TerminalTheme.foreground palette.Accent
-                     |> Style.withAttributes TextAttributes.Bold)
+              let emblem =
+                  Ui.span
+                      "◇ "
+                      (TerminalTheme.foreground palette.Accent
+                       |> Style.withAttributes TextAttributes.Bold)
 
-            rows.Add(
-                Ui.horizontal
-                    [ (Ui.spans Ellipsis [ (emblem :: TerminalTheme.strong palette (safeDisplay title) :: statusSpans) ])
-                          .FillWidth()
-                      button "Back" close |> Ui.skipVertical ]
-                |> Ui.fixedHeight 1
-            )
+              yield
+                  (Ui.horizontal
+                      [ (Ui.spans
+                            Ellipsis
+                            [ (emblem :: TerminalTheme.strong palette (safeDisplay title) :: statusSpans) ])
+                            .FillWidth()
+                        button PanelButton.Back "Back" close |> Ui.skipVertical ]
+                   |> Ui.fixedHeight 1)
 
-            rows.Add(
-                Ui.spans
-                    Clip
-                    [ [ Ui.span (String.replicate (max 1 frame.width) "─") (TerminalTheme.foreground palette.Hairline) ] ]
-                |> Ui.fixedHeight 1
-            )
+              yield
+                  (Ui.spans
+                      Clip
+                      [ [ Ui.span (String.replicate (max 1 frame.width) "─") (TerminalTheme.foreground palette.Hairline) ] ]
+                   |> Ui.fixedHeight 1)
 
-            panel.notice
-            |> Option.iter (fun n ->
-                let isSuccess = n.StartsWith("Defaults saved", StringComparison.Ordinal)
-                let color = if isSuccess then palette.Accent else palette.Attention
-                let prefix = if isSuccess then "✓ " else ""
+              for n in panel.notice |> Option.toList do
+                  let isSuccess = n.StartsWith("Defaults saved", StringComparison.Ordinal)
+                  let color = if isSuccess then palette.Accent else palette.Attention
+                  let prefix = if isSuccess then "✓ " else ""
 
-                rows.Add(Ui.spans Wrap [ [ Ui.span (prefix + safeDisplay n) (TerminalTheme.foreground color) ] ]))
+                  yield (Ui.spans Wrap [ [ Ui.span (prefix + safeDisplay n) (TerminalTheme.foreground color) ] ]) ]
 
     let renderSectionHeader (frame: PanelRenderFrame) (title: string) =
         let palette = frame.palette
@@ -784,54 +505,16 @@ module internal PanelControls =
                     Ui.span (" " + String.replicate gap "─") (TerminalTheme.foreground palette.Hairline) ] ]
         |> Ui.fixedHeight 1
 
-    let private kvValueColor (palette: TerminalPalette) (cleanKey: string) (valStr: string) =
-        let v = valStr.Trim()
+    let private valueColor (palette: TerminalPalette) =
+        function
+        | PanelTone.Accent -> palette.Accent
+        | PanelTone.SecondaryAccent -> palette.SecondaryAccent
+        | PanelTone.Muted -> palette.Muted
+        | PanelTone.Attention -> palette.Attention
+        | PanelTone.Error -> palette.Error
+        | PanelTone.Foreground -> palette.Foreground
 
-        if
-            v = "None"
-            || v = "none"
-            || v = "None (root)"
-            || v = "None (top-level Session)"
-            || v = "not set"
-            || v = "default"
-            || v = "Default"
-            || v = "No limit"
-            || v = "Not configured"
-            || v = "No configured budget"
-            || v = "No configured limit"
-            || v = "0"
-            || v = "0 sessions"
-        then
-            palette.Muted
-        elif
-            v.Equals("failed", StringComparison.OrdinalIgnoreCase)
-            || v.Equals("refused", StringComparison.OrdinalIgnoreCase)
-        then
-            palette.Error
-        elif
-            v.Equals("disconnected", StringComparison.OrdinalIgnoreCase)
-            || v.Equals("unavailable", StringComparison.OrdinalIgnoreCase)
-            || v.Equals("stopped", StringComparison.OrdinalIgnoreCase)
-            || v.Equals("blocked", StringComparison.OrdinalIgnoreCase)
-            || v.Equals("waiting", StringComparison.OrdinalIgnoreCase)
-            || v.Contains("unavailable", StringComparison.OrdinalIgnoreCase)
-            || v.Contains("blocked", StringComparison.OrdinalIgnoreCase)
-        then
-            palette.Attention
-        elif
-            cleanKey = "Directory"
-            || cleanKey = "Working directory"
-            || cleanKey = "Objective"
-            || cleanKey = "Excerpt"
-            || cleanKey = "Description"
-            || cleanKey = "Reason"
-            || cleanKey = "Notice"
-        then
-            palette.Foreground
-        else
-            palette.Accent
-
-    let renderKvGrid (frame: PanelRenderFrame) (pairs: (string * string) list) =
+    let renderKvGrid (frame: PanelRenderFrame) (pairs: (string * PanelValue) list) =
         let palette = frame.palette
         let width = max 1 frame.width
 
@@ -839,9 +522,9 @@ module internal PanelControls =
             [ for key, value in pairs do
                   let cleanKey = (safeDisplay key).TrimEnd(':')
                   let keyText = "  " + cleanKey
-                  let valStr = safeDisplay value
+                  let valStr = safeDisplay value.text
                   let keyStyle = TerminalTheme.foreground palette.Muted
-                  let valStyle = TerminalTheme.foreground (kvValueColor palette cleanKey valStr)
+                  let valStyle = TerminalTheme.foreground (valueColor palette value.tone)
                   let availSingle = width - TextWidth.measure keyText - 3
 
                   if availSingle >= 12 && TextWidth.measure valStr <= availSingle then
@@ -866,15 +549,14 @@ module internal PanelControls =
                                 |> Ui.fixedWidth (min (max 16 (width / 2)) (TextWidth.measure paddedKey + 3))
                                 Ui.spans Wrap [ [ Ui.span valStr valStyle ] ] |> Ui.fillWidth ] ]
 
-    let renderTabDeck (frame: PanelRenderFrame) (options: (string * string * bool * (unit -> unit)) list) =
-        let invoke callback value = renderInvoke frame callback value
+    let renderTabDeck (frame: PanelRenderFrame) (options: (PanelKind * string * bool * (unit -> unit)) list) =
         let palette = frame.palette
         let items = List.toArray options
 
         let tabsFlow =
             Ui.flow
                 [ for idx = 0 to items.Length - 1 do
-                      let keyLabel, label, active, action = items[idx]
+                      let tab, label, active, action = items[idx]
 
                       if idx > 0 then
                           yield Ui.text " " |> Ui.fixedWidth 1
@@ -887,19 +569,19 @@ module internal PanelControls =
                                   Attributes = TextAttributes.Bold }
 
                           yield
-                              Ui.styledButton activeStyle ("◂" + safeDisplay label + "▸") (invoke action)
-                              |> Ui.key (PanelControlKey.button frame.panel.name keyLabel)
+                              Ui.styledButton activeStyle ("◂" + safeDisplay label + "▸") action
+                              |> Ui.key (PanelControlKey.button frame.panel.name (PanelButton.Tab tab))
                               |> Ui.bind (fun bindings ->
                                   TerminalKeys.configureControl bindings
 
                                   if items.Length > 1 then
                                       TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (fun () ->
                                           let _, _, _, prevAction = items[(idx - 1 + items.Length) % items.Length]
-                                          invoke prevAction ())
+                                          prevAction ())
 
                                       TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (fun () ->
                                           let _, _, _, nextAction = items[(idx + 1) % items.Length]
-                                          invoke nextAction ())
+                                          nextAction ())
 
                                   TerminalKeys.bindPress bindings (KeyPress.Of Key.Up) (fun () ->
                                       bindings.Focus.FocusVertical -1)
@@ -927,8 +609,8 @@ module internal PanelControls =
                                     Focusable = false }
                               |> Ui.fixedWidth pillWidth
                               |> Ui.fixedHeight 1
-                              |> Ui.key (PanelControlKey.button frame.panel.name keyLabel)
-                              |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> invoke action ())) ]
+                              |> Ui.key (PanelControlKey.button frame.panel.name (PanelButton.Tab tab))
+                              |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> action ())) ]
 
         if frame.width >= 64 && items.Length > 1 then
             let navHint = "←/→ · Alt+←/→"
@@ -947,35 +629,32 @@ module internal PanelControls =
 
         let isStatus = panel.name = PanelKind.Status
 
-        let isConfig =
-            panel.name = PanelKind.Settings
-            || panel.name = PanelKind.Model
-            || panel.name = PanelKind.Setup
+        let isConfig = panel.name = PanelKind.Settings
 
         let isTools = panel.name = PanelKind.Tools
         let isBudget = panel.name = PanelKind.Budget
 
         renderTabDeck
             frame
-            [ "Status",
+            [ PanelKind.Status,
               "Status",
               isStatus,
               (fun () ->
                   if panel.name <> PanelKind.Status then
                       dispatch (ClientAction.SwitchPanel PanelKind.Status))
-              "Config",
+              PanelKind.Settings,
               "Config",
               isConfig,
               (fun () ->
                   if panel.name <> PanelKind.Settings then
                       dispatch (ClientAction.SwitchPanel PanelKind.Settings))
-              "Tools",
+              PanelKind.Tools,
               "Tools",
               isTools,
               (fun () ->
                   if panel.name <> PanelKind.Tools then
                       dispatch (ClientAction.SwitchPanel PanelKind.Tools))
-              "Budget",
+              PanelKind.Budget,
               "Budget",
               isBudget,
               (fun () ->

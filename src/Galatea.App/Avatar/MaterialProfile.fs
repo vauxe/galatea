@@ -5,6 +5,7 @@ open System.IO
 open System.Numerics
 open System.Text.Json
 open System.Collections.Generic
+open Galatea.App.Common
 
 /// Loaded CPU assets; no GPU calls or terminal types.
 module MaterialProfile =
@@ -33,11 +34,6 @@ module MaterialProfile =
           Height: int
           Samples: byte array }
 
-    type NormalMap =
-        { Width: int
-          Height: int
-          Pixels: Rgba32 array }
-
     type MaterialSettings =
         { Index: int
           Role: Role
@@ -47,7 +43,7 @@ module MaterialProfile =
           Toon: float32 array
           Anime: float32 array
           Roughness: RoughnessMap option
-          Normal: NormalMap option
+          Normal: TextureImage option
           Sdf: RoughnessMap option }
 
     type Settings =
@@ -81,6 +77,10 @@ module MaterialProfile =
 
         values
 
+    let private text fieldName (element: JsonElement) =
+        StrictJson.text element
+        |> Option.defaultWith (fun () -> invalidArg "materialProfile" (fieldName + " requires a string."))
+
     let private resolveProfileImage
         (cache: Dictionary<string, _>)
         (budget: TextureBudget)
@@ -88,15 +88,14 @@ module MaterialProfile =
         fieldName
         (element: JsonElement)
         =
-        if
-            element.ValueKind <> JsonValueKind.String
-            || String.IsNullOrWhiteSpace(element.GetString())
-        then
+        let file = text fieldName element
+
+        if String.IsNullOrWhiteSpace file then
             invalidArg "materialProfile" (fieldName + " requires a nonempty image path.")
 
         let mapPath =
             Path.GetFullPath(
-                element.GetString() |> Option.ofObj |> Option.defaultValue "",
+                file,
                 Path.GetDirectoryName(Path.GetFullPath profilePath)
                 |> Option.ofObj
                 |> Option.defaultWith (fun () -> invalidArg "materialProfile" "Profile requires a parent directory.")
@@ -111,37 +110,23 @@ module MaterialProfile =
 
     let private loadProfile (budget: TextureBudget) (model: Model) (path: string) =
         let imageCache = Dictionary(StringComparer.Ordinal)
-        use input = File.OpenRead path
 
-        if input.Length > 1024L * 1024L then
-            invalidArg "materialProfile" "Material profiles cannot exceed one MiB."
-
-        use profile = JsonDocument.Parse input
-        let settings = profile.RootElement
-
-        match settings.TryGetProperty "version" with
-        | true, value when value.ValueKind = JsonValueKind.Number && value.GetInt32() = 2 -> ()
-        | _ -> invalidArg "materialProfile" "Unsupported material profile version."
+        let settings =
+            BoundedIO.readUtf8File (1024 * 1024) "Material profile" path
+            |> StrictJson.parseObject "Material profile"
+            |> Result.defaultWith (invalidArg "materialProfile")
 
         let fields allowed (element: JsonElement) =
             if element.ValueKind <> JsonValueKind.Object then
                 invalidArg "materialProfile" "Expected a material profile object."
 
-            let seen = HashSet<string>(StringComparer.Ordinal)
-
             for field in element.EnumerateObject() do
-                if not (seen.Add field.Name) then
-                    invalidArg "materialProfile" ("Duplicate material profile field: " + field.Name)
-
                 if not (List.contains field.Name allowed) then
                     invalidArg "materialProfile" ("Unknown material profile field: " + field.Name)
 
-        fields [ "version"; "model"; "modelSha256"; "lighting"; "materials" ] settings
+        fields [ "model"; "modelSha256"; "lighting"; "materials" ] settings
 
-        let fingerprint =
-            settings.GetProperty("modelSha256").GetString()
-            |> Option.ofObj
-            |> Option.defaultWith (fun () -> invalidArg "materialProfile" "modelSha256 is required.")
+        let fingerprint = settings.GetProperty("modelSha256") |> text "modelSha256"
 
         if fingerprint.Length <> 64 || not (fingerprint |> Seq.forall Uri.IsHexDigit) then
             invalidArg "materialProfile" "modelSha256 requires a SHA-256 hexadecimal digest."
@@ -149,7 +134,7 @@ module MaterialProfile =
         if model.SourceSha256 <> Some(fingerprint.ToUpperInvariant()) then
             invalidArg "materialProfile" "The material profile targets different PMX bytes."
 
-        let applies = settings.GetProperty("model").GetString() = model.Name
+        let applies = text "model" (settings.GetProperty "model") = model.Name
 
         if not applies then
             invalidArg "materialProfile" "The studio material profile names a different model."
@@ -241,7 +226,7 @@ module MaterialProfile =
         let indexed = Dictionary<int, JsonElement>()
 
         if materials.ValueKind <> JsonValueKind.Array then
-            invalidArg "materialProfile" "Version 2 materials must be an indexed array."
+            invalidArg "materialProfile" "Materials must be an indexed array."
 
         for entry in materials.EnumerateArray() do
             fields
@@ -286,7 +271,7 @@ module MaterialProfile =
             then
                 invalidArg "materialProfile" "Material indices must be unique and within the model."
 
-            if entry.GetProperty("name").GetString() <> model.Materials[index].Name then
+            if text "name" (entry.GetProperty "name") <> model.Materials[index].Name then
                 invalidArg "materialProfile" "The indexed material name does not match the model."
 
         if indexed.Count <> model.Materials.Length then
@@ -296,7 +281,7 @@ module MaterialProfile =
             let entry = indexed[i]
 
             let role =
-                match entry.GetProperty("role").GetString() with
+                match text "role" (entry.GetProperty "role") with
                 | "generic" -> Role.Generic
                 | "face" -> Role.Face
                 | "skin" -> Role.Skin
@@ -362,18 +347,10 @@ module MaterialProfile =
                           Samples = samples }
             | _ -> ()
 
-            let mutable normalMap = None
-
-            match entry.TryGetProperty "normalMap" with
-            | true, map ->
-                let image = resolveProfileImage imageCache budget path "normalMap" map
-
-                normalMap <-
-                    Some
-                        { Width = image.Width
-                          Height = image.Height
-                          Pixels = image.Pixels }
-            | _ -> ()
+            let normalMap =
+                match entry.TryGetProperty "normalMap" with
+                | true, map -> Some(resolveProfileImage imageCache budget path "normalMap" map)
+                | _ -> None
 
             let mutable sdfMap = None
 

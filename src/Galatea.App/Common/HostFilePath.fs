@@ -39,7 +39,7 @@ module internal HostFilePath =
 
             candidate.StartsWith(prefix, comparison)
 
-    let private isLink (path: string) =
+    let internal isLink (path: string) =
         try
             File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint
         with

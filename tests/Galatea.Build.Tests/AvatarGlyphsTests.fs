@@ -25,10 +25,9 @@ let private withSource action =
         if File.Exists path then
             File.Delete path
 
-let private writeSource path version width height attribution (glyphs: GlyphAtlas.Glyph array) =
+let private writeSource path width height attribution (glyphs: GlyphAtlas.Glyph array) =
     let value =
-        {| version = version
-           width = width
+        {| width = width
            height = height
            source = attribution
            glyphs =
@@ -61,22 +60,34 @@ let tests =
                              Codepoint = 0x1fb81
                              Coverage = Array.init 128 (fun i -> byte (i * 2)) } |]
 
-                  writeSource path 2 8 16 "test-owned raster" glyphs
+                  writeSource path 8 16 "test-owned raster" glyphs
 
                   Expect.sequenceEqual
                       (AvatarGlyphs.compile path |> GlyphAtlas.decode)
                       glyphs
                       "no filtering or resampling"))
-          testCase "source admission rejects old grids missing attribution and unsafe characters" (fun () ->
+          testCase "source admission rejects invalid grids missing attribution and unsafe characters" (fun () ->
               withSource (fun path ->
-                  for version, width, height, source in
-                      [ 1, 8, 8, "source"; 2, 16, 8, "source"; 2, 8, 8, "source"; 2, 8, 16, "" ] do
-                      writeSource path version width height source fixture
+                  for width, height, source in [ 16, 8, "source"; 8, 8, "source"; 8, 16, "" ] do
+                      writeSource path width height source fixture
                       expectRejected path "invalid source header"
 
                   for cp in [ 0; 0x7f; 0x301; 0x200d; 0xfe0f; 0xd800; 0x110000; 0x4e00; 0xe000; 0x1fb93 ] do
-                      writeSource path 2 8 16 "source" [| fixture[0]; { fixture[1] with Codepoint = cp } |]
+                      writeSource path 8 16 "source" [| fixture[0]; { fixture[1] with Codepoint = cp } |]
                       expectRejected path "invalid scalar or width"))
+          testCase "source admission enforces exact root and glyph fields" (fun () ->
+              withSource (fun path ->
+                  writeSource path 8 16 "source" fixture
+                  let json = File.ReadAllText path
+
+                  for invalid in
+                      [ "{\"version\":2," + json.Substring(1)
+                        json.Replace("\"width\":8", "\"width\":8,\"width\":8")
+                        json.Replace("\"height\":16,", "")
+                        json.Replace("\"codepoint\":", "\"extra\":0,\"codepoint\":")
+                        json.Replace("\"codepoint\":", "\"codepoint\":\"0020\",\"codepoint\":") ] do
+                      File.WriteAllText(path, invalid)
+                      expectRejected path "invalid source fields"))
           testCase "source admission rejects duplicate empty malformed and oversized coverage" (fun () ->
               withSource (fun path ->
                   for glyphs in
@@ -93,10 +104,10 @@ let tests =
                         [| { fixture[0] with
                                Coverage = Array.create 128 1uy }
                            fixture[1] |] ] do
-                      writeSource path 2 8 16 "source" glyphs
+                      writeSource path 8 16 "source" glyphs
                       expectRejected path "invalid source records"
 
-                  writeSource path 2 8 16 "source" fixture
+                  writeSource path 8 16 "source" fixture
                   File.WriteAllText(path, (File.ReadAllText path).Replace("255", "256", StringComparison.Ordinal))
                   expectRejected path "coverage is byte-valued"
 

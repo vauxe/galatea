@@ -1,10 +1,10 @@
 namespace Galatea.Avatar
 
 open System
-open System.IO
 open System.Numerics
 open System.Text.Json
 open System.Collections.Generic
+open Galatea.App.Common
 
 /// Explicit and authored bone springs for secondary motion; independent of lighting and material names.
 module SecondaryMotion =
@@ -25,10 +25,23 @@ module SecondaryMotion =
 
     type Profile =
         { Springs: Spring array
-          Colliders: Collider array }
+          Colliders: Collider array
+          ExplicitJson: bool }
 
-    let private explicitJsonProfiles =
-        Runtime.CompilerServices.ConditionalWeakTable<Profile, obj>()
+    let private boneOrAncestorMatches (bones: Bone array) predicate start =
+        let mutable bone = start
+        let mutable remaining = bones.Length
+        let mutable found = false
+
+        while bone >= 0 && bone < bones.Length && remaining > 0 && not found do
+            found <- predicate bone
+            bone <- bones[bone].Parent
+            remaining <- remaining - 1
+
+        found
+
+    let private isAncestor (bones: Bone array) ancestor candidate =
+        boneOrAncestorMatches bones ((=) ancestor) bones[candidate].Parent
 
     let private finite (v: Vector3) =
         Single.IsFinite v.X && Single.IsFinite v.Y && Single.IsFinite v.Z
@@ -105,28 +118,11 @@ module SecondaryMotion =
     /// Converts authored PMX rigid bodies and spring joints into a bounded spring-and-capsule profile.
     let fromModel (model: Model) : Profile =
         if not (Single.IsFinite model.Height) || model.Height <= 0.f then
-            { Springs = [||]; Colliders = [||] }
+            { Springs = [||]
+              Colliders = [||]
+              ExplicitJson = false }
         else
             let h = model.Height
-
-            let isBoneAncestorOrEqual ancestor candidate =
-                if ancestor < 0 || candidate < 0 || candidate >= model.Bones.Length then
-                    false
-                elif ancestor = candidate then
-                    true
-                else
-                    let mutable p = model.Bones[candidate].Parent
-                    let mutable steps = 0
-                    let mutable found = false
-
-                    while p <> -1 && steps <= model.Bones.Length && not found do
-                        if p = ancestor then
-                            found <- true
-                        else
-                            steps <- steps + 1
-                            p <- model.Bones[p].Parent
-
-                    found
 
             // Build joint lookup keyed by target rigid body B, preferring vertical parent/anchor joints over lateral skirt cross-joints.
             let jointByBody = Dictionary<int, RigidJoint>()
@@ -139,7 +135,7 @@ module SecondaryMotion =
                     let isVert =
                         if j.BodyA >= 0 && j.BodyA < model.RigidBodies.Length then
                             let rbA = model.RigidBodies[j.BodyA]
-                            rbA.Mode = 0uy || isBoneAncestorOrEqual rbA.Bone rbB.Bone
+                            rbA.Mode = 0uy || boneOrAncestorMatches model.Bones ((=) rbA.Bone) rbB.Bone
                         else
                             false
 
@@ -323,34 +319,6 @@ module SecondaryMotion =
                               Radius = radius
                               MaxAngle = maxAngle }
 
-            let isUnderSimulated startBone =
-                let mutable p = startBone
-                let mutable steps = 0
-                let mutable hit = false
-
-                while p <> -1 && steps <= model.Bones.Length && not hit do
-                    if addedSpringBones.Contains p then
-                        hit <- true
-                    else
-                        steps <- steps + 1
-                        p <- model.Bones[p].Parent
-
-                hit
-
-            let isAncestor ancestor candidate =
-                let mutable p = model.Bones[candidate].Parent
-                let mutable steps = 0
-                let mutable found = false
-
-                while p <> -1 && steps <= model.Bones.Length && not found do
-                    if p = ancestor then
-                        found <- true
-                    else
-                        steps <- steps + 1
-                        p <- model.Bones[p].Parent
-
-                found
-
             let colliders = ResizeArray<Collider>()
 
             for rb in model.RigidBodies do
@@ -365,7 +333,7 @@ module SecondaryMotion =
                            (childRb.Mode = 1uy || childRb.Mode = 2uy)
                            && childRb.Bone >= 0
                            && childRb.Bone < model.Bones.Length
-                           && isAncestor rb.Bone childRb.Bone
+                           && isAncestor model.Bones rb.Bone childRb.Bone
                            && (childRb.CollisionMask &&& (1us <<< int rb.Group)) = 0us)
 
                 let isNonSimulatedCollider =
@@ -377,7 +345,7 @@ module SecondaryMotion =
                     && not isMaskedHairAnchor
                     && rb.Bone >= 0
                     && rb.Bone < model.Bones.Length
-                    && not (isUnderSimulated rb.Bone)
+                    && not (boneOrAncestorMatches model.Bones addedSpringBones.Contains rb.Bone)
                     && System.Numerics.BitOperations.PopCount(uint32 rb.CollisionMask) >= 8
                     && finite rb.Position
                     && finite rb.Rotation
@@ -432,39 +400,30 @@ module SecondaryMotion =
                 true
                 model
                 { Springs = springs.ToArray()
-                  Colliders = selectedColliders }
+                  Colliders = selectedColliders
+                  ExplicitJson = false }
 
     let load (model: Model) path =
         if path = "authored" then
             fromModel model
         else
-            use stream = File.OpenRead path
-
-            if stream.Length > 128L * 1024L then
-                invalidArg "motion" "Motion profiles cannot exceed 128 KiB."
-
-            use document = JsonDocument.Parse stream
+            let root =
+                BoundedIO.readUtf8File (128 * 1024) "Motion profile" path
+                |> StrictJson.parseObject "Motion profile"
+                |> Result.defaultWith (invalidArg "motion")
 
             let fields allowed (element: JsonElement) =
                 if element.ValueKind <> JsonValueKind.Object then
                     invalidArg "motion" "Motion entries must be objects."
 
-                let seen = HashSet<string>()
-
                 for p in element.EnumerateObject() do
-                    if not (List.contains p.Name allowed) || not (seen.Add p.Name) then
-                        invalidArg "motion" ("Unknown or duplicate motion field: " + p.Name)
+                    if not (List.contains p.Name allowed) then
+                        invalidArg "motion" ("Unknown motion field: " + p.Name)
 
-            let root = document.RootElement
-            fields [ "version"; "modelSha256"; "springs"; "colliders" ] root
-
-            if root.GetProperty("version").GetInt32() <> 1 then
-                invalidArg "motion" "Unsupported motion profile version."
+            fields [ "modelSha256"; "springs"; "colliders" ] root
 
             let digest =
-                root.GetProperty("modelSha256").GetString()
-                |> Option.ofObj
-                |> Option.defaultValue ""
+                root.GetProperty("modelSha256") |> StrictJson.text |> Option.defaultValue ""
 
             if
                 digest.Length <> 64
@@ -479,7 +438,7 @@ module SecondaryMotion =
                 if
                     i < 0
                     || i >= model.Bones.Length
-                    || e.GetProperty("name").GetString() <> model.Bones[i].Name
+                    || StrictJson.text (e.GetProperty "name") <> Some model.Bones[i].Name
                 then
                     invalidArg "motion" "The indexed motion bone does not match the model."
 
@@ -538,14 +497,11 @@ module SecondaryMotion =
                       End = vector "end" e
                       Radius = number "radius" e })
 
-            let loaded =
-                validate
-                    model
-                    { Springs = springs
-                      Colliders = colliders }
-
-            explicitJsonProfiles.AddOrUpdate(loaded, obj ())
-            loaded
+            validate
+                model
+                { Springs = springs
+                  Colliders = colliders
+                  ExplicitJson = true }
 
     let private direction fallback (v: Vector3) =
         if v.LengthSquared() > 1e-12f then
@@ -603,8 +559,6 @@ module SecondaryMotion =
 
     /// One animator owns the solver. Time is in seconds; all lengths use model units.
     type Solver(model: Model, profile: Profile, order: int array) =
-        let isExplicitJson = explicitJsonProfiles.TryGetValue profile |> fst
-
         let profile = validateLimits 256 96 true model profile
         let springs = profile.Springs
         let byBone = Array.create model.Bones.Length -1
@@ -623,7 +577,7 @@ module SecondaryMotion =
         let springSinMax = springs |> Array.map (fun s -> sin s.MaxAngle)
 
         let springGroupAndMask =
-            if isExplicitJson then
+            if profile.ExplicitJson then
                 Array.create springs.Length (struct (0xFFFFus, 0xFFFFus))
             else
                 springs
@@ -636,7 +590,7 @@ module SecondaryMotion =
                     | _ -> struct (0xFFFFus, 0xFFFFus))
 
         let colliderGroupAndMask =
-            if isExplicitJson then
+            if profile.ExplicitJson then
                 Array.create capCount (struct (0xFFFFus, 0xFFFFus))
             else
                 profile.Colliders
@@ -667,23 +621,9 @@ module SecondaryMotion =
         let rests = Array.zeroCreate<Vector3> springs.Length
 
         let crossPairs =
-            if isExplicitJson then
+            if profile.ExplicitJson then
                 [||]
             else
-                let isAnc anc candidate =
-                    let mutable p = model.Bones[candidate].Parent
-                    let mutable steps = 0
-                    let mutable hit = false
-
-                    while p <> -1 && steps <= model.Bones.Length && not hit do
-                        if p = anc then
-                            hit <- true
-                        else
-                            steps <- steps + 1
-                            p <- model.Bones[p].Parent
-
-                    hit
-
                 let seenPairs = HashSet<uint64>()
                 let pairs = ResizeArray<struct (int * int)>()
 
@@ -702,7 +642,13 @@ module SecondaryMotion =
                             let iA = byBone[bA]
                             let iB = byBone[bB]
 
-                            if iA >= 0 && iB >= 0 && iA <> iB && not (isAnc bA bB) && not (isAnc bB bA) then
+                            if
+                                iA >= 0
+                                && iB >= 0
+                                && iA <> iB
+                                && not (isAncestor model.Bones bA bB)
+                                && not (isAncestor model.Bones bB bA)
+                            then
                                 let lo = min iA iB
                                 let hi = max iA iB
                                 let key = (uint64 lo <<< 32) ||| uint64 hi

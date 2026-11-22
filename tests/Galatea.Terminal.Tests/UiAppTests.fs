@@ -923,6 +923,47 @@ let tests =
                         Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 1006)) "mouse reporting off"
                     }
 
+                testCaseTask "resolving focus publishes key, region, and bounds together"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(40, 10)
+                        let sample = Sample()
+                        let mutable state = UiInteractionState.Empty
+                        let changes = ResizeArray<string * string * Rect>()
+
+                        let focus (state: UiInteractionState) =
+                            state.FocusedKey, state.FocusedRegion, state.FocusedBounds
+
+                        let app =
+                            UiApp(
+                                device,
+                                view sample,
+                                interaction = (fun () -> state),
+                                onInteractionChange =
+                                    (fun next ->
+                                        let updated = focus next
+
+                                        if updated <> focus state then
+                                            changes.Add updated
+
+                                        state <- next)
+                            )
+
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup (fun () -> waitScreen device "Type here") (fun () ->
+                                finish app running cancellation)
+
+                        let target = app.FocusedTarget |> Option.get
+
+                        Expect.equal
+                            (List.ofSeq changes)
+                            [ "editor", "composer", target.Bounds ]
+                            "one complete focus update"
+                    }
+
                 testCaseTask "keys reach the focused control first and bubble to ancestors"
                 <| fun () ->
                     task {
@@ -1496,70 +1537,6 @@ let tests =
                         Expect.isFalse device.StoppedDuringWrite "writer returns before device shutdown"
                     }
 
-                testCaseTask "a full repaint request survives completion of an older frame"
-                <| fun () ->
-                    task {
-                        let inner = TestTerminalDevice(24, 4)
-                        use writing = new ManualResetEventSlim(false)
-                        use release = new ManualResetEventSlim(false)
-                        let device = BlockingFrameDevice(inner, writing, release)
-                        let mutable label = "ready"
-                        let completed = Collections.Concurrent.ConcurrentQueue<UiFrameTiming>()
-                        let app = UiApp(device, (fun () -> Ui.text label), frameInterval = TimeSpan.Zero)
-                        app.FrameCompleted <- completed.Enqueue
-                        let running = app.RunAsync CancellationToken.None
-
-                        do!
-                            (Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        do! waitUntil "first committed frame" (fun () -> completed.Count = 1)
-
-                                        app.Post(fun () -> label <- "BLOCK")
-
-                                        let! awaited98 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                writing.WaitHandle,
-                                                TimeSpan.FromSeconds 2.
-                                            )
-
-                                        Expect.isTrue (awaited98) "second frame blocks"
-                                        use requested = new ManualResetEventSlim(false)
-
-                                        app.Post(fun () ->
-                                            app.RequestFullRepaint()
-                                            requested.Set())
-
-                                        let! awaited99 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                requested.WaitHandle,
-                                                TimeSpan.FromSeconds 2.
-                                            )
-
-                                        Expect.isTrue (awaited99) "repaint request reaches the UI during output"
-                                        release.Set()
-
-                                        do! waitUntil "forced repaint completes" (fun () -> completed.Count >= 3)
-
-                                        let observations = completed.ToArray()
-
-                                        return
-                                            Expect.isGreaterThan
-                                                observations[2].OutputCharacters
-                                                0
-                                                "unchanged cells are written after the reset"
-                                    })
-                                (fun () ->
-                                    task {
-                                        app.Stop()
-
-                                        let! awaited101 =
-                                            Galatea.TestSupport.TestWait.ForTask(running, TimeSpan.FromSeconds 2.)
-
-                                        return Expect.isTrue (awaited101) "loop stops"
-                                    }))
-                    }
-
                 testCaseTask "stop cancels an active frame and permits a clean restart"
                 <| fun () ->
                     task {
@@ -2112,6 +2089,56 @@ let tests =
 
                                         return Expect.isTrue (awaited158) "loop stops"
                                     }))
+                    }
+
+                testCaseTask "clicking at the editor cursor does not publish it twice"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(20, 3)
+                        let mutable editor = TextEditor "hello"
+                        let mutable changes = 0
+
+                        let released =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let view () =
+                            Ui.editor
+                                { Editor = editor
+                                  OnChange =
+                                    fun next ->
+                                        editor <- next
+                                        changes <- changes + 1
+                                  Prompt = ""
+                                  PromptStyle = Style.Default
+                                  Placeholder = ""
+                                  Wrap = false
+                                  Multiline = false
+                                  MaximumRows = 1 }
+                            |> Ui.key "editor"
+                            |> Ui.bind (fun bindings ->
+                                let click = bindings.Click
+
+                                bindings.Click <-
+                                    Some(fun args ->
+                                        click |> Option.iter (fun handler -> handler args)
+                                        released.TrySetResult(()) |> ignore))
+
+                        let app = UiApp(device, view)
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! waitUntil "committed editor bounds" (fun () -> app.Bounds("editor").IsSome)
+                                        device.Push "\u001b[<0;6;1M\u001b[<0;6;1m"
+                                        do! released.Task.WaitAsync(cancellation.Token)
+                                    })
+                                (fun () -> finish app running cancellation)
+
+                        Expect.equal editor.Cursor 5 "the cursor stays on the same cell"
+                        Expect.equal changes 1 "the press publishes the cursor once"
                     }
 
                 testCaseTask "typing after editor press survives the pending click and drag"

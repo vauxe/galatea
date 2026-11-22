@@ -22,11 +22,6 @@ type Vertex =
       Sdef: Sdef option
       EdgeScale: float32 }
 
-type Texture =
-    { Width: int
-      Height: int
-      Pixels: Rgba32 array }
-
 type Material =
     { Name: string
       Diffuse: Vector4
@@ -128,7 +123,7 @@ type Model =
       SourceSha256: string option
       Vertices: Vertex array
       Indices: int array
-      Textures: Texture array
+      Textures: TextureImage array
       Materials: Material array
       Bones: Bone array
       Morphs: Morph array
@@ -267,10 +262,31 @@ module Model =
                 singleBoneCache[b] <- arr
                 arr
 
+        let vertexSingle () =
+            let value = r.ReadSingle()
+
+            if not (Single.IsFinite value) then
+                failwith "Non-finite PMX vertex attribute or skin weight."
+
+            value
+
         let vertices =
             Array.init (count 1000000) (fun _ ->
                 let position, normal, uv = v3 (), v3 (), v2 ()
-                skip (16 * int globals[1])
+
+                if
+                    not (
+                        finiteVec3 position
+                        && finiteVec3 normal
+                        && Single.IsFinite uv.X
+                        && Single.IsFinite uv.Y
+                    )
+                then
+                    failwith "Non-finite PMX vertex attribute."
+
+                for _ in 1 .. 4 * int globals[1] do
+                    vertexSingle () |> ignore
+
                 let kind = r.ReadByte()
                 let mutable sdef = None
 
@@ -280,12 +296,12 @@ module Model =
                     | 1uy
                     | 3uy ->
                         let a, b = index 5 false, index 5 false
-                        let weight = r.ReadSingle()
+                        let weight = vertexSingle ()
 
                         if kind = 3uy then
                             let center, r0, r1 = v3 (), v3 (), v3 ()
 
-                            if not (finiteVec3 center && finiteVec3 r0 && finiteVec3 r1 && Single.IsFinite weight) then
+                            if not (finiteVec3 center && finiteVec3 r0 && finiteVec3 r1) then
                                 failwith "Non-finite SDEF input."
 
                             if weight < 0.f || weight > 1.f then
@@ -300,16 +316,10 @@ module Model =
                         [| a; b |], [| weight; 1.f - weight |]
                     | 2uy ->
                         [| index 5 false; index 5 false; index 5 false; index 5 false |],
-                        [| r.ReadSingle(); r.ReadSingle(); r.ReadSingle(); r.ReadSingle() |]
+                        [| vertexSingle (); vertexSingle (); vertexSingle (); vertexSingle () |]
                     | _ -> failwithf "Unsupported skinning type %d" kind
 
-                let rawEdgeScale = r.ReadSingle()
-
-                let edgeScale =
-                    if Single.IsFinite rawEdgeScale then
-                        Math.Clamp(rawEdgeScale, 0.f, 4.f)
-                    else
-                        1.f
+                let edgeScale = Math.Clamp(vertexSingle (), 0.f, 4.f)
 
                 { Position = position
                   Normal = normal
@@ -318,6 +328,18 @@ module Model =
                   Weights = weights
                   Sdef = sdef
                   EdgeScale = edgeScale })
+
+        let mutable minY = Single.PositiveInfinity
+        let mutable maxY = Single.NegativeInfinity
+
+        for vertex in vertices do
+            minY <- min minY vertex.Position.Y
+            maxY <- max maxY vertex.Position.Y
+
+        let height = maxY - minY
+
+        if not (Single.IsFinite height) || height <= 0.f then
+            failwith "PMX vertex bounds require a finite, positive height."
 
         let indexCount = count 4000000
 
@@ -797,26 +819,21 @@ module Model =
 
         for i = 0 to allPaths.Length - 1 do
             let p = allPaths[i]
-            let struct (w, h) = TextureImage.inspectAndReserve budget 8192 p
 
             match uniquePathIndex.TryGetValue p with
             | true, uIdx -> slotToUnique[i] <- uIdx
             | _ ->
+                let struct (w, h) = TextureImage.inspectAndReserve budget 8192 p
                 let uIdx = uniqueList.Count
                 uniquePathIndex[p] <- uIdx
                 uniqueList.Add(struct (p, w, h))
                 slotToUnique[i] <- uIdx
 
-        let decodedUnique = Array.zeroCreate<Texture> uniqueList.Count
+        let decodedUnique = Array.zeroCreate<TextureImage> uniqueList.Count
 
         if uniqueList.Count = 1 then
             let struct (p, w, h) = uniqueList[0]
-            let img = TextureImage.decodeUnchecked w h p
-
-            decodedUnique[0] <-
-                { Width = img.Width
-                  Height = img.Height
-                  Pixels = img.Pixels }
+            decodedUnique[0] <- TextureImage.decodeUnchecked w h p
         elif uniqueList.Count > 1 then
             try
                 Threading.Tasks.Parallel.For(
@@ -824,94 +841,64 @@ module Model =
                     uniqueList.Count,
                     fun uIdx ->
                         let struct (p, w, h) = uniqueList[uIdx]
-                        let img = TextureImage.decodeUnchecked w h p
-
-                        decodedUnique[uIdx] <-
-                            { Width = img.Width
-                              Height = img.Height
-                              Pixels = img.Pixels }
+                        decodedUnique[uIdx] <- TextureImage.decodeUnchecked w h p
                 )
                 |> ignore
             with :? AggregateException as agg ->
                 Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(agg.Flatten().InnerExceptions[0]).Throw()
 
-        // Color maps ignore alpha. Duplicate only textures also used as albedo,
-        // so their transparent base-color coverage remains unchanged.
-        let textures = ResizeArray<Texture>(allPaths.Length + 4)
+        let textures = ResizeArray<TextureImage>(decodedUnique)
+        let opaqueIndices = Array.create decodedUnique.Length -1
 
-        for i = 0 to allPaths.Length - 1 do
-            textures.Add decodedUnique[slotToUnique[i]]
+        let sourceIndex slot =
+            if slot < 0 then slot else slotToUnique[slot]
 
-        let baseTextures = materials |> Array.map (fun m -> m.Texture) |> Set.ofArray
+        let albedo = materials |> Array.map (fun m -> sourceIndex m.Texture) |> Set.ofArray
 
-        let colorMaps =
-            materials
-            |> Array.collect (fun m ->
-                [| if m.ToonTexture >= 0 then
-                       yield m.ToonTexture
-                   if m.SphereTexture >= 0 && m.SphereMode <> 0 then
-                       yield m.SphereTexture |])
-            |> Array.distinct
+        let opaqueIndex slot =
+            let source = sourceIndex slot
 
-        let isAllOpaque (pixels: Rgba32 array) =
-            let mutable opaque = true
-            let mutable idx = 0
+            if source < 0 then
+                source
+            else
+                if opaqueIndices[source] < 0 then
+                    let original = textures[source]
 
-            while opaque && idx < pixels.Length do
-                if pixels[idx].A <> 255uy then
-                    opaque <- false
-
-                idx <- idx + 1
-
-            opaque
-
-        let replacements =
-            colorMaps
-            |> Array.map (fun i ->
-                let original = textures[i]
-
-                if isAllOpaque original.Pixels then
-                    i, i
-                else
-                    let duplicate = baseTextures.Contains i
-
-                    if duplicate then
-                        budget.Reserve(int64 original.Width * int64 original.Height)
-
-                    let forced = Array.copy original.Pixels
-
-                    for pIdx = 0 to forced.Length - 1 do
-                        let p = forced[pIdx]
-                        forced[pIdx] <- Rgba32(p.R, p.G, p.B, 255uy)
-
-                    let opaque = { original with Pixels = forced }
-
-                    if duplicate then
-                        let index = textures.Count
-                        textures.Add opaque
-                        i, index
+                    if original.Pixels |> Array.forall (fun pixel -> pixel.A = 255uy) then
+                        opaqueIndices[source] <- source
                     else
-                        textures[i] <- opaque
-                        i, i)
-            |> Map.ofArray
+                        let retainAlpha = albedo.Contains source
 
-        let mapIndex i =
-            replacements |> Map.tryFind i |> Option.defaultValue i
+                        let pixels =
+                            if retainAlpha then
+                                budget.Reserve(int64 original.Pixels.Length)
+                                Array.copy original.Pixels
+                            else
+                                original.Pixels
+
+                        for i = 0 to pixels.Length - 1 do
+                            let p = pixels[i]
+                            pixels[i] <- Rgba32(p.R, p.G, p.B, 255uy)
+
+                        if retainAlpha then
+                            opaqueIndices[source] <- textures.Count
+                            textures.Add { original with Pixels = pixels }
+                        else
+                            opaqueIndices[source] <- source
+
+                opaqueIndices[source]
 
         let materials =
             materials
             |> Array.map (fun m ->
                 { m with
-                    ToonTexture = mapIndex m.ToonTexture
-                    SphereTexture = mapIndex m.SphereTexture })
-
-        let mutable maxY = Single.NegativeInfinity
-
-        for i = 0 to vertices.Length - 1 do
-            let y = vertices[i].Position.Y
-
-            if y > maxY then
-                maxY <- y
+                    Texture = sourceIndex m.Texture
+                    ToonTexture = opaqueIndex m.ToonTexture
+                    SphereTexture =
+                        if m.SphereMode = 0 then
+                            sourceIndex m.SphereTexture
+                        else
+                            opaqueIndex m.SphereTexture })
 
         { Name = name
           SourceSha256 = Some sourceSha256
@@ -923,6 +910,6 @@ module Model =
           Morphs = morphs
           RigidBodies = rigidBodies
           Joints = joints
-          Height = (if vertices.Length = 0 then 0.f else maxY) }
+          Height = height }
 
     let load path = loadWithAssets path None

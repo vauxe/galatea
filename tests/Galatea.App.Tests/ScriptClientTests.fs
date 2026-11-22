@@ -425,8 +425,7 @@ let tests =
                         QueryResponseFixtures.notification (
                             "sessions",
                             "other",
-                            SessionsQuery.toJson "unused" SessionsQuery.empty
-                            |> JsonSerializer.SerializeToElement
+                            HostJson.serializeToElement {| entries = [||] |}
                         ) ] do
                       use peer = new ClientConnectionFixture()
                       use source = input "{\"kind\":\"sessions\",\"id\":\"query\"}\n"

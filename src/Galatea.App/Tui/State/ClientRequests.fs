@@ -37,27 +37,26 @@ module internal ClientRequests =
                 | Request.Answer(_, _, question, _), _ -> RequestSource.Answer question
                 | Request.Settings(_, SettingsRequest.Get _), RequestContext.SettingsRead panel ->
                     RequestSource.SettingsPanel panel
-                | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes(digest, _) }), _ ->
-                    RequestSource.Content digest
-                | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, entry, field, _) }), _ ->
-                    RequestSource.RecordText(record, entry, field)
+                | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, field, _) }),
+                  RequestContext.RecordText entry -> RequestSource.RecordText(record, entry, field)
                 | _ -> RequestSource.Operation
 
             FeedbackOwner.Request(pending.target, pending.operation, source)
 
-    let localFeedback action text (state: ClientSnapshot) =
-        let owner = localOwner state.selected action
+    let localFeedbackFor target action text (state: ClientSnapshot) =
+        let owner = localOwner target action
 
         let feedback =
-            ClientFeedback.report
-                owner
-                (string<int64> (state.feedback.sequence + 1L))
-                (Some state.selected)
-                text
-                state.feedback
+            ClientFeedback.report owner (string<int64> (state.feedback.sequence + 1L)) (Some target) text state.feedback
 
-        { feedback with
-            actionOwner = Some owner }
+        if target = state.selected then
+            { feedback with
+                actionOwner = Some owner }
+        else
+            feedback
+
+    let localFeedback action text (state: ClientSnapshot) =
+        localFeedbackFor state.selected action text state
 
     let requestFeedback (pending: PendingRequest) id text (state: ClientSnapshot) =
         let owner = requestOwner pending
@@ -67,16 +66,16 @@ module internal ClientRequests =
         else
             state.feedback
 
-    /// Pending reads contain their page identity; navigation needs no second request index.
-    let retainPages (state: ClientSnapshot) =
+    let retainReferenceOrigin (state: ClientSnapshot) =
         { state with
             interaction =
                 { state.interaction with
                     referenceOrigin =
                         state.interaction.referenceOrigin
                         |> Option.filter (fun (target, _) ->
-                            ClientPanels.forTarget target state
-                            |> List.exists (fun panel -> panel.name = PanelKind.Reference)) } }
+                            ClientPanels.exists
+                                (fun panel -> panel.owner = target && panel.name = PanelKind.Reference)
+                                state) } }
 
     /// Reference candidates belong to the working directory they were listed in.
     let invalidateWorkspace (before: ClientSnapshot) (state: ClientSnapshot) =
@@ -92,8 +91,8 @@ module internal ClientRequests =
             state
         else
             ClientPanels.map
-                (fun target panel ->
-                    if changed.Contains target && panel.name = PanelKind.Reference then
+                (fun panel ->
+                    if changed.Contains panel.owner && panel.name = PanelKind.Reference then
                         { panel with
                             state = PanelState.Reference None }
                     else
@@ -116,10 +115,10 @@ module internal ClientRequests =
     let savingDefaults (state: ClientSnapshot) =
         state.pending |> Map.exists (fun _ pending -> isDefaultSave pending.request)
 
-    let private send initiatedByUser target view context request state =
+    let private send initiatedByUser target panelScope context request state =
         let pending =
             { target = target
-              view = view
+              panelScope = panelScope
               context = context
               request = request
               current = true }
@@ -139,7 +138,7 @@ module internal ClientRequests =
 
             let supersedes previous =
                 not (isDefaultSave previous.request)
-                && previous.view = view
+                && previous.panelScope = panelScope
                 && requestOwner previous = owner
 
             let order =
@@ -164,10 +163,9 @@ module internal ClientRequests =
                             previous)
                     |> Map.add id pending }
             |> (fun next ->
-                match view with
-                | Some view ->
+                match panelScope with
+                | Some _ ->
                     ClientPanels.update
-                        view
                         (fun panel ->
                             { panel with
                                 request = Some id
@@ -176,8 +174,8 @@ module internal ClientRequests =
                 | None -> next),
             [ ClientEffect.Send request ]
 
-    let sendAs target view context request state =
-        send true target view context request state
+    let sendAs target panelScope context request state =
+        send true target panelScope context request state
 
-    let sendBackground target view context request state =
-        send false target view context request state
+    let sendBackground target panelScope context request state =
+        send false target panelScope context request state

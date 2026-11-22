@@ -1,11 +1,10 @@
 namespace Galatea.Protocol
 
 open System
-open System.Collections.Concurrent
-open System.Collections.Generic
 open System.Text.Json
 open System.Text.Json.Serialization
-open Microsoft.FSharp.Reflection
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
 
 module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
@@ -22,11 +21,34 @@ module ClientLimits =
 /// Serialization of host-to-client messages.
 /// An absent value (`None`) is an omitted member, never `null`; a member the host always writes keeps its value.
 module HostJson =
-    let options =
-        let value = JsonSerializerOptions()
+    let tag = "kind"
+
+    let caseName (name: string) =
+        JsonNamingPolicy.SnakeCaseLower.ConvertName name
+
+    let private options =
+        let value = JsonSerializerOptions(JsonSerializerOptions.Strict)
+        value.RespectRequiredConstructorParameters <- false
+        value.Converters.Add(WireValueConverter())
+
+        JsonFSharpOptions
+            .Default()
+            .WithTypes(JsonFSharpTypes.Unions ||| JsonFSharpTypes.Options)
+            .WithUnionInternalTag()
+            .WithUnionNamedFields()
+            .WithUnionTagName(tag)
+            .WithUnionTagNamingPolicy(JsonNamingPolicy.SnakeCaseLower)
+            .WithUnionAllowUnorderedTag()
+            .WithSkippableOptionFields(SkippableOptionFields.Always)
+            .AddToJsonSerializerOptions(value)
+
         value.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingNull
         value.MakeReadOnly true
         value
+
+    let private decoder = StrictJson.Decoder(options, (tag, caseName))
+
+    let decode<'T> (root: JsonElement) = decoder.Decode<'T> root
 
     let serialize (value: 'T) =
         JsonSerializer.Serialize(value, options)
@@ -39,33 +61,6 @@ module HostJson =
 
     let serializeToUtf8Bytes (value: 'T) =
         JsonSerializer.SerializeToUtf8Bytes(value, options)
-
-module internal WireCases =
-    let private cache = ConcurrentDictionary<Type, Dictionary<string, obj>>()
-
-    let tryFind<'T when 'T :> IWireValue<'T> and 'T: not null> (text: string) : 'T option =
-        let table =
-            cache.GetOrAdd(
-                typeof<'T>,
-                Func<Type, Dictionary<string, obj>>(fun target ->
-                    let map = Dictionary<string, obj>(StringComparer.Ordinal)
-
-                    for case in FSharpType.GetUnionCases target do
-                        if case.GetFields().Length = 0 then
-                            let raw = FSharpValue.MakeUnion(case, [||]) |> nonNull
-                            map[(raw :?> 'T).key] <- raw
-
-                    map)
-            )
-
-        match table.TryGetValue text with
-        | true, value -> Some(value :?> 'T)
-        | false, _ -> None
-
-    let tryParse<'T when 'T :> IWireValue<'T> and 'T: not null> (error: string) (text: string) : Result<'T, string> =
-        match tryFind<'T> text with
-        | Some value -> Ok value
-        | None -> Error error
 
 /// An opaque retained-record identity, distinct from a rendered entry key.
 [<Struct; JsonConverter(typeof<WireValueConverter>)>]
@@ -92,24 +87,6 @@ type RecordId =
             RecordId.tryCreate value |> Result.mapError (fun _ -> "must not be empty.")
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type ContentPartKind =
-    | Text
-    | Media
-    | Reference
-
-    member this.key =
-        match this with
-        | ContentPartKind.Media -> "media"
-        | ContentPartKind.Reference -> "reference"
-        | ContentPartKind.Text -> "text"
-
-    interface IWireValue<ContentPartKind> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<ContentPartKind> "is not a known content part kind." value
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 /// A Session's display state: idle, running a step or task, waiting for a permission answer, or closed.
 type SessionRunState =
     | Idle
@@ -124,11 +101,19 @@ type SessionRunState =
         | SessionRunState.Waiting -> "waiting"
         | SessionRunState.Closed -> "closed"
 
+    static member internal tryOfKey value =
+        match value with
+        | "idle" -> Some SessionRunState.Idle
+        | "running" -> Some SessionRunState.Running
+        | "waiting" -> Some SessionRunState.Waiting
+        | "closed" -> Some SessionRunState.Closed
+        | _ -> None
+
     interface IWireValue<SessionRunState> with
         member this.key = this.key
 
         static member parse value =
-            WireCases.tryParse<SessionRunState> "is not a known Session state." value
+            SessionRunState.tryOfKey value |> ofOption "is not a known Session state."
 
 /// How a Session's tool calls are permitted: the same modes as the agent core and `permissions.mode`.
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
@@ -151,17 +136,25 @@ type SessionPermissionMode =
         member this.key = this.key
 
         static member parse value =
-            WireCases.tryParse<SessionPermissionMode> "is not a known permission mode." value
+            match value with
+            | "default" -> Ok SessionPermissionMode.Default
+            | "acceptEdits" -> Ok SessionPermissionMode.AcceptEdits
+            | "plan" -> Ok SessionPermissionMode.Plan
+            | "auto" -> Ok SessionPermissionMode.Auto
+            | "bypass" -> Ok SessionPermissionMode.Bypass
+            | _ -> Error "is not a known permission mode."
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type RecordField =
     | Text
+    | Reasoning
     | Arguments
     | Part of index: int
 
     member this.key =
         match this with
         | RecordField.Text -> "text"
+        | RecordField.Reasoning -> "reasoning"
         | RecordField.Arguments -> "arguments"
         | RecordField.Part index when index >= 0 -> "part:" + string<int> index
         | RecordField.Part _ -> invalidOp "Part index is invalid."
@@ -169,6 +162,7 @@ type RecordField =
     static member tryOfKey(value: string) =
         match value with
         | "text" -> Ok RecordField.Text
+        | "reasoning" -> Ok RecordField.Reasoning
         | "arguments" -> Ok RecordField.Arguments
         | value when value.StartsWith("part:", StringComparison.Ordinal) ->
             match Int32.TryParse(value.Substring(5)) with
@@ -179,69 +173,3 @@ type RecordField =
     interface IWireValue<RecordField> with
         member this.key = this.key
         static member parse value = RecordField.tryOfKey value
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type ProviderKind =
-    | Stub
-    | Responses
-    | Chat
-    | Anthropic
-    | ChatGpt
-    | DeepSeekChat
-    | DeepSeekResponses
-
-    member this.key =
-        match this with
-        | ProviderKind.Stub -> "stub"
-        | ProviderKind.Responses -> "openai-responses"
-        | ProviderKind.Chat -> "openai-chat"
-        | ProviderKind.Anthropic -> "anthropic"
-        | ProviderKind.ChatGpt -> "openai-chatgpt"
-        | ProviderKind.DeepSeekChat -> "deepseek-chat"
-        | ProviderKind.DeepSeekResponses -> "deepseek-responses"
-
-    static member tryParse value =
-        WireCases.tryParse<ProviderKind> "Unknown model dialect." value
-
-    interface IWireValue<ProviderKind> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<ProviderKind> "is not a known model dialect." value
-
-/// Tool names remain open; the category is closed.
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type CapabilityKind =
-    | Tool
-    | Skill
-    | Mcp
-
-    member this.key =
-        match this with
-        | CapabilityKind.Tool -> "tool"
-        | CapabilityKind.Skill -> "skill"
-        | CapabilityKind.Mcp -> "mcp"
-
-    interface IWireValue<CapabilityKind> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<CapabilityKind> "is not a known capability kind." value
-
-[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
-type ActivationState =
-    | Activated
-    | Notice
-    | Unavailable
-
-    member this.key =
-        match this with
-        | ActivationState.Activated -> "activated"
-        | ActivationState.Notice -> "notice"
-        | ActivationState.Unavailable -> "unavailable"
-
-    interface IWireValue<ActivationState> with
-        member this.key = this.key
-
-        static member parse value =
-            WireCases.tryParse<ActivationState> "is not a known activation state." value

@@ -374,7 +374,7 @@ let tests =
                                         peer.Disconnect()
                                         do! terminal.WaitFor("Disconnected", lifetime.Token)
                                         terminal.Push "\u0015\u0010warnings\r"
-                                        do! terminal.WaitFor("Restore recovered message", lifetime.Token)
+                                        do! terminal.WaitFor("Restore to empty composer", lifetime.Token)
                                         terminal.Push "\u001b"
                                         do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
                                         terminal.Push "\u0004"

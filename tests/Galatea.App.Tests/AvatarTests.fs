@@ -14,6 +14,132 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
+/// Decodes a Sixel DCS payload (`ESC P ... q ... ESC \`) into `(width, height, rgb24)` for verification.
+let private decodeSixel (payload: string) =
+    let clampByte value = byte (Math.Clamp(value, 0, 255))
+
+    if
+        not (payload.StartsWith("\u001bP", StringComparison.Ordinal))
+        || not (payload.EndsWith("\u001b\\", StringComparison.Ordinal))
+    then
+        invalidArg "payload" "Sixel payload must start with DCS and end with ST."
+
+    let qIdx = payload.IndexOf('q', StringComparison.Ordinal)
+
+    if qIdx < 2 then
+        invalidArg "payload" "Missing Sixel 'q' introducer."
+
+    let endIdx = payload.Length - 2
+    let mutable pos = qIdx + 1
+
+    let readInt () =
+        let mutable v = 0
+
+        while pos < endIdx && payload[pos] >= '0' && payload[pos] <= '9' do
+            v <- v * 10 + (int payload[pos] - int '0')
+            pos <- pos + 1
+
+        v
+
+    if pos >= endIdx || payload[pos] <> '"' then
+        invalidArg "payload" "Expected Sixel raster attributes."
+
+    pos <- pos + 1
+    let _pan = readInt ()
+
+    if pos < endIdx && payload[pos] = ';' then
+        pos <- pos + 1
+
+    let _pad = readInt ()
+
+    if pos < endIdx && payload[pos] = ';' then
+        pos <- pos + 1
+
+    let width = readInt ()
+
+    if pos < endIdx && payload[pos] = ';' then
+        pos <- pos + 1
+
+    let height = readInt ()
+
+    if width <= 0 || height <= 0 || width > 8192 || height > 8192 then
+        invalidArg "payload" "Invalid Sixel raster dimensions."
+
+    let rgb = Array.zeroCreate<byte> (width * height * 3)
+    let pal = Array.zeroCreate<byte> (256 * 3)
+    let mutable curColor = 0
+    let mutable x = 0
+    let mutable bandY = 0
+
+    let paintColumn (mask: int) (repeatCount: int) =
+        let r = pal[curColor * 3]
+        let g = pal[curColor * 3 + 1]
+        let b = pal[curColor * 3 + 2]
+
+        for _ = 1 to repeatCount do
+            if x < width && mask <> 0 then
+                for dy = 0 to 5 do
+                    if (mask &&& (1 <<< dy)) <> 0 && bandY + dy < height then
+                        let idx = ((bandY + dy) * width + x) * 3
+                        rgb[idx] <- r
+                        rgb[idx + 1] <- g
+                        rgb[idx + 2] <- b
+
+            x <- x + 1
+
+    while pos < endIdx do
+        match payload[pos] with
+        | '#' ->
+            pos <- pos + 1
+            let reg = Math.Clamp(readInt (), 0, 255)
+
+            if pos < endIdx && payload[pos] = ';' then
+                pos <- pos + 1
+                let mode = readInt ()
+
+                if pos < endIdx && payload[pos] = ';' then
+                    pos <- pos + 1
+
+                let p1 = readInt ()
+
+                if pos < endIdx && payload[pos] = ';' then
+                    pos <- pos + 1
+
+                let p2 = readInt ()
+
+                if pos < endIdx && payload[pos] = ';' then
+                    pos <- pos + 1
+
+                let p3 = readInt ()
+
+                if mode = 2 then
+                    pal[reg * 3] <- clampByte ((p1 * 255 + 50) / 100)
+                    pal[reg * 3 + 1] <- clampByte ((p2 * 255 + 50) / 100)
+                    pal[reg * 3 + 2] <- clampByte ((p3 * 255 + 50) / 100)
+
+            curColor <- reg
+        | '!' ->
+            pos <- pos + 1
+            let count = max 1 (readInt ())
+
+            if pos < endIdx && payload[pos] >= '?' && payload[pos] <= '~' then
+                let mask = int payload[pos] - 63
+                pos <- pos + 1
+                paintColumn mask count
+        | '$' ->
+            pos <- pos + 1
+            x <- 0
+        | '-' ->
+            pos <- pos + 1
+            x <- 0
+            bandY <- bandY + 6
+        | ch when ch >= '?' && ch <= '~' ->
+            pos <- pos + 1
+            paintColumn (int ch - 63) 1
+        | _ -> pos <- pos + 1
+
+    struct (width, height, rgb)
+
 let private options =
     { Model = Path.Combine(Path.GetTempPath(), "avatar-test.pmx")
       Toons = None
@@ -82,7 +208,7 @@ let private writePmxWithSdef
     path
     (ranges: int list)
     (morphEntries: int list)
-    (texture: string option)
+    (textures: string list)
     =
     use writer = new BinaryWriter(File.Create path)
 
@@ -120,21 +246,22 @@ let private writePmxWithSdef
         writer.Write 1.f
 
     [ 3; 0; 1; 2 ] |> List.iter writer.Write
-    writer.Write(if texture.IsSome then 1 else 0)
-    texture |> Option.iter text
+    writer.Write textures.Length
+    textures |> List.iter text
     writer.Write ranges.Length
 
-    for count in ranges do
+    for material, count in List.indexed ranges do
+        let textureIndex = min material (textures.Length - 1)
         text "material"
         text ""
         floats [ 1.f; 1.f; 1.f; 1.f; 0.f; 0.f; 0.f; 0.f; 0.f; 0.f; 0.f ]
         writer.Write 1uy // Double-sided.
         floats [ 0.f; 0.f; 0.f; 1.f; 1.f ]
-        writer.Write(if texture.IsSome then 0 else -1)
+        writer.Write textureIndex
         writer.Write -1
         writer.Write 0uy
         writer.Write 0uy
-        writer.Write(if texture.IsSome then 0 else -1) // Share albedo and Toon.
+        writer.Write textureIndex // Share albedo and Toon.
         text ""
         writer.Write count
 
@@ -159,7 +286,16 @@ let private writePmxWithSdef
     writer.Write 0 // Display frames; also completes sparse Morph data.
 
 let private writePmx path ranges morphs texture =
-    writePmxWithSdef None path ranges morphs texture
+    writePmxWithSdef None path ranges morphs (Option.toList texture)
+
+let private writeTransparentTga path =
+    let header = Array.zeroCreate<byte> 18
+    header[2] <- 2uy
+    header[12] <- 1uy
+    header[14] <- 1uy
+    header[16] <- 32uy
+    header[17] <- 8uy
+    File.WriteAllBytes(path, Array.append header [| 30uy; 20uy; 10uy; 128uy |])
 
 type private FakeRenderer(?fail: bool, ?graphicsPng: string) =
     let mutable disposed = false
@@ -330,7 +466,200 @@ let tests =
         "avatar"
         [ testList
               "unit"
-              [ testCase "SDEF preserves joint volume and rigid endpoint transforms"
+              [ testCase "stage drag uses the canvas height with or without a footer"
+                <| fun () ->
+                    use renderer = new FakeRenderer()
+                    use view = new AvatarView(options, renderer, ignore)
+
+                    let focus =
+                        { new IFocusControl with
+                            member _.FocusNext() = ()
+                            member _.FocusPrevious() = ()
+                            member _.FocusVertical _ = ()
+                            member _.FocusHorizontal _ = ()
+                            member _.Focus _ = () }
+
+                    for width, height, canvasHeight in [ 40, 12, 11; 24, 6, 6 ] do
+                        let actions = ResizeArray<ClientAction>()
+
+                        let stage =
+                            view.RenderStage(
+                                width,
+                                height,
+                                AvatarInteraction.create options,
+                                actions.Add,
+                                ignore,
+                                ignore
+                            )
+
+                        let bounds =
+                            { Rect.Empty with
+                                Width = width
+                                Height = height }
+
+                        let bindings = Bindings(focus, bounds)
+                        stage.Configure |> List.iter (fun configure -> configure bindings)
+
+                        let start =
+                            { Column = 5
+                              Row = 3
+                              LocalColumn = 5
+                              LocalRow = 3
+                              Bounds = bounds
+                              Button = MouseButton.Left
+                              Modifiers = Modifiers.None
+                              ClickCount = 1 }
+
+                        let next =
+                            { start with
+                                Column = 7
+                                Row = 6
+                                LocalColumn = 7
+                                LocalRow = 6 }
+
+                        (bindings.Drag.Value start).Value.Move next
+                        (bindings.RightDrag.Value start).Value.Move next
+
+                        Expect.sequenceEqual
+                            actions
+                            [ ClientAction.Avatar(AvatarAction.Drag(canvasHeight, 2, 3))
+                              ClientAction.PanAvatar(width, canvasHeight, 2, 3) ]
+                            "orbit and pan use the drawable rows"
+
+                testCase "the Full stage composer follows draft transitions without a renderer"
+                <| fun () ->
+                    let apply action state =
+                        ClientTransition.update (ClientEvent.Act action) state
+
+                    let stage state =
+                        state.interaction.avatar |> Option.map _.stage
+
+                    let initial, _ =
+                        ClientState.create (Path.GetTempPath()) "main"
+                        |> apply (
+                            ClientAction.EnableAvatar
+                                { options with
+                                    Layout = AvatarStageMode.Full }
+                        )
+
+                    Expect.equal
+                        (ClientComposer.avatarLayout 136 38 initial)
+                        AvatarLayout.FullStage
+                        "Full starts immersive"
+
+                    let openComposer, _ = apply (ClientAction.Avatar AvatarAction.OpenComposer) initial
+
+                    Expect.equal
+                        (stage openComposer)
+                        (Some(AvatarStage.Full true))
+                        "stage input opens the empty composer"
+
+                    let dismissed, effects = apply ClientAction.ComposerDismiss openComposer
+                    Expect.equal (stage dismissed) (Some(AvatarStage.Full false)) "Esc closes only the composer"
+                    Expect.isEmpty effects "empty dismissal does not interrupt the agent"
+
+                    let editing, _ = apply (ClientAction.InsertComposerText "hello") dismissed
+                    Expect.equal (stage editing) (Some(AvatarStage.Full true)) "typing opens Full mode's composer"
+
+                    let exiting, _ = apply (ClientAction.SetExiting true) editing
+                    let refused, effects = apply ClientAction.ComposerEnter exiting
+                    Expect.isEmpty effects "exit blocks submission"
+                    Expect.equal (stage refused) (Some(AvatarStage.Full true)) "refusal keeps the composer open"
+                    Expect.equal (ClientState.composerEditor refused).Text "hello" "refusal retains the draft"
+
+                    let sent, effects = apply ClientAction.ComposerEnter editing
+
+                    let messages =
+                        effects
+                        |> List.choose (function
+                            | ClientEffect.Send(Request.Message message) -> Some message.text
+                            | _ -> None)
+
+                    Expect.equal messages [ "hello" ] "submit sends the draft once"
+                    Expect.equal (stage sent) (Some(AvatarStage.Full false)) "acceptance collapses the composer"
+
+                    let returned, _ = apply (ClientAction.Avatar AvatarAction.ReturnToComposer) sent
+                    Expect.equal (stage returned) (Some AvatarStage.Split) "Esc on the stage returns to Split"
+
+                    Expect.equal
+                        (stage openComposer)
+                        (Some(AvatarStage.Full true))
+                        "later actions preserve older snapshots"
+
+                testCase "entering Full with an existing draft keeps chat visible until the draft is cleared"
+                <| fun () ->
+                    let apply action state =
+                        ClientTransition.update (ClientEvent.Act action) state |> fst
+
+                    let full =
+                        ClientState.create (Path.GetTempPath()) "main"
+                        |> apply (
+                            ClientAction.EnableAvatar
+                                { options with
+                                    Layout = AvatarStageMode.Cinema }
+                        )
+                        |> apply (ClientAction.InsertComposerText "unsent draft")
+                        |> apply (ClientAction.Avatar(AvatarAction.CycleStage false))
+
+                    Expect.equal
+                        (ClientState.composerEditor full).Text
+                        "unsent draft"
+                        "the layout switch preserves the draft"
+
+                    Expect.equal
+                        (ClientComposer.avatarLayout 136 38 full)
+                        (AvatarLayout.TopCameo 26)
+                        "the existing draft keeps chat on screen"
+
+                    let cleared = apply ClientAction.HandleInterrupt full
+
+                    Expect.equal (ClientState.composerEditor cleared).Text "" "Ctrl+C clears the idle draft"
+
+                    Expect.equal
+                        (ClientComposer.avatarLayout 136 38 cleared)
+                        AvatarLayout.FullStage
+                        "clearing restores Full"
+
+                testCase "avatar commands change snapshot diagnostics and camera state"
+                <| fun () ->
+                    let apply action state =
+                        ClientTransition.update (ClientEvent.Act action) state
+
+                    let avatar (state: ClientSnapshot) = state.interaction.avatar |> Option.get
+
+                    let initial, _ =
+                        ClientState.create (Path.GetTempPath()) "main"
+                        |> apply (ClientAction.EnableAvatar options)
+
+                    let changed, _ = apply (ClientAction.Avatar(AvatarAction.Orbit(0.2f, 0.1f))) initial
+
+                    let diagnostics, _ =
+                        changed
+                        |> apply ClientAction.OpenOmniPalette
+                        |> fst
+                        |> apply (ClientAction.SetOmniEditor(TextEditor "Avatar: Diagnostics"))
+                        |> fst
+                        |> apply (ClientAction.AcceptOmni None)
+
+                    Expect.isTrue
+                        (avatar diagnostics).diagnostics
+                        "the accepted command commits the diagnostics setting"
+
+                    Expect.notEqual
+                        (avatar diagnostics).camera
+                        (avatar initial).camera
+                        "orbit updates the stored camera"
+
+                    let reset, effects =
+                        diagnostics
+                        |> apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("/Avatar: Reset camera")))
+                        |> fst
+                        |> apply ClientAction.ComposerEnter
+
+                    Expect.equal (avatar reset).camera (avatar initial).camera "slash reset restores the default camera"
+                    Expect.isEmpty effects "camera reset requires no renderer effect"
+
+                testCase "SDEF preserves joint volume and rigid endpoint transforms"
                 <| fun () ->
                     let vertex =
                         { model.Vertices[0] with
@@ -349,12 +678,10 @@ let tests =
                            Matrix4x4.CreateRotationZ(-MathF.PI / 3.f) |]
 
                     let skinning = Skinning.Evaluator(matrices)
-                    let p, n = skinning.Transform(vertex, vertex.Position)
+                    let p = skinning.Position(vertex, vertex.Position)
                     Expect.isTrue (Vector3.Distance(p, Vector3.UnitX) < 0.00001f) "spherical twist retains radius"
-                    Expect.equal (skinning.Position(vertex, vertex.Position)) p "position-only deformation agrees"
-                    Expect.isTrue (Vector3.Distance(n, Vector3.UnitY) < 0.00001f) "normal follows spherical rotation"
 
-                    let linear, _ = skinning.Transform({ vertex with Sdef = None }, vertex.Position)
+                    let linear = skinning.Position({ vertex with Sdef = None }, vertex.Position)
 
                     Expect.isTrue (abs (linear.Length() - 0.5f) < 0.00001f) "linear fixture exhibits the volume loss"
 
@@ -363,7 +690,7 @@ let tests =
                             { vertex with
                                 Weights = [| weight; 1.f - weight |] }
 
-                        let actual, _ = skinning.Transform(v, v.Position)
+                        let actual = skinning.Position(v, v.Position)
 
                         let expected =
                             Vector3.Transform(v.Position, matrices[if weight = 1.f then 0 else 1])
@@ -383,8 +710,8 @@ let tests =
                     let transform =
                         Matrix4x4.CreateRotationY(0.8f) * Matrix4x4.CreateTranslation(3.f, 2.f, 1.f)
 
-                    let actual, _ =
-                        Skinning.Evaluator([| transform; transform |]).Transform(offset, offset.Position)
+                    let actual =
+                        Skinning.Evaluator([| transform; transform |]).Position(offset, offset.Position)
 
                     Expect.isTrue
                         (Vector3.Distance(actual, Vector3.Transform(offset.Position, transform)) < 0.00001f)
@@ -562,6 +889,39 @@ let tests =
                     Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve 1L) "combined pixel budget"
                     Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve -1L) "negative allocation"
                     budget.Reserve 0L
+                testCaseTask "PMX texture aliases share one albedo image and one budgeted opaque image"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            writeTransparentTga (Path.Combine(root, "transparent.tga"))
+                            let path = Path.Combine(root, "aliases.pmx")
+
+                            writePmxWithSdef
+                                None
+                                path
+                                [ 3; 0; 0 ]
+                                []
+                                [ "transparent.tga"; "./transparent.tga"; "transparent.tga" ]
+
+                            let model = Model.load path
+                            Expect.equal model.Textures.Length 2 "three slots retain only the two alpha variants"
+                            let albedo = model.Materials[0].Texture
+                            let toon = model.Materials[0].ToonTexture
+
+                            for material in model.Materials do
+                                Expect.equal material.Texture albedo "albedo aliases share an index"
+                                Expect.equal material.ToonTexture toon "Toon aliases share the opaque index"
+
+                            Expect.equal model.Textures[albedo].Pixels[0].A 128uy "albedo alpha is preserved"
+                            Expect.equal model.Textures[toon].Pixels[0].A 255uy "Toon alpha is opaque"
+
+                            let budget = Model.textureBudget model
+                            budget.Reserve(268435456L - 2L)
+
+                            Expect.throwsT<InvalidOperationException>
+                                (fun () -> budget.Reserve 1L)
+                                "both images count once"
+                        })
                 testCase "GPU completion observes readiness cancellation failure and timeout"
                 <| fun () ->
                     let timeout = TimeSpan.FromSeconds 1.
@@ -646,7 +1006,8 @@ let tests =
 
                     let profile: SecondaryMotion.Profile =
                         { Springs = [| spring |]
-                          Colliders = [||] }
+                          Colliders = [||]
+                          ExplicitJson = false }
 
                     let create () =
                         Animator.Evaluator(source, motion = profile)
@@ -702,7 +1063,8 @@ let tests =
                             [| { Bone = 0
                                  Start = center
                                  End = center
-                                 Radius = 0.15f } |] }
+                                 Radius = 0.15f } |]
+                          ExplicitJson = false }
 
                     let e = Animator.Evaluator(source, motion = profile)
 
@@ -737,8 +1099,7 @@ let tests =
 
                                     let json =
                                         JsonSerializer.Serialize
-                                            {| version = 1
-                                               modelSha256 = digest
+                                            {| modelSha256 = digest
                                                springs =
                                                 [| {| bone = 1
                                                       name = "spring"
@@ -757,7 +1118,8 @@ let tests =
                                     for bad in
                                         [ json.Replace(digest, String.replicate 64 "B")
                                           json.Replace("\"spring\"", "\"wrong\"")
-                                          json.Replace("\"version\":1", "\"version\":1,\"version\":1")
+                                          "{\"version\":1," + json.Substring(1)
+                                          json.Replace("\"colliders\":[]", "\"colliders\":[],\"colliders\":[]")
                                           json.Replace("\"stiffness\":10", "\"stiffness\":-1")
                                           json.Replace("\"radius\":0.1", "\"radius\":0.1,\"unknown\":0") ] do
                                         File.WriteAllText(path, bad)
@@ -782,6 +1144,8 @@ let tests =
                                                      Start = Vector3.Zero
                                                      End = Vector3.UnitX
                                                      Radius = 0.1f } |] }
+
+                                    Expect.isTrue withCollider.ExplicitJson "record copies preserve the profile source"
 
                                     Expect.throws
                                         (fun () -> SecondaryMotion.validate source withCollider |> ignore)
@@ -865,6 +1229,31 @@ let tests =
 
                     use selected = slot.Take().Value
                     Expect.isTrue (obj.ReferenceEquals(selected, second)) "latest ownership transferred"
+                testCaseTask "disposing the frame coordinator preserves an already reported fault"
+                <| fun () ->
+                    task {
+                        let failed =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let problem = IOException "Render failed."
+
+                        let capture () =
+                            { State = Scene.initial
+                              Columns = 80
+                              Rows = 20
+                              CellPixelWidth = 8
+                              CellPixelHeight = 16
+                              Animating = false
+                              InputChangedAt = 0L }
+
+                        use coordinator =
+                            new FrameCoordinator(capture, (fun _ _ -> raise problem), ignore, failed.SetResult, 60.)
+
+                        coordinator.Start()
+                        do! failed.Task.WaitAsync(TimeSpan.FromSeconds 2.)
+                        Expect.equal coordinator.Failure (Some(problem :> exn)) "the original error reaches the client"
+                        (coordinator :> IDisposable).Dispose()
+                    }
                 testCase "frame acceptance rejects obsolete discrete intent and frozen time"
                 <| fun () ->
                     let request =
@@ -975,6 +1364,35 @@ let tests =
 
                     let followerWorld = Vector3.Transform(Vector3(1.f, 0.f, 0.f), happyPose.Matrices[4])
                     Expect.isGreaterThan followerWorld.Z 0.1f "translation grant propagates partial displacement"
+                testCase "bone morph group weights above one scale the rotation"
+                <| fun () ->
+                    let rotation =
+                        { Morph.vertex "turn" [||] with
+                            BoneOffsets =
+                                [| { Bone = 0
+                                     Translation = Vector3.Zero
+                                     Rotation = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 4.f) } |] }
+
+                    let group =
+                        { Morph.vertex "笑い" [||] with
+                            GroupOffsets = [| 0, 2.f |] }
+
+                    let source =
+                        { model with
+                            Bones = [| Bone.simple "root" Vector3.Zero -1 |]
+                            Morphs = [| rotation; group |] }
+
+                    let pose =
+                        (Animator.Evaluator source).Evaluate
+                            { Scene.initial with
+                                Expression = Expression.Happy }
+
+                    Expect.equal pose.MorphWeights[0] 2.f "the group applies twice the authored rotation"
+
+                    Expect.isLessThan
+                        (Vector3.Distance(Vector3.Transform(Vector3.UnitX, pose.Matrices[0]), Vector3.UnitY))
+                        0.0001f
+                        "a 45 degree rotation scales to 90 degrees"
                 testCase "secondary motion resolves mid-segment capsule penetration and multi-link authored chains"
                 <| fun () ->
                     // A long link from (0,0,0) to (2,0,0) swinging across a sphere at (1.0, -0.25, 0):
@@ -1079,7 +1497,7 @@ let tests =
                 testCase "Kitty graphics frames round-trip over worker protocol and clear under modal scrims"
                 <| fun () ->
                     let payload =
-                        Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 1uy; 2uy; 3uy; 4uy |])
+                        Convert.ToBase64String([| 137uy; 80uy; 78uy; 71uy; 13uy; 10uy; 26uy; 10uy |])
 
                     use frame = new CellFrame(2, 1, payload)
 
@@ -1100,8 +1518,7 @@ let tests =
                     let struct (hitMat, hitY) = image.Hit(1, 0)
                     Expect.equal (hitMat, hitY) (1, 1.5f) "cell hit-testing survives alongside Kitty graphics"
 
-                    let corrupted = Array.copy encoded
-                    corrupted[corrupted.Length - 1] <- byte '!'
+                    let corrupted = Array.truncate (encoded.Length - 1) encoded
 
                     Expect.throwsT<InvalidDataException>
                         (fun () ->
@@ -1109,7 +1526,7 @@ let tests =
                                 WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 corrupted
 
                             ())
-                        "non-base64 bytes rejected before terminal emission"
+                        "a truncated Kitty payload fails its declared length"
 
                     let buf1 = CellBuffer(10, 4)
 
@@ -1265,7 +1682,7 @@ let tests =
                     Expect.isFalse (sixelText.EndsWith("-\u001b\\", StringComparison.Ordinal)) "no trailing graphics LF"
                     Expect.stringContains sixelText "!" "RLE compression active"
 
-                    let struct (decW, decH, rgb) = SixelCodec.decode sixelText
+                    let struct (decW, decH, rgb) = decodeSixel sixelText
                     Expect.equal (decW, decH) (40, 40) "decoded raster matches 4x2 cells at 10x20 px"
                     let centerIdx = (20 * decW + 20) * 3
 
@@ -1275,7 +1692,7 @@ let tests =
                          && abs (int rgb[centerIdx + 2] - 200) <= 8)
                         "median-cut preserves saturated cyan feature accurately"
 
-                    // WorkerProtocol round-trip & untrusted control-byte rejection.
+
                     let wire = WorkerProtocol.encodeFrame frame
 
                     use decoded =
@@ -1288,7 +1705,7 @@ let tests =
                     Expect.equal (hitMat, hitY) (1, 4.25f) "cell hit-testing survives alongside Sixel graphics"
 
                     let injected = Array.copy wire
-                    injected[injected.Length - 4] <- 0x1buy
+                    injected[injected.Length - 2] <- byte '?'
 
                     Expect.throwsT<InvalidDataException>
                         (fun () ->
@@ -1296,7 +1713,7 @@ let tests =
                                 WorkerProtocol.decodeFrameWithKind WorkerProtocol.sixelFrame cols rows injected
 
                             ())
-                        "interior ESC breakout rejected at worker boundary"
+                        "a malformed Sixel terminator fails framing"
 
                     // Bottom-touching placement (Row = 2, Rows = 2 on Height = 4) wraps DCS in ?8452h/?8452l and erases cleanly via cell repaint.
                     let buf1 = CellBuffer(10, 4)
@@ -1369,7 +1786,7 @@ let tests =
                                           Radius0 = Vector3(4.f, 5.f, 6.f)
                                           Radius1 = Vector3(7.f, 8.f, 9.f) }
 
-                                    writePmxWithSdef (Some control) path [ 3 ] [] None
+                                    writePmxWithSdef (Some control) path [ 3 ] [] []
                                     let loaded = Model.load path
                                     Expect.equal loaded.Vertices[0].Sdef (Some control) "no skipped deformation data"
 
@@ -1385,7 +1802,7 @@ let tests =
                                         path
                                         [ 3 ]
                                         []
-                                        None
+                                        []
 
                                     return
                                         Expect.throws
@@ -1394,8 +1811,40 @@ let tests =
                                 })
 
                     }
-                testCaseTask
-                    "versioned material profiles bind exact PMX bytes and disambiguate duplicate material names"
+                testCaseTask "PMX height uses both bounds and malformed vertices are rejected"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let path = Path.Combine(root, "bounds.pmx")
+                            writePmx path [ 3 ] [] None
+                            let bytes = File.ReadAllBytes path
+                            let first = 17 + 4 * 4 + "fixture".Length + 4
+                            let stride = 8 * 4 + 1 + 4 + 4
+
+                            let put offset (value: float32) =
+                                System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(
+                                    bytes.AsSpan(offset, 4),
+                                    value
+                                )
+
+                            for i in 0..2 do
+                                put (first + i * stride + 4) (if i = 1 then -5.f else -7.f)
+
+                            File.WriteAllBytes(path, bytes)
+                            Expect.equal (Model.load path).Height 2.f "height is invariant under translation"
+
+                            for offset in [ 0; 12; 24; stride - 4 ] do
+                                let old = BitConverter.ToSingle(bytes, first + offset)
+                                put (first + offset) Single.NaN
+                                File.WriteAllBytes(path, bytes)
+                                Expect.throws (fun () -> Model.load path |> ignore) "nonfinite vertex attribute"
+                                put (first + offset) old
+
+                            put (first + stride + 4) -7.f
+                            File.WriteAllBytes(path, bytes)
+                            Expect.throws (fun () -> Model.load path |> ignore) "zero-height model"
+                        })
+                testCaseTask "material profiles bind exact PMX bytes and disambiguate duplicate material names"
                 <| fun () ->
                     task {
                         do!
@@ -1427,8 +1876,7 @@ let tests =
 
                                     let json =
                                         JsonSerializer.Serialize
-                                            {| version = 2
-                                               model = loaded.Name
+                                            {| model = loaded.Name
                                                modelSha256 = digest
                                                lighting = lighting
                                                materials =
@@ -1523,15 +1971,16 @@ let tests =
 
                                     reject "wrong model fingerprint" (json.Replace(digest, String.replicate 64 "0"))
 
-                                    reject
-                                        "unknown root field"
-                                        (json.Replace("\"version\":2", "\"version\":2,\"extra\":0"))
+                                    reject "unknown root field" ("{\"extra\":0," + json.Substring(1))
 
                                     reject
                                         "duplicate root field"
-                                        (json.Replace("\"version\":2", "\"version\":2,\"version\":2"))
+                                        (json.Replace(
+                                            "\"modelSha256\":",
+                                            $"\"modelSha256\":\"{digest}\",\"modelSha256\":"
+                                        ))
 
-                                    reject "unknown version" (json.Replace("\"version\":2", "\"version\":3"))
+                                    reject "former version field" ("{\"version\":2," + json.Substring(1))
                                     reject "duplicate material index" (json.Replace("\"index\":1", "\"index\":0"))
 
                                     reject
@@ -1606,9 +2055,10 @@ let tests =
                                             |> ignore)
                                         "unidentified model cannot use a pinned profile"
 
-                                    let legacy =
+                                    let namedMaterials =
                                         JsonSerializer.Serialize
                                             {| model = loaded.Name
+                                               modelSha256 = digest
                                                lighting = lighting
                                                materials =
                                                 {| material =
@@ -1618,7 +2068,7 @@ let tests =
                                                        wrap = 0.2f
                                                        authoredBlend = 0.25f |} |} |}
 
-                                    return reject "legacy unversioned profile is rejected" legacy
+                                    return reject "materials require an indexed array" namedMaterials
                                 })
 
                     }
@@ -1688,14 +2138,7 @@ let tests =
                         do!
                             temporary (fun root ->
                                 task {
-                                    let texturePath = Path.Combine(root, "transparent.tga")
-                                    let header = Array.zeroCreate<byte> 18
-                                    header[2] <- 2uy
-                                    header[12] <- 1uy
-                                    header[14] <- 1uy
-                                    header[16] <- 32uy
-                                    header[17] <- 8uy
-                                    File.WriteAllBytes(texturePath, Array.append header [| 30uy; 20uy; 10uy; 128uy |])
+                                    writeTransparentTga (Path.Combine(root, "transparent.tga"))
                                     let path = Path.Combine(root, "fixture.pmx")
                                     writePmx path [ 3 ] [] (Some "transparent.tga")
                                     let loaded = Model.load path
@@ -2523,8 +2966,7 @@ let tests =
 
                                     let validJson =
                                         JsonSerializer.Serialize
-                                            {| version = 2
-                                               model = loaded.Name
+                                            {| model = loaded.Name
                                                modelSha256 = digest
                                                lighting =
                                                 {| direction = [| -0.3f; 0.5f; -0.8f |]
@@ -2741,12 +3183,11 @@ let tests =
                                     Expect.equal inferred.Materials[5].Role MaterialProfile.Role.Cloth "cloth inferred"
                                     Expect.isGreaterThan inferred.Materials[5].Anime[8] 0.2f "cloth sheen enabled"
 
-                                    // Explicit v2 seeThrough validation (bool and float accepted, out-of-range rejected).
                                     let seeThroughPath = Path.Combine(root, "seethrough.json")
 
-                                    let v2WithSeeThrough (rawVal: string) =
+                                    let profileWithSeeThrough (rawVal: string) =
                                         sprintf
-                                            """{"version":2,"model":"fixture","modelSha256":"%s","lighting":{"direction":[0,0,-1],"key":1,"fill":0.2,"rim":0,"shadow":0,"exposure":1},"materials":[{"index":0,"name":"material","role":"generic","seeThrough":%s}]}"""
+                                            """{"model":"fixture","modelSha256":"%s","lighting":{"direction":[0,0,-1],"key":1,"fill":0.2,"rim":0,"shadow":0,"exposure":1},"materials":[{"index":0,"name":"material","role":"generic","seeThrough":%s}]}"""
                                             (String.replicate 64 "D")
                                             rawVal
 
@@ -2756,13 +3197,13 @@ let tests =
                                             SourceSha256 = Some(String.replicate 64 "D")
                                             Materials = [| mkMat "material" Vector4.One 0 3 |] }
 
-                                    File.WriteAllText(seeThroughPath, v2WithSeeThrough "true")
+                                    File.WriteAllText(seeThroughPath, profileWithSeeThrough "true")
 
                                     let parsedBool = MaterialProfile.load singleModel (Some seeThroughPath)
 
                                     Expect.isGreaterThan parsedBool.Materials[0].SeeThrough 0.2f "bool seeThrough"
 
-                                    File.WriteAllText(seeThroughPath, v2WithSeeThrough "0.42")
+                                    File.WriteAllText(seeThroughPath, profileWithSeeThrough "0.42")
 
                                     let parsedNum = MaterialProfile.load singleModel (Some seeThroughPath)
 
@@ -2772,7 +3213,7 @@ let tests =
                                         0.42
                                         "numeric seeThrough"
 
-                                    File.WriteAllText(seeThroughPath, v2WithSeeThrough "1.5")
+                                    File.WriteAllText(seeThroughPath, profileWithSeeThrough "1.5")
 
                                     Expect.throws
                                         (fun () -> MaterialProfile.load singleModel (Some seeThroughPath) |> ignore)
@@ -2838,7 +3279,8 @@ let tests =
                                                  Gravity = Vector3(6.f, -2.f, 0.f)
                                                  Radius = 0.04f
                                                  MaxAngle = 0.9f } |]
-                                          Colliders = [||] }
+                                          Colliders = [||]
+                                          ExplicitJson = false }
 
                                     let runSkirt joints =
                                         let m =

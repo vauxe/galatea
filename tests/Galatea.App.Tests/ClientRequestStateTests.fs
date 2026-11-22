@@ -5,7 +5,7 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private apply action state =
-    (ClientTransition.update 120 40) (ClientEvent.Act action) state
+    (ClientTransition.update) (ClientEvent.Act action) state
 
 let private requests effects =
     effects
@@ -20,10 +20,9 @@ let private requests effects =
         | _ -> None)
 
 let private historyQuery =
-    ClientAction.QueryHistory(
+    ClientState.queryHistoryRequest
         { session = "s"
           view = HistoryReadView.Conversation ConversationQuery.empty }
-    )
 
 let private historyReply id =
     HistoryResponseFixtures.notification (
@@ -40,7 +39,7 @@ let tests =
                 <| fun () ->
                     let initial = ClientState.create (TestPaths.absolutePath "/project") "draft"
 
-                    let waiting, effects = apply historyQuery initial
+                    let waiting, effects = historyQuery initial
 
                     let id = requests effects |> List.exactlyOne |> Request.id
 
@@ -48,22 +47,21 @@ let tests =
                         [ Notification.Capabilities(id, QueryResponseFixtures.capabilities "s")
                           Notification.Accepted(id, "unexpected-session", "unexpected-input", 1L)
                           historyReply "another-id" ] do
-                        for columns, lines in [ 100, 30; 40, 12 ] do
-                            let after, effects =
-                                ClientTransition.update columns lines (ClientEvent.Received notification) waiting
+                        let after, effects =
+                            ClientTransition.update (ClientEvent.Received notification) waiting
 
-                            Expect.isTrue (after.pending.ContainsKey id) "request remains pending"
-                            Expect.equal after.feedback waiting.feedback "feedback is unchanged"
-                            Expect.equal after.interaction.terminal waiting.interaction.terminal "focus is unchanged"
-                            Expect.isEmpty effects "no effects follow a mismatched response"
+                        Expect.isTrue (after.pending.ContainsKey id) "request remains pending"
+                        Expect.equal after.feedback waiting.feedback "feedback is unchanged"
+                        Expect.equal after.interaction.terminal waiting.interaction.terminal "focus is unchanged"
+                        Expect.isEmpty effects "no effects follow a mismatched response"
 
                     let completed, _ =
-                        (ClientTransition.update 120 40) (ClientEvent.Received(historyReply id)) waiting
+                        (ClientTransition.update) (ClientEvent.Received(historyReply id)) waiting
 
                     Expect.isFalse (completed.pending.ContainsKey id) "matching response completes the request"
 
                     let failed, _ =
-                        (ClientTransition.update 120 40)
+                        (ClientTransition.update)
                             (ClientEvent.Received(
                                 Notification.Problem
                                     { id = Some id
@@ -95,8 +93,8 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create (TestPaths.absolutePath "/project") "first"
 
-                    let first, a = apply historyQuery initial
-                    let second, b = apply historyQuery first
+                    let first, a = historyQuery initial
+                    let second, b = historyQuery first
                     let firstId = requests a |> List.exactlyOne |> Request.id
                     let secondId = requests b |> List.exactlyOne |> Request.id
                     Expect.notEqual firstId secondId "each send gets a new identity"

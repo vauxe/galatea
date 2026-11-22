@@ -11,8 +11,6 @@ open System.Threading.Tasks
 // receives a truncated value that could be mistaken for a complete protocol message.
 module HttpBody =
 
-    let private utf8 = UTF8Encoding(false, true)
-
     let private validateLimit maxBytes =
         if maxBytes <= 0 then
             invalidArg (nameof maxBytes) "HTTP response limit must be positive"
@@ -26,9 +24,9 @@ module HttpBody =
         if length.HasValue && length.Value > int64 maxBytes then
             raise (tooLarge maxBytes)
 
-    let private decode (bytes: byte[]) count =
+    let private decode (body: MemoryStream) =
         try
-            utf8.GetString(bytes, 0, count)
+            Utf8.decodeSpan (ReadOnlySpan(body.GetBuffer(), 0, int body.Length))
         with :? DecoderFallbackException as error ->
             raise (InvalidDataException("HTTP response is not valid UTF-8", error))
 
@@ -37,23 +35,7 @@ module HttpBody =
             validateLimit maxBytes
             checkDeclaredLength maxBytes content
             use! stream = content.ReadAsStreamAsync ct
-            use body = new MemoryStream(min maxBytes 8192)
-            let buffer = Array.zeroCreate<byte> (min maxBytes 8192)
-            let mutable total = 0
-            let mutable reading = true
-
-            while reading do
-                let! count = stream.ReadAsync(buffer.AsMemory(), ct)
-
-                if count = 0 then
-                    reading <- false
-                elif count > maxBytes - total then
-                    raise (tooLarge maxBytes)
-                else
-                    body.Write(buffer, 0, count)
-                    total <- total + count
-
-            return decode (body.GetBuffer()) total
+            return! BoundedIO.readStreamWith (int64 maxBytes) (fun () -> tooLarge maxBytes) ct stream decode
         }
 
     // Incremental SSE parsing is necessary because a valid stream may remain open after one event. `onData` returns
@@ -71,9 +53,9 @@ module HttpBody =
             validateLimit maxEventChars
             checkDeclaredLength maxBytes content
             use! stream = content.ReadAsStreamAsync ct
-            let decoder = utf8.GetDecoder()
+            let decoder = Utf8.decoder ()
             let bytes = Array.zeroCreate<byte> (min maxBytes 8192)
-            let chars = Array.zeroCreate<char> (utf8.GetMaxCharCount bytes.Length)
+            let chars = Array.zeroCreate<char> (Utf8.maxCharCount bytes.Length)
             let line = StringBuilder()
             let data = StringBuilder()
             let mutable hasData = false

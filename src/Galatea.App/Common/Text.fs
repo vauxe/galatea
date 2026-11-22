@@ -11,16 +11,9 @@ module Utf8 =
     let byteCount (value: string) = strict.GetByteCount value
     let encode (value: string) = strict.GetBytes value
     let decode (value: byte[]) = strict.GetString value
-
-/// Length-prefixed concatenation, so distinct field lists never encode to the same text.
-module Canonical =
-    let encodeFields (values: string list) =
-        values
-        |> List.map (fun value ->
-            Utf8.byteCount(value).ToString(Globalization.CultureInfo.InvariantCulture)
-            + ":"
-            + value)
-        |> String.concat ""
+    let internal decoder () = strict.GetDecoder()
+    let internal maxCharCount count = strict.GetMaxCharCount count
+    let internal decodeSpan (value: ReadOnlySpan<byte>) = strict.GetString value
 
 /// The lowercase hexadecimal SHA-256 digest of exact bytes. It identifies bytes, not their meaning.
 [<Struct>]
@@ -30,30 +23,4 @@ module ContentDigest =
     let compute (bytes: byte[]) =
         SHA256.HashData bytes |> Convert.ToHexStringLower |> ContentDigest
 
-    let tryParse (value: string | null) =
-        match Option.ofObj value with
-        | Some value when value.Length = 64 && not (value.AsSpan().ContainsAnyExcept("0123456789abcdef")) ->
-            Ok(ContentDigest value)
-        | _ -> Error "A content digest is 64 lowercase hexadecimal characters."
-
     let toText (ContentDigest value) = value
-
-/// How much detail an image keeps when it is prepared for a model.
-[<RequireQualifiedAccess>]
-type ImageDetail =
-    | High
-    | Original
-
-/// What a model accepts: only high detail, a choice per image, or original detail.
-[<RequireQualifiedAccess>]
-type ImageDetailPolicy =
-    | HighOnly
-    | PerImage
-    | Original
-
-module ImageDetailPolicy =
-    let resolve policy requested =
-        match policy with
-        | ImageDetailPolicy.HighOnly -> ImageDetail.High
-        | ImageDetailPolicy.PerImage -> requested
-        | ImageDetailPolicy.Original -> ImageDetail.Original

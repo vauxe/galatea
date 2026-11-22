@@ -1,8 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Galatea client protocol",
-  "description": "Shapes of the JSON objects clients send and receive, generated from the protocol\u0027s wire records. docs/client.md defines their meaning. Members typed \u0060true\u0060 are JSON values: reply \u0060items\u0060 whose shape depends on \u0060view\u0060 (ConversationPage for \u0060conversation\u0060; see also the HistoryReplyWire definitions), the \u0060message\u0060 and \u0060task\u0060 members of those notifications (MessageSnapshot and TaskSnapshot), or settings edits where absent keeps a value and null clears it. Do not edit; run the protocol schema test with GALATEA_UPDATE_SCHEMA=1 to regenerate.",
-  "x-protocol-version": 9,
+  "description": "Request objects and the Notification union. See docs/client.md for semantic constraints. Do not edit. Regenerate with GALATEA_UPDATE_SCHEMA=1.",
   "x-problem-codes": [
     "invalid_request",
     "refused",
@@ -169,57 +168,6 @@
       ],
       "additionalProperties": false
     },
-    "HistoryReplyWire.InputDraft": {
-      "type": "object",
-      "properties": {
-        "input": {
-          "type": "string",
-          "enum": []
-        },
-        "text": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "input",
-        "text"
-      ],
-      "additionalProperties": false
-    },
-    "HistoryWire.ContentBytes": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "view": {
-          "type": "string"
-        },
-        "session_id": {
-          "type": "string"
-        },
-        "digest": {
-          "type": "string"
-        },
-        "offset": {
-          "type": "integer"
-        },
-        "maximum_bytes": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "view",
-        "session_id",
-        "digest"
-      ],
-      "additionalProperties": false
-    },
     "HistoryWire.Conversation": {
       "type": "object",
       "properties": {
@@ -241,16 +189,10 @@
         "around": {
           "type": "string"
         },
-        "record": {
-          "type": "string"
-        },
         "cursor": {
           "type": "string"
         },
         "after": {
-          "type": "integer"
-        },
-        "through": {
           "type": "integer"
         },
         "page_size": {
@@ -311,11 +253,21 @@
         "record": {
           "type": "string"
         },
-        "entry": {
-          "type": "string"
-        },
         "field": {
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "text",
+                "reasoning",
+                "arguments"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^part:[0-9]\u002B$"
+            }
+          ]
         },
         "offset": {
           "type": "integer"
@@ -330,209 +282,6 @@
         "view",
         "session_id",
         "record"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Accepted": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        },
-        "input": {
-          "type": "string"
-        },
-        "sequence": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "session",
-        "input",
-        "sequence"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Delta": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        },
-        "after": {
-          "type": "string"
-        },
-        "content_kind": {
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "session",
-        "content_kind",
-        "text"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.History": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "view": {
-          "type": "string"
-        },
-        "items": true
-      },
-      "required": [
-        "kind",
-        "id",
-        "view"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Host": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "instance": {
-          "type": "string"
-        },
-        "mode": {
-          "type": "string"
-        },
-        "protocol_version": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "kind",
-        "instance",
-        "mode"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Items": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "items": true
-      },
-      "required": [
-        "kind",
-        "id"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Message": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "message": true
-      },
-      "required": [
-        "kind"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Problem": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        },
-        "code": {
-          "type": "string",
-          "enum": [
-            "invalid_request",
-            "refused",
-            "too_large",
-            "unavailable",
-            "internal"
-          ]
-        },
-        "text": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "code",
-        "text"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Quitting": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Rename": {
-      "type": "object",
-      "properties": {
-        "session": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "session"
-      ],
-      "additionalProperties": false
-    },
-    "NotificationWire.Task": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "task": true
-      },
-      "required": [
-        "kind"
       ],
       "additionalProperties": false
     },
@@ -639,104 +388,6 @@
         },
         "context_only": {
           "type": "boolean"
-        },
-        "capture": {
-          "type": "object",
-          "properties": {
-            "command": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "directory": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "host": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "exit_code": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "interrupted": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "captured": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "truncated": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "output_kind": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "screen_omitted": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "partial": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "problem": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "output_offset": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "output_length": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "command",
-            "directory",
-            "host",
-            "exit_code",
-            "interrupted",
-            "captured",
-            "truncated",
-            "output_kind",
-            "screen_omitted",
-            "partial",
-            "problem",
-            "output_offset",
-            "output_length"
-          ]
         }
       },
       "required": [
@@ -883,12 +534,1142 @@
       "required": [],
       "additionalProperties": false
     },
-    "SnapshotWire.Snapshot": {
+    "Notification": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "history"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/HistoryReply"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "settings"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/SettingsSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "host"
+            },
+            "host": {
+              "$ref": "#/$defs/HostSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "host"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "accepted"
+            },
+            "id": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "input": {
+              "type": "string"
+            },
+            "sequence": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "session",
+            "input",
+            "sequence"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/SessionSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "message"
+            },
+            "message": {
+              "$ref": "#/$defs/MessageSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "task"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "task"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "delta"
+            },
+            "session": {
+              "type": "string"
+            },
+            "after": {
+              "type": "string"
+            },
+            "reasoning": {
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session",
+            "reasoning",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "problem"
+            },
+            "problem": {
+              "$ref": "#/$defs/ProtocolProblem"
+            }
+          },
+          "required": [
+            "kind",
+            "problem"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "startup_notice"
+            },
+            "instance": {
+              "type": "string"
+            },
+            "index": {
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "instance",
+            "index",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "quitting"
+            },
+            "id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "sessions"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/SessionPage"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "capabilities"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/CapabilityPage"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "renamed"
+            },
+            "id": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "session"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "HistoryReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "input_draft"
+            },
+            "draft": {
+              "$ref": "#/$defs/InputDraft"
+            }
+          },
+          "required": [
+            "kind",
+            "draft"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "conversation"
+            },
+            "page": {
+              "$ref": "#/$defs/ConversationPage"
+            }
+          },
+          "required": [
+            "kind",
+            "page"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "record_text"
+            },
+            "slice": {
+              "$ref": "#/$defs/RecordTextSlice"
+            }
+          },
+          "required": [
+            "kind",
+            "slice"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InputDraft": {
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "ConversationPage": {
+      "type": "object",
+      "properties": {
+        "snapshot": {
+          "type": "integer"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MessageSnapshot"
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TaskSnapshot"
+          }
+        },
+        "cursor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "messages",
+        "tasks"
+      ],
+      "additionalProperties": false
+    },
+    "MessageSnapshot": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "integer"
+        },
+        "body": {
+          "$ref": "#/$defs/MessageContent"
+        }
+      },
+      "required": [
+        "session",
+        "id",
+        "sequence",
+        "body"
+      ],
+      "additionalProperties": false
+    },
+    "MessageContent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "input"
+            },
+            "source": {
+              "$ref": "#/$defs/InputSource"
+            },
+            "content": {
+              "$ref": "#/$defs/PartsPreview"
+            },
+            "queued": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "source",
+            "content",
+            "queued"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "assistant"
+            },
+            "content": {
+              "$ref": "#/$defs/PartsPreview"
+            },
+            "reasoning": {
+              "type": "string"
+            },
+            "tool_calls": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/CallRecord"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "content",
+            "tool_calls"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "result"
+            },
+            "call_id": {
+              "type": "string"
+            },
+            "reply": {
+              "$ref": "#/$defs/ToolReply"
+            }
+          },
+          "required": [
+            "kind",
+            "call_id",
+            "reply"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "summary"
+            },
+            "content": {
+              "$ref": "#/$defs/TextPreview"
+            }
+          },
+          "required": [
+            "kind",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "notice"
+            },
+            "content": {
+              "$ref": "#/$defs/TextPreview"
+            }
+          },
+          "required": [
+            "kind",
+            "content"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InputSource": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "user"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "agent"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "session"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "task"
+            },
+            "task": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "task"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "harness"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "PartsPreview": {
+      "type": "object",
+      "properties": {
+        "parts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HistoryPart"
+          }
+        },
+        "part_count": {
+          "type": "integer"
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "parts",
+        "part_count",
+        "complete"
+      ],
+      "additionalProperties": false
+    },
+    "HistoryPart": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "text"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "image"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "media_type": {
+              "type": "string"
+            },
+            "byte_length": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "media_type"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "saved"
+            },
+            "reference": {
+              "type": "string"
+            },
+            "preview": {
+              "type": "string"
+            },
+            "byte_length": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "reference",
+            "preview"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "CallRecord": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string"
+        },
+        "arguments_complete": {
+          "type": "boolean"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "arguments",
+        "arguments_complete"
+      ],
+      "additionalProperties": false
+    },
+    "ToolReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "finished"
+            },
+            "outcome": {
+              "$ref": "#/$defs/OutcomeRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "started"
+            },
+            "task": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "task"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "OutcomeRecord": {
       "type": "object",
       "properties": {
         "kind": {
+          "type": "string",
+          "enum": [
+            "returned",
+            "failed",
+            "denied",
+            "cancelled",
+            "unknown"
+          ]
+        },
+        "text": {
           "type": "string"
         },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "text",
+        "complete"
+      ],
+      "additionalProperties": false
+    },
+    "TextPreview": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "text",
+        "complete"
+      ],
+      "additionalProperties": false
+    },
+    "TaskSnapshot": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/TaskRunState"
+        },
+        "started_at_ms": {
+          "type": "integer"
+        },
+        "summary": {
+          "$ref": "#/$defs/ToolSummary"
+        }
+      },
+      "required": [
+        "session",
+        "id",
+        "call_id",
+        "name",
+        "arguments",
+        "state",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "TaskRunState": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "pending"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "waiting"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "running"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "done"
+            },
+            "outcome": {
+              "$ref": "#/$defs/OutcomeRecord"
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ToolSummary": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "RecordTextSlice": {
+      "type": "object",
+      "properties": {
+        "record": {
+          "type": "string"
+        },
+        "field": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "text",
+                "reasoning",
+                "arguments"
+              ]
+            },
+            {
+              "type": "string",
+              "pattern": "^part:[0-9]\u002B$"
+            }
+          ]
+        },
+        "range_start": {
+          "type": "integer"
+        },
+        "range_end": {
+          "type": "integer"
+        },
+        "total_bytes": {
+          "type": "integer"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "record",
+        "field",
+        "range_start",
+        "range_end",
+        "total_bytes",
+        "complete",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "SettingsSnapshot": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "saved": {
+          "$ref": "#/$defs/ProviderSettings"
+        },
+        "effective": {
+          "$ref": "#/$defs/ProviderSettings"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectSettings"
+        },
+        "model_choices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reasoning_choices": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "local": {
+          "$ref": "#/$defs/LocalSettings"
+        },
+        "restart_required": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "version",
+        "saved",
+        "effective",
+        "model_choices",
+        "reasoning_choices",
+        "local",
+        "restart_required"
+      ],
+      "additionalProperties": false
+    },
+    "ProviderSettings": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "stub",
+            "openai-responses",
+            "openai-chat",
+            "anthropic",
+            "openai-chatgpt",
+            "deepseek-chat",
+            "deepseek-responses"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "base_url": {
+          "type": "string"
+        },
+        "key_env": {
+          "type": "string"
+        },
+        "auth_file": {
+          "type": "string"
+        },
+        "context_window": {
+          "type": "integer"
+        },
+        "max_tokens": {
+          "type": "integer"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "model",
+        "base_url",
+        "context_window",
+        "max_tokens"
+      ],
+      "additionalProperties": false
+    },
+    "ProjectSettings": {
+      "type": "object",
+      "properties": {
+        "workdir": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "workdir",
+        "model"
+      ],
+      "additionalProperties": false
+    },
+    "LocalSettings": {
+      "type": "object",
+      "properties": {
+        "saved_root": {
+          "type": "string"
+        },
+        "effective_root": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "HostSnapshot": {
+      "type": "object",
+      "properties": {
+        "instance": {
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/HostMode"
+        }
+      },
+      "required": [
+        "instance",
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "HostMode": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "standalone"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "shared"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SessionSnapshot": {
+      "type": "object",
+      "properties": {
         "instance": {
           "type": "string"
         },
@@ -922,67 +1703,14 @@
             "closed"
           ]
         },
+        "stepping": {
+          "type": "boolean"
+        },
         "question": {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "text": {
-              "type": "string"
-            },
-            "options": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          },
-          "required": [
-            "id",
-            "text",
-            "options"
-          ]
+          "$ref": "#/$defs/QuestionSnapshot"
         },
         "binding": {
-          "type": "object",
-          "properties": {
-            "model": {
-              "type": "string"
-            },
-            "reasoning_effort": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "workdir": {
-              "type": "string"
-            },
-            "tools": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "permission_mode": {
-              "type": "string",
-              "enum": [
-                "default",
-                "acceptEdits",
-                "plan",
-                "auto",
-                "bypass"
-              ]
-            }
-          },
-          "required": [
-            "model",
-            "reasoning_effort",
-            "workdir",
-            "tools",
-            "permission_mode"
-          ]
+          "$ref": "#/$defs/BindingSnapshot"
         },
         "budget_limit": {
           "type": "integer"
@@ -994,22 +1722,150 @@
           "type": "string"
         },
         "context": {
-          "type": "object",
-          "properties": {
-            "estimated_tokens": {
-              "type": [
-                "integer",
-                "null"
-              ]
-            },
-            "window_tokens": {
-              "type": "integer"
-            }
-          },
-          "required": [
-            "estimated_tokens",
-            "window_tokens"
+          "$ref": "#/$defs/ContextSnapshot"
+        }
+      },
+      "required": [
+        "instance",
+        "session",
+        "selector",
+        "preview",
+        "root",
+        "state",
+        "stepping",
+        "binding",
+        "tokens_charged",
+        "context"
+      ],
+      "additionalProperties": false
+    },
+    "QuestionSnapshot": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "options"
+      ],
+      "additionalProperties": false
+    },
+    "BindingSnapshot": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "reasoning_effort": {
+          "type": "string"
+        },
+        "workdir": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "default",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "bypass"
           ]
+        }
+      },
+      "required": [
+        "model",
+        "workdir",
+        "tools",
+        "permission_mode"
+      ],
+      "additionalProperties": false
+    },
+    "ContextSnapshot": {
+      "type": "object",
+      "properties": {
+        "estimated_tokens": {
+          "type": "integer"
+        },
+        "window_tokens": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "window_tokens"
+      ],
+      "additionalProperties": false
+    },
+    "ProtocolProblem": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_request",
+            "refused",
+            "too_large",
+            "unavailable",
+            "internal"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "SessionPage": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SessionListEntry"
+          }
+        },
+        "cursor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "additionalProperties": false
+    },
+    "SessionListEntry": {
+      "type": "object",
+      "properties": {
+        "snapshot": {
+          "$ref": "#/$defs/SessionSnapshot"
         },
         "activity": {
           "type": "string"
@@ -1022,885 +1878,23 @@
         }
       },
       "required": [
-        "instance",
-        "session",
-        "selector",
-        "preview",
-        "root",
-        "state",
-        "binding",
-        "tokens_charged",
-        "context"
+        "snapshot",
+        "activity",
+        "priority",
+        "last_activity"
       ],
       "additionalProperties": false
     },
-    "MessageSnapshot": {
+    "CapabilityPage": {
       "type": "object",
       "properties": {
-        "session": {
+        "session_id": {
           "type": "string"
         },
-        "id": {
-          "type": "string"
-        },
-        "parent": {
-          "type": "string"
-        },
-        "sequence": {
-          "type": "integer"
-        },
-        "at_ms": {
-          "type": "integer"
-        },
-        "queued": {
-          "type": "boolean"
-        },
-        "kind": {
-          "type": "string",
-          "enum": [
-            "input",
-            "assistant",
-            "result",
-            "summary",
-            "notice"
-          ]
-        },
-        "source": {
-          "type": "string"
-        },
-        "parts": {
+        "entries": {
           "type": "array",
           "items": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "text",
-                  "media",
-                  "reference"
-                ]
-              },
-              "text": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "digest": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "media_type": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "byte_length": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "preview": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "text",
-              "digest",
-              "media_type",
-              "byte_length",
-              "preview"
-            ]
-          }
-        },
-        "part_count": {
-          "type": "integer"
-        },
-        "text": {
-          "type": "string"
-        },
-        "reasoning": {
-          "type": "string"
-        },
-        "tool_calls": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "id": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "arguments": {
-                "type": "string"
-              },
-              "arguments_complete": {
-                "type": "boolean"
-              },
-              "subject": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "id",
-              "name",
-              "arguments",
-              "arguments_complete",
-              "subject"
-            ]
-          }
-        },
-        "model": {
-          "type": "string"
-        },
-        "call_id": {
-          "type": "string"
-        },
-        "outcome": {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "enum": [
-                "returned",
-                "failed",
-                "denied",
-                "cancelled",
-                "unknown"
-              ]
-            },
-            "text": {
-              "type": "string"
-            },
-            "parts": {
-              "type": "array",
-              "items": {
-                "$ref": "#/properties/parts/items"
-              }
-            },
-            "complete": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "kind",
-            "text",
-            "parts",
-            "complete"
-          ]
-        },
-        "task": {
-          "type": "string"
-        },
-        "complete": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "session",
-        "id",
-        "sequence",
-        "at_ms",
-        "queued",
-        "kind",
-        "parts",
-        "part_count",
-        "tool_calls",
-        "complete"
-      ],
-      "additionalProperties": false
-    },
-    "TaskSnapshot": {
-      "type": "object",
-      "properties": {
-        "session": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "call_id": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "arguments": {
-          "type": "string"
-        },
-        "state": {
-          "type": "string",
-          "enum": [
-            "pending",
-            "waiting",
-            "running",
-            "done"
-          ]
-        },
-        "outcome": {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "enum": [
-                "returned",
-                "failed",
-                "denied",
-                "cancelled",
-                "unknown"
-              ]
-            },
-            "text": {
-              "type": "string"
-            },
-            "parts": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "text",
-                      "media",
-                      "reference"
-                    ]
-                  },
-                  "text": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "digest": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "media_type": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "byte_length": {
-                    "type": [
-                      "integer",
-                      "null"
-                    ]
-                  },
-                  "preview": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "kind",
-                  "text",
-                  "digest",
-                  "media_type",
-                  "byte_length",
-                  "preview"
-                ]
-              }
-            },
-            "complete": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "kind",
-            "text",
-            "parts",
-            "complete"
-          ]
-        },
-        "output": {
-          "type": "string"
-        },
-        "started_at_ms": {
-          "type": "integer"
-        },
-        "finished_at_ms": {
-          "type": "integer"
-        },
-        "summary": {
-          "type": "object",
-          "properties": {
-            "action": {
-              "type": "string"
-            },
-            "subject": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "outcome": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "detail": {
-              "type": [
-                "string",
-                "null"
-              ]
-            }
-          },
-          "required": [
-            "action",
-            "subject",
-            "outcome",
-            "detail"
-          ]
-        }
-      },
-      "required": [
-        "session",
-        "id",
-        "call_id",
-        "name",
-        "arguments",
-        "state",
-        "output",
-        "summary"
-      ],
-      "additionalProperties": false
-    },
-    "CallRecord": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "arguments": {
-          "type": "string"
-        },
-        "arguments_complete": {
-          "type": "boolean"
-        },
-        "subject": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "arguments",
-        "arguments_complete"
-      ],
-      "additionalProperties": false
-    },
-    "OutcomeRecord": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string",
-          "enum": [
-            "returned",
-            "failed",
-            "denied",
-            "cancelled",
-            "unknown"
-          ]
-        },
-        "text": {
-          "type": "string"
-        },
-        "parts": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "text",
-                  "media",
-                  "reference"
-                ]
-              },
-              "text": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "digest": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "media_type": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "byte_length": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "preview": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              }
-            },
-            "required": [
-              "kind",
-              "text",
-              "digest",
-              "media_type",
-              "byte_length",
-              "preview"
-            ]
-          }
-        },
-        "complete": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "kind",
-        "text",
-        "parts",
-        "complete"
-      ],
-      "additionalProperties": false
-    },
-    "HistoryPart": {
-      "type": "object",
-      "properties": {
-        "kind": {
-          "type": "string",
-          "enum": [
-            "text",
-            "media",
-            "reference"
-          ]
-        },
-        "text": {
-          "type": "string"
-        },
-        "digest": {
-          "type": "string"
-        },
-        "media_type": {
-          "type": "string"
-        },
-        "byte_length": {
-          "type": "integer"
-        },
-        "preview": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind"
-      ],
-      "additionalProperties": false
-    },
-    "ToolSummary": {
-      "type": "object",
-      "properties": {
-        "action": {
-          "type": "string"
-        },
-        "subject": {
-          "type": "string"
-        },
-        "outcome": {
-          "type": "string"
-        },
-        "detail": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "action"
-      ],
-      "additionalProperties": false
-    },
-    "ConversationPage": {
-      "type": "object",
-      "properties": {
-        "snapshot": {
-          "type": "integer"
-        },
-        "messages": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "session": {
-                "type": "string"
-              },
-              "id": {
-                "type": "string"
-              },
-              "parent": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "sequence": {
-                "type": "integer"
-              },
-              "at_ms": {
-                "type": "integer"
-              },
-              "queued": {
-                "type": "boolean"
-              },
-              "kind": {
-                "type": "string",
-                "enum": [
-                  "input",
-                  "assistant",
-                  "result",
-                  "summary",
-                  "notice"
-                ]
-              },
-              "source": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "parts": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "kind": {
-                      "type": "string",
-                      "enum": [
-                        "text",
-                        "media",
-                        "reference"
-                      ]
-                    },
-                    "text": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "digest": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "media_type": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "byte_length": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    },
-                    "preview": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "kind",
-                    "text",
-                    "digest",
-                    "media_type",
-                    "byte_length",
-                    "preview"
-                  ]
-                }
-              },
-              "part_count": {
-                "type": "integer"
-              },
-              "text": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "reasoning": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "tool_calls": {
-                "type": "array",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string"
-                    },
-                    "name": {
-                      "type": "string"
-                    },
-                    "arguments": {
-                      "type": "string"
-                    },
-                    "arguments_complete": {
-                      "type": "boolean"
-                    },
-                    "subject": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "name",
-                    "arguments",
-                    "arguments_complete",
-                    "subject"
-                  ]
-                }
-              },
-              "model": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "call_id": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "outcome": {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "returned",
-                      "failed",
-                      "denied",
-                      "cancelled",
-                      "unknown"
-                    ]
-                  },
-                  "text": {
-                    "type": "string"
-                  },
-                  "parts": {
-                    "type": "array",
-                    "items": {
-                      "$ref": "#/properties/messages/items/properties/parts/items"
-                    }
-                  },
-                  "complete": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "text",
-                  "parts",
-                  "complete"
-                ]
-              },
-              "task": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "complete": {
-                "type": "boolean"
-              }
-            },
-            "required": [
-              "session",
-              "id",
-              "parent",
-              "sequence",
-              "at_ms",
-              "queued",
-              "kind",
-              "source",
-              "parts",
-              "part_count",
-              "text",
-              "reasoning",
-              "tool_calls",
-              "model",
-              "call_id",
-              "outcome",
-              "task",
-              "complete"
-            ]
-          }
-        },
-        "tasks": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "session": {
-                "type": "string"
-              },
-              "id": {
-                "type": "string"
-              },
-              "call_id": {
-                "type": "string"
-              },
-              "name": {
-                "type": "string"
-              },
-              "arguments": {
-                "type": "string"
-              },
-              "state": {
-                "type": "string",
-                "enum": [
-                  "pending",
-                  "waiting",
-                  "running",
-                  "done"
-                ]
-              },
-              "outcome": {
-                "type": [
-                  "object",
-                  "null"
-                ],
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": [
-                      "returned",
-                      "failed",
-                      "denied",
-                      "cancelled",
-                      "unknown"
-                    ]
-                  },
-                  "text": {
-                    "type": "string"
-                  },
-                  "parts": {
-                    "$ref": "#/properties/messages/items/properties/outcome/properties/parts"
-                  },
-                  "complete": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "kind",
-                  "text",
-                  "parts",
-                  "complete"
-                ]
-              },
-              "output": {
-                "type": "string"
-              },
-              "started_at_ms": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "finished_at_ms": {
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              },
-              "summary": {
-                "type": "object",
-                "properties": {
-                  "action": {
-                    "type": "string"
-                  },
-                  "subject": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "outcome": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  },
-                  "detail": {
-                    "type": [
-                      "string",
-                      "null"
-                    ]
-                  }
-                },
-                "required": [
-                  "action",
-                  "subject",
-                  "outcome",
-                  "detail"
-                ]
-              }
-            },
-            "required": [
-              "session",
-              "id",
-              "call_id",
-              "name",
-              "arguments",
-              "state",
-              "outcome",
-              "output",
-              "started_at_ms",
-              "finished_at_ms",
-              "summary"
-            ]
+            "$ref": "#/$defs/CapabilityEntry"
           }
         },
         "cursor": {
@@ -1908,8 +1902,32 @@
         }
       },
       "required": [
-        "messages",
-        "tasks"
+        "session_id",
+        "entries"
+      ],
+      "additionalProperties": false
+    },
+    "CapabilityEntry": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "selected": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "description",
+        "source",
+        "selected"
       ],
       "additionalProperties": false
     }

@@ -66,16 +66,40 @@ let private imageNode (nodes: System.Text.Json.Nodes.JsonObject list) =
 let tests =
     testList
         "image preparation/unit"
-        [ testCase "prompt dimensions match Codex high and original patch budgets"
+        [ testCase "prompt dimensions match the high-detail patch budget"
           <| fun () ->
-              for detail, input, expected in
-                  [ ImageDetail.High, (800, 600), (800, 600)
-                    ImageDetail.High, (2304, 864), (2048, 768)
-                    ImageDetail.High, (2048, 2048), (1600, 1600)
-                    ImageDetail.Original, (6401, 100), (6000, 94)
-                    ImageDetail.Original, (6000, 6000), (3200, 3200) ] do
-                  let w, h = input
-                  Expect.equal (ImagePreparation.dimensions detail w h) expected "Codex budget vector"
+              for (w, h), expected in [ (800, 600), (800, 600); (2304, 864), (2048, 768); (2048, 2048), (1600, 1600) ] do
+                  let bytes = encoded SKEncodedImageFormat.Png w h
+                  let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
+                  Expect.equal (prepared.sourceWidth, prepared.sourceHeight) (w, h) "source dimensions"
+                  Expect.equal (prepared.width, prepared.height) expected "high-detail dimensions"
+                  Expect.equal (imageSize prepared.bytes) expected "encoded dimensions"
+
+          testCase "a small EXIF-rotated JPEG is normalized to TopLeft pixels"
+          <| fun () ->
+              use bitmap = new SKBitmap(64, 32)
+              bitmap.Pixels <- Array.init (64 * 32) (fun i -> if i % 64 < 32 then SKColors.Red else SKColors.Blue)
+              use jpeg = bitmap.Encode(SKEncodedImageFormat.Jpeg, 100)
+              let source = jpeg.ToArray()
+
+              let exif =
+                  Convert.FromHexString "FFE1002245786966000049492A0008000000010012010300010000000600000000000000"
+
+              let bytes = Array.concat [ source[..1]; exif; source[2..] ]
+              use data = SKData.CreateCopy bytes
+              use codec = SKCodec.Create data
+              Expect.equal codec.EncodedOrigin SKEncodedOrigin.RightTop "fixture has EXIF orientation 6"
+
+              let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
+              Expect.equal (prepared.sourceWidth, prepared.sourceHeight) (32, 64) "oriented source dimensions"
+              Expect.equal (prepared.width, prepared.height) (32, 64) "no resize is needed"
+              use output = SKData.CreateCopy prepared.bytes
+              use outputCodec = SKCodec.Create output
+              Expect.equal outputCodec.EncodedOrigin SKEncodedOrigin.TopLeft "orientation has been applied"
+              use decoded = SKBitmap.Decode output
+              Expect.equal (decoded.Width, decoded.Height) (32, 64) "encoded dimensions"
+              let top, bottom = decoded.GetPixel(16, 8), decoded.GetPixel(16, 56)
+              Expect.isTrue (top.Red > 200uy && bottom.Blue > 200uy) "left and right rotate to top and bottom"
 
           testCase "valid PNG JPEG and WebP remain byte exact when no resizing is needed"
           <| fun () ->
@@ -84,24 +108,13 @@ let tests =
                     SKEncodedImageFormat.Jpeg, "image/jpeg"
                     SKEncodedImageFormat.Webp, "image/webp" ] do
                   let bytes = encoded format 32 24
-                  Expect.equal (ImagePreparation.validate bytes) media "decoded format"
-                  let prepared = ImagePreparation.prepare ImageDetail.High bytes
+                  let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
                   Expect.equal prepared.bytes bytes "unchanged image preserves metadata and encoding"
                   Expect.equal prepared.mediaType media "native MIME type"
 
-          testCase "high resizes large images while original preserves an image within its budget"
-          <| fun () ->
-              let bytes = encoded SKEncodedImageFormat.Png 2304 864
-              let high = ImagePreparation.prepare ImageDetail.High bytes
-              let original = ImagePreparation.prepare ImageDetail.Original bytes
-              Expect.equal (imageSize high.bytes) (2048, 768) "prepared bytes have the promised dimensions"
-              Expect.equal original.bytes bytes "original keeps source bytes when they fit"
-              Expect.equal (high.sourceWidth, high.sourceHeight) (2304, 864) "source dimensions support resize notices"
-
           testCase "GIF input is decoded and normalized to one PNG image"
           <| fun () ->
-              Expect.equal (ImagePreparation.validate gif) "image/gif" "GIF decoder accepts input"
-              let prepared = ImagePreparation.prepare ImageDetail.High gif
+              let prepared = ImagePreparation.tryPrepareHigh gif |> ok
               Expect.equal prepared.mediaType "image/png" "GIF is not sent as an animation"
               Expect.equal (imageSize prepared.bytes) (1, 1) "first frame survives normalization"
 
@@ -111,7 +124,7 @@ let tests =
                   [ SKEncodedImageFormat.Png, "image/png"
                     SKEncodedImageFormat.Jpeg, "image/jpeg"
                     SKEncodedImageFormat.Webp, "image/webp" ] do
-                  let prepared = ImagePreparation.prepare ImageDetail.High (encoded format 2304 864)
+                  let prepared = ImagePreparation.tryPrepareHigh (encoded format 2304 864) |> ok
                   Expect.equal prepared.mediaType media "MIME matches the source format"
                   use data = SKData.CreateCopy prepared.bytes
                   use codec = SKCodec.Create data
@@ -124,33 +137,29 @@ let tests =
                       Expect.equal quantization[0] 0uy "first quantization table is 8-bit luminance"
                       Expect.equal quantization[1] 5uy "JPEG quality is 85"
 
-          testCase "JPEG resizing keeps full chroma resolution under both image budgets"
+          testCase "JPEG resizing keeps full chroma resolution"
           <| fun () ->
-              for detail, width, expectedWidth in [ ImageDetail.High, 2304, 2048; ImageDetail.Original, 6401, 6000 ] do
-                  use bitmap = new SKBitmap(width, 64)
-                  bitmap.Pixels <- Array.init (width * 64) (fun i -> if i % 2 = 0 then SKColors.Red else SKColors.Cyan)
-                  use pixels = bitmap.PeekPixels()
+              let width = 2304
+              use bitmap = new SKBitmap(width, 64)
+              bitmap.Pixels <- Array.init (width * 64) (fun i -> if i % 2 = 0 then SKColors.Red else SKColors.Cyan)
+              use pixels = bitmap.PeekPixels()
 
-                  use source =
-                      pixels.Encode(
-                          SKJpegEncoderOptions(
-                              100,
-                              SKJpegEncoderDownsample.Downsample444,
-                              SKJpegEncoderAlphaOption.Ignore
-                          )
-                      )
-                      |> nonNull
+              use source =
+                  pixels.Encode(
+                      SKJpegEncoderOptions(100, SKJpegEncoderDownsample.Downsample444, SKJpegEncoderAlphaOption.Ignore)
+                  )
+                  |> nonNull
 
-                  let prepared = ImagePreparation.prepare detail (source.ToArray())
-                  Expect.equal prepared.width expectedWidth "fixture forces resizing at the selected budget"
-                  let frame = jpegSegment 0xc0uy prepared.bytes
-                  Expect.equal frame[5] 3uy "JPEG contains Y, Cb, and Cr"
-                  let sampling = [ for index in 0..2 -> frame[7 + index * 3] ]
+              let prepared = ImagePreparation.tryPrepareHigh (source.ToArray()) |> ok
+              Expect.equal prepared.width 2048 "fixture forces resizing"
+              let frame = jpegSegment 0xc0uy prepared.bytes
+              Expect.equal frame[5] 3uy "JPEG contains Y, Cb, and Cr"
+              let sampling = [ for index in 0..2 -> frame[7 + index * 3] ]
 
-                  Expect.equal
-                      sampling
-                      [ 0x11uy; 0x11uy; 0x11uy ]
-                      "all components retain full horizontal and vertical resolution"
+              Expect.equal
+                  sampling
+                  [ 0x11uy; 0x11uy; 0x11uy ]
+                  "all components retain full horizontal and vertical resolution"
 
           testCase "resized WebP is lossless and retains transparency"
           <| fun () ->
@@ -166,7 +175,7 @@ let tests =
                   pixels.Encode(SKWebpEncoderOptions(SKWebpEncoderCompression.Lossless, 100.f))
                   |> nonNull
 
-              let prepared = ImagePreparation.prepare ImageDetail.High (input.ToArray())
+              let prepared = ImagePreparation.tryPrepareHigh (input.ToArray()) |> ok
               // VP8L identifies lossless WebP; VP8 identifies lossy WebP.
               let chunks = ResizeArray<string>()
               let mutable offset = 12
@@ -255,7 +264,7 @@ let tests =
                          0uy |]
 
                   let bytes = Array.concat [ jpeg[..1]; exif; jpeg[2..] ]
-                  let prepared = ImagePreparation.prepare ImageDetail.High bytes
+                  let prepared = ImagePreparation.tryPrepareHigh bytes |> ok
                   let expectedSize = if orientation >= 5 then (768, 2048) else (2048, 768)
                   Expect.equal (imageSize prepared.bytes) expectedSize "pixels carry the display orientation"
                   use outputData = SKData.CreateCopy prepared.bytes
@@ -302,9 +311,7 @@ let tests =
                       use sourceCodec = SKCodec.Create sourceData
                       let sourceColor = sourceCodec.Info.ColorSpace |> nonNull
                       Expect.isFalse sourceColor.IsSrgb "fixture has a non-sRGB profile"
-                      let prepared = ImagePreparation.prepare ImageDetail.High source
-                      let unchanged = ImagePreparation.prepare ImageDetail.Original source
-                      Expect.equal unchanged.bytes source "unresized profile and image remain byte exact"
+                      let prepared = ImagePreparation.tryPrepareHigh source |> ok
 
                       let malformed =
                           match format with
@@ -434,7 +441,7 @@ let tests =
               let jpeg = encoded SKEncodedImageFormat.Jpeg 2304 864
               // ICC sequence numbers, rather than file order, determine profile assembly.
               let source = Array.concat ([ jpeg[..1] ] @ List.rev segments @ [ jpeg[2..] ])
-              let prepared = ImagePreparation.prepare ImageDetail.High source
+              let prepared = ImagePreparation.tryPrepareHigh source |> ok
 
               for segment in segments do
                   Expect.isGreaterThanOrEqual (prepared.bytes.AsSpan().IndexOf(segment)) 0 "original segments survive"
@@ -457,7 +464,7 @@ let tests =
                       jpeg
                       "unreadable metadata leaves encoded pixels unchanged"
 
-                  let resized = ImagePreparation.prepare ImageDetail.High unreadable
+                  let resized = ImagePreparation.tryPrepareHigh unreadable |> ok
                   Expect.equal (imageSize resized.bytes) (2048, 768) "valid pixels still reach the model"
                   Expect.equal (resized.bytes.AsSpan().IndexOf("ICC_PROFILE\000"B)) -1 "invalid ICC is omitted"
               // Change the RGB signature across the original split segments.
@@ -491,7 +498,7 @@ let tests =
                   |> nonNull
 
               use sourceCodec = SKCodec.Create source
-              let prepared = ImagePreparation.prepare ImageDetail.High (source.ToArray())
+              let prepared = ImagePreparation.tryPrepareHigh (source.ToArray()) |> ok
               let extended = prepared.bytes.AsSpan().IndexOf("VP8X"B)
               Expect.isGreaterThanOrEqual extended 0 "ICC requires an extended header"
               Expect.equal (prepared.bytes[extended + 8] &&& 0x30uy) 0x30uy "both ICC and alpha flags are present"
@@ -542,20 +549,18 @@ let tests =
                   zlib.Write(Array.zeroCreate<byte> 19)
 
               let png = encoded SKEncodedImageFormat.Png 2304 864
-              let expected = ImagePreparation.prepare ImageDetail.High png
+              let expected = ImagePreparation.tryPrepareHigh png |> ok
 
               for profile in [ [| 0uy; 0uy |]; compressed.ToArray() ] do
                   let icc = chunk (Array.append "ICC\000\000"B profile)
                   let source = Array.concat [ png[..32]; icc; png[33..] ]
-                  let prepared = ImagePreparation.prepare ImageDetail.High source
+                  let prepared = ImagePreparation.tryPrepareHigh source |> ok
 
                   Expect.equal
                       prepared.bytes
                       expected.bytes
                       "unreadable ICC does not change successfully decoded pixels"
 
-                  let original = ImagePreparation.prepare ImageDetail.Original source
-                  Expect.equal original.bytes source "the byte-preserving path keeps the source intact"
 
           testCase "unreadable source ICC containers leave encoded images unchanged"
           <| fun () ->

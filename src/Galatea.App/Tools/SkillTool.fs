@@ -1,6 +1,7 @@
 namespace Galatea.App.Tools
 
 open System
+open System.Collections.Generic
 open System.IO
 open System.Text
 open Galatea.Agent
@@ -15,49 +16,41 @@ module SkillTool =
     [<Literal>]
     let private describedSkills = 64
 
-    type internal Skill =
-        { name: string
-          description: string
-          directory: string
-          instructions: string }
-
     /// Discovers Skills in order; the first Skill with a name wins. Returns Skills and notices.
     let internal discover (directories: string list) =
-        directories
-        |> List.fold
-            (fun state directory ->
-                state
-                |> Result.bind (fun (skills: Skill list, notices: string list) ->
-                    Skills.discover maximumInstructionBytes directory
-                    |> Result.mapError _.Message
-                    |> Result.map (fun (found, foundNotices) ->
-                        let notices =
-                            notices
-                            @ (foundNotices |> List.map (fun notice -> notice.source + ": " + notice.reason))
+        let names = HashSet<string>(StringComparer.Ordinal)
 
-                        found
-                        |> List.fold
-                            (fun (skills: Skill list, notices) skill ->
-                                if skills |> List.exists (fun known -> known.name = skill.name) then
-                                    skills,
-                                    notices
-                                    @ [ $"%s{skill.instructions}: duplicate Skill name '%s{skill.name}' was skipped" ]
-                                else
-                                    skills
-                                    @ [ { name = skill.name
-                                          description = skill.description
-                                          directory = skill.directory
-                                          instructions = skill.instructions } ],
-                                    notices)
-                            (skills, notices))))
-            (Ok([], []))
+        let rec collect skills notices remaining =
+            match remaining with
+            | [] -> Ok(List.rev skills, List.rev notices)
+            | directory :: rest ->
+                Skills.discover maximumInstructionBytes directory
+                |> Result.mapError _.Message
+                |> Result.bind (fun (found, foundNotices) ->
+                    let notices =
+                        (notices, foundNotices)
+                        ||> List.fold (fun collected notice -> (notice.source + ": " + notice.reason) :: collected)
 
-    let private catalog (skills: Skill list) =
+                    let skills, notices =
+                        ((skills, notices), found)
+                        ||> List.fold (fun (skills, notices) skill ->
+                            if names.Add skill.name then
+                                skill :: skills, notices
+                            else
+                                skills,
+                                $"%s{skill.instructions}: duplicate Skill name '%s{skill.name}' was skipped"
+                                :: notices)
+
+                    collect skills notices rest)
+
+        collect [] [] directories
+
+    let private catalog (skills: ActivatedSkill list) =
         skills
         |> List.map (fun skill -> $"- %s{skill.name}: %s{skill.description}")
         |> String.concat "\n"
 
-    let private load (skills: Skill list) (name: string) =
+    let private load (skills: ActivatedSkill list) (name: string) =
         match
             skills
             |> List.tryFind (fun skill -> String.Equals(skill.name, name, StringComparison.Ordinal))
@@ -68,7 +61,7 @@ module SkillTool =
                 let bytes =
                     BoundedIO.readDirectFile maximumInstructionBytes "Skill instructions" skill.instructions
 
-                let body = UTF8Encoding(false, true).GetString bytes
+                let body = Utf8.decode bytes
 
                 Ok
                     $"Skill %s{skill.name}\nDirectory: %s{skill.directory}\nRead files it mentions relative to that directory.\n\n%s{body}"
@@ -76,8 +69,12 @@ module SkillTool =
             | :? DecoderFallbackException -> Error $"%s{skill.instructions} is not UTF-8 text."
             | :? FileNotFoundException
             | :? DirectoryNotFoundException -> Error $"%s{skill.instructions} no longer exists."
+            | :? InvalidDataException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
+            | :? IOException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
+            | :? NotSupportedException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
+            | :? UnauthorizedAccessException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
 
-    let internal adapter (skills: Skill list) : ToolAdapter =
+    let internal adapter (skills: ActivatedSkill list) : ToolAdapter =
         let listed =
             catalog (List.truncate describedSkills skills)
             + (if skills.Length > describedSkills then
@@ -97,6 +94,7 @@ module SkillTool =
                 + listed
               schema =
                 """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list installed Skills."}},"additionalProperties":false}""" }
+          source = "Galatea"
           kind = ToolKind.Harness
           inlineWait = TimeSpan.FromSeconds 30.
           target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)

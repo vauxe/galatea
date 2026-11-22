@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Collections.Generic
 open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -30,35 +31,8 @@ module internal ClientSettings =
         with :? UriFormatException ->
             raw
 
-    let private toProtocolKind (kind: Galatea.App.Providers.ProviderKind) : Galatea.Protocol.ProviderKind =
-        match kind with
-        | Galatea.App.Providers.ProviderKind.Stub -> Galatea.Protocol.ProviderKind.Stub
-        | Galatea.App.Providers.ProviderKind.Responses -> Galatea.Protocol.ProviderKind.Responses
-        | Galatea.App.Providers.ProviderKind.Chat -> Galatea.Protocol.ProviderKind.Chat
-        | Galatea.App.Providers.ProviderKind.Anthropic -> Galatea.Protocol.ProviderKind.Anthropic
-        | Galatea.App.Providers.ProviderKind.ChatGpt -> Galatea.Protocol.ProviderKind.ChatGpt
-        | Galatea.App.Providers.ProviderKind.DeepSeekChat -> Galatea.Protocol.ProviderKind.DeepSeekChat
-        | Galatea.App.Providers.ProviderKind.DeepSeekResponses -> Galatea.Protocol.ProviderKind.DeepSeekResponses
-
-    let private fromProtocolKind (kind: Galatea.Protocol.ProviderKind) : Galatea.App.Providers.ProviderKind =
-        match kind with
-        | Galatea.Protocol.ProviderKind.Stub -> Galatea.App.Providers.ProviderKind.Stub
-        | Galatea.Protocol.ProviderKind.Responses -> Galatea.App.Providers.ProviderKind.Responses
-        | Galatea.Protocol.ProviderKind.Chat -> Galatea.App.Providers.ProviderKind.Chat
-        | Galatea.Protocol.ProviderKind.Anthropic -> Galatea.App.Providers.ProviderKind.Anthropic
-        | Galatea.Protocol.ProviderKind.ChatGpt -> Galatea.App.Providers.ProviderKind.ChatGpt
-        | Galatea.Protocol.ProviderKind.DeepSeekChat -> Galatea.App.Providers.ProviderKind.DeepSeekChat
-        | Galatea.Protocol.ProviderKind.DeepSeekResponses -> Galatea.App.Providers.ProviderKind.DeepSeekResponses
-
-    let private configurationField edit =
-        match edit with
-        | SettingEdit.Kind value ->
-            let key = value |> Option.map (fromProtocolKind >> _.key)
-            "kind", JsonSerializer.SerializeToNode key
-        | _ -> SettingEdit.field edit
-
     let private modelView (model: ProviderConfiguration) : ProviderSettings =
-        { kind = toProtocolKind model.kind
+        { kind = model.kind
           model = model.model
           base_url = safeUrl model.baseUrl
           key_env = model.keyEnvironment
@@ -76,11 +50,16 @@ module internal ClientSettings =
         let choices =
             [ saved.model.model
               effective.model.model
-              yield! project |> Option.map (snd >> _.model) |> Option.toList ]
+              yield! project |> Option.map (snd >> _.model) |> Option.toList
+              yield! ModelCapabilities.modelChoices saved.model.kind
+              yield! ModelCapabilities.modelChoices effective.model.kind ]
             |> List.distinct
 
         let reasoningChoices =
-            [ yield! Option.toList saved.model.reasoningEffort
+            [ "low"
+              "medium"
+              "high"
+              yield! Option.toList saved.model.reasoningEffort
               yield! Option.toList effective.model.reasoningEffort
               yield! project |> Option.bind (snd >> _.reasoningEffort) |> Option.toList ]
             |> List.distinct
@@ -96,7 +75,6 @@ module internal ClientSettings =
                   reasoning_effort = model.reasoningEffort })
           model_choices = choices
           reasoning_choices = reasoningChoices
-          reasoning_free_text = true
           local =
             { saved_root = saved.localRoot
               effective_root = effective.localRoot }
@@ -110,7 +88,7 @@ module internal ClientSettings =
             parent[name] <- created
             created
 
-    let private withConfiguration directory body =
+    let private withConfiguration directory parse body =
         try
             let path = Path.Combine(directory, "config.json")
 
@@ -124,7 +102,7 @@ module internal ClientSettings =
                         with :? Text.DecoderFallbackException as failure ->
                             Error failure.Message
 
-                    let! saved = Config.parse raw
+                    let! saved = parse raw
                     return! body path raw saved (version bytes)
                 })
         with
@@ -169,7 +147,7 @@ module internal ClientSettings =
         }
 
     let get directory (effective: HostConfiguration) workdir =
-        withConfiguration directory (fun _ _ saved previous ->
+        withConfiguration directory Config.parseForSettings (fun _ _ saved previous ->
             result {
 
                 let! project =
@@ -185,34 +163,52 @@ module internal ClientSettings =
             })
 
     let setDefaults directory (effective: HostConfiguration) expectedVersion (changes: SettingEdit list) =
-        withConfiguration directory (fun path raw _ previous ->
+        withConfiguration directory Config.parseForSettings (fun path raw _ previous ->
             result {
 
                 do! check (expectedVersion = previous) "Configuration changed; refresh settings before applying."
 
                 do! check (not changes.IsEmpty) "No settings were supplied."
-                let edits = changes |> List.map configurationField
-
-                do! check ((edits |> List.map fst |> Set.ofList).Count = edits.Length) "Duplicate settings edit."
 
                 let! tree =
                     match JsonNode.Parse raw with
                     | :? JsonObject as value -> Ok value
                     | _ -> Error "Configuration must be an object."
 
-                for field, value in edits do
-                    let! target, name =
-                        if field.StartsWith("local.", StringComparison.Ordinal) then
-                            Ok(ensureObject (ensureObject tree "tools") "local", field.Substring(6))
-                        else
-                            match tree["model"] with
-                            | :? JsonObject as model -> Ok(model, field)
-                            | _ -> Error "Model configuration must be an object."
+                let edited = HashSet<string>(StringComparer.Ordinal)
 
-                    if isNull value then
-                        target.Remove name |> ignore
+                let apply (target: JsonObject) name value =
+                    if edited.Add name then
+                        match value with
+                        | Some value -> target[name] <- JsonSerializer.SerializeToNode value
+                        | None -> target.Remove name |> ignore
+
+                        Ok()
                     else
-                        target[name] <- value
+                        Error "Duplicate settings edit."
+
+                let applyModel name value =
+                    let missing = not (tree.ContainsKey "model")
+                    let model = ensureObject tree "model"
+
+                    if missing then
+                        model["kind"] <- JsonValue.Create(ProviderKind.Stub.key)
+
+                    apply model name value
+
+                for edit in changes do
+                    do!
+                        match edit with
+                        | SettingEdit.Kind value -> applyModel "kind" (value |> Option.map _.key)
+                        | SettingEdit.Model value -> applyModel "model" value
+                        | SettingEdit.BaseUrl value -> applyModel "base_url" value
+                        | SettingEdit.KeyEnvironment value -> applyModel "key_env" value
+                        | SettingEdit.AuthFile value -> applyModel "auth_file" value
+                        | SettingEdit.ContextWindow value -> applyModel "context_window" value
+                        | SettingEdit.MaxTokens value -> applyModel "max_tokens" value
+                        | SettingEdit.ReasoningEffort value -> applyModel "reasoning_effort" value
+                        | SettingEdit.LocalRoot value ->
+                            apply (ensureObject (ensureObject tree "tools") "local") "root" value
 
                 let! parsed, encoded = replace directory path previous tree
                 return settingsView effective parsed (version encoded) None
@@ -221,7 +217,7 @@ module internal ClientSettings =
     /// Appends allow rules to the user configuration's `permissions.allow` and returns the saved rules.
     /// Only this file grants authority; project configuration cannot.
     let addAllowRules directory (rules: string list) =
-        withConfiguration directory (fun path raw _ previous ->
+        withConfiguration directory Config.parse (fun path raw _ previous ->
             result {
                 let! tree =
                     match JsonNode.Parse raw with

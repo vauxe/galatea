@@ -248,6 +248,22 @@ module EditorLayout =
                 else
                     previous.Offset
 
+    let internal moveVertical columns wrap delta extend (editor: TextEditor) =
+        let geometry = geometry editor.Text columns wrap
+        let row = rowOf geometry.Rows editor.Cursor
+        let target = row + delta
+
+        let column =
+            editor.PreferredColumn
+            |> Option.defaultWith (fun () -> columnAt geometry row editor.Cursor editor.Text)
+
+        let offset =
+            if target < 0 then 0
+            elif target >= geometry.Rows.Length then editor.Length
+            else hitAt geometry target column editor.Text
+
+        editor.SetVerticalCursor(offset, column, extend)
+
 /// A laid-out element with its screen bounds.
 type Arranged =
     {
@@ -967,32 +983,47 @@ module internal UiDraw =
 
     let private borderGlyphs = "╭", "╮", "╰", "╯", "─", "│"
 
+    let private fittingPrefix (text: string) limit =
+        let mutable finish = 0
+        let mutable used = 0
+        let mutable fitting = true
+
+        while fitting && finish < text.Length do
+            let length = Globalization.StringInfo.GetNextTextElementLength(text, finish)
+            let size = TextWidth.cluster text finish length
+
+            if used + size <= limit then
+                finish <- finish + length
+                used <- used + size
+            else
+                fitting <- false
+
+        struct (finish, used)
+
     let private ellipsize (line: Span list) width =
         if UiLayout.lineWidth line <= width then
             line
         else
-            let mutable used = 0
-
             let marker = if width > 0 then "…" else ""
-
-            let limit = max 0 (width - TextWidth.measure marker)
+            let mutable remaining = max 0 (width - TextWidth.measure marker)
 
             let kept =
                 [ for part in line do
-                      if used < limit then
-                          let mutable text = ""
+                      if remaining > 0 then
+                          let struct (finish, used) = fittingPrefix part.Text remaining
 
-                          for struct (start, length) in TextWidth.clusters part.Text do
-                              let size = TextWidth.cluster part.Text start length
+                          if finish = part.Text.Length then
+                              remaining <- remaining - used
 
-                              if used + size <= limit then
-                                  text <- text + part.Text.Substring(start, length)
-                                  used <- used + size
-                              else
-                                  used <- limit
+                              if finish > 0 then
+                                  yield part
+                          else
+                              remaining <- 0
 
-                          if text <> "" then
-                              yield { part with Text = text } ]
+                              if finish > 0 then
+                                  yield
+                                      { part with
+                                          Text = part.Text.Substring(0, finish) } ]
 
             let style =
                 match List.tryLast line with
@@ -1266,18 +1297,8 @@ module internal UiDraw =
                         position <- position + length
 
             if text = "" && spec.Placeholder <> "" && columns > 1 then
-                let hint =
-                    let mutable used = 0
-                    let mutable kept = ""
-
-                    for struct (start, length) in TextWidth.clusters spec.Placeholder do
-                        let size = TextWidth.cluster spec.Placeholder start length
-
-                        if used + size <= columns - 1 then
-                            kept <- kept + spec.Placeholder.Substring(start, length)
-                            used <- used + size
-
-                    kept
+                let struct (finish, _) = fittingPrefix spec.Placeholder (columns - 1)
+                let hint = spec.Placeholder.Substring(0, finish)
 
                 painter.Write(promptWidth + 1, 0, hint, resolve inherited theme.Placeholder)
                 |> ignore

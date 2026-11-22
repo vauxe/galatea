@@ -1,6 +1,9 @@
 module Galatea.App.ClientRenderingTests
 
 open System
+open System.Threading
+open Galatea.App.TerminalInteractionTests
+open Galatea.TestSupport
 open Expecto
 open Galatea.App.TestPaths
 open Galatea.Avatar
@@ -23,6 +26,7 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
       preview = ""
       parent = None
       state = state
+      stepping = state = SessionRunState.Running
       binding =
         { model = "claude-sonnet"
           reasoning_effort = Some "high"
@@ -40,19 +44,17 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
         { estimated_tokens = estimatedTokens
           window_tokens = windowTokens } }
 
-let private makeState (session: SessionSnapshot) (calls: CallSnapshot list) (items: ClientItem list) =
+let private makeState (session: SessionSnapshot) (items: ClientItem list) =
     let workdir = absolutePath "/project"
     let baseState = ClientState.create workdir "main"
     let conversation = baseState.conversations["main"]
 
     let itemMap = items |> List.map (fun item -> item.id, item) |> Map.ofList
-    let callMap = calls |> List.map (fun call -> call.call, call) |> Map.ofList
 
     { baseState with
         connected = true
         sessionInstance = Some session.instance
         sessions = Map.ofList [ session.session, session ]
-        calls = callMap
         conversations =
             baseState.conversations.Add(
                 "main",
@@ -91,7 +93,9 @@ let private stubFocusControl () =
         member _.Focus _ = () }
 
 let private renderStageBuffer (avatar: AvatarView) width height (palette: TerminalPalette) =
-    let element = avatar.RenderStage(width, height, palette)
+    let element =
+        avatar.RenderStage(width, height, AvatarInteraction.create avatar.Options, ignore, ignore, ignore, palette)
+
     let buffer = CellBuffer(width, height)
 
     let bounds =
@@ -114,6 +118,92 @@ let tests =
     testList
         "client rendering"
         [ testList
+              "integration"
+              [ testCaseTask "arranged conversation draws the committed Markdown layout with an activity tip"
+                <| fun () ->
+                    task {
+                        let palette = TerminalTheme.createForBackground None
+                        let key = ReaderKey.Conversation "main"
+                        let initial = ClientState.create "/project" "main"
+
+                        let source text =
+                            TranscriptState().SetEntries
+                                [ { id = "reply"
+                                    kind = TranscriptKind.AssistantMessage
+                                    summary = TranscriptSummary.plain ""
+                                    text = text
+                                    state = ItemState.Complete
+                                    complete = true
+                                    expanded = true } ]
+
+                        let stale = source "Unprepared source"
+                        let dirty = source "**Prepared source**"
+                        let mutable current = initial
+                        let mutable arranged = Rect.Empty
+                        let presentation = TestPresentation(80, 10)
+                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                        let view () =
+                            ConversationView.elementWithChrome
+                                "conversation"
+                                palette
+                                stale
+                                (fun () -> current.interaction.reader key)
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                None
+                                (Some [ Ui.span "Activity tip" Style.Default ])
+                                (ChoreographyState.Idle, 0)
+                                None
+                            |> Ui.fill
+
+                        let app = UiApp(presentation.Device, view)
+
+                        app.LayoutPrepared <-
+                            fun bounds ->
+                                arranged <- (bounds "conversation").Value
+
+                                let readers = Map.ofList [ key, dirty ]
+
+                                current <-
+                                    current
+                                    |> ClientTransition.commitReaders readers
+                                    |> ClientPresentation.prepareReaderLayouts
+                                        (ConversationView.transcriptHeight true)
+                                        (Set.singleton key)
+                                        bounds
+
+                        presentation.Attach app
+                        let running = app.RunAsync timeout.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! presentation.WaitFor("Prepared source", timeout.Token)
+                                        do! presentation.WaitFor("Activity tip", timeout.Token)
+                                        let reader = current.interaction.reader key
+
+                                        Expect.isTrue
+                                            (obj.ReferenceEquals(
+                                                reader,
+                                                reader.Layout(arranged.Width, arranged.Height - 1)
+                                            ))
+                                            "Draw receives the cached layout with the tip row reserved"
+
+                                        Expect.isFalse
+                                            (presentation.Screen.Contains "Unprepared source")
+                                            "Draw reads the committed state"
+                                    })
+                                (fun () -> stopView app running)
+                    } ]
+          testList
               "unit"
               [ testCase "native-background surface hierarchy contrast SelectionTint and CellBuffer Dim"
                 <| fun () ->
@@ -197,7 +287,7 @@ let tests =
                     let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
                     let idleZero =
-                        makeState (makeSession SessionRunState.Idle 0L None (Some 500000L) (Some 850L) 1000L) [] []
+                        makeState (makeSession SessionRunState.Idle 0L None (Some 500000L) (Some 850L) 1000L) []
 
                     let ribbon = ClientChrome.topRibbonSpans palette 96 idleZero |> spanText
                     let horizon = ClientChrome.horizonSpans palette 96 0 false idleZero |> spanText
@@ -248,7 +338,6 @@ let tests =
                         makeState
                             (makeSession SessionRunState.Running 1240L (Some 50000L) (Some 500000L) (Some 850L) 1000L)
                             []
-                            []
 
                     let meteredHorizon =
                         ClientChrome.horizonSpans palette 96 1 false metered |> spanText
@@ -272,7 +361,6 @@ let tests =
                             { makeSession SessionRunState.Idle 0L None None (Some 100L) 1000L with
                                 head = Some "unread" }
                             []
-                            []
 
                     let gapRibbon = ClientChrome.topRibbonSpans palette 96 historyGap |> spanText
                     Expect.stringContains gapRibbon "History gap" "top ribbon shows history sync gap badge"
@@ -285,7 +373,6 @@ let tests =
                                 binding =
                                     { noEffortSession.binding with
                                         reasoning_effort = None } }
-                            []
                             []
 
                     Expect.isFalse
@@ -344,23 +431,23 @@ let tests =
                         { name = name
                           description = name
                           disabledReason = None
-                          run = ignore }
+                          action = name }
 
                     let choices =
                         [ choice "Model"; choice "Sessions"; choice "Rewind"; choice "Status" ]
 
-                    let ssMatches = CommandCompletion.FilterChoices("ss", choices)
+                    let ssMatches = CommandCompletion.filterChoices "ss" choices
                     Expect.isNonEmpty ssMatches "subsequence ss matches sessions"
                     Expect.equal ssMatches[0].name "Sessions" "ss ranks sessions first"
 
-                    let rwMatches = CommandCompletion.FilterChoices("rw", choices)
+                    let rwMatches = CommandCompletion.filterChoices "rw" choices
 
-                    Expect.equal (rwMatches |> Array.tryHead |> Option.map _.name) (Some "Rewind") "rw matches rewind"
+                    Expect.equal (rwMatches |> List.tryHead |> Option.map _.name) (Some "Rewind") "rw matches rewind"
 
-                    let modMatches = CommandCompletion.FilterChoices("mod", choices)
+                    let modMatches = CommandCompletion.filterChoices "mod" choices
 
                     Expect.equal
-                        (modMatches |> Array.tryHead |> Option.map _.name)
+                        (modMatches |> List.tryHead |> Option.map _.name)
                         (Some "Model")
                         "mod ranks prefix match"
 
@@ -369,13 +456,11 @@ let tests =
 
                     let drafted, _ =
                         ClientTransition.update
-                            120
-                            36
                             (ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "unsent draft")))
                             initial
 
                     let opened, _ =
-                        ClientTransition.update 120 36 (ClientEvent.Act ClientAction.OpenOmniPalette) drafted
+                        ClientTransition.update (ClientEvent.Act ClientAction.OpenOmniPalette) drafted
 
                     Expect.isSome opened.interaction.omniPalette "Ctrl+P opens omniPalette"
 
@@ -387,7 +472,7 @@ let tests =
                         "opening omni-palette leaves composer draft untouched"
 
                     let closed, _ =
-                        ClientTransition.update 120 36 (ClientEvent.Act ClientAction.CloseOmniPalette) opened
+                        ClientTransition.update (ClientEvent.Act ClientAction.CloseOmniPalette) opened
 
                     Expect.isNone closed.interaction.omniPalette "closing clears omniPalette"
                     Expect.equal closed.focusOrigin.region FocusRegion.Composer "closing restores composer focus"
@@ -398,14 +483,13 @@ let tests =
                         "closing omni-palette retains composer draft"
 
                     let literalState, _ =
-                        makeState (makeSession SessionRunState.Idle 0L None None None 200000L) [] []
-                        |> ClientTransition.update
-                            120
-                            36
-                            (ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "/etc/hosts\\")))
+                        makeState (makeSession SessionRunState.Idle 0L None None None 200000L) []
+                        |> ClientTransition.update (
+                            ClientEvent.Act(ClientAction.SetEditor(key, TextEditor "/etc/hosts\\"))
+                        )
 
                     let afterSubmit, submitEffects =
-                        ClientTransition.update 120 36 (ClientEvent.Act ClientAction.SubmitComposer) literalState
+                        ClientTransition.update (ClientEvent.Act ClientAction.ComposerEnter) literalState
 
                     Expect.equal
                         (ClientEditors.editor key "" afterSubmit).Text

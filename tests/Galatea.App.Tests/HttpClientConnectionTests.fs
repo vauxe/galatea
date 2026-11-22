@@ -31,7 +31,7 @@ let private queryReply kind id =
      else
          QueryResponseFixtures.notification (kind, id, body.RootElement.Clone()))
 
-type private Backend(?readinessProblem: string) =
+type private Backend(?eventsStatus: int, ?eventBody: string) =
     let directory =
         Path.Combine(Path.GetTempPath(), "galatea-connection-" + Guid.NewGuid().ToString("N"))
 
@@ -41,7 +41,6 @@ type private Backend(?readinessProblem: string) =
     let events =
         TaskCompletionSource<HttpListenerResponse>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    let mutable initialized = false
     let mutable redirected = 0
     let mutable publication: Publication option = None
 
@@ -53,6 +52,11 @@ type private Backend(?readinessProblem: string) =
         { instance = Guid.NewGuid().ToString("N")
           endpoint = $"http://127.0.0.1:{port}/"
           accessKey = String.replicate 64 "a" }
+
+    let greeting =
+        Notification.Host
+            { instance = discovery.instance
+              mode = HostMode.Shared }
 
     let respond (response: HttpListenerResponse) notification =
         let bytes = Encoding.UTF8.GetBytes(Protocol.encode notification)
@@ -76,12 +80,16 @@ type private Backend(?readinessProblem: string) =
                     "discovered credentials accompany local requests"
 
                 match context.Request.HttpMethod, path with
+                | "GET", "/events" when eventsStatus.IsSome ->
+                    context.Response.StatusCode <- eventsStatus.Value
+                    context.Response.Close()
                 | "GET", "/events" ->
                     context.Response.ContentType <- "application/x-ndjson"
                     context.Response.SendChunked <- true
-                    events.TrySetResult context.Response |> ignore
-                    context.Response.OutputStream.WriteByte 10uy
+                    let body = defaultArg eventBody (Protocol.encode greeting + "\n")
+                    context.Response.OutputStream.Write(Encoding.UTF8.GetBytes body)
                     context.Response.OutputStream.Flush()
+                    events.TrySetResult context.Response |> ignore
                 | _, "/redirect" ->
                     Interlocked.Increment(&redirected) |> ignore
                     respond context.Response (queryReply "sessions" "query")
@@ -94,24 +102,7 @@ type private Backend(?readinessProblem: string) =
                     let id =
                         packet.GetProperty("id").GetString() |> Option.ofObj |> Option.defaultValue ""
 
-                    if initialized then
-                        do! requests.Writer.WriteAsync((context, id))
-                    else
-                        Expect.equal (packet.GetProperty("kind").GetString()) "sessions" "readiness is read-only"
-                        Expect.equal (packet.GetProperty("page_size").GetInt32()) 1 "readiness bounds its result"
-                        initialized <- true
-
-                        let reply =
-                            match readinessProblem with
-                            | Some detail ->
-                                Notification.Problem
-                                    { id = Some id
-                                      session = None
-                                      code = ProblemCode.Refused
-                                      text = detail }
-                            | None -> queryReply "sessions" id
-
-                        respond context.Response reply
+                    do! requests.Writer.WriteAsync((context, id))
                 | _ ->
                     context.Response.StatusCode <- 404
                     context.Response.Close()
@@ -142,6 +133,7 @@ type private Backend(?readinessProblem: string) =
 
     member _.Directory = directory
     member _.EventsOpened = events.Task.IsCompleted
+    member _.Greeting = greeting
 
     member _.RemoveDiscovery() =
         publication |> Option.iter (fun record -> (record :> IDisposable).Dispose())
@@ -188,7 +180,12 @@ let private withConnection action =
 
         return!
             (Galatea.TestSupport.withAsyncCleanup
-                (fun () -> task { return! action backend connection stop.Token })
+                (fun () ->
+                    task {
+                        let! initial = connection.Read stop.Token |> wait
+                        Expect.equal initial (Some(Ok backend.Greeting)) "the host greeting is queued first"
+                        return! action backend connection stop.Token
+                    })
                 (fun () -> task { return! connection.Close() |> waitUnit }))
     }
 
@@ -211,18 +208,96 @@ let tests =
 
                   Expect.isFalse (Directory.Exists directory) "opening does not create a host or data directory"
               }
-          testCaseTask "readiness refusal does not open an event stream"
+          testCaseTask "a published endpoint that refuses connections returns an error"
+          <| fun () ->
+              Fixtures.withDirectory "unreachable-host" (fun directory ->
+                  task {
+                      use reservation =
+                          new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+
+                      reservation.Bind(IPEndPoint(IPAddress.Loopback, 0))
+                      let port = ((reservation.LocalEndPoint |> nonNull) :?> IPEndPoint).Port
+
+                      let endpoint =
+                          { instance = Guid.NewGuid().ToString("N")
+                            endpoint = $"http://127.0.0.1:%d{port}/"
+                            accessKey = String.replicate 64 "a" }
+
+                      use _publication =
+                          BackendDiscovery.publish directory (HostRecord.Shared endpoint)
+                          |> Result.defaultWith failtest
+
+                      let! outcome = HttpClientConnection.Attach(directory, None, CancellationToken.None) |> wait
+
+                      match outcome with
+                      | Error detail ->
+                          Expect.stringContains
+                              detail
+                              "Cannot connect to the shared host"
+                              "attach returns a connection refusal"
+                      | Ok connection ->
+                          do! connection.Close()
+                          failtest "an endpoint without a listener cannot accept an attachment"
+                  })
+          testCaseTask "an unauthorized event stream refuses attachment"
           <| fun () ->
               task {
-                  use backend = new Backend(readinessProblem = "Host admission is closed.")
+                  use backend = new Backend(eventsStatus = 401)
                   let! outcome = backend.Connect CancellationToken.None |> wait
 
-                  Expect.equal
-                      (outcome |> Result.map ignore)
-                      (Error "Host admission is closed.")
-                      "typed refusal keeps diagnostics"
+                  match outcome with
+                  | Error detail -> Expect.stringContains detail "401" "attach reports event authentication failure"
+                  | Ok connection ->
+                      do! connection.Close()
+                      failtest "an unauthorized event stream must refuse attachment"
 
                   Expect.isFalse backend.EventsOpened "refused attachment acquires no event-stream resource"
+              }
+          testCaseTask "attach rejects malformed greetings and notifications that are not host metadata"
+          <| fun () ->
+              task {
+                  let nonHost = Protocol.encode (Notification.StartupNotice("old", 0, "ready"))
+
+                  for first in [ "{\"kind\":\"host\"}"; nonHost ] do
+                      use backend = new Backend(eventBody = "\n  \n" + first + "\n")
+                      let! outcome = backend.Connect CancellationToken.None |> wait
+
+                      match outcome with
+                      | Error detail ->
+                          Expect.stringContains detail "valid host greeting" "attach explains the protocol failure"
+                          Expect.stringContains detail "galatea stop" "attach tells the user how to restart"
+                      | Ok connection ->
+                          do! connection.Close()
+                          failtest "attach must refuse the stream before exposing a connection"
+              }
+          testCaseTask "attach queues the host greeting and preserves events buffered after it"
+          <| fun () ->
+              task {
+                  let greeting =
+                      Notification.Host
+                          { instance = "instance"
+                            mode = HostMode.Shared }
+
+                  let notice = Notification.StartupNotice("instance", 0, "ready")
+
+                  let body =
+                      "\n  \n" + Protocol.encode greeting + "\n" + Protocol.encode notice + "\n"
+
+                  use backend = new Backend(eventBody = body)
+                  use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                  let! connected = backend.Connect stop.Token |> wait
+                  let connection = connected |> Result.defaultWith failtest
+
+                  do!
+                      Galatea.TestSupport.withAsyncCleanup
+                          (fun () ->
+                              task {
+                                  let! first = connection.Read stop.Token |> wait
+                                  let! second = connection.Read stop.Token |> wait
+                                  Expect.equal first (Some(Ok greeting)) "greeting comes first"
+                                  Expect.equal second (Some(Ok notice)) "the buffered event follows"
+                              })
+                          (fun () -> connection.Close() |> waitUnit)
               }
           testCaseTask "reconnect reports missing discovery as a refusal"
           <| fun () ->
