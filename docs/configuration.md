@@ -58,7 +58,7 @@ Run `galatea --help` for commands and `galatea auth --help` for authentication a
 | `galatea attach [session]` | Open the terminal client on an existing Session, named by the selector that `galatea list` prints, starting the background host when needed. With redirected input or output, relay the script interface to the background host. |
 | `galatea list` | Print each Session's selector, state, title, and working directory, one per line, starting the background host when needed. |
 | `galatea stop [session]` | Stop a Session's running work, or without a Session, stop the background host and all its work. It never starts a host. |
-| `galatea host` | Run the host in this terminal instead of the background until Ctrl+C or **Quit agent**. It reports readiness on stderr. |
+| `galatea host` | Run the host in this terminal instead of the background until Ctrl+C or **Stop background host**. It reports readiness on stderr. |
 | `galatea backup <destination>` | Back up the store while no host has it open. |
 | `galatea restore <source>` | Restore a backup into a new application data directory. |
 | `galatea auth <action> [auth-file]` | Manage a ChatGPT registration: `login`, `consent`, `status`, `models`, `logout`. |
@@ -70,7 +70,7 @@ A launch that finds no shared host starts `galatea host --background`, which lea
 It exits after five minutes with no attached client and no running or waiting Session. `galatea stop` stops it at once.
 The background host takes its environment, including provider credentials, from the command that started it. Run `galatea stop` after changing credentials or configuration; the next launch starts a fresh host.
 
-When an interactive client leaves while Sessions are running, it asks whether to keep that work running in the background or stop it first. **Quit agent** stops the host and all its Sessions.
+When an interactive client leaves while Sessions are running, it asks whether to keep that work running in the background or stop it first. **Stop background host** stops the host and all its Sessions.
 
 Several hosts can use one application data directory at once: the background host, `galatea host`, and headless script hosts. Each root Session runs in the host that claimed it.
 A client shows a Session that another live host runs as read-only and names that host; a request that needs the Session is refused until that host stops.
@@ -137,6 +137,8 @@ Select a DeepSeek kind explicitly for a DeepSeek endpoint; changing only `base_u
 Automatic compaction runs when the estimated request plus `max_tokens` reaches `context_window`. A client can request it at any time.
 
 In Config, **Global** shows **API key variable** for API-key providers and **Auth file** for `openai-chatgpt`. It shows **Base URL** for real providers. Edit `context_window`, `max_tokens`, and the [workspace root](#workspace-root) directly in `config.json`.
+
+The terminal command `/model` applies the chosen model and reasoning effort to the current Session or draft. A started Session needs a host connection to update its binding. When the client is connected and holds a versioned settings snapshot, Enter also saves both defaults to `config.json` if no default save is pending. The host reads saved defaults on restart. Existing project overrides still apply.
 
 ### Permissions
 
@@ -219,9 +221,9 @@ Project defaults use the configured provider and cannot select providers, creden
 ## Terminal client preferences
 
 `tui.json` holds client-local preferences: currently the optional `avatar` object ([Terminal avatar](avatar.md)). It holds no credentials or backend settings.
-The `avatar` object accepts an absolute PMX 2.0 `model` path, optional `motion`, `layout`, and `display`.
-The optional fields default to motion off, split layout, and automatic display selection.
-Omit `avatar` to disable the stage. Unknown fields and explicit nulls fail validation.
+The `avatar` object accepts an absolute PMX 2.0 `model` path and an optional `display` that defaults to `auto`.
+The worker automatically applies secondary physics from the PMX to the primary pose.
+Omit `avatar` to disable the stage. Unknown avatar fields, including the former `motion` and `layout` keys, and explicit nulls fail validation.
 The terminal client reads `tui.json` at startup and atomically saves edits from the **Avatar** group in Config. Changes apply live in that client.
 Config also has a **Session** group whose changes apply from the next turn and a **Global** group whose saves to `config.json` take effect after the host restarts.
 The [Inspector filter](terminal-client.md#contextual-key-hints) searches the visible settings in all three groups.

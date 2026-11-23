@@ -206,7 +206,7 @@ module internal PathPickerIO =
                 Ok(PathPickerReadResult.Selected directory)
             else
                 Error "Choose an existing folder."
-        | PathPickerRead.Start(kind, current, model, workdir) ->
+        | PathPickerRead.Start(kind, current, workdir) ->
             let parent (path: string) =
                 if Path.IsPathFullyQualified path then
                     attempt (fun () -> Path.GetDirectoryName(Path.GetFullPath path))
@@ -223,9 +223,6 @@ module internal PathPickerIO =
                           for directory in Option.toList (parent current) do
                               let highlighted = attempt (fun () -> Path.GetFullPath current) |> Result.toOption
                               yield directory, highlighted
-
-                  for directory in Option.toList (model |> Option.bind parent) do
-                      yield directory, None
 
                   yield workdir, None
                   yield "~", None ]

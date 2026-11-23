@@ -1020,7 +1020,7 @@ let checkAnimeAndPipelineExtensions () =
                            Texture = 0
                            Diffuse = Vector4.One } |]
                 Morphs =
-                    [| { Morph.vertex "笑い" [||] with
+                    [| { Morph.vertex "にこり" [||] with
                            UvOffsets = [| 0, Vector2(0.7f, 0.6f); 1, Vector2(0.7f, 0.6f); 2, Vector2(0.7f, 0.6f) |] }
                        { Morph.vertex "びっくり" [||] with
                            MaterialOffsets =

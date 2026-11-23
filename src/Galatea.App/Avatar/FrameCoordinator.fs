@@ -2,8 +2,10 @@ namespace Galatea.Avatar
 
 open System
 open System.Diagnostics
+open System.Numerics
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Terminal
 
 /// Immutable clock anchor; a worker derives time without reading mutable UI state.
 type AnimationTime =
@@ -46,6 +48,7 @@ type FrameRequest =
       Rows: int
       CellPixelWidth: int
       CellPixelHeight: int
+      Scrims: GraphicsScrim list
       Animating: bool
       InputChangedAt: int64 }
 
@@ -53,35 +56,57 @@ type FrameRequest =
 type RenderInput =
     { State: SceneState
       Clock: AnimationTime
+      SleepAt: float
+      ClickGaze: Vector2 option
       Columns: int
       Rows: int
       CellPixelWidth: int
       CellPixelHeight: int
+      Scrims: GraphicsScrim list
       ChangedAt: int64 }
 
 type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellPixelWidth: int, ?cellPixelHeight: int) =
     let mutable current =
         { State = { state with Time = 0. }
           Clock = clock
+          SleepAt = Double.PositiveInfinity
+          ClickGaze = None
           Columns = columns
           Rows = rows
           CellPixelWidth = defaultArg cellPixelWidth 8
           CellPixelHeight = defaultArg cellPixelHeight 16
+          Scrims = []
           ChangedAt = Stopwatch.GetTimestamp() }
 
-    member _.Publish(state: SceneState, clock, columns, rows, ?cellPixelWidth: int, ?cellPixelHeight: int) =
+    member _.Publish
+        (
+            state: SceneState,
+            clock,
+            columns,
+            rows,
+            ?cellPixelWidth: int,
+            ?cellPixelHeight: int,
+            ?sleepAt: float,
+            ?clickGaze: Vector2,
+            ?scrims: GraphicsScrim list
+        ) =
         let state = { state with Time = 0. }
+        let sleepAt = defaultArg sleepAt Double.PositiveInfinity
         let cw = defaultArg cellPixelWidth 8
         let ch = defaultArg cellPixelHeight 16
+        let scrims = defaultArg scrims []
         let old = Volatile.Read(&current)
 
         if
             old.State = state
             && old.Clock = clock
+            && old.SleepAt = sleepAt
+            && old.ClickGaze = clickGaze
             && old.Columns = columns
             && old.Rows = rows
             && old.CellPixelWidth = cw
             && old.CellPixelHeight = ch
+            && old.Scrims = scrims
         then
             false
         else
@@ -89,10 +114,13 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
                 &current,
                 { State = state
                   Clock = clock
+                  SleepAt = sleepAt
+                  ClickGaze = clickGaze
                   Columns = columns
                   Rows = rows
                   CellPixelWidth = cw
                   CellPixelHeight = ch
+                  Scrims = scrims
                   ChangedAt = Stopwatch.GetTimestamp() }
             )
 
@@ -101,19 +129,24 @@ type RenderInputs(state: SceneState, clock: AnimationTime, columns, rows, ?cellP
     member _.Capture() =
         let input = Volatile.Read(&current)
         let time = input.Clock.At(Stopwatch.GetTimestamp())
+        let state = AvatarPresence.atTime time input.SleepAt input.State
 
         { State =
-            { input.State with
-                Time = time
-                Action =
-                    if input.State.Action <> Action.Dance && time - input.State.ActionStart > 4. then
-                        Action.Idle
-                    else
-                        input.State.Action }
+            if state.Action <> Action.Idle && time >= SceneState.actionEndsAt state then
+                { state with Action = Action.Idle }
+            else
+                match input.ClickGaze with
+                | Some gaze ->
+                    let weight = 0.35f * SceneState.actionWeight state
+
+                    { state with
+                        Gaze = Vector2.Lerp(state.Gaze, gaze, weight) }
+                | None -> state
           Columns = input.Columns
           Rows = input.Rows
           CellPixelWidth = input.CellPixelWidth
           CellPixelHeight = input.CellPixelHeight
+          Scrims = input.Scrims
           Animating = not input.Clock.Paused
           InputChangedAt = input.ChangedAt }
 
@@ -170,11 +203,15 @@ module FrameAcceptance =
         && current.Rows = completed.Rows
         && current.CellPixelWidth = completed.CellPixelWidth
         && current.CellPixelHeight = completed.CellPixelHeight
+        && current.Scrims = completed.Scrims
         && current.Animating = completed.Animating
         && (current.Animating || a.Time = b.Time)
         && a.Composition = b.Composition
         && a.Action = b.Action
         && a.ActionStart = b.ActionStart
+        && a.Presence = b.Presence
+        && a.PresenceStart = b.PresenceStart
+        && a.PresenceFrom = b.PresenceFrom
         && a.Expression = b.Expression
         && a.SpeakingUntil = b.SpeakingUntil
         && a.Mode = b.Mode

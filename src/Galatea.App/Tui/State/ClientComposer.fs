@@ -57,26 +57,3 @@ module ClientComposer =
             || (current.Length > 0 && (CommandAvailability.messageReason state).IsSome)
 
         TerminalLayout.calculate rows draftRows supporting conversation.shellMode (jumpVisible state)
-
-    let avatarLayout columns lines (state: ClientSnapshot) =
-        match state.interaction.avatar with
-        | None -> AvatarLayout.Hidden
-        | Some avatar ->
-            let conversationRows =
-                layout columns lines state |> TerminalLayout.minimumConversationRows lines
-
-            let dialogOpen =
-                avatar.stage = AvatarStage.Full true
-                || (ClientState.composerEditor state).Length > 0
-                || (ClientState.conversation state).shellMode
-                || ClientState.hasQuestions state
-
-            TerminalLayout.avatarStageLayoutForModeWithDialog
-                avatar.stage.mode
-                columns
-                lines
-                conversationRows
-                true
-                (ClientState.omniPaletteVisible state)
-                (state.panel |> Option.map _.name)
-                dialogOpen

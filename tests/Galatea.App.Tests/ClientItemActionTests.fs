@@ -250,10 +250,7 @@ let tests =
                                             "diagnostics remain reachable"
 
                                         Expect.isFalse
-                                            (presentation.Screen.Contains(
-                                                "Copy retained Markdown",
-                                                StringComparison.Ordinal
-                                            ))
+                                            (presentation.Screen.Contains("Copy Markdown", StringComparison.Ordinal))
                                             "the duplicate Markdown action is absent"
 
                                         Expect.isFalse

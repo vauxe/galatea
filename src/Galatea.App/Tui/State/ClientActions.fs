@@ -71,40 +71,14 @@ module internal ClientActions =
 
     let actSearchSessions cursor (state: ClientSnapshot) =
         match state.panel with
-        | Some panel when panel.name = PanelKind.Sessions ->
+        | Some({ state = PanelState.Sessions browser } as panel) when
+            cursor
+            |> Option.forall (fun value -> sessionSearchCursor panel browser = Some value)
+            ->
             actQuerySessions
                 { sessionQuery panel with
                     cursor = cursor }
                 state
-        | _ -> state, []
-
-    let actToggleSessionAttention (state: ClientSnapshot) =
-        match state.panel |> Option.bind _.sessions with
-        | Some _ ->
-            let next =
-                ClientPanels.update
-                    (ClientPanel.updateSessions (fun browser ->
-                        { browser with
-                            attentionOnly = not browser.attentionOnly }))
-                    state
-
-            actQuerySessions (sessionQuery next.panel.Value) next
-        | _ -> state, []
-
-    let actCycleSessionState (state: ClientSnapshot) =
-        match state.panel |> Option.bind _.sessions with
-        | Some browser ->
-            let filter =
-                match browser.stateFilter with
-                | None -> Some SessionRunState.Running
-                | Some SessionRunState.Running -> Some SessionRunState.Waiting
-                | Some SessionRunState.Waiting -> Some SessionRunState.Idle
-                | Some(SessionRunState.Idle | SessionRunState.Closed) -> None
-
-            let next =
-                ClientPanels.update (PanelInteraction.update (PanelAction.SetStateFilter filter)) state
-
-            actSearchSessions None next
         | _ -> state, []
 
     let actRefreshCapabilities queryText (cursor: string option) (state: ClientSnapshot) =
@@ -119,7 +93,7 @@ module internal ClientActions =
                   cursor = None
                   sessionId = ""
                   status = CapabilityStatus.Unavailable
-                  notice = Some "Send a message to create a Session before inspecting its capabilities." }
+                  notice = Some "Send a message to start this chat and see its tools." }
 
             change
                 state.selected
@@ -144,7 +118,7 @@ module internal ClientActions =
                     feedback =
                         localFeedback
                             (ClientOperation.Settings SettingsOperation.Capabilities)
-                            "Capabilities changed. Refresh the list."
+                            "Tool list changed. Refresh to update."
                             state },
                 []
             else
@@ -158,7 +132,7 @@ module internal ClientActions =
                       cursor = cursor
                       sessionId = session
                       status = CapabilityStatus.Loading
-                      notice = None }
+                      notice = Some "Refreshing tools…" }
 
                 let next =
                     change
@@ -268,6 +242,12 @@ module internal ClientActions =
         if name = PanelKind.PathPicker then
             state, []
         else
+            let state =
+                match state.panel with
+                | Some { state = PanelState.Sessions browser } when name = PanelKind.Sessions && browser.attentionOnly ->
+                    ClientPanels.openPanel (PanelState.create name) state
+                | _ -> state
+
             openPanel ClientPanels.openPanel name state
 
     let actSwitchPanel name state =
@@ -278,7 +258,7 @@ module internal ClientActions =
 
     let actOpenModelSettings = actOpenPanel PanelKind.ModelPicker
 
-    let actOpenAvatarSettings state =
+    let actOpenAvatarSettings field state =
         let next, effects = actOpenPanel PanelKind.Settings state
 
         let next =
@@ -290,9 +270,7 @@ module internal ClientActions =
             { panel = PanelKind.Settings
               slot = PanelListSlot.SettingsFields }
 
-        ClientPanels.update
-            (PanelInteraction.update (PanelAction.SelectList(key, (PanelField.Avatar AvatarSettingField.Model).key)))
-            next,
+        ClientPanels.update (PanelInteraction.update (PanelAction.SelectList(key, (PanelField.Avatar field).key))) next,
         effects
 
     let actBrowseTools state =
@@ -322,7 +300,7 @@ module internal ClientActions =
                             attentionOnly = true })
                     state
 
-        actOpenPanel PanelKind.Sessions next
+        openPanel ClientPanels.openPanel PanelKind.Sessions next
 
     let actOpenCall callId (state: ClientSnapshot) =
         match state.panel with
@@ -530,11 +508,7 @@ module internal ClientActions =
 
         if not current then
             { state with
-                feedback =
-                    localFeedback
-                        ClientOperation.Answer
-                        "This question is no longer awaiting an answer in the selected Session."
-                        state },
+                feedback = localFeedback ClientOperation.Answer "This question was already resolved." state },
             []
         elif
             String.IsNullOrWhiteSpace text
@@ -779,11 +753,7 @@ module internal ClientActions =
 
         if view.session.IsSome && (selectedSession state).IsNone then
             { state with
-                feedback =
-                    localFeedback
-                        ClientOperation.Shell
-                        ("Session metadata is unavailable. Refresh it before running a local command.")
-                        state },
+                feedback = localFeedback ClientOperation.Shell ("Refresh chat details before running a command.") state },
             []
         elif view.shellRunning.IsSome then
             { state with
@@ -910,7 +880,8 @@ module internal ClientActions =
                 | PanelKind.Settings when currentPanel.settingField.IsNone -> [ PanelField.SettingsFilter ]
                 | PanelKind.Tools -> [ PanelField.CapabilityQuery ]
                 | PanelKind.Search -> [ PanelField.Query ]
-                | PanelKind.Sessions -> [ PanelField.SessionQuery; PanelField.DirectoryFilter ]
+                | PanelKind.PromptHistory -> [ PanelField.PromptHistoryQuery ]
+                | PanelKind.Sessions -> [ PanelField.SessionQuery ]
                 | _ -> []
 
             let focusedFilter =
@@ -919,7 +890,8 @@ module internal ClientActions =
                     ClientEditors.pageText currentPanel field "" <> ""
                     && (state.focusOrigin.key = Some(PanelControlKey.entry currentPanel.name field)
                         || field = PanelField.SettingsFilter
-                        || field = PanelField.CapabilityQuery))
+                        || field = PanelField.CapabilityQuery
+                        || field = PanelField.PromptHistoryQuery))
 
             match focusedFilter with
             | Some field ->
@@ -940,7 +912,7 @@ module internal ClientActions =
     /// Quitting a shared host while work runs asks whether to keep that work or stop it first.
     let actQuit (state: ClientSnapshot) =
         if
-            LeaveChoices.running state |> List.isEmpty
+            not (LeaveChoices.hasRunningWork state)
             || state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Leave)
         then
             state, [ ClientEffect.Quit ]
@@ -948,21 +920,11 @@ module internal ClientActions =
             actOpenPanel PanelKind.Leave state
 
     let actLeave stop (state: ClientSnapshot) =
-        let stopped, effects =
-            if stop then
-                LeaveChoices.running state
-                |> List.fold
-                    (fun (current, effects) session ->
-                        let cancel = ControlRequest.Cancel session.session
-
-                        let next, sent = sendControlRequest cancel current
-
-                        next, effects @ sent)
-                    (state, [])
-            else
-                state, []
-
-        stopped, effects @ [ ClientEffect.Quit ]
+        state,
+        [ if stop then
+              ClientEffect.QuitAgent true
+          else
+              ClientEffect.Quit ]
 
     let actExitEmptyComposer (state: ClientSnapshot) =
         let recoveredWork = not state.recoveredDrafts.IsEmpty

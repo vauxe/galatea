@@ -122,7 +122,9 @@ let tests =
                   let model = JsonSerializer.Serialize(Path.Combine(root, "character.pmx"))
 
                   for removed in
-                      [ "toons"
+                      [ "motion"
+                        "layout"
+                        "toons"
                         "materials"
                         "font"
                         "graphics"
@@ -130,7 +132,8 @@ let tests =
                         "gpu"
                         "render_fps"
                         "output_fps" ] do
-                      File.WriteAllText(path, sprintf """{"avatar":{"model":%s,"%s":null}}""" model removed)
+                      let value = if removed = "motion" then "\"authored\"" else "null"
+                      File.WriteAllText(path, sprintf """{"avatar":{"model":%s,"%s":%s}}""" model removed value)
 
                       Expect.equal
                           (ClientPreferences.load path)
@@ -144,8 +147,6 @@ let tests =
 
                   let configured: AvatarOptions =
                       { Model = Path.Combine(root, "character.pmx")
-                        Motion = Some "authored"
-                        Layout = AvatarStageMode.Cinema
                         Display = AvatarDisplay.Kitty }
 
                   let prefs: ClientPreferences = { avatar = Some configured }
@@ -159,27 +160,14 @@ let tests =
                       |> Seq.map _.Name
                       |> Set.ofSeq
 
-                  Expect.equal (fields ()) (set [ "model"; "motion"; "layout"; "display" ]) "four persisted fields"
-
-                  for motion in
-                      [ " AuThOrEd "
-                        Path.Combine(root, "step.VMD")
-                        Path.Combine(root, "motion.json") ] do
-                      let preferences = { avatar = Some { configured with Motion = Some motion } }
-                      ClientPreferences.save nested preferences |> ok
-                      let normalized = (ClientPreferences.load nested |> ok).avatar.Value
-                      let expected = if motion = " AuThOrEd " then "authored" else motion
-                      Expect.equal normalized.Motion (Some expected) "motion persists in canonical form"
+                  Expect.equal (fields ()) (set [ "model"; "display" ]) "two persisted fields"
 
                   let defaults =
                       { configured with
-                          Motion = None
-                          Layout = AvatarStageMode.Split
                           Display = AvatarDisplay.Auto }
 
-                  let off = { avatar = Some { defaults with Motion = Some " OFF " } }
-                  ClientPreferences.save nested off |> ok
-                  Expect.equal (fields ()) (set [ "model" ]) "defaults and cleared motion are omitted"
+                  ClientPreferences.save nested { avatar = Some defaults } |> ok
+                  Expect.equal (fields ()) (set [ "model" ]) "the default display is omitted"
 
                   Expect.equal
                       (ClientPreferences.load nested |> ok).avatar

@@ -75,9 +75,7 @@ module internal CallPanel =
           yield (display ReaderSlot.Call "Call" (String.concat "\n" (facts @ retainedText)))
 
           if call.IsNone && retained.IsEmpty then
-              yield (text "Loading retained Call details, or the source is unavailable.")
+              yield (text "Waiting for task details.")
 
           if blocked then
-              yield
-                  (text
-                      "The original outcome remains unknown. Describe new observations in a message or request a new inspection tool call.") ]
+              yield (text "The task outcome is unknown. Tell the agent what you observed or ask it to check again.") ]

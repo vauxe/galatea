@@ -110,7 +110,7 @@ module ClientChrome =
             && ClientState.missingHead snapshot state)
         |> Option.map (fun _ ->
             if view.historyRequest.IsSome then
-                false, "Syncing", "History: syncing to the received Session snapshot."
+                false, "Syncing", "Loading saved messages."
             else
                 true, "History gap", "History: incomplete; reload history to retry.")
 
@@ -271,186 +271,32 @@ module ClientChrome =
             |> List.sortBy (fun s -> s.selector, s.session)
         | None -> []
 
-    let topRibbonSpans (palette: TerminalPalette) columns (state: ClientSnapshot) =
-        let columns = max 1 columns
-        let sep = " · "
-        let arrow = " › "
-        let conversation = ClientState.conversation state
-        let session = selected state
-        let showEmblem = columns >= 28
-        let emblem = "◇ "
-        let emblemWidth = if showEmblem then TextWidth.measure emblem else 0
-        let contentColumns = max 1 (columns - emblemWidth)
+    let workspaceLabel columns (state: ClientSnapshot) =
+        let path = singleLine (ClientState.conversation state).workdir
+        let trimmed = path.TrimEnd('/', '\\')
+        let index = trimmed.LastIndexOfAny [| '/'; '\\' |]
+        let folder = if trimmed = "" then path else trimmed.Substring(index + 1)
 
-        let breadcrumb =
-            let selfLabel = identity (max 8 (min 28 (contentColumns / 4))) state
-
-            match session |> Option.bind _.parent with
-            | Some parentId ->
-                let parentLabel =
-                    state.sessions.TryFind parentId
-                    |> Option.bind _.title
-                    |> Option.map singleLine
-                    |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                    |> Option.map (abbreviate 14)
-                    |> Option.defaultValue ("#" + shortId state parentId)
-
-                abbreviate (max 12 (min 36 (contentColumns / 3))) (parentLabel + arrow + selfLabel)
-            | None -> selfLabel
-
-        let childCount = (childSessions state).Length
-
-        let exceptionBadge =
-            if not state.connected then
-                Some(StatusRole.Attention, if columns < 40 then "Offline" else "Disconnected")
-            else
-                match session with
-                | Some value when value.state = SessionRunState.Waiting -> Some(StatusRole.Attention, "Waiting for you")
-                | Some value when value.state = SessionRunState.Closed -> Some(StatusRole.Secondary, "Closed")
-                | Some value when value.owner_host.IsSome ->
-                    Some(StatusRole.Secondary, if columns < 60 then "Read-only" else "Runs in another host")
-                | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
-                | _ -> None
-
-        let childrenBadge =
-            if childCount > 0 then
-                let suffix =
-                    if contentColumns >= 88 then
-                        if childCount = 1 then " subagent" else " subagents"
-                    else
-                        ""
-
-                Some(StatusRole.Accent, "◈ " + string<int> childCount + suffix)
-            else
-                None
-
-        let gitText =
+        let branch =
             ClientState.gitBranch state
-            |> Option.map (fun branch -> "⌥ " + abbreviate (min 18 (max 6 (contentColumns / 6))) (singleLine branch))
+            |> Option.map (singleLine >> abbreviate (min 16 (max 5 (columns / 6))) >> (+) "⌥ ")
 
-        let dirLimit = min 24 (max 8 (contentColumns / 5))
-        let dirText = directory dirLimit conversation.workdir
+        [ if folder <> "" then
+              abbreviate (min 18 (max 6 (columns / 5))) folder
+          yield! Option.toList branch ]
+        |> String.concat " · "
 
-        let hostText =
-            state.host
-            |> Option.map (fun host ->
-                match host.mode with
-                | HostMode.Standalone -> "Standalone"
-                | HostMode.Shared -> "Shared")
-
-        let rightCandidates =
-            [ if dirText <> "" then
-                  0, (StatusRole.Secondary, dirText)
-              match hostText with
-              | Some mode -> 2, (StatusRole.Secondary, mode)
-              | None -> ()
-              match gitText with
-              | Some branch -> 1, (StatusRole.Secondary, branch)
-              | None -> () ]
-
-        let historyBadge =
-            historyProgress state
-            |> Option.map (fun (failed, label, _) ->
-                (if failed then
-                     StatusRole.Attention
-                 else
-                     StatusRole.Secondary),
-                label)
-
-        let leftSegments =
-            [ yield StatusRole.Primary, breadcrumb
-              match exceptionBadge with
-              | Some badge -> yield badge
-              | None -> ()
-              match historyBadge with
-              | Some badge -> yield badge
-              | None -> ()
-              match childrenBadge with
-              | Some badge -> yield badge
-              | None -> () ]
-
-        let renderList segments =
-            let mutable used = 0
-            let acc = ResizeArray<StatusRole * string>()
-
-            for role, text in segments do
-                let sepWidth = if used = 0 then 0 else TextWidth.measure sep
-                let room = contentColumns - used - sepWidth
-                let width = TextWidth.measure text
-
-                if room >= 3 then
-                    let fitted = if width <= room then text else abbreviate room text
-
-                    if fitted <> "" then
-                        if used > 0 then
-                            acc.Add(StatusRole.Secondary, sep)
-                            used <- used + sepWidth
-
-                        acc.Add(role, fitted)
-                        used <- used + TextWidth.measure fitted
-
-            List.ofSeq acc, used
-
-        let leftOut, leftUsed = renderList leftSegments
-
-        let rightRoom = contentColumns - leftUsed - 2
-
-        let rightOut, rightUsed =
-            if rightRoom < 6 || rightCandidates.IsEmpty then
-                [], 0
-            else
-                let mutable used = 0
-                let chosen = ResizeArray<int * (StatusRole * string)>()
-
-                for order, (role, text) in rightCandidates do
-                    let sepWidth = if chosen.Count = 0 then 0 else TextWidth.measure sep
-                    let w = TextWidth.measure text
-
-                    if used + sepWidth + w <= rightRoom then
-                        used <- used + sepWidth + w
-                        chosen.Add(order, (role, text))
-
-                if chosen.Count = 0 then
-                    match rightCandidates with
-                    | (order, (role, text)) :: _ ->
-                        let fitted = abbreviate rightRoom text
-
-                        if fitted <> "" then
-                            chosen.Add(order, (role, fitted))
-                            used <- TextWidth.measure fitted
-                    | [] -> ()
-
-                let ordered = chosen |> Seq.sortBy fst |> Seq.map snd |> Seq.toList
-
-                let withSeparators =
-                    ordered
-                    |> List.mapi (fun idx item ->
-                        if idx = 0 then
-                            [ item ]
-                        else
-                            [ StatusRole.Secondary, sep; item ])
-                    |> List.concat
-
-                withSeparators, used
-
-        let combined =
-            let core =
-                if rightUsed > 0 then
-                    let gap = max 1 (contentColumns - leftUsed - rightUsed)
-                    leftOut @ [ StatusRole.Secondary, String(' ', gap) ] @ rightOut
-                else
-                    leftOut
-
-            if showEmblem then
-                (StatusRole.Accent, emblem) :: core
-            else
-                core
-
-        combined
-        |> List.map (fun (role, text) -> Ui.span text (TerminalTheme.foreground (roleColor palette role)))
+    let permissionLabel state =
+        match selected state |> Option.map _.binding.permission_mode with
+        | Some SessionPermissionMode.AcceptEdits -> "accept edits"
+        | Some SessionPermissionMode.Plan -> "plan"
+        | Some SessionPermissionMode.Auto -> "auto"
+        | Some SessionPermissionMode.Bypass -> "bypass permissions"
+        | Some SessionPermissionMode.Default
+        | None -> "default"
 
     let horizonSpans (palette: TerminalPalette) columns (pulseFrame: int) (showActivity: bool) (state: ClientSnapshot) =
-        let columns = max 1 columns
+        let columns = max 0 columns
         let sep = " · "
         let conversation = ClientState.conversation state
         let session = selected state
@@ -487,91 +333,99 @@ module ClientChrome =
             | None -> None
 
         let modelText =
-            if columns >= 32 then
-                let maxModelWidth = if columns >= 72 then 18 else 12
-
-                match session with
-                | Some value -> Some value.binding.model
-                | None when conversation.session.IsNone -> conversation.model
-                | None -> None
-                |> Option.map (singleLine >> abbreviate maxModelWidth)
-            else
-                None
+            match session with
+            | Some value -> Some value.binding.model
+            | None -> conversation.model
+            |> Option.map (singleLine >> abbreviate (min 18 (max 8 (columns / 4))))
 
         let effortText =
-            if columns >= 48 then
-                match session with
-                | Some value -> value.binding.reasoning_effort
-                | None when conversation.session.IsNone -> conversation.effort
-                | None -> None
-                |> Option.map (fun r -> "effort " + singleLine r |> abbreviate 16)
-            else
-                None
+            match session with
+            | Some value -> value.binding.reasoning_effort
+            | None -> conversation.effort
+            |> Option.map (fun value -> abbreviate 16 ("effort " + singleLine value))
 
-        // The default mode needs no label; other modes stay visible because they change what runs without asking.
-        let modeText =
-            match session |> Option.map _.binding.permission_mode with
-            | Some SessionPermissionMode.AcceptEdits -> Some "accept edits"
-            | Some SessionPermissionMode.Plan -> Some "plan mode"
-            | Some SessionPermissionMode.Auto -> Some "auto mode"
-            | Some SessionPermissionMode.Bypass -> Some "bypass permissions"
-            | Some SessionPermissionMode.Default
-            | None -> None
+        let sessionBadge =
+            match session with
+            | Some value when value.state = SessionRunState.Closed -> Some(StatusRole.Secondary, "Closed")
+            | Some value when value.owner_host.IsSome -> Some(StatusRole.Secondary, "Read-only")
+            | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
+            | _ -> None
 
-        let metricRole = if ratioOpt.IsSome then gaugeRole else StatusRole.Secondary
+        let activeChildren =
+            childSessions state
+            |> List.filter (fun child -> child.state = SessionRunState.Running || child.state = SessionRunState.Waiting)
+            |> List.length
 
-        let buildSuffix (parts: (StatusRole * string) option list) =
-            let chosen = parts |> List.choose id
+        let title =
+            session
+            |> Option.bind _.title
+            |> Option.map (singleLine >> fun value -> value.Trim())
+            |> Option.filter (fun value -> value <> "" && value <> "New session" && value <> "New conversation")
+            |> Option.map (abbreviate 16)
 
-            if chosen.IsEmpty then
-                [], 0
-            else
-                let spans =
-                    [ yield StatusRole.Secondary, " "
-                      for i, part in chosen |> List.indexed do
-                          if i > 0 then
-                              yield StatusRole.Secondary, sep
+        let badgeParts =
+            [ if not state.connected then
+                  StatusRole.Attention, "Offline"
+              if
+                  ClientState.hasQuestions state
+                  || (session |> Option.exists (fun s -> s.state = SessionRunState.Waiting))
+              then
+                  StatusRole.Attention, "Waiting for you"
+              yield! Option.toList sessionBadge
+              if activeChildren > 0 then
+                  StatusRole.Accent,
+                  sprintf "◈ %d %s" activeChildren (if activeChildren = 1 then "subagent" else "subagents")
+              match historyProgress state with
+              | Some(failed, label, _) ->
+                  (if failed then
+                       StatusRole.Attention
+                   else
+                       StatusRole.Secondary),
+                  label
+              | None -> () ]
 
-                          yield part
-                      if columns >= 12 then
-                          yield StatusRole.Secondary, " " ]
-
-                let width = spans |> List.sumBy (fun (_, text) -> TextWidth.measure text)
-                spans, width
-
-        let modelPart = modelText |> Option.map (fun value -> StatusRole.Accent, value)
-        let effortPart = effortText |> Option.map (fun value -> StatusRole.Secondary, value)
-
-        let modePart =
-            modeText
-            |> Option.map (fun value ->
-                (if value = "bypass permissions" then
-                     StatusRole.Attention
-                 else
-                     StatusRole.Accent),
-                value)
-
-        let pctPart = pctText |> Option.map (fun value -> metricRole, value)
-        let tokPart = tokText |> Option.map (fun value -> metricRole, value)
+        let metricParts =
+            [ yield! modelText |> Option.map (fun text -> StatusRole.Accent, text) |> Option.toList
+              yield!
+                  effortText
+                  |> Option.map (fun text -> StatusRole.Secondary, text)
+                  |> Option.toList
+              yield! pctText |> Option.map (fun text -> gaugeRole, text) |> Option.toList
+              yield! tokText |> Option.map (fun text -> gaugeRole, text) |> Option.toList ]
 
         let suffixSegments, suffixWidth =
-            let full, fullW = buildSuffix [ modePart; modelPart; effortPart; pctPart; tokPart ]
+            let candidates =
+                // Keep status and usage visible first when the labels compete for space.
+                [ yield! badgeParts |> List.mapi (fun index (role, text) -> index + 4, role, text)
+                  yield!
+                      metricParts
+                      |> List.mapi (fun index (role, text) -> index, role, text)
+                      |> List.rev
+                  yield! title |> Option.map (fun text -> 10, StatusRole.Primary, text) |> Option.toList ]
 
-            if fullW <= columns - 4 then
-                full, fullW
-            else
-                let withoutEffort, withoutEffortW =
-                    buildSuffix [ modePart; modelPart; pctPart; tokPart ]
+            let fitted, width =
+                (([], 0), candidates)
+                ||> List.fold (fun (parts, used) (index, role, text) ->
+                    let added = TextWidth.measure text + (if used = 0 then 2 else TextWidth.measure sep)
 
-                if withoutEffortW <= columns - 4 then
-                    withoutEffort, withoutEffortW
-                else
-                    let mid, midW = buildSuffix [ modePart; pctPart; tokPart ]
-
-                    if midW <= columns - 4 then
-                        mid, midW
+                    if used + added <= columns then
+                        (index, (role, text)) :: parts, used + added
                     else
-                        buildSuffix [ modePart; pctPart ]
+                        parts, used)
+
+            if fitted.IsEmpty then
+                [], 0
+            else
+                let ordered = fitted |> List.sortBy fst |> List.map snd
+
+                [ yield StatusRole.Secondary, " "
+                  for index, part in List.indexed ordered do
+                      if index > 0 then
+                          yield StatusRole.Secondary, sep
+
+                      yield part
+                  yield StatusRole.Secondary, " " ],
+                width
 
         let liveActivity =
             if conversation.shellRunning.IsSome then

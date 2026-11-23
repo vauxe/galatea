@@ -342,8 +342,13 @@ module FrameOutput =
             | ValueNone -> staleGraphics
 
         let activeGraphics = cells.Graphics
-        let hasActiveGfx = activeGraphics.IsSome
-        let hasPrevGfx = previousGraphics.IsSome
+
+        let sixel placement =
+            placement
+            |> ValueOption.filter (fun graphics -> graphics.Format = GraphicsFormat.SixelDcs)
+
+        let activeSixel = sixel activeGraphics
+        let previousSixel = sixel previousGraphics
         let rawNext = cells.RawCells
 
         let rawPrev =
@@ -357,86 +362,17 @@ module FrameOutput =
         let mutable syncOpen = false
 
         let startBody () =
+            if options.SynchronizedOutput && not syncOpen then
+                output.Append(escape).Append("[?2026h") |> ignore
+                syncOpen <- true
+
             if not hasBody then
                 hasBody <- true
-
-                if options.SynchronizedOutput then
-                    output.Append(escape).Append("[?2026h") |> ignore
-                    syncOpen <- true
-
                 output.Append(escape).Append("[?25l") |> ignore
-
-        let mutable column, row = -1, -1
-        let mutable style = Style.Default
-        let mutable styled = false
-        let mutable link = ""
-        let mutable printed = ""
 
         if not hasBefore then
             startBody ()
             output.Append(escape).Append("[0m").Append(escape).Append("[2J") |> ignore
-
-        for y = 0 to height - 1 do
-            let rowBase = y * width
-
-            for x = 0 to width - 1 do
-                let idx = rowBase + x
-                let cell = rawNext[idx]
-
-                if cell.Width > 0 then
-                    let occludedByGraphics =
-                        hasActiveGfx
-                        && coveredBy activeGraphics x y
-                        && (cell.Width = 1 || coveredBy activeGraphics (x + 1) y)
-
-                    if not occludedByGraphics then
-                        let isChanged =
-                            if not hasBefore then
-                                cell <> Cell.blank
-                            else
-                                cell <> rawPrev[idx]
-                                || (hasPrevGfx
-                                    && (coveredBy previousGraphics x y
-                                        || (cell.Width = 2 && coveredBy previousGraphics (x + 1) y)))
-
-                        if isChanged then
-                            startBody ()
-
-                            // A cursor move ends the previous cluster, so adjacent cells stay separate.
-                            if column <> x || row <> y || joins printed cell.Text then
-                                appendMove output x y
-
-                            let target =
-                                if options.Hyperlinks && safeLink cell.Style.Link then
-                                    cell.Style.Link
-                                else
-                                    ""
-
-                            let visible =
-                                if String.IsNullOrEmpty cell.Style.Link then
-                                    cell.Style
-                                else
-                                    { cell.Style with Link = "" }
-
-                            if not styled || visible <> style then
-                                if styled then
-                                    appendStyleChange options output style visible
-                                else
-                                    appendStyle options output visible
-
-                                style <- visible
-                                styled <- true
-
-                            if target <> link then
-                                appendLink output target
-                                link <- target
-
-                            output.Append(cell.Text) |> ignore
-                            printed <- cell.Text
-                            // After the last column the terminal defers wrapping, and no cell
-                            // matches that column, so the next cell always moves explicitly.
-                            column <- x + cell.Width
-                            row <- y
 
         let graphicsNeedsUpdate =
             if hasBefore then
@@ -444,14 +380,24 @@ module FrameOutput =
             else
                 previousGraphics.IsSome || activeGraphics.IsSome
 
-        if graphicsNeedsUpdate then
+        let sixelNeedsUpdate =
+            activeSixel
+            |> ValueOption.exists (fun placement ->
+                if graphicsNeedsUpdate then
+                    true
+                else
+                    // Repaint the raster where an overlay cell has disappeared.
+                    seq {
+                        for y in placement.Row .. min (height - 1) (placement.Row + placement.Rows - 1) do
+                            for x in placement.Column .. min (width - 1) (placement.Column + placement.Columns - 1) do
+                                yield y * width + x
+                    }
+                    |> Seq.exists (fun i -> rawNext[i] = Cell.blank && rawPrev[i] <> Cell.blank))
+
+        if graphicsNeedsUpdate || sixelNeedsUpdate then
             let deleteKitty (old: GraphicsPlacement) =
                 if old.Format = GraphicsFormat.KittyPng then
                     startBody ()
-
-                    if link <> "" then
-                        appendLink output ""
-                        link <- ""
 
                     output
                         .Append(escape)
@@ -465,15 +411,6 @@ module FrameOutput =
             // Large Sixel/Kitty streams are emitted outside DEC mode 2026 so terminal
             // synchronized-update buffers never overflow or time out mid-sequence.
             let placeGraphics (next: GraphicsPlacement) =
-                if link <> "" then
-                    appendLink output ""
-                    link <- ""
-
-                if styled && style <> Style.Default then
-                    output.Append(escape).Append("[0m") |> ignore
-                    style <- Style.Default
-                    styled <- false
-
                 if syncOpen then
                     output.Append(escape).Append("[?2026l") |> ignore
                     syncOpen <- false
@@ -500,7 +437,7 @@ module FrameOutput =
                                 .Append(invariant next.Columns)
                                 .Append(",r=")
                                 .Append(invariant next.Rows)
-                                .Append(",C=1,q=2,m=")
+                                .Append(",z=-1,C=1,q=2,m=")
                                 .Append(invariant more)
                                 .Append(';')
                             |> ignore
@@ -524,7 +461,7 @@ module FrameOutput =
 
             match previousGraphics, activeGraphics with
             | ValueSome old, ValueNone -> deleteKitty old
-            | ValueSome old, ValueSome next when hasBefore && old = next -> ()
+            | ValueSome old, ValueSome next when hasBefore && old = next && not sixelNeedsUpdate -> ()
             | prevOpt, ValueSome next ->
                 match prevOpt with
                 | ValueSome old when next.Format <> GraphicsFormat.KittyPng || old.Id <> next.Id -> deleteKitty old
@@ -532,6 +469,72 @@ module FrameOutput =
 
                 placeGraphics next
             | ValueNone, ValueNone -> ()
+
+        let mutable column, row = -1, -1
+        let mutable style = Style.Default
+        let mutable styled = false
+        let mutable link = ""
+        let mutable printed = ""
+
+        for y = 0 to height - 1 do
+            let rowBase = y * width
+
+            for x = 0 to width - 1 do
+                let idx = rowBase + x
+                let cell = rawNext[idx]
+
+                if cell.Width > 0 then
+                    let overlaps placement =
+                        coveredBy placement x y || (cell.Width = 2 && coveredBy placement (x + 1) y)
+
+                    let overSixel = overlaps activeSixel
+
+                    let isChanged =
+                        if not hasBefore then
+                            cell <> Cell.blank
+                        else
+                            cell <> rawPrev[idx]
+                            || (sixelNeedsUpdate && overSixel)
+                            || (graphicsNeedsUpdate && overlaps previousSixel)
+
+                    if isChanged && (cell <> Cell.blank || not overSixel) then
+                        startBody ()
+
+                        // A cursor move ends the previous cluster, so adjacent cells stay separate.
+                        if column <> x || row <> y || joins printed cell.Text then
+                            appendMove output x y
+
+                        let target =
+                            if options.Hyperlinks && safeLink cell.Style.Link then
+                                cell.Style.Link
+                            else
+                                ""
+
+                        let visible =
+                            if String.IsNullOrEmpty cell.Style.Link then
+                                cell.Style
+                            else
+                                { cell.Style with Link = "" }
+
+                        if not styled || visible <> style then
+                            if styled then
+                                appendStyleChange options output style visible
+                            else
+                                appendStyle options output visible
+
+                            style <- visible
+                            styled <- true
+
+                        if target <> link then
+                            appendLink output target
+                            link <- target
+
+                        output.Append(cell.Text) |> ignore
+                        printed <- cell.Text
+                        // After the last column the terminal defers wrapping, and no cell
+                        // matches that column, so the next cell always moves explicitly.
+                        column <- x + cell.Width
+                        row <- y
 
         if not hasBody && hasBefore && previousCursor = next.Cursor then
             ""

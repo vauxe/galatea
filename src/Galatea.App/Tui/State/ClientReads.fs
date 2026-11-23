@@ -86,7 +86,7 @@ module internal ClientReads =
                 state
         | Some(_, None) ->
             { state with
-                feedback = localFeedback ClientOperation.RecordText "This item has no retained record identity." state },
+                feedback = localFeedback ClientOperation.RecordText "No saved text is available for this item." state },
             []
 
     let copyItem displayId field (state: ClientSnapshot) =
@@ -144,7 +144,7 @@ module internal ClientReads =
                         (if state.connected then
                              "Full text is unavailable."
                          else
-                             "Disconnected; reconnect before copying retained text.")
+                             "Reconnect to copy the full text.")
                         state },
             []
 

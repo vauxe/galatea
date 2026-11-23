@@ -29,26 +29,39 @@ module CommandCompletion =
 
     let private aliases name =
         match name with
-        | "Settings" -> [ "config"; "defaults" ]
-        | "Warnings" -> [ "alerts"; "notices" ]
-        | "Tools" -> [ "access"; "permissions"; "mcp" ]
-        | "Quit" -> [ "exit" ]
+        | "clear" -> [ "new"; "new session" ]
+        | "resume" -> [ "sessions" ]
+        | "config" -> [ "settings"; "defaults" ]
+        | "tools" -> [ "access"; "permissions"; "mcp" ]
+        | "exit" -> [ "quit" ]
+        | "warnings" -> [ "alerts"; "notices" ]
+        | "stop-host" -> [ "stop background host"; "quit agent" ]
+        | "rewind" -> [ "edit previous prompt" ]
+        | "fork" -> [ "fork conversation" ]
+        | "compact" -> [ "compact context" ]
+        | "copy" -> [ "copy reply" ]
+        | "rename" -> [ "rename session" ]
+        | "close" -> [ "close session" ]
+        | "answer" -> [ "answer question" ]
+        | "permission-mode" -> [ "permission mode" ]
         | _ -> []
 
     let private scoreMatch (query: string) item =
+        let aliases = aliases item.name
+
         if String.IsNullOrEmpty query then
             Some 0
         elif item.name.Equals(query, StringComparison.OrdinalIgnoreCase) then
             Some 0
         elif
-            aliases item.name
+            aliases
             |> List.exists (fun alias -> alias.Equals(query, StringComparison.OrdinalIgnoreCase))
         then
             Some 0
         elif item.name.StartsWith(query, StringComparison.OrdinalIgnoreCase) then
             Some 1
         elif
-            aliases item.name
+            aliases
             |> List.exists (fun alias -> alias.StartsWith(query, StringComparison.OrdinalIgnoreCase))
         then
             Some 1

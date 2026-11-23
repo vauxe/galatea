@@ -15,52 +15,34 @@ type SessionListRow =
 
 module TerminalHelp =
     let content =
-        let configured action =
-            ClientKeys.keysFor action |> String.concat ", "
+        let key action = ClientKeys.keysFor action |> List.head
+        let esc = key KeyActionId.PanelDismiss
 
-        let shortcuts =
-            ClientKeys.actions
-            |> List.groupBy _.scope
-            |> List.map (fun (scope, actions) ->
-                string<KeyScope> scope
-                + "\n"
-                + (actions
-                   |> List.map (fun action -> action.label + ": " + configured action.id)
-                   |> String.concat "\n"))
-            |> String.concat "\n\n"
-
-        "Send or execute: "
-        + configured KeyActionId.ComposerSend
-        + ". Insert a newline: "
-        + configured KeyActionId.ComposerNewline
-        + ".\n\n"
-        + "Interrupt, clear input, or quit: "
-        + configured KeyActionId.ComposerInterrupt
-        + ". In a picker or Config menu, this closes an inline input or returns to the conversation without interrupting the agent. In the conversation, active work and pending interruption keep the draft. When idle, a nonempty composer draft is cleared with undo; an empty composer exits only when no panel or unsent reference remains.\n\n"
-        + "Exit or delete forward: "
-        + configured KeyActionId.ComposerExit
-        + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. Use /quit to exit explicitly.\n\n"
-        + "Move between controls and reading areas: Up/Down switch rows, Left/Right switch tabs (Status, Config, Tools, Budget, Avatar) or cycle setting choices, Enter edits values or opens the path picker, and "
-        + configured KeyActionId.PanelNextControl
-        + " / "
-        + configured KeyActionId.PanelPreviousControl
-        + " cycle controls. Dismiss a panel or selection: "
-        + configured KeyActionId.PanelDismiss
-        + ". Ctrl+C inside any menu returns directly to the conversation. With no active interaction, Esc interrupts running work and preserves the draft. When idle with an empty composer, press Esc twice to edit a previous prompt.\n\n"
-        + "Slash commands: type / at the start of the composer (or press "
-        + configured KeyActionId.OmniPalette
-        + ") to open the command menu. Type to filter; Up/Down select; Enter runs the selected command; Esc closes. Paths such as /etc/hosts remain literal message text.\n\n"
-        + "Commands: "
-        + (ClientCommands.registry |> List.map _.name |> String.concat ", ")
-        + ". New session starts a new conversation; previous Sessions and their work remain.\n\n"
-        + "Conversation selection: "
-        + configured KeyActionId.ConversationSelect
-        + " starts or finishes; "
-        + configured KeyActionId.ConversationClearSelection
-        + " clears. Reading controls: arrows move the reader; PageUp/Down scroll; Ctrl+Home/End move to the ends; Shift+arrows extend selection. In the composer, Up/Down browse inputs from this Session and mode when empty or already browsing, and otherwise move through multiline text.\n\n"
-        + "With an empty message and no running work, press Esc twice to choose a previous prompt. Enter rewinds and restores it for editing; Esc cancels. Fork conversation continues in a new Session. Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ completes paths in the working directory. Pasting never executes commands.\n\n"
-        + "Key bindings\n"
-        + shortcuts
+        [ "Input"
+          "/ commands · ! run shell command · @ attach file path"
+          "? shortcuts (empty input)"
+          key KeyActionId.PromptHistory + " search prompt history"
+          key KeyActionId.PanelPreviousControl + " cycle permission mode (no drawer)"
+          key KeyActionId.OpenModelPicker + " choose model and effort"
+          key KeyActionId.ComposerSend
+          + " send · "
+          + key KeyActionId.ComposerNewline
+          + " newline"
+          key KeyActionId.ComposerInterrupt + " stop / clear / exit"
+          ""
+          "Navigation"
+          key KeyActionId.OmniPalette + " command menu · ↑ History (empty input)"
+          key KeyActionId.PanelNextControl
+          + " / "
+          + key KeyActionId.PanelPreviousControl
+          + " switch focus in drawers"
+          esc + " close drawer / cancel · " + esc + " " + esc + " rewind (empty, idle)"
+          ""
+          "Avatar"
+          key KeyActionId.ToggleUiOverlay + " hide/show UI (with avatar)"
+          esc + " show UI · " + ClientKeys.avatarDisplayHint + " (UI hidden)"
+          "Arrows orbit · +/- zoom · Space pause (UI hidden)" ]
+        |> String.concat "\n"
 
 module SessionListPresentation =
     let rows (state: ClientSnapshot) (loaded: SessionListEntry list) (expanded: Set<string>) =
@@ -201,14 +183,27 @@ module SessionListPresentation =
                 else
                     "  "
 
+            let title = SessionDisplay.listed item |> ClientChrome.abbreviate 36
+
+            let excerpt =
+                if
+                    item.snapshot.title.IsSome
+                    && not (String.IsNullOrWhiteSpace item.snapshot.preview)
+                then
+                    " · "
+                    + ClientChrome.abbreviate 40 (SessionDisplay.name None item.snapshot.preview)
+                else
+                    ""
+
             { id = id
               label =
                 prefix
-                + SessionDisplay.listed item
+                + title
                 + " · "
                 + item.activity
                 + " · "
-                + binding.workdir
+                + ClientChrome.directory 32 binding.workdir
+                + excerpt
               hasChildren = childCount > 0 })
 
 /// Commits reader states prepared during frame construction.

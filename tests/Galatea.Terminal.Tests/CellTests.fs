@@ -29,6 +29,59 @@ let tests =
                             actual.WriteGlyph(x, 0, glyph, Style.Default)
                             Expect.equal (row actual 0) (row expected 0) "wide overlap and right clipping agree"
 
+                testCase "DimRect clips, retains graphics and blends the backgrounds of later text and glyphs"
+                <| fun () ->
+                    let buffer = CellBuffer(5, 2)
+                    let backing = Style.withBackground (Rgb(210uy, 130uy, 90uy)) Style.Default
+                    buffer.Fill(0, 0, 4, 2, backing)
+
+                    let placement =
+                        { Id = 42
+                          Format = GraphicsFormat.KittyPng
+                          Column = 0
+                          Row = 0
+                          Columns = 5
+                          Rows = 2
+                          Payload = "image" }
+
+                    buffer.Graphics <- ValueSome placement
+                    buffer.DimRect(-1, 1, 7, 1, Rgb(10uy, 30uy, 50uy), 0.5)
+                    Expect.equal buffer.Graphics (ValueSome placement) "graphics remain attached"
+                    Expect.equal buffer[0, 0].Style backing "the rectangle only dims its target row"
+
+                    buffer.Write(0, 1, "ui", Style.Default) |> ignore
+                    buffer.WriteGlyph(2, 1, PreparedGlyph.Create "中", Style.Default)
+                    let blended = Rgb(110uy, 80uy, 70uy)
+
+                    for x in 0..3 do
+                        Expect.equal buffer[x, 1].Style.Background blended "default background inherits the scrim"
+
+                    buffer.Write(4, 1, "x", Style.Default) |> ignore
+
+                    Expect.equal
+                        buffer[4, 1].Style.Background
+                        (Rgb(10uy, 30uy, 50uy))
+                        "Kitty text gains a dark backing tint"
+
+                    buffer.Write(0, 1, "X", Style.withBackground (Indexed 1uy) Style.Default)
+                    |> ignore
+
+                    Expect.equal buffer[0, 1].Style.Background (Indexed 1uy) "explicit UI accents override the scrim"
+
+                testCase "restoring a clipped backdrop fill keeps complete graphemes"
+                <| fun () ->
+                    let buffer = CellBuffer(6, 1)
+                    buffer.Write(0, 0, "中文国", Style.Default) |> ignore
+                    buffer.CaptureBackdrop()
+                    buffer.Write(0, 0, "123456", Style.Default) |> ignore
+
+                    buffer.Fill(1, 0, 4, 1, Style.Default)
+
+                    Expect.equal
+                        (row buffer 0)
+                        [ "1", 1; " ", 1; "文", 2; "", 0; " ", 1; "6", 1 ]
+                        "clipping leaves spaces at both boundaries and restores the complete center glyph"
+
                 testCase "prepared glyph painting clips both wide halves"
                 <| fun () ->
                     let buffer = CellBuffer(6, 1)

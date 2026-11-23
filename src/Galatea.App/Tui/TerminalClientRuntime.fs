@@ -56,6 +56,9 @@ module internal TerminalClientRuntime =
         let mutable exitRejected = false
         let mutable shutdownTask: Task option = None
 
+        let mutable shutdownReply: (string * TaskCompletionSource<Result<unit, string>>) option =
+            None
+
         let mutable submit: ClientEvent -> unit =
             fun _ -> invalidOp "Client has not started."
 
@@ -179,6 +182,14 @@ module internal TerminalClientRuntime =
 
         let mutable palette = TerminalTheme.createForBackground None
 
+        let framePalette () =
+            let struct (columns, lines) = device.Size
+
+            if TerminalLayout.avatarBackdropActive columns lines state.interaction.avatar.IsSome then
+                TerminalTheme.avatarPalette
+            else
+                palette
+
         let pulseWake = new SemaphoreSlim(0, 1)
         let mutable pulseTick = 0
         let mutable pulsePending = 0
@@ -249,9 +260,6 @@ module internal TerminalClientRuntime =
         let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
         let mutable failure: exn option = None
 
-        let requiresRendererRestart (previous: AvatarOptions) (next: AvatarOptions) =
-            previous.Model <> next.Model || previous.Motion <> next.Motion
-
         let takeAvatar () =
             let current = avatar
             avatar <- None
@@ -288,14 +296,13 @@ module internal TerminalClientRuntime =
             | Some(value, _), Some interaction ->
                 let struct (columns, lines) = device.Size
 
-                let stageWidth, stageHeight =
-                    match ClientComposer.avatarLayout columns lines state with
-                    | AvatarLayout.FullStage -> columns, lines
-                    | AvatarLayout.LeftStage stageCols -> stageCols, lines
-                    | AvatarLayout.TopCameo stageRows -> columns, stageRows
-                    | AvatarLayout.Hidden -> columns, 0
+                let height =
+                    if TerminalLayout.avatarBackdropActive columns lines true then
+                        lines
+                    else
+                        0
 
-                value.Publish(stageWidth, AvatarView.CanvasHeight(stageWidth, stageHeight), interaction, state)
+                value.Publish(columns, height, interaction, state)
             | _ -> ()
 
         let applyAvatar (nextOptions: AvatarOptions option) =
@@ -303,7 +310,7 @@ module internal TerminalClientRuntime =
             | None -> clearAvatar ()
             | Some options ->
                 match avatar with
-                | Some(view, current) when not (requiresRendererRestart current options) ->
+                | Some(view, current) when current.Model = options.Model ->
                     avatar <- Some(view, options)
                     act (ClientAction.Avatar(AvatarAction.ApplyOptions(current, options, terminalCapabilities)))
                 | _ ->
@@ -371,8 +378,7 @@ module internal TerminalClientRuntime =
                                 | SendOutcome.Sent -> ()
                                 | SendOutcome.Problem problem ->
                                     post (ClientEvent.Received(Notification.Problem problem))
-                                | SendOutcome.TimedOut ->
-                                    disconnected source "Backend write timed out; admission is unknown."
+                                | SendOutcome.TimedOut -> disconnected source "Sending timed out before confirmation."
                                 | SendOutcome.Failed error -> disconnected source error.Message)),
                     128,
                     TimeSpan.FromSeconds 10.,
@@ -386,7 +392,7 @@ module internal TerminalClientRuntime =
                 with error ->
                     do!
                         enqueue cancellation (fun () ->
-                            disconnected source ("Client sender failed: " + error.GetBaseException().Message))
+                            disconnected source ("Couldn't send to Galatea. " + error.GetBaseException().Message))
             }
             |> trackBackground
 
@@ -394,37 +400,49 @@ module internal TerminalClientRuntime =
 
         let exiting () = state.interaction.exiting
 
-        let requestQuitAgent () =
+        let requestQuitAgent closeWindow =
             if not (exiting ()) then
+                let id = Guid.NewGuid().ToString("N")
+
+                let reply =
+                    TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                shutdownReply <- Some(id, reply)
                 act (ClientAction.SetExiting true)
                 let source = connection
-                act (ClientAction.Progress "Requesting agent shutdown.")
+                act (ClientAction.Progress "Stopping the background host…")
 
                 let finish () =
                     task {
                         use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                         deadline.CancelAfter(TimeSpan.FromSeconds 10.)
 
-                        try
-                            let! result = source.Send(Request.QuitAgent(Guid.NewGuid().ToString("N")), deadline.Token)
+                        let! result =
+                            task {
+                                try
+                                    match! source.Send(Request.QuitAgent id, deadline.Token) with
+                                    | Ok() -> return! reply.Task.WaitAsync deadline.Token
+                                    | Error problem -> return Error problem.text
+                                with
+                                | :? OperationCanceledException when lifetime.IsCancellationRequested -> return Ok()
+                                | :? OperationCanceledException when deadline.IsCancellationRequested ->
+                                    return Error "Shutdown confirmation timed out."
+                                // boundary: The shutdown owner reports transport or timeout failure as a UI notice.
+                                | error -> return Error("Could not confirm shutdown. " + error.Message)
+                            }
 
-                            match result with
-                            | Ok() -> ()
-                            | Error problem -> do! postAsync (ClientEvent.Act(ClientAction.Notice problem.text))
-                        with
-                        | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
-                        // boundary: Quit-agent request reports transport or timeout failure as a UI notice.
-                        | error ->
-                            do!
-                                postAsync (
-                                    ClientEvent.Act(
-                                        ClientAction.Notice(
-                                            "Agent shutdown confirmation is unavailable: " + error.Message
-                                        )
-                                    )
-                                )
+                        do!
+                            enqueue cancellation (fun () ->
+                                shutdownReply <- None
 
-                        do! enqueue cancellation (fun () -> act (ClientAction.SetExiting false))
+                                match result with
+                                | Ok() when closeWindow ->
+                                    stopped <- true
+                                    app |> Option.iter _.Stop()
+                                | Ok() -> act (ClientAction.SetExiting false)
+                                | Error reason ->
+                                    act (ClientAction.SetExiting false)
+                                    act (ClientAction.Notice reason))
                     }
 
                 shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
@@ -438,7 +456,7 @@ module internal TerminalClientRuntime =
                     act (ClientAction.SetExiting true)
                     exitRejected <- false
                     let source = connection
-                    act (ClientAction.Progress "Waiting for pending message admission before exit.")
+                    act (ClientAction.Progress "Waiting for message confirmation before closing.")
 
                     let finish () =
                         task {
@@ -451,7 +469,7 @@ module internal TerminalClientRuntime =
                                         not exitRejected
                                         && (not state.connected || not (obj.ReferenceEquals(source, connection)))
                                     then
-                                        raise (IOException "Connection changed before pending admission was confirmed.")
+                                        raise (IOException "Connection changed before the message was confirmed.")
 
                                     not exitRejected
                                     && ((state.conversations |> Map.exists (fun _ view -> not view.queued.IsEmpty))
@@ -477,7 +495,7 @@ module internal TerminalClientRuntime =
                                         postAsync (
                                             ClientEvent.Act(
                                                 ClientAction.Notice
-                                                    "Exit postponed: a message was rejected. Inspect the recovered draft before leaving."
+                                                    "Still open because a message was rejected. Check your recovered draft before leaving."
                                             )
                                         )
                                 else
@@ -506,7 +524,7 @@ module internal TerminalClientRuntime =
 
                                         act (
                                             ClientAction.Notice
-                                                "Exit postponed: pending admission could not be confirmed. Recovered drafts remain available; inspect or retry before leaving."
+                                                "Still open because some messages are unconfirmed. Check or retry your messages before leaving."
                                         ))
 
                             do! enqueue cancellation (fun () -> act (ClientAction.SetExiting false))
@@ -654,13 +672,23 @@ module internal TerminalClientRuntime =
                 }
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> applyAvatar target
-            | ClientEffect.QuitAgent -> requestQuitAgent ()
+            | ClientEffect.QuitAgent closeWindow -> requestQuitAgent closeWindow
             | ClientEffect.Quit ->
                 match state.host |> Option.map _.mode with
-                | Some HostMode.Standalone -> requestQuitAgent ()
+                | Some HostMode.Standalone -> requestQuitAgent true
                 | _ -> requestExit ()
 
         let handle event =
+            for id, reply in Option.toList shutdownReply do
+                match event with
+                | ClientEvent.Received(Notification.Quitting confirmed) when confirmed = id ->
+                    reply.TrySetResult(Ok()) |> ignore
+                | ClientEvent.Received(Notification.Problem problem) when problem.id = Some id ->
+                    reply.TrySetResult(Error problem.text) |> ignore
+                | ClientEvent.Disconnected reason ->
+                    reply.TrySetResult(Error("Could not confirm shutdown. " + reason)) |> ignore
+                | _ -> ()
+
             match event with
             | ClientEvent.Received(Notification.Problem problem) when exiting () ->
                 match problem.id |> Option.bind state.pending.TryFind with
@@ -734,7 +762,7 @@ module internal TerminalClientRuntime =
                                 do! enqueue cancellation (fun () -> disconnected current detail)
                                 reading <- false
                             | None ->
-                                do! enqueue cancellation (fun () -> disconnected current "Backend connection closed.")
+                                do! enqueue cancellation (fun () -> disconnected current "The connection closed.")
                                 reading <- false
                     with
                     | :? OperationCanceledException -> ()
@@ -777,24 +805,13 @@ module internal TerminalClientRuntime =
         member _.PrepareFrame(render) =
             preparedReaders <- Map.empty
             let struct (columns, lines) = device.Size
-            let framePalette = palette
+            let framePalette = framePalette ()
 
             let renderAvatar =
                 avatar
-                |> Option.map (fun (view, _) width height interaction isFullStage subtitle ->
-                    view.RenderStage(
-                        width,
-                        height,
-                        interaction,
-                        act,
-                        (fun text ->
-                            if text <> "" then
-                                act (ClientAction.TypeComposerText text)),
-                        (ClientAction.PasteComposerText >> act),
-                        framePalette,
-                        isFullStage = isFullStage,
-                        ?fullStageSubtitle = subtitle
-                    ))
+                |> Option.map (fun (view, _) width height interaction ->
+                    view.RenderBackdrop(width, height, interaction, act, framePalette),
+                    view.RenderDiagnostics(interaction, framePalette))
 
             let inputs: TerminalClientView.FrameInputs =
                 { columns = columns
@@ -828,7 +845,7 @@ module internal TerminalClientRuntime =
                                 act (ClientAction.Avatar(AvatarInteraction.configureGraphics opts capabilities))
                             | None -> ()
 
-                            TerminalTheme.theme palette),
+                            TerminalTheme.theme (framePalette ())),
                     interaction = (fun () -> state.interaction.terminal),
                     // Frame preparation and input resolve focus and scroll positions.
                     // These owner-loop messages use the same pure transition without
@@ -840,6 +857,14 @@ module internal TerminalClientRuntime =
                 fun () ->
                     reconcileSize ()
                     publishAvatar ()
+
+            ui.UserActivity <- fun () -> avatar |> Option.iter (fun (view, _) -> view.NotifyUserActivity())
+
+            ui.FrameDrawn <-
+                fun cells ->
+                    avatar
+                    |> Option.iter (fun (view, _) ->
+                        view.PublishScrims(cells.Width, cells.Height, cells.GraphicsScrims))
 
             ui.FrameCompleted <- fun timing -> avatar |> Option.iter (fun (value, _) -> value.FrameCompleted timing)
 
@@ -859,6 +884,8 @@ module internal TerminalClientRuntime =
                     |> Option.iter (fun problem ->
                         clearAvatar ()
                         act (ClientAction.DisableAvatar problem))
+
+                    ui.Theme <- TerminalTheme.theme (framePalette ())
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets

@@ -138,6 +138,7 @@
     <Compile Include="Tui/Panels/RenamePanel.fs" />
     <Compile Include="Tui/Panels/SessionsPanel.fs" />
     <Compile Include="Tui/Panels/HistorySearchPanel.fs" />
+    <Compile Include="Tui/Panels/PromptHistoryPanel.fs" />
     <Compile Include="Tui/Panels/SettingsPanel.fs" />
     <Compile Include="Tui/Panels/PathPickerPanel.fs" />
     <Compile Include="Tui/Panels/RewindPanel.fs" />

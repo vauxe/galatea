@@ -25,11 +25,12 @@ module CommandAvailability =
         | ClientAction.Quit
         | ClientAction.NewSession _
         | ClientAction.OpenPanel PanelKind.Settings
-        | ClientAction.OpenAvatarSettings
+        | ClientAction.OpenAvatarSettings _
         | ClientAction.SetShellMode _
         | ClientAction.OpenPanel PanelKind.Help
         | ClientAction.OpenPanel PanelKind.Status
         | ClientAction.OpenPanel PanelKind.Notice -> None
+        | ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir) when view.session.IsNone -> None
         | ClientAction.ForkConversation when view.session.IsNone -> Some "Send a message before creating a fork."
         | ClientAction.CopyLatest ->
             if
@@ -43,13 +44,13 @@ module CommandAvailability =
             if ClientState.hasQuestions state then
                 None
             else
-                Some "There is no unanswered question or unconfirmed answer in this Session."
-        | _ when needsSession && view.session.IsNone -> Some "Send the first message to create this Session."
+                Some "No question needs your attention."
+        | _ when needsSession && view.session.IsNone -> Some "Send a message to start this chat."
         | _ when
             controlsSession
             && (ClientState.selectedSession state
                 |> Option.exists (fun session -> session.state = SessionRunState.Closed))
             ->
             Some "This Session has ended."
-        | _ when not state.connected -> Some "Reconnect to the backend first."
+        | _ when not state.connected -> Some "Reconnect first."
         | _ -> None

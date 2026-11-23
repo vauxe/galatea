@@ -1,6 +1,5 @@
 namespace Galatea.Tui
 
-open System.IO
 open Galatea.Terminal
 
 open PanelControls
@@ -30,24 +29,61 @@ module internal PathPickerPanel =
             renderDispatch frame (ClientAction.PathPicker action)
 
         let rows =
-            PathPicker.rows (ClientEditors.pageText panel PanelField.PathFilter "") picker
+            PathPicker.tree (ClientEditors.pageText panel PanelField.PathFilter "") picker
             |> List.toArray
-
-        let selected =
-            panel.listSelections.TryFind PathPicker.listKey
-            |> Option.bind (fun path -> rows |> Array.tryFind (fun row -> row.entry.path = path))
-            |> Option.orElseWith (fun () -> Array.tryHead rows)
 
         let control button title enabled action =
             if enabled then
                 renderButton frame button title (fun () -> dispatch action)
             else
                 renderMenuHint frame ("[" + title + "]")
+                |> Ui.key (PanelControlKey.button panel.name button)
                 |> Ui.fixedWidth (TextWidth.measure title + 2)
 
         let busy = picker.reading.IsSome
         let root = picker.root
         let folder = picker.target.kind = PathPickerKind.Folder
+
+        let actionBar compact =
+            let toggle button active onLabel offLabel action =
+                control button (if active then onLabel else offLabel) true action
+                |> Ui.fixedWidth (max (TextWidth.measure onLabel) (TextWidth.measure offLabel) + 2)
+
+            [ yield control PanelButton.PathHome "Home" true PathPickerAction.Home
+
+              if folder then
+                  let title = if compact then "Select folder" else "Select this folder"
+
+                  yield
+                      control PanelButton.PathSelectFolder title (not busy && root.IsSome) PathPickerAction.SelectFolder
+
+              if picker.target.clearable then
+                  yield control PanelButton.PathClear "Clear" true PathPickerAction.Clear
+
+              let hide, show =
+                  if compact then
+                      "Dots−", "Dots+"
+                  else
+                      "Hide dotfiles", "Show dotfiles"
+
+              yield toggle PanelButton.PathHidden picker.showHidden hide show PathPickerAction.ToggleHidden
+
+              if not folder then
+                  let matching, all =
+                      if compact then
+                          "Match", "All"
+                      else
+                          "Matching files", "All files"
+
+                  yield toggle PanelButton.PathAllFiles picker.showAllFiles matching all PathPickerAction.ToggleAllFiles ]
+
+        let controls = actionBar false
+
+        let bar =
+            if List.sumBy UiMeasure.width controls + controls.Length - 1 <= frame.width then
+                buttons controls
+            else
+                Ui.horizontal (actionBar true)
 
         let status =
             if busy then
@@ -59,7 +95,7 @@ module internal PathPickerPanel =
                 sprintf
                     "Listing truncated to %d entries per folder. Enter a path to jump directly."
                     PathPicker.maximumEntries
-            elif rows.Length = 0 && root.IsSome then
+            elif root.IsSome && (rows |> Array.forall ((=) PathTreeItem.Parent)) then
                 "No entries match."
             else
                 match picker.target.kind with
@@ -85,64 +121,7 @@ module internal PathPickerPanel =
                   (ClientEditors.pageEditor panel PanelField.PathFilter "")
                   (fun editor -> renderChangePage frame (PanelAction.SetField(PanelField.PathFilter, editor)))
 
-          yield
-              buttons
-                  [ control PanelButton.PathBack "Back" (not picker.back.IsEmpty) PathPickerAction.Back
-                    control PanelButton.PathForward "Forward" (not picker.forward.IsEmpty) PathPickerAction.Forward
-                    control
-                        PanelButton.PathParent
-                        "Parent"
-                        (root
-                         |> Option.exists (fun listing -> Path.GetDirectoryName listing.directory <> null))
-                        PathPickerAction.Parent
-                    control PanelButton.PathHome "Home" true PathPickerAction.Home ]
-
-          yield
-              buttons
-                  [ if folder then
-                        yield
-                            control
-                                PanelButton.PathSelectFolder
-                                "Select this folder"
-                                (not busy && root.IsSome)
-                                PathPickerAction.SelectFolder
-
-                    if picker.target.clearable then
-                        let title =
-                            if PathPicker.motion picker.target.field then
-                                "Clear (off)"
-                            else
-                                "Clear"
-
-                        yield control PanelButton.PathClear title true PathPickerAction.Clear
-
-                    if PathPicker.motion picker.target.field then
-                        yield control PanelButton.PathAuthored "Authored (PMX physics)" true PathPickerAction.Authored ]
-
-          yield
-              buttons
-                  [ yield
-                        control
-                            PanelButton.PathHidden
-                            (if picker.showHidden then
-                                 "Hide dotfiles"
-                             else
-                                 "Show dotfiles")
-                            true
-                            PathPickerAction.ToggleHidden
-                        |> Ui.fixedWidth (TextWidth.measure "Show dotfiles" + 2)
-
-                    if not folder then
-                        yield
-                            control
-                                PanelButton.PathAllFiles
-                                (if picker.showAllFiles then
-                                     "Matching files"
-                                 else
-                                     "All files")
-                                true
-                                PathPickerAction.ToggleAllFiles
-                            |> Ui.fixedWidth (TextWidth.measure "Matching files" + 2) ]
+          yield bar
 
           yield
               match panel.notice with
@@ -156,24 +135,31 @@ module internal PathPickerPanel =
           if rows.Length > 0 then
               yield
                   rows
-                  |> Array.map (fun row ->
-                      row.entry.path, label folder row, (fun () -> dispatch (PathPickerAction.Activate row.entry.path)))
+                  |> Array.map (fun item ->
+                      let name, action =
+                          match item with
+                          | PathTreeItem.Parent -> "../", PathPickerAction.Parent
+                          | PathTreeItem.Entry row -> label folder row, PathPickerAction.Activate row.entry.path
+
+                      PathPicker.treeKey item, name, (fun () -> dispatch action))
                   |> Array.toList
-                  |> renderPathTree frame
+                  |> renderList frame
                   |> Ui.bind (fun bindings ->
                       let current () =
                           bindings.SelectedListIndex()
                           |> Option.bind (fun index -> Array.tryItem index rows)
+                          |> Option.bind (function
+                              | PathTreeItem.Parent -> None
+                              | PathTreeItem.Entry row -> Some row)
 
-                      let operate keys action =
-                          for key in keys do
-                              TerminalKeys.bindPress bindings (KeyPress.Of key) (fun () ->
-                                  current () |> Option.iter (action >> dispatch))
+                      let operate key action =
+                          TerminalKeys.bindPress bindings (KeyPress.Of key) (fun () ->
+                              current () |> Option.iter (action >> dispatch))
 
-                      operate [ Key.Right ] (fun row -> PathPickerAction.Expand row.entry.path)
-                      operate [ Key.Left ] (fun row -> PathPickerAction.Collapse row.entry.path)
+                      operate Key.Right (fun row -> PathPickerAction.Expand row.entry.path)
+                      operate Key.Left (fun row -> PathPickerAction.Collapse row.entry.path)
 
-                      operate [ Key.Space ] (fun row ->
+                      operate Key.Space (fun row ->
                           if row.expanded then
                               PathPickerAction.Collapse row.entry.path
                           else
@@ -182,26 +168,4 @@ module internal PathPickerPanel =
                       TerminalKeys.bindPress bindings (KeyPress.Of Key.Backspace) (fun () ->
                           dispatch PathPickerAction.Parent))
 
-          for row in Option.toList selected do
-              let file = row.entry.kind = PathEntryKind.File
-
-              if not (folder && file) then
-                  yield
-                      buttons
-                          [ yield
-                                control
-                                    PanelButton.PathActivate
-                                    (if file then "Choose file" else "Open folder")
-                                    (not busy)
-                                    (PathPickerAction.Activate row.entry.path)
-
-                            if row.entry.kind = PathEntryKind.Directory then
-                                let title, action =
-                                    if row.expanded then
-                                        "Collapse", PathPickerAction.Collapse row.entry.path
-                                    else
-                                        "Expand", PathPickerAction.Expand row.entry.path
-
-                                yield control PanelButton.PathExpand title (not busy) action ]
-
-          yield renderMenuHint frame "Enter open/choose · ←→ branches · Alt+←/→ history · Esc cancel" ]
+          yield renderMenuHint frame "Enter open/choose · .. or Backspace parent · ←→ expand · Esc cancel" ]

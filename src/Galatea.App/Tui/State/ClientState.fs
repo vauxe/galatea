@@ -132,6 +132,9 @@ module internal ClientState =
 
     let conversation state = state.conversations[state.selected]
 
+    let panelFree (state: ClientSnapshot) =
+        state.panel.IsNone && state.interaction.omniPalette.IsNone
+
     let gitBranch state =
         let view = conversation state
 
@@ -352,9 +355,6 @@ module internal ClientState =
         (selectedSession state |> Option.bind _.question |> Option.isSome)
         || not (pendingAnswers state).IsEmpty
 
-    let private nonempty text =
-        if String.IsNullOrEmpty text then None else Some text
-
     let historyRequest query state : HistoryRead =
         { session = (conversation state).session |> Option.defaultValue ""
           view = HistoryReadView.Conversation query }
@@ -369,15 +369,26 @@ module internal ClientState =
                    |> Option.exists (fun view -> view.session.IsNone && view.workdir = directory))
            | _ -> false
 
-    let sessionQuery (panel: ClientPanel) =
-        let model = panel.sessions |> Option.defaultValue SessionBrowserState.Empty
+    let sessionQueryText panel =
+        (ClientEditors.pageText panel PanelField.SessionQuery "").Trim()
 
+    let sessionQuery (panel: ClientPanel) =
         { SessionsQuery.empty with
             include_ended = true
-            attention_only = model.attentionOnly
-            query = Some(ClientEditors.pageText panel PanelField.SessionQuery "")
-            directory = nonempty (ClientEditors.pageText panel PanelField.DirectoryFilter "")
-            state = model.stateFilter }
+            attention_only = panel.sessions |> Option.exists _.attentionOnly
+            query = Some(sessionQueryText panel) }
+
+    let sessionSearchMatches query (entry: SessionListEntry) (state: ClientSnapshot) =
+        let snapshot =
+            state.sessions.TryFind entry.snapshot.session
+            |> Option.defaultValue entry.snapshot
+
+        SessionSnapshot.matchesQuery query snapshot
+
+    let sessionSearchCursor (panel: ClientPanel) (browser: SessionBrowserState) =
+        match browser.page with
+        | Some(query, page) when panel.request.IsNone && query = sessionQueryText panel -> page.cursor
+        | _ -> None
 
     let controlRequest create state =
         let target = (conversation state).session |> Option.defaultValue state.selected
@@ -625,6 +636,21 @@ module internal ClientState =
         |> List.distinct
         |> List.toArray
 
+    let promptHistoryList =
+        { panel = PanelKind.PromptHistory
+          slot = PanelListSlot.Main }
+
+    let promptHistory (panel: ClientPanel) state =
+        let query = (ClientEditors.pageText panel PanelField.PromptHistoryQuery "").Trim()
+
+        inputHistory (conversation state).shellMode state
+        |> Array.filter (fun prompt -> prompt.Contains(query, StringComparison.OrdinalIgnoreCase))
+
+    let selectedPrompt (panel: ClientPanel) (prompts: string array) =
+        panel.listSelections.TryFind promptHistoryList
+        |> Option.bind (fun saved -> prompts |> Array.tryFindIndex ((=) saved))
+        |> Option.defaultValue 0
+
     let inputNavigation direction state =
         let shell = (conversation state).shellMode
         let key = (EditorKey.composer state.selected shell)
@@ -800,7 +826,7 @@ module internal ClientState =
             state, []
         | Some _ when not state.connected ->
             { state with
-                feedback = localFeedback ClientOperation.SessionMetadata "Reconnect to load Session metadata." state },
+                feedback = localFeedback ClientOperation.SessionMetadata "Reconnect to load chat details." state },
             []
         | Some _ when hasPendingMetadata (Some state.selected) state -> state, []
         | Some session -> requestSessionMetadata initiatedByUser state.selected session state
@@ -905,17 +931,9 @@ module internal ClientState =
 
 /// Leaving a background host while work runs offers to keep that work or stop it first.
 module internal LeaveChoices =
-    let keep = "Keep running in background"
-    let stop = "Stop work and leave"
-
-    /// Sessions whose work runs in the attached shared host, including work other windows started there. Sessions
-    /// another host runs are not this host's to stop.
-    let running (state: ClientSnapshot) =
+    let hasRunningWork (state: ClientSnapshot) =
         match state.host |> Option.map _.mode with
         | Some HostMode.Shared ->
             state.sessions
-            |> Map.toList
-            |> List.map snd
-            |> List.filter (fun session -> session.state = SessionRunState.Running && session.owner_host.IsNone)
-            |> List.sortBy _.session
-        | _ -> []
+            |> Map.exists (fun _ session -> session.state = SessionRunState.Running && session.owner_host.IsNone)
+        | _ -> false

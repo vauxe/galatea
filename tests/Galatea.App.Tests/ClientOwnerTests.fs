@@ -108,7 +108,7 @@ let tests =
                   use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
                   let firstRead, firstCanceled = completion (), completion ()
                   let lastRead, lastCanceled = completion (), completion ()
-                  let directory = Path.GetTempPath()
+                  let directory = Path.Combine(Path.GetTempPath(), "galatea-owner-picker")
 
                   let folder =
                       { path = Path.Combine(directory, "assets")
@@ -122,7 +122,7 @@ let tests =
                         kind = PathEntryKind.File
                         hidden = false }
 
-                  let listing entries =
+                  let listing directory entries =
                       Ok(
                           PathPickerReadResult.Directory(
                               { directory = directory
@@ -144,7 +144,7 @@ let tests =
 
                       canceled.SetResult()
                       token.ThrowIfCancellationRequested()
-                      listing []
+                      listing directory []
 
                   let mutable visits = 0
 
@@ -156,8 +156,8 @@ let tests =
 
                           match visits with
                           | 1 -> raise (Security.SecurityException("fixture rejected metadata access"))
-                          | 2 -> listing []
-                          | _ -> listing [ folder; file ]
+                          | _ -> listing folder.path []
+                      | PathPickerRead.List path when path = directory -> listing directory [ folder; file ]
                       | PathPickerRead.List _ -> blockingRead token lastRead lastCanceled
                       | _ -> failtestf "Unexpected request %A" request
 
@@ -188,11 +188,13 @@ let tests =
                           return positions
                       }
 
-                  do! act ClientAction.OpenAvatarSettings
+                  do! act (ClientAction.OpenAvatarSettings AvatarSettingField.Model)
                   do! act (ClientAction.BrowseSetting field)
                   do! firstRead.Task.WaitAsync deadline.Token
                   do! shown "Reading local filesystem"
                   let! loading = bounds ()
+
+                  Expect.equal (loading |> Array.map _.Y |> Set.ofArray |> Set.count) 1 "controls share one row"
 
                   do! browse PathPickerAction.Home
                   do! firstCanceled.Task.WaitAsync deadline.Token
@@ -205,17 +207,22 @@ let tests =
                   let! empty = bounds ()
                   Expect.equal empty loading "empty and loading states use the same control bounds"
 
-                  do!
-                      terminal.WaitForFocusedMetric(
-                          PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter,
-                          deadline.Token
-                      )
+                  let tree = PathPicker.listKey.terminalKey
+                  do! terminal.WaitForFocusedMetric(tree, deadline.Token)
+                  Expect.equal terminal.FocusedListItem (Some "../") "an empty directory selects its parent row"
+                  let! parentRow = terminal.WaitForBounds(tree, deadline.Token)
+                  let x, y = parentRow.X + 1, parentRow.Y + 1
+                  client.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                  do! shown "avatar.pmx"
+                  do! terminal.WaitForFocusedMetric(tree, deadline.Token)
+                  let! populated = bounds ()
+                  Expect.equal populated loading "clicking the parent opens its listing without moving the action bar"
 
                   do! browse PathPickerAction.Home
+                  do! shown "No entries match."
+                  Expect.equal terminal.FocusedListItem (Some "../") "empty navigation selects the parent again"
+                  client.Push "\r"
                   do! shown "avatar.pmx"
-                  do! terminal.WaitForFocusedMetric(PathPicker.listKey.terminalKey, deadline.Token)
-                  let! populated = bounds ()
-                  Expect.equal populated loading "the added tree and selection actions leave control bounds unchanged"
 
                   do! browse PathPickerAction.ToggleHidden
                   do! browse PathPickerAction.ToggleAllFiles
@@ -242,7 +249,7 @@ let tests =
                   do! lastRead.Task.WaitAsync deadline.Token
                   do! act ClientAction.ClosePanel
                   do! lastCanceled.Task.WaitAsync deadline.Token
-                  do! shown "Disabled · Press Enter on Model"
+                  do! shown "Choose a PMX model"
               }
 
           testCaseTask "unexpected preference save failures release the pending edit and allow retry"
@@ -271,7 +278,7 @@ let tests =
 
                   do!
                       client.Invoke(fun run ->
-                          run.Act ClientAction.OpenAvatarSettings
+                          run.Act(ClientAction.OpenAvatarSettings AvatarSettingField.Model)
                           run.Act(ClientAction.UpdatePanel(PanelOwner.Active, PanelAction.EditSetting(field, model))))
 
                   for _ in 1..2 do
@@ -321,8 +328,7 @@ let tests =
                       [ PanelKind.Settings, PanelField.SettingsFilter
                         PanelKind.Search, PanelField.Query
                         PanelKind.Tools, PanelField.CapabilityQuery
-                        PanelKind.Sessions, PanelField.SessionQuery
-                        PanelKind.Sessions, PanelField.DirectoryFilter ] do
+                        PanelKind.Sessions, PanelField.SessionQuery ] do
                       for key in [ "\u001b"; "\u0003" ] do
                           do! client.Invoke(fun run -> run.Act(ClientAction.OpenPanel kind))
                           do! client.Focus(PanelControlKey.entry kind field)

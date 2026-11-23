@@ -30,6 +30,11 @@ type AvatarRenderMode =
     | Graphics
     | Sixel
 
+[<RequireQualifiedAccess>]
+type AvatarPresence =
+    | Awake
+    | Sleeping
+
 type SceneState =
     { Time: float
       Yaw: float32
@@ -39,10 +44,67 @@ type SceneState =
       Composition: Composition
       Action: Action
       ActionStart: float
+      Presence: AvatarPresence
+      PresenceStart: float
+      PresenceFrom: float32
       Expression: Expression
       SpeakingUntil: float
       Gaze: Vector2
       Mode: AvatarRenderMode }
+
+module SceneState =
+    let private nodDuration = 2.5
+
+    let internal smoothStep (value: float32) =
+        let u = Math.Clamp(value, 0.f, 1.f)
+        u * u * (3.f - 2.f * u)
+
+    let internal actionEndsAt (state: SceneState) =
+        match state.Action with
+        | Action.Idle -> Double.NegativeInfinity
+        | Action.Dance -> Double.PositiveInfinity
+        | Action.Wave -> state.ActionStart + 4.
+        | Action.Nod -> state.ActionStart + nodDuration
+
+    let internal actionWeight (state: SceneState) =
+        let elapsed = float32 (state.Time - state.ActionStart)
+
+        let envelope duration =
+            Math.Clamp(elapsed / 0.35f, 0.f, 1.f)
+            * Math.Clamp((duration - elapsed) / 0.5f, 0.f, 1.f)
+
+        match state.Action with
+        | Action.Idle
+        | Action.Dance -> 0.f
+        | Action.Wave -> envelope 3.8f
+        | Action.Nod -> envelope (float32 nodDuration) |> smoothStep
+
+module AvatarPresence =
+    let internal wakeSettlesAfter = 1.25
+
+    let internal atTime time sleepAt (state: SceneState) =
+        if state.Presence = AvatarPresence.Awake && time >= sleepAt then
+            { state with
+                Time = time
+                Presence = AvatarPresence.Sleeping
+                PresenceStart = sleepAt
+                PresenceFrom = 0.f }
+        else
+            { state with Time = time }
+
+    let internal elapsed (state: SceneState) =
+        float32 (max 0. (state.Time - state.PresenceStart))
+
+    let sleepWeight (state: SceneState) =
+        let seconds = elapsed state
+
+        match state.Presence with
+        | AvatarPresence.Sleeping ->
+            state.PresenceFrom
+            + (1.f - state.PresenceFrom) * SceneState.smoothStep (seconds / 2.4f)
+        | AvatarPresence.Awake ->
+            let remaining = 1.f - min 1.f (seconds / 1.15f)
+            state.PresenceFrom * remaining * remaining * remaining
 
 module CameraInput =
     let private pitchLimit = 89.f * MathF.PI / 180.f

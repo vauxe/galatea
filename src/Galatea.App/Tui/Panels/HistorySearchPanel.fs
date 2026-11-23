@@ -57,7 +57,7 @@ module internal HistorySearchPanel =
                               | Some record ->
                                   dispatch (ClientAction.RevealSearchResult(HistoryTarget.displayed record result.id))
                               | None ->
-                                  dispatch (ClientAction.Notice "This search result has no retained record identity."))
+                                  dispatch (ClientAction.Notice "The full message for this result is unavailable."))
                   ))
 
               for cursor in page |> Option.bind _.cursor |> Option.toList do

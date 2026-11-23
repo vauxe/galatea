@@ -94,7 +94,7 @@ let private stubFocusControl () =
 
 let private renderStageBuffer (avatar: AvatarView) width height (palette: TerminalPalette) =
     let element =
-        avatar.RenderStage(width, height, AvatarInteraction.create avatar.Options, ignore, ignore, ignore, palette)
+        avatar.RenderBackdrop(width, height, AvatarInteraction.create avatar.Options, ignore, palette)
 
     let buffer = CellBuffer(width, height)
 
@@ -106,7 +106,7 @@ let private renderStageBuffer (avatar: AvatarView) width height (palette: Termin
 
     match element.Node with
     | Canvas spec -> spec.Draw(Painter(buffer, bounds, bounds))
-    | _ -> failtest "Expected AvatarView.RenderStage to return a Canvas element"
+    | _ -> failtest "Expected AvatarView.RenderBackdrop to return a Canvas element"
 
     seq {
         for y in 0 .. height - 1 do
@@ -282,24 +282,25 @@ let tests =
                         (buffer[1, 0].Style.Attributes.HasFlag TextAttributes.Dim)
                         "CellBuffer.Dim marks Default/Indexed cells with TextAttributes.Dim"
 
-                testCase "top ribbon horizon gauge zero-state silence and zero USD"
+                testCase "horizon gauge, context badges, and token budgets"
                 <| fun () ->
                     let palette = TerminalTheme.createForBackground (Some(18uy, 20uy, 26uy))
 
                     let idleZero =
                         makeState (makeSession SessionRunState.Idle 0L None (Some 500000L) (Some 850L) 1000L) []
 
-                    let ribbon = ClientChrome.topRibbonSpans palette 96 idleZero |> spanText
                     let horizon = ClientChrome.horizonSpans palette 96 0 false idleZero |> spanText
 
-                    Expect.stringContains ribbon "◇ Alpha task" "top ribbon displays VFD emblem and session identity"
-                    Expect.stringContains ribbon "project" "top ribbon displays project directory"
+                    Expect.stringContains horizon "Alpha task" "the Session title fits in the horizon"
+
+                    Expect.stringContains
+                        (ClientBottomPane.supporting 80 idleZero).text
+                        "project"
+                        "footer displays workspace folder"
 
                     Expect.isFalse
-                        (ribbon.Contains("Idle", StringComparison.OrdinalIgnoreCase))
-                        "top ribbon is silent when idle"
-
-                    Expect.isFalse (ribbon.Contains("$", StringComparison.Ordinal)) "top ribbon emits no USD"
+                        (horizon.Contains("Idle", StringComparison.OrdinalIgnoreCase))
+                        "horizon is silent when idle"
 
                     Expect.stringContains horizon "85%" "horizon renders context gauge percentage"
 
@@ -322,9 +323,9 @@ let tests =
                             sessions = idleZero.sessions.Add("child-01", childSession) }
 
                     Expect.stringContains
-                        (ClientChrome.topRibbonSpans palette 120 withSubagent |> spanText)
+                        (ClientChrome.horizonSpans palette 120 0 false withSubagent |> spanText)
                         "◈ 1 subagent"
-                        "top ribbon surfaces active child Session count"
+                        "horizon surfaces active child Session count"
 
                     Expect.isFalse
                         (horizon.Contains("0 tok", StringComparison.Ordinal))
@@ -362,8 +363,8 @@ let tests =
                                 head = Some "unread" }
                             []
 
-                    let gapRibbon = ClientChrome.topRibbonSpans palette 96 historyGap |> spanText
-                    Expect.stringContains gapRibbon "History gap" "top ribbon shows history sync gap badge"
+                    let gapHorizon = ClientChrome.horizonSpans palette 96 0 false historyGap |> spanText
+                    Expect.stringContains gapHorizon "History gap" "horizon shows history sync gap badge"
 
                     let noEffortSession = makeSession SessionRunState.Idle 0L None None None 1000L
 

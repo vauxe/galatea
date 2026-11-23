@@ -316,12 +316,7 @@ module internal Listing =
         && (query.state |> Option.forall ((=) snapshot.state))
         && (not query.attention_only || row.priority = 0L)
         && (query.query
-            |> Option.forall (fun wanted ->
-                [ defaultArg snapshot.title ""
-                  snapshot.preview
-                  snapshot.session
-                  snapshot.selector ]
-                |> List.exists (fun value -> value.Contains(wanted, StringComparison.OrdinalIgnoreCase))))
+            |> Option.forall (fun text -> SessionSnapshot.matchesQuery text snapshot))
 
     /// A page of matching Sessions: those needing attention first, then the most recently active.
     let page (query: SessionsQuery) (rows: SessionRow list) =

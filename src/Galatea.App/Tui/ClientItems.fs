@@ -78,15 +78,15 @@ type ItemState =
         | ItemState.None -> ""
         | ItemState.Complete -> "complete"
         | ItemState.Returned -> "returned"
-        | ItemState.Admitted -> "admitted"
+        | ItemState.Admitted -> "queued"
         | ItemState.Included -> "included"
         | ItemState.Running -> "running"
         | ItemState.Streaming -> "streaming"
         | ItemState.Sending -> "sending"
         | ItemState.Sharing -> "sharing"
         | ItemState.Shared -> "shared"
-        | ItemState.LocalOnly -> "local_only"
-        | ItemState.NotShared -> "not_shared"
+        | ItemState.LocalOnly -> "local only"
+        | ItemState.NotShared -> "not shared"
         | ItemState.Unconfirmed -> "unconfirmed"
         | ItemState.Interrupted -> "interrupted"
         | ItemState.Failed -> "failed"
@@ -115,9 +115,9 @@ type CallRunState =
 
     member this.key =
         match this with
-        | CallRunState.Admitted -> "admitted"
+        | CallRunState.Admitted -> "queued"
         | CallRunState.Running -> "running"
-        | CallRunState.Settled -> "settled"
+        | CallRunState.Settled -> "finished"
         | CallRunState.Blocked -> "blocked"
 
 [<RequireQualifiedAccess>]

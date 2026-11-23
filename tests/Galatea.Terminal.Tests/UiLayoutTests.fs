@@ -52,6 +52,7 @@ let tests =
                             { Items = [ "› … literal" ]
                               ValueColumns = []
                               SectionHeaders = Set.empty
+                              Dividers = Set.empty
                               ActivateOnClick = true
                               ActiveWhenUnfocused = false
                               ViewKey = None
@@ -69,6 +70,7 @@ let tests =
                         { Items = [ for index in 0..19 -> string index ]
                           ValueColumns = []
                           SectionHeaders = Set.empty
+                          Dividers = Set.empty
                           ActivateOnClick = true
                           ActiveWhenUnfocused = false
                           ViewKey = Some page
@@ -99,19 +101,13 @@ let tests =
 
                     Expect.equal (firstRow Theme.Plain 7 1 "" text) "中👍🏽ab…" "normal marker uses one cell"
 
-                testCase "scrolling up reveals preceding section headers as space permits"
+                testCase "list dividers fill the row with the border style even under the pointer"
                 <| fun () ->
                     let spec =
-                        { Items =
-                            [ "Assets"
-                              "Shared settings"
-                              "Model"
-                              "Materials"
-                              "Motion"
-                              "Font"
-                              "Layout" ]
+                        { Items = [ "Session"; "Model"; ""; "Global"; "Provider" ]
                           ValueColumns = []
-                          SectionHeaders = set [ 0; 1 ]
+                          SectionHeaders = set [ 0; 3 ]
+                          Dividers = set [ 2 ]
                           ActivateOnClick = true
                           ActiveWhenUnfocused = false
                           ViewKey = None
@@ -119,7 +115,68 @@ let tests =
                           OnFocus = ignore
                           OnActivate = ignore }
 
-                    for height in [ 1; 2; 3 ] do
+                    let bounds = { X = 0; Y = 0; Width = 16; Height = 5 }
+                    let list = Ui.listBox spec |> Ui.key "list"
+                    let arranged = UiLayout.arrange UiViewState.Empty "list" list bounds bounds
+                    let state = UiPrepare.update UiViewState.Empty arranged
+
+                    let theme =
+                        { Theme.Plain with
+                            Border = Style.foreground (Indexed 3uy)
+                            Accent = Style.foreground (Indexed 6uy) }
+
+                    let inherited = Style.Default |> Style.withBackground (Indexed 0uy)
+                    let buffer = CellBuffer(bounds.Width, bounds.Height)
+                    let focus = HashSet<Arranged>(HashIdentity.Reference)
+                    let hover = ValueSome(struct (4, 2))
+
+                    UiDraw.draw theme state "list" focus hover inherited buffer arranged |> ignore
+
+                    Expect.isFalse (spec.IsSelectable 2) "a divider cannot be selected"
+                    Expect.isFalse (spec.IsSelectable 3) "a heading cannot be selected"
+                    Expect.equal (state.ListIndex("list", spec)) 1 "selection falls back to the first item"
+                    Expect.equal (buffer.RowText 2) (String.replicate bounds.Width "─") "the rule has no row marker"
+
+                    for x = 0 to bounds.Width - 1 do
+                        Expect.equal
+                            buffer[x, 2].Style
+                            (theme.Border |> Style.withBackground inherited.Background)
+                            "each divider cell uses the inherited border style"
+
+                    Expect.equal ((buffer.RowText 3).TrimEnd()) "  Global" "the heading keeps its label"
+
+                    Expect.equal
+                        buffer[2, 3].Style
+                        (theme.Accent
+                         |> Style.withBackground inherited.Background
+                         |> Style.withAttributes TextAttributes.Bold)
+                        "the heading keeps its bold accent"
+
+                testCase "scrolling up reveals headings before the selection and stops at a divider"
+                <| fun () ->
+                    let spec =
+                        { Items =
+                            [ "Session"
+                              "Working directory"
+                              ""
+                              "Assets"
+                              "Shared settings"
+                              "Model"
+                              "Materials"
+                              "Motion"
+                              "Font"
+                              "Layout" ]
+                          ValueColumns = []
+                          SectionHeaders = set [ 0; 3; 4 ]
+                          Dividers = set [ 2 ]
+                          ActivateOnClick = true
+                          ActiveWhenUnfocused = false
+                          ViewKey = None
+                          Selected = 5
+                          OnFocus = ignore
+                          OnActivate = ignore }
+
+                    for height in [ 1; 2; 3; 4 ] do
                         let bounds =
                             { X = 0
                               Y = 0
@@ -131,18 +188,18 @@ let tests =
                         let prepare state =
                             UiLayout.arrange state "list" list bounds bounds |> UiPrepare.update state
 
-                        let movedDown, _ = UiViewState.Empty.MoveList("list", spec, 6)
+                        let movedDown, _ = UiViewState.Empty.MoveList("list", spec, 9)
                         let scrolled = prepare movedDown
-                        Expect.isGreaterThan scrolled.Scrolls["list"] 2 "both section headers are offscreen"
-                        let movedUp, _ = scrolled.MoveList("list", spec, 2)
+                        Expect.isGreaterThan scrolled.Scrolls["list"] 5 "both section headers are offscreen"
+                        let movedUp, _ = scrolled.MoveList("list", spec, 5)
                         let restored = prepare movedUp
 
                         Expect.equal
                             restored.Scrolls["list"]
-                            (3 - height)
-                            "reveal all headers that fit with the selection"
+                            (max 3 (6 - height))
+                            "reveal the headings that fit with the selection"
 
-                        Expect.equal (restored.ListIndex("list", spec)) 2 "the setting remains selected"
+                        Expect.equal (restored.ListIndex("list", spec)) 5 "the setting remains selected"
 
                 testCase "a clipped editor placeholder keeps a contiguous prefix of whole graphemes"
                 <| fun () ->

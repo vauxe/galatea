@@ -25,7 +25,26 @@ module internal ClientPathPicker =
         [ ClientEffect.ReadPathPicker(id, read) ]
 
     let openSetting field (state: ClientSnapshot) =
+        let workdir = (ClientState.conversation state).workdir
+
+        let openPicker target current version state =
+            let picker =
+                { target = target
+                  settingsVersion = version
+                  root = None
+                  back = []
+                  forward = []
+                  expanded = Map.empty
+                  reading = None
+                  showHidden = false
+                  showAllFiles = false }
+
+            let next = ClientPanels.openPanel (PanelState.PathPicker picker) state
+            let read = PathPickerRead.Start(target.kind, current, workdir)
+            request (PathTravel.Open None) read picker next
+
         match state.panel, PathPickerTarget.tryCreate field, field with
+        | None, Some target, PanelField.Session SettingField.Workdir -> openPicker target workdir "" state
         | Some { state = PanelState.Settings(settings, _, _) }, Some _, PanelField.Default _ when
             settings |> Option.forall (fun settings -> settings.version = "")
             ->
@@ -38,47 +57,24 @@ module internal ClientPathPicker =
         | Some({ state = PanelState.Settings _ } as origin), Some target, _ ->
             let setting =
                 match field with
-                | PanelField.Session SettingField.Workdir -> Some((ClientState.conversation state).workdir, None)
+                | PanelField.Session SettingField.Workdir -> Some workdir
                 | PanelField.Default setting when not (ClientRequests.savingDefaults state) ->
-                    Some(SettingFields.savedField setting origin.settings, None)
-                | PanelField.Avatar setting when state.preferencesPending.IsNone ->
-                    let avatar = state.preferences.avatar
-
-                    let model =
-                        if setting = AvatarSettingField.Model then
-                            None
-                        else
-                            avatar |> Option.map _.Model
-
-                    Some(AvatarSettingFields.rawValue setting avatar, model)
+                    Some(SettingFields.savedField setting origin.settings)
+                | PanelField.Avatar AvatarSettingField.Model when state.preferencesPending.IsNone ->
+                    Some(AvatarSettingFields.rawValue AvatarSettingField.Model state.preferences.avatar)
                 | _ -> None
 
             match setting with
-            | Some(current, model) ->
-                let picker =
-                    { target = target
-                      settingsVersion = origin.settings |> Option.map _.version |> Option.defaultValue ""
-                      root = None
-                      back = []
-                      forward = []
-                      expanded = Map.empty
-                      reading = None
-                      showHidden = false
-                      showAllFiles = false }
-
+            | Some current ->
                 let originKey =
                     { panel = origin.name
                       slot = PanelListSlot.SettingsFields }
 
-                let next =
-                    state
-                    |> ClientPanelUpdate.update PanelOwner.Active (PanelAction.SelectList(originKey, field.key))
-                    |> ClientPanels.openPanel (PanelState.PathPicker picker)
+                let version = origin.settings |> Option.map _.version |> Option.defaultValue ""
 
-                let read =
-                    PathPickerRead.Start(target.kind, current, model, (ClientState.conversation state).workdir)
-
-                request (PathTravel.Open None) read picker next
+                state
+                |> ClientPanelUpdate.update PanelOwner.Active (PanelAction.SelectList(originKey, field.key))
+                |> openPicker target current version
             | None -> state, []
         | _ -> state, []
 
@@ -121,7 +117,6 @@ module internal ClientPathPicker =
                     state,
                 []
             | PathPickerAction.Clear when picker.target.clearable -> apply picker "" state
-            | PathPickerAction.Authored when PathPicker.motion picker.target.field -> apply picker "authored" state
             | PathPickerAction.Home -> request (PathTravel.Open None) PathPickerRead.Home picker state
             | PathPickerAction.SubmitInput ->
                 let input = (editor panel).Trim()
@@ -139,12 +134,9 @@ module internal ClientPathPicker =
                 | location :: _ -> openDirectory PathTravel.Forward location.directory picker state
                 | [] -> unchanged
             | PathPickerAction.Parent ->
-                match picker.root with
-                | Some root ->
-                    match Path.GetDirectoryName root.directory |> Option.ofObj with
-                    | Some parent -> openDirectory (PathTravel.Open(Some root.directory)) parent picker state
-                    | None -> unchanged
-                | None -> unchanged
+                match picker.root, PathPicker.parentDirectory picker with
+                | Some root, Some parent -> openDirectory (PathTravel.Open(Some root.directory)) parent picker state
+                | _ -> unchanged
             | _ when picker.reading.IsSome -> unchanged
             | PathPickerAction.SelectFolder when picker.target.kind = PathPickerKind.Folder ->
                 match picker.root with
@@ -234,23 +226,34 @@ module internal ClientPathPicker =
                 || (listing.entries
                     |> List.exists (fun entry -> Some entry.path = focus && entry.hidden))
 
+            let ready =
+                { picker with
+                    root = Some listing
+                    back = back
+                    forward = forward
+                    expanded = Map.empty
+                    showHidden = showHidden }
+
+            let panel =
+                if editor panel = input then
+                    { panel with
+                        editors = panel.editors.Remove PanelField.PathFilter }
+                else
+                    panel
+
+            let tree = PathPicker.tree (editor panel) ready
+
+            let selected =
+                tree
+                |> List.tryFind (fun row -> Some(PathPicker.treeKey row) = focus)
+                |> Option.orElseWith (fun () -> tree |> List.tryFind ((<>) PathTreeItem.Parent))
+                |> Option.orElseWith (fun () -> List.tryHead tree)
+
             { panel with
-                state =
-                    PanelState.PathPicker
-                        { picker with
-                            root = Some listing
-                            back = back
-                            forward = forward
-                            expanded = Map.empty
-                            showHidden = showHidden }
-                editors =
-                    if editor panel = input then
-                        panel.editors.Remove PanelField.PathFilter
-                    else
-                        panel.editors
+                state = PanelState.PathPicker ready
                 listSelections =
-                    match focus with
-                    | Some path -> panel.listSelections.Add(PathPicker.listKey, path)
+                    match selected with
+                    | Some row -> panel.listSelections.Add(PathPicker.listKey, PathPicker.treeKey row)
                     | None -> panel.listSelections.Remove PathPicker.listKey
                 notice = None }
 

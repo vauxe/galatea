@@ -50,7 +50,7 @@ module internal ModelPickerPanel =
                   yield
                       modelKey model,
                       sprintf "%d. %s%s" (index + 1) model marker,
-                      fun () -> act (ModelPickerAction.ApplySession model)
+                      fun () -> act (ModelPickerAction.Apply model)
               yield customKey, "Custom model…", fun () -> act ModelPickerAction.EditCustom ]
 
         let modelList =
@@ -60,18 +60,7 @@ module internal ModelPickerPanel =
                     act (ModelPickerAction.StepEffort -1))
 
                 TerminalKeys.bindPress bindings (KeyPress.Of Key.Right) (fun () ->
-                    act (ModelPickerAction.StepEffort 1))
-
-                bindings.Bind(
-                    "Ctrl+S",
-                    fun () ->
-                        match
-                            bindings.SelectedListIndex()
-                            |> Option.bind (fun index -> List.tryItem index models)
-                        with
-                        | Some model -> act (ModelPickerAction.SaveDefault model)
-                        | None -> act ModelPickerAction.EditCustom
-                ))
+                    act (ModelPickerAction.StepEffort 1)))
 
         let value = if effort = "" then "default" else effort
 
@@ -83,17 +72,6 @@ module internal ModelPickerPanel =
 
               yield
                   renderPageEntryAccept frame "Custom model ID" PanelField.CustomModel "" (fun () ->
-                      act (ModelPickerAction.ApplySession custom))
-                  |> Ui.bind (fun bindings ->
-                      TerminalKeys.bind bindings "Ctrl+S" (fun () -> act (ModelPickerAction.SaveDefault custom)))
+                      act (ModelPickerAction.Apply custom))
 
-          let hint =
-              "↑↓ model · ←→ effort · Enter apply session · Ctrl+S save default · Esc cancel"
-
-          yield
-              renderMenuHint
-                  frame
-                  (if TextWidth.measure hint <= frame.width then
-                       hint
-                   else
-                       "↑↓ model · ←→ effort · Enter apply · Ctrl+S save · Esc") ]
+          yield renderMenuHint frame "↑↓ model · ←→ effort · Enter apply · Esc cancel" ]

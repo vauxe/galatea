@@ -73,7 +73,7 @@ let private withSessionPanel entries check =
                     initial.selected
                     (PanelState.Sessions
                         { SessionBrowserState.Empty with
-                            page = Some(panelResponse entries) })
+                            page = Some("", panelResponse entries) })
 
             { initial with panel = Some panel }
 
@@ -455,6 +455,39 @@ let tests =
 
                     Expect.stringStarts updated[3].label " ╰─ New session" "live snapshot overrides the loaded title"
 
+                testCase "host text search matches a directory before paging"
+                <| fun () ->
+                    let row id directory : Galatea.App.Backend.SessionRow =
+                        let stored = item id None "Untitled" "Idle" 2 1L
+
+                        { snapshot =
+                            { stored.snapshot with
+                                binding =
+                                    { stored.snapshot.binding with
+                                        workdir = absolutePath directory } }
+                          activity = stored.activity
+                          priority = stored.priority
+                          lastActivity = stored.last_activity
+                          closed = false }
+
+                    let rows = [ row "first" "/project/other"; row "second" "/project/wanted" ]
+
+                    match
+                        Galatea.App.Backend.Listing.page
+                            { SessionsQuery.empty with
+                                query = Some "WANTED"
+                                page_size = Some 1 }
+                            rows
+                    with
+                    | Ok page ->
+                        Expect.equal
+                            (page.entries |> List.map (fun entry -> entry.snapshot.session))
+                            [ "second" ]
+                            "directory search finds a later row"
+
+                        Expect.isNone page.cursor "the unmatched row does not count toward paging"
+                    | Error reason -> failtest reason
+
                 testCase "pagination intent is preserved until a correlated response arrives"
                 <| fun () ->
                     let opened, _ =
@@ -701,7 +734,7 @@ let tests =
                                 (fun () -> task { return! stopView app running }))
                     }
 
-                testCaseTask "selected Session details show a concise preview without shrinking a narrow list"
+                testCaseTask "Resume rows show concise excerpts and filter the loaded results"
                 <| fun () ->
                     task {
                         let entry id preview activity =
@@ -726,32 +759,34 @@ let tests =
                             withSessionPanel entries (fun presentation _ _ _ cancellation ->
                                 task {
                                     do! presentation.WaitFor("investigate startup timing", cancellation)
-
-                                    do! focusSessionList presentation cancellation
-                                    presentation.Push "\u001b[B"
-
                                     do! presentation.WaitFor("compare retry behavior", cancellation)
+                                    do! presentation.TabToMetric("sessions:entry:session-query", cancellation)
 
-                                    Expect.isFalse
-                                        (presentation.ScreenContains "investigate startup timing")
-                                        "the detail follows the focused Session"
+                                    for query in [ "shared"; "PROJECT"; "second"; "retry" ] do
+                                        presentation.Push("\u0001\u000b" + query)
+                                        do! presentation.WaitForEditorCursor(query.Length, cancellation)
+                                        do! presentation.WaitFor("compare retry behavior", cancellation)
 
+                                        if query = "shared" || query = "PROJECT" then
+                                            do! presentation.WaitFor("investigate startup timing", cancellation)
+                                        else
+                                            do! presentation.WaitForAbsent("investigate startup timing", cancellation)
+
+                                    presentation.Push("\u0001\u000bmissing")
+                                    do! presentation.WaitFor("No matching Sessions.", cancellation)
+                                    presentation.Push("\u0001\u000b")
+                                    do! presentation.WaitFor("investigate startup timing", cancellation)
                                     presentation.Resize(40, 12)
-                                    do! (presentation.WaitForAbsent("Excerpt:", cancellation))
+                                    do! focusSessionList presentation cancellation
                                     do! waitForFocusedSession presentation "Shared work" cancellation
+
                                     let listBounds = presentation.Bounds "sessions:list" |> Option.get
 
                                     Expect.isGreaterThanOrEqual
                                         listBounds.Height
                                         4
                                         "the narrow list keeps room for navigation"
-
-                                    return
-                                        Expect.isFalse
-                                            (presentation.ScreenContains "Excerpt:")
-                                            "short screens hide secondary details"
                                 })
-
                     }
 
                 testCaseTask "empty Session list distinguishes loading failure and no matches"

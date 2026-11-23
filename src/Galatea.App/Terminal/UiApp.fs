@@ -66,6 +66,8 @@ type UiApp
         fun _ _ -> None
 
     let mutable afterUpdate: unit -> unit = ignore
+    let mutable userActivity: unit -> unit = ignore
+    let mutable frameDrawn: CellBuffer -> unit = ignore
     let mutable frameCompleted: UiFrameTiming -> unit = ignore
     let mutable beforeFrame: unit -> unit = ignore
     let mutable layoutPrepared: (string -> Rect option) -> unit = ignore
@@ -271,6 +273,7 @@ type UiApp
             let cursor =
                 UiDraw.draw theme state.View state.FocusedKey focusPath state.Hover theme.Text buffer root
 
+            frameDrawn buffer
             let frame = { Cells = buffer; Cursor = cursor }
 
             let options =
@@ -454,6 +457,16 @@ type UiApp
 
                 let deepest = path |> List.rev
 
+                let onListDivider () =
+                    deepest
+                    |> List.tryHead
+                    |> Option.exists (fun node ->
+                        match node.Element.Node with
+                        | ListBox spec ->
+                            displayed.View.ListIndexAt(node.Element.Key, spec, event.Row - node.Bounds.Y)
+                            |> spec.Dividers.Contains
+                        | _ -> false)
+
                 // Pointer input outside a modal layer's content dismisses it.
                 let outside =
                     match UiFocus.modalLayer root with
@@ -479,6 +492,7 @@ type UiApp
                     deepest
                     |> List.tryPick (fun node -> (bindingsFor node).Wheel |> Option.map (fun handler -> handler, node))
                     |> Option.iter (fun (handler, node) -> handler delta (mouseArgs event node 1))
+                | _, Left when onListDivider () -> ()
                 | _, Left ->
                     let struct (time, x, y, count) = lastPress
                     let now = Stopwatch.GetTimestamp()
@@ -590,6 +604,13 @@ type UiApp
 
     let dispatchInput (event: InputEvent) =
         match event with
+        | KeyInput _
+        | TextInput _
+        | Paste _
+        | MouseInput { Action = Press | Drag } -> userActivity ()
+        | _ -> ()
+
+        match event with
         | KeyInput press ->
             prepare () |> ignore
             keyEvent press
@@ -661,6 +682,17 @@ type UiApp
     /// Runs after each input batch, posted action, or resize, outside the state gate.
     member _.AfterUpdate
         with set (callback: unit -> unit) = afterUpdate <- callback
+
+    /// Runs on the UI loop before dispatching active input. Wheel events arrive as presses.
+    member _.UserActivity
+        with set (callback: unit -> unit) = userActivity <- callback
+
+    member internal _.Theme
+        with set value = theme <- value
+
+    /// Runs on the UI loop after drawing the current frame.
+    member internal _.FrameDrawn
+        with set (callback: CellBuffer -> unit) = frameDrawn <- callback
 
     /// Runs after successful frame output, outside the state gate.
     member _.FrameCompleted

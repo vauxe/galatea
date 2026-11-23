@@ -14,22 +14,12 @@ type AvatarDisplay =
     | Kitty
     | Sixel
 
-[<RequireQualifiedAccess>]
-type AvatarStageMode =
-    | Split
-    | Cinema
-    | Full
-
 type AvatarOptions =
     { Model: string
-      Motion: string option
-      Layout: AvatarStageMode
       Display: AvatarDisplay }
 
 type AvatarDto =
     { model: string
-      motion: string option
-      layout: string option
       display: string option }
 
 module AvatarOptions =
@@ -44,20 +34,6 @@ module AvatarOptions =
     let private hasExtension extension (path: string) =
         String.Equals(Path.GetExtension path, extension, StringComparison.OrdinalIgnoreCase)
 
-    let private normalizeMotion =
-        function
-        | None -> Ok None
-        | Some value when String.IsNullOrWhiteSpace value -> Ok None
-        | Some value when String.Equals(value.Trim(), "off", StringComparison.OrdinalIgnoreCase) -> Ok None
-        | Some value when String.Equals(value.Trim(), "authored", StringComparison.OrdinalIgnoreCase) ->
-            Ok(Some "authored")
-        | Some value when
-            Path.IsPathFullyQualified value
-            && (hasExtension ".json" value || hasExtension ".vmd" value)
-            ->
-            Ok(Some value)
-        | Some _ -> Error "motion: Use off, authored, or an absolute .vmd or .json path."
-
     let tryValidate options =
         result {
             do!
@@ -67,22 +43,8 @@ module AvatarOptions =
                      && hasExtension ".pmx" options.Model)
                     "model: Use an absolute .pmx path."
 
-            let! motion = normalizeMotion options.Motion
-            return { options with Motion = motion }
+            return options
         }
-
-    let parseLayout (value: string) =
-        match value.ToLowerInvariant() with
-        | "split" -> Ok AvatarStageMode.Split
-        | "cinema" -> Ok AvatarStageMode.Cinema
-        | "full" -> Ok AvatarStageMode.Full
-        | _ -> Error "layout: Use split, cinema, or full."
-
-    let layoutKey =
-        function
-        | AvatarStageMode.Split -> "split"
-        | AvatarStageMode.Cinema -> "cinema"
-        | AvatarStageMode.Full -> "full"
 
     let parseDisplay (value: string) =
         match value.ToLowerInvariant() with
@@ -109,15 +71,9 @@ module AvatarOptions =
         | JsonValueKind.Object ->
             result {
                 let! dto = StrictJson.decodeElement<AvatarDto> value
-                let! layout = parseLayout (defaultArg dto.layout "split")
                 let! display = parseDisplay (defaultArg dto.display "auto")
 
-                let! valid =
-                    tryValidate
-                        { Model = dto.model
-                          Motion = dto.motion
-                          Layout = layout
-                          Display = display }
+                let! valid = tryValidate { Model = dto.model; Display = display }
 
                 return Some valid
             }
@@ -132,11 +88,6 @@ module AvatarOptions =
         | Some options ->
             let dto: AvatarDto =
                 { model = options.Model
-                  motion = options.Motion
-                  layout =
-                    match options.Layout with
-                    | AvatarStageMode.Split -> None
-                    | layout -> Some(layoutKey layout)
                   display =
                     match options.Display with
                     | AvatarDisplay.Auto -> None

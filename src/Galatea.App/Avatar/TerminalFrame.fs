@@ -40,18 +40,20 @@ module TerminalFrame =
             struct (int packed[i + 3] - 1, BitConverter.UInt32BitsToSingle packed[i + 4])
 
         member _.Draw(painter: Painter, ?enableGraphics: bool) =
-            for y in 0 .. min rows painter.Height - 1 do
-                for x in 0 .. min columns painter.Width - 1 do
-                    let i = (y * columns + x) * 5
+            match graphicsPayload with
+            | Some payload when
+                defaultArg enableGraphics false
+                && painter.Width >= columns
+                && painter.Height >= rows
+                ->
+                painter.PlaceGraphics(42, 0, 0, columns, rows, payload, format = graphicsFormat)
+            | _ ->
+                for y in 0 .. min rows painter.Height - 1 do
+                    for x in 0 .. min columns painter.Width - 1 do
+                        let i = (y * columns + x) * 5
 
-                    let style =
-                        Style.foreground (color packed[i + 1])
-                        |> Style.withBackground (color packed[i + 2])
+                        let style =
+                            Style.foreground (color packed[i + 1])
+                            |> Style.withBackground (color packed[i + 2])
 
-                    painter.WriteGlyph(x, y, glyphs.GetOrAdd(int packed[i], glyphText), style)
-
-            if defaultArg enableGraphics false then
-                match graphicsPayload with
-                | Some payload when painter.Width >= columns && painter.Height >= rows ->
-                    painter.PlaceGraphics(42, 0, 0, columns, rows, payload, format = graphicsFormat)
-                | _ -> ()
+                        painter.WriteGlyph(x, y, glyphs.GetOrAdd(int packed[i], glyphText), style)

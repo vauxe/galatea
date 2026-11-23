@@ -53,6 +53,19 @@ module ClientPanelUpdate =
     let update owner action state =
         match owner with
         | PanelOwner.Active ->
+            let setEditor field (editor: TextEditor) (panel: ClientPanel) =
+                let next =
+                    { panel with
+                        editors = panel.editors.Add(field, editor) }
+
+                if
+                    field = PanelField.SessionQuery
+                    && editor.Text <> ClientEditors.pageText panel field ""
+                then
+                    ClientPanel.updateSessions (fun browser -> { browser with focusedSessionId = None }) next
+                else
+                    next
+
             let update (panel: ClientPanel) =
                 match action with
                 | PanelAction.EditSetting(PanelField.Session SettingField.Tools, _) -> panel
@@ -73,15 +86,12 @@ module ClientPanelUpdate =
                             editors = editors.Add(field, TextEditor value) }
                     | _ -> panel
                 | PanelAction.ClearSelectedField -> ClientPanel.clearSettingEdit panel
-                | PanelAction.SetField(field, editor) ->
-                    { panel with
-                        editors = panel.editors.Add(field, editor) }
+                | PanelAction.SetField(field, editor) -> setEditor field editor panel
                 | PanelAction.SetFieldText(field, value) ->
                     let editor = ClientEditors.pageEditor panel field value
                     let editor = if editor.Text = value then editor else editor.Replace value
 
-                    { panel with
-                        editors = panel.editors.Add(field, editor) }
+                    setEditor field editor panel
                 | _ -> PanelInteraction.update action panel
 
             ClientPanels.update update state

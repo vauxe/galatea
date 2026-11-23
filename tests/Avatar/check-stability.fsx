@@ -84,34 +84,56 @@ let lab (word: uint32) =
 
 let bayer = [| 0; 8; 2; 10; 12; 4; 14; 6; 3; 11; 1; 9; 15; 7; 13; 5 |]
 
-let error (samples: uint32 array) (cells: uint32 array) c =
-    let mask = glyphs[cells[c * 5]]
-    let foreground = lab cells[c * 5 + 1]
-    let background = lab cells[c * 5 + 2]
-    let cellX, cellY = c % 40, c / 40
-    let offset = (float32 bayer[cellY % 4 * 4 + cellX % 4] - 7.5f) * (0.006f / 16.f)
-    let mutable sum = 0.
+let smoothstep low high value =
+    let t = Math.Clamp((value - low) / (high - low), 0.f, 1.f)
+    t * t * (3.f - 2.f * t)
 
-    for y in 0..15 do
-        for x in 0..7 do
-            let sample = samples[((cellY * 16 + y) * 320 + cellX * 8 + x) * 2]
+let weightedSquared (delta: Vector3) =
+    1.5625f * delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+
+let cellSamples (samples: uint32 array) c =
+    let cellX, cellY = c % 40, c / 40
+    let mutable fullyOccupied = true
+
+    let colors =
+        Array.init 128 (fun p ->
+            let sample = samples[((cellY * 16 + p / 8) * 320 + cellX * 8 + p % 8) * 2]
+            fullyOccupied <- fullyOccupied && sample >>> 24 <> 0u
 
             let rgb =
                 ((sample &&& 255u) <<< 16)
                 ||| (sample &&& 0xff00u)
                 ||| ((sample >>> 16) &&& 255u)
 
-            let source = lab rgb
+            lab rgb)
 
-            let dithered =
-                if sample >>> 24 = 0u then
-                    source
-                else
-                    Vector3(Math.Clamp(source.X + offset, 0.f, 1.f), source.Y, source.Z)
+    if fullyOccupied then
+        let low = Array.reduce (fun a b -> Vector3.Min(a, b)) colors
+        let high = Array.reduce (fun a b -> Vector3.Max(a, b)) colors
+        let contrast = weightedSquared (high - low) |> MathF.Sqrt
 
-            let coverage = float32 mask[y * 8 + x] / 255.f
-            let reconstructed = Vector3.Lerp(background, foreground, coverage)
-            sum <- sum + float (Vector3.DistanceSquared(dithered, reconstructed))
+        let gradient =
+            smoothstep 0.003f 0.014f contrast * (1.f - smoothstep 0.035f 0.085f contrast)
+
+        let offset =
+            (float32 bayer[cellY % 4 * 4 + cellX % 4] - 7.5f) * (0.014f / 16.f) * gradient
+
+        for p in 0..127 do
+            let color = colors[p]
+            colors[p] <- Vector3(Math.Clamp(color.X + offset, 0.f, 1.f), color.Y, color.Z)
+
+    colors
+
+let error (colors: Vector3 array) (cells: uint32 array) c =
+    let mask = glyphs[cells[c * 5]]
+    let foreground = lab cells[c * 5 + 1]
+    let background = lab cells[c * 5 + 2]
+    let mutable sum = 0.
+
+    for p in 0..127 do
+        let coverage = float32 mask[p] / 255.f
+        let reconstructed = Vector3.Lerp(background, foreground, coverage)
+        sum <- sum + float (weightedSquared (colors[p] - reconstructed))
 
     sum
 
@@ -154,13 +176,14 @@ let checkChars () =
             failwith "History changed source pixels."
 
         for cell in 0 .. 40 * 20 - 1 do
-            let actual = error frame.Samples frame.Cells cell
-            let best = error reference.Samples reference.Cells cell
+            let colors = cellSamples frame.Samples cell
+            let actual = error colors frame.Cells cell
+            let best = error colors reference.Cells cell
             let excess = actual - best - allowance best
             worst <- max worst excess
 
             if previous.Length > 0 && frame.Cells[cell * 5 + 3] <> 0u then
-                let oldError = error frame.Samples previous cell
+                let oldError = error colors previous cell
                 let bound = best + allowance best
 
                 // Leave room for the GPU's float residual when testing eligibility.

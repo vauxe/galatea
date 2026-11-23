@@ -58,9 +58,8 @@ Preparation and restoration use pending-request contexts, without a separate que
 Request identities and stream identities prevent duplicate or stale rendering.
 Rendering and navigation never create model requests.
 
-Closing an attached client releases its view and connection. Quit with running Sessions first opens the Leave prompt, whose choices keep the work or cancel each running Session before leaving.
-Exiting a standalone client or selecting Quit agent shuts down the host and all owned execution.
-The client shows its mode and the scope of each action.
+Closing an attached client releases its view and connection. `/exit` opens the Leave prompt when the attached host has running Sessions. **Leave running** closes the window. **Stop tasks & exit** sends the existing host shutdown request and closes the window only when the host confirms it.
+Exiting a standalone client or searching for **Stop background host** and selecting it shuts down the host and its work.
 [Application lifetime](../../../docs/configuration.md#commands) defines these rules.
 
 ## Terminal state and rendering
@@ -99,11 +98,12 @@ These commits run no reducer and produce no effects, so they cannot drop or star
 A focus change that affects client policy enters `ClientTransition.update` as an action after the frame.
 
 Slash and omni-palette suggestions carry typed `ClientAction` values.
-`CommandSuggestions` derives the matches and prerequisites from the same snapshot for rendering and acceptance.
+`CommandSuggestions` derives matches and prerequisites from the same snapshot for rendering and acceptance. `CommandCard` aligns names and descriptions in two columns for both entry points.
+An active avatar adds the overlay toggle to both command roots. Searching **Avatar: Display** routes to the closed-choice Display row in Config.
 `ClientTransition.update` resolves composer typing, paste, exit, and vertical navigation against the current draft and active surface. It also handles slash and omni-palette selection, the root palette toggle, and conversation links whose rendered Session is still selected.
 Reconnect returns an effect for the connection owner.
 
-The client snapshot owns the avatar stage layout, Full-stage composer, renderer mode, diagnostics, pause, and camera controls.
+The client snapshot owns avatar overlay visibility, renderer mode, diagnostics, pause, and camera controls.
 The transition updates these values alongside composer edits and submission.
 `AvatarView` projects them into the renderer's scene and owns animation and frame coordination.
 Camera panning reads geometry from the active renderer and returns the new pan position as an action.
@@ -152,7 +152,7 @@ A refused or unconfirmed prompt restores its original editor if its composer is 
 When the composer contains a newer draft or its undo history, Alerts can copy the recovered prompt or restore it after the composer is cleared.
 An unconfirmed admission can be retried explicitly with the original request ID.
 A late receipt removes any matching prompt from Alerts and preserves composer text.
-Shell sharing state generates its display text, without editing a previous label.
+The shell strip shows the working folder when space permits and derives **Share output** from the current sharing state. The strip advertises Esc while the composer owns that key.
 An admission receipt preserves any history already loaded at the same or a newer position.
 Input actions use the retained input identity; a display ID cannot supply a missing identity.
 
@@ -235,12 +235,13 @@ Settings use `SettingsRequest` and `SettingsSnapshot` from the operation boundar
 Panels read these values directly; they do not reinterpret settings JSON.
 [Settings operations](../../../docs/client.md#settings) defines edits, validation, and failure behavior.
 
-Config and the Model picker request a versioned settings snapshot while connected. Config groups Session, Global, and Avatar rows and filters across visible groups. Avatar reports live renderer status and supports local edits while disconnected. The Model picker stages reasoning effort locally, then submits one Session binding or one versioned default save with the selected model. Tools renders the Session allowlist over the host catalog and uses the latest pending selection when applying another toggle.
+Config and the Model picker request a versioned settings snapshot while connected. Config groups Session, Global, and Avatar rows and filters across visible groups. Closed-choice rows send the same typed choice step for Enter, Space, click, and Right. Left steps back. The focused Avatar row can report live renderer status and supports local edits while disconnected. The Model picker stages reasoning effort locally. Enter applies the model and effort through the existing Session binding or draft edit. It also attempts a versioned default save while connected when settings are available and no global write is pending. Tools renders the Session allowlist over the host catalog and uses the latest pending selection when applying another toggle.
 
 The snapshot holds one active panel and a stack of covered panels with their focus.
 Opening a panel covers the current panel. Back restores the covered panel's editors, list positions, scroll, and focus.
-Status opens on the tab switcher. Config opens on Filter, and the Avatar command opens Config at Avatar Model. Switching tabs replaces the active panel. The Model picker opens on the list. Tools and the path picker return to their originating Config row. Closing an inline editor returns to its list. Reopening a dismissed browser starts with fresh filters and results.
-The attention browser has its own filters and preserves the Sessions browser it covers.
+Status opens on the tab switcher. Config opens on Filter. **Avatar** and **Avatar: Display** open Config at the respective setting. Switching tabs replaces the active panel and focuses the new tab. Down from the Config tab reaches Filter and then the settings list. The Model picker opens on the list. Tools and the path picker return to their originating Config row. Closing an inline editor returns to its list. Reopening a dismissed browser starts a fresh search.
+The Resume browser filters loaded entries immediately. Enter sends the same text query to the host, and the accepted cursor belongs to that query. Both match title, excerpt, ID, and working directory. The statusline opens a separate alert listing and preserves the browser it covers.
+Status reads the selected Session, client connection, and effective settings snapshots. It shows applicable diagnostics and recovery actions. Notice text and recovered drafts use selectable readers.
 Opening the visible Question panel refreshes its question in place.
 
 A panel's local scope keeps queued gestures and request supersession tied to the panel that initiated them.
@@ -248,7 +249,7 @@ Each read response matches the originating panel's request ID, including when th
 Controls accept gestures from the active panel. A compound gesture can close its panel and then copy the selected content.
 Reference pointer activation uses the displayed row. Keyboard activation uses the current selection.
 
-Both configuration tabs validate the active field and send a single versioned edit when an inline edit, choice step, or file or folder selection changes a global default.
+Config validates the active field and sends a versioned edit when an inline edit, choice step, or file or folder selection changes a global default. The Model picker saves the model and effort in a single versioned request.
 The client admits one global write at a time. The backend validates the resulting configuration and its expected version.
 A successful write updates the saved snapshot in active and covered configuration panels and retires their older reads.
 A failure reports its own feedback and leaves independent reads in flight.
@@ -256,6 +257,7 @@ An edit opened while a write is pending remains in its panel and can be submitte
 Reconnect refreshes host facts without resending a write.
 
 A path picker covers the Config panel that opened it. Its state holds a typed field, the directory tree, and back and forward history. The transition allocates an ID for each asynchronous metadata read. Replies match that ID before updating a listing, and a selection applies only while its picker is active. The runtime owns one worker with a single queued request and cancels the active read when superseded or dismissed. Listings inspect up to 512 entries per folder plus a truncation probe and a selected-file lookup. The tree expands up to 12 folders inline and never expands a directory link. Confirm and cancel use the existing covered-panel return path. Confirm submits the selected path through the owning setting's existing binding or save operation. Browsing itself makes no host requests.
+The tree projects a typed parent row above the filesystem entries when the name filter is empty and a parent exists. Enter and click dispatch the same row action. The picker restores an existing highlight when available and otherwise selects the first real entry, falling back to the parent. The action bar and status line keep their geometry above the tree as reads and selection change.
 
 Client actions construct typed requests directly, and the transition allocates their request identities.
 Request construction does not round-trip through JSON.
@@ -334,8 +336,9 @@ Input and posted actions have separate admission budgets; resize and redraw sign
 Closing the loop rejects later posts and wakes blocked producers.
 
 Clipboard writes and preference saves run outside the loop. The committed snapshot's pending clipboard and preferences operations provide single-flight admission.
-The client reads the four avatar fields (`model`, `motion`, `layout`, and `display`) from `tui.json` at startup and reports a load failure as a notice.
-It saves validated edits atomically. Layout and Display apply to the current renderer. Model and Motion changes replace it, and clearing Model detaches it.
+The client reads the avatar's `model` and optional `display` from `tui.json` at startup and reports a load failure as a notice.
+It saves validated edits atomically. Display applies to the current renderer. Changing Model replaces it, and clearing Model detaches it.
+The worker derives authored secondary physics from the PMX and applies it over the procedural pose.
 Completion returns to the loop with its originating operation identity. A successful preference save clears any startup preference error.
 The UI loop starts and replaces the avatar view. When the renderer fails, the loop detaches the view and reports the failure. The UI uses its normal frame interval throughout.
 Detached views are disposed in the background, and cleanup failures appear as client notices.
@@ -358,9 +361,13 @@ Editor measurement reserves the two prompt cells and the insertion cursor.
 Layout reads the follow flag without materializing hidden transcript content.
 Composer focus identifies the editor, separately from adjacent buttons in the same region.
 
-`TerminalClientView` measures drawers within the conversation pane and anchors them below a full-width divider. The remaining height belongs to the transcript. A wide Split avatar uses a separate left pane, so the drawer only consumes space beside it.
+`TerminalClientView` measures drawers within the conversation pane and anchors them below a full-width divider. The remaining height belongs to the transcript, starting at row zero. The composer and drawers use the full terminal width. When the avatar is active, its rendered image occupies the entire terminal below that UI.
+Frosted surfaces dim only their arranged bounds and preserve the underlying image when default-background controls fill their area.
+The terminal draw passes these same scrim bounds to the graphics worker. The worker blends the raster before encoding and the terminal frame writer composites the overlay text.
+The empty conversation skips its reading canvas so the center remains bright and pointer gestures reach the backdrop.
+An explicit overlay toggle switches to camera focus and the one-row restore hint.
 
-`ClientBottomPane` selects contextual hints and composes the composer, controls, and footer.
+`ClientBottomPane` composes the horizon, composer, and supporting status row. `ClientChrome` derives the horizon metrics, badges, permission label, and workspace label.
 It receives explicit action callbacks and owns no connections, processes, or mutable state.
 The terminal host connects those actions to transitions and resources.
 
@@ -379,6 +386,10 @@ at initialization, or supply them as event data.
 Queue synchronous effect results until all effects from the triggering event have been scheduled.
 Process those results before returning to the next input or backend event.
 Stopping the host discards queued results and refuses later events.
+
+The composer binds `?` to the Help drawer while chat input is empty and both drawers and the command menu are closed. The text dispatcher stops a batch before a bound key and resolves it against the updated focus and editor. The editor inserts question marks within drafts and bracketed paste literally. The Help reader uses the binding table to show the common shortcuts.
+
+Ctrl+R opens the prompt history drawer from the composer. Its page owns the filter and list selection. The transition resolves the selected match against the current conversation's input history and fills the draft. Alt+P opens the model picker. Shift+Tab dispatches permission cycling from the composer and conversation when panels and the palette are closed. Open panels keep their normal previous-control binding.
 
 Route decoded terminal input in order. Apply focus, dismissal, and mode changes
 before the next key in the batch. Synchronous input follows the same commit
@@ -504,6 +515,11 @@ Input-only layout preparation does not invoke this callback; exceptions follow t
 Its output timestamp records completion of the device write, not terminal painting or monitor presentation.
 These callbacks run on the UI loop; exceptions follow the terminal cleanup path.
 Input can advance state before `FrameCompleted`; capture frame-specific metadata in `BeforeFrame` instead of reading newer state.
+
+The UI loop reports active terminal input to `TerminalClientRuntime` before dispatch.
+The runtime forwards it to `AvatarView`, which uses the current animation time to publish a wake transition.
+Snapshot changes update the same render inputs for drafts, panels, and agent activity.
+The renderer derives inactivity sleep from the published deadline independently of terminal redraws.
 
 Terminal input and posted actions share an ordered, bounded work queue.
 The input budget permits 32 batches and accounts for 1 MiB of decoded payload.
@@ -678,8 +694,8 @@ Settings commits the current field against the displayed version.
 | [ClientActions.fs](State/ClientActions.fs), [ClientSettingsActions.fs](State/ClientSettingsActions.fs) | Update Session and panel state, drafts, interaction modes, and settings. Call domain functions directly for nested state changes. |
 | [PathPicker.fs](PathPicker.fs), [ClientPathPicker.fs](State/ClientPathPicker.fs), [PathPickerPanel.fs](Panels/PathPickerPanel.fs) | Define settings path targets and tree projection, apply correlated read results, and present local browsing controls. |
 | [ClientNavigation.fs](State/ClientNavigation.fs) | Manage focus and restore it when returning to a covered panel. |
-| [ClientComposer.fs](State/ClientComposer.fs), [ClientBottomPane.fs](ClientBottomPane.fs) | Share composer eligibility and geometry across input and presentation. Compose the borderless top header (`header.ribbon`), `75%`-threshold horizon gauge (`composer.horizon`), mode-beamed composer, and contextual hints without host resources. |
-| [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Consume explicitly changed conversation targets, project compacted history summaries to `TranscriptKind.Compacted`, and prepare the current frame's reader layouts. Derive the top header, `75%`-threshold context/token horizon gauge without currency estimates, zero-state silence, child Session list, and activity labels. |
+| [ClientComposer.fs](State/ClientComposer.fs), [ClientBottomPane.fs](ClientBottomPane.fs) | Share composer eligibility and geometry across input and presentation. Compose the horizon (`composer:horizon`), composer, and supporting status (`footer.supporting`) without host resources. |
+| [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Consume explicitly changed conversation targets, project compacted history summaries to `TranscriptKind.Compacted`, and prepare the current frame's reader layouts. Derive context and token metrics, Session badges, workspace and permission labels, child Sessions, and activity. |
 | [ClientEffects.fs](ClientEffects.fs) | Use App's injected communication interface. Serialize connection sends and report completion. |
 | [ClientGit.fs](State/ClientGit.fs), [UserShell.fs](UserShell.fs) | Read local branch metadata and run client-owned noninteractive commands with bounded capture and cancellation. |
 | [TranscriptTypes.fs](Transcript/TranscriptTypes.fs), [TranscriptSummaryLayout.fs](Transcript/TranscriptSummaryLayout.fs) | Define transcript entries (including `Compacted`), source positions, row geometry, and semantic summary layout. |
@@ -687,12 +703,12 @@ Settings commits the current field against the displayed version.
 | [Transcript.fs](Transcript/Transcript.fs), [ToolPresentation.fs](ToolPresentation.fs) | Track source-based selection and reading positions while excluding compacted seam decoration from copy text. Present tool results. |
 | [ConversationView.fs](ConversationView.fs), [TerminalPanels.fs](Panels/TerminalPanels.fs) | Compose the conversation (including zero-state Braille oscilloscope, rewind timeline scrubbing, and user/subagent markers) and dispatch panel variants to their views. |
 | [PanelContracts.fs](Panels/PanelContracts.fs), [PanelControls.fs](Panels/PanelControls.fs) | Define frame inputs, page-owned controls, semantic row styling, and source readers. |
-| [SessionsPanel.fs](Panels/SessionsPanel.fs), [HistorySearchPanel.fs](Panels/HistorySearchPanel.fs), [ReferencePanel.fs](Panels/ReferencePanel.fs) | Present Sessions, search, and reference browsers. |
+| [SessionsPanel.fs](Panels/SessionsPanel.fs), [HistorySearchPanel.fs](Panels/HistorySearchPanel.fs), [PromptHistoryPanel.fs](Panels/PromptHistoryPanel.fs), [ReferencePanel.fs](Panels/ReferencePanel.fs) | Present Sessions, conversation search, prompt history, and reference browsers. |
 | [LocalPaths.fs](LocalPaths.fs) | List local path candidates for `@` completion and handle settings picker metadata reads in `PathPickerIO`. |
 | [QuestionPanel.fs](Panels/QuestionPanel.fs), [RewindPanel.fs](Panels/RewindPanel.fs), [RenamePanel.fs](Panels/RenamePanel.fs), [ClosePanel.fs](Panels/ClosePanel.fs), [LeavePanel.fs](Panels/LeavePanel.fs), [ItemPanel.fs](Panels/ItemPanel.fs), [SettingsPanel.fs](Panels/SettingsPanel.fs) | Present inline docked gates (`Question` with bare-digit-guarded user-mode approval interlock, in-place `Rewind` with turn-scoped fork, `Rename`, `Close`, `Leave`), retained-item readers, and configuration state without owning editor storage. |
 | [ModelPickerPanel.fs](Panels/ModelPickerPanel.fs), [ToolsPanel.fs](Panels/ToolsPanel.fs), [CallPanel.fs](Panels/CallPanel.fs) | Present model and effort choices, the Session tool checklist, and structured execution facts. [StatusPanel.fs](Panels/StatusPanel.fs) and [NoticePanel.fs](Panels/NoticePanel.fs) present Session status and unresolved notices alongside the other focused panel modules. |
 | [CommandAvailability.fs](State/CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [CommandSuggestions.fs](State/CommandSuggestions.fs), [ConversationLinks.fs](Transcript/ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret web and file-location links. |
-| [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define zero-modal responsive screen geometry (`AvatarLayout`: proportional `LeftStage`, `TopCameo`, `FullStage`, across `Split`/`Cinema`/`Full` `AvatarStageMode`; `PanelSurface`: `DockedGate`, `BottomSheet`, `ReferencePopup`), native-background semantic foreground palettes (`SecondaryAccent`, Phosphor Teal `Selection`, ANSI 16 fallback when `OSC 11` is absent), and fluent element configuration. |
+| [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define zero-modal responsive screen geometry (full-terminal avatar backdrop and `PanelSurface` cases `DockedGate`, `BottomSheet`, and `ReferencePopup`), native-background semantic foreground palettes (`SecondaryAccent`, Phosphor Teal `Selection`, ANSI 16 fallback when `OSC 11` is absent), and fluent element configuration. |
 | [ClientPreferences.fs](ClientPreferences.fs), [ClientClipboard.fs](ClientClipboard.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Load and save client avatar preferences in `tui.json` and run clipboard helpers. Define the fixed key bindings and normalize terminal key aliases. |
 | [AvatarInteraction.fs](State/AvatarInteraction.fs), [OscilloscopeView.fs](OscilloscopeView.fs), [AvatarView.fs](AvatarView.fs) | Update snapshot-owned avatar controls, project Session choreography, and render the CPU fallback and optional GPU stage. |
 | [TerminalClientRuntime.fs](TerminalClientRuntime.fs) | Own the current snapshot, connection, active-only 100 ms pulse timer, and running effects. Commit events and coordinate resource shutdown. |

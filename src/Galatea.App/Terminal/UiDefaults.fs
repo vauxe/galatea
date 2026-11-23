@@ -105,12 +105,7 @@ module internal UiDefaults =
 
             target.Click <-
                 Some(fun args ->
-                    let top =
-                        match (inputView ()).Scrolls.TryGetValue(spec.StateKey key) with
-                        | true, value -> value
-                        | _ -> 0
-
-                    let index = top + args.LocalRow
+                    let index = (inputView ()).ListIndexAt(key, spec, args.LocalRow)
 
                     if spec.IsSelectable index then
                         go index

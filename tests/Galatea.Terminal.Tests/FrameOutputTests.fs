@@ -160,6 +160,74 @@ let tests =
                     let again = frame (written 10 2 [ 0, 0, "same", Style.Default ]) ValueNone
                     Expect.equal (FrameOutput.render full (ValueSome first) again) "" "idle output is empty"
 
+                testCase "Kitty output keeps text above the raster and clears removed overlay cells"
+                <| fun () ->
+                    let kitty text =
+                        let cells = written 8 2 [ 1, 0, text, Style.Default ]
+
+                        cells.Graphics <-
+                            ValueSome
+                                { Id = 42
+                                  Format = GraphicsFormat.KittyPng
+                                  Column = 0
+                                  Row = 0
+                                  Columns = 8
+                                  Rows = 2
+                                  Payload = "image" }
+
+                        frame cells ValueNone
+
+                    let initial = kitty "visible"
+                    let output = FrameOutput.render full ValueNone initial
+                    Expect.stringContains output ",z=-1," "Kitty is below text"
+                    Expect.stringContains output "visible" "overlaid cells within the placement are written"
+                    Expect.isFalse (output.Contains "        ") "transparent cells do not emit spaces"
+
+                    let cleared = FrameOutput.render full (ValueSome initial) (kitty "")
+                    Expect.stringContains cleared "       " "removed overlay cells are erased"
+                    Expect.isFalse (cleared.Contains "\u001b_G") "a text-only update keeps the placement"
+
+                testCase "Sixel refresh redraws unchanged text and restores raster where overlay text disappears"
+                <| fun () ->
+                    let sixel payload text =
+                        let cells = written 8 2 [ 1, 0, text, Style.Default; 1, 1, "keep", Style.Default ]
+
+                        cells.Graphics <-
+                            ValueSome
+                                { Id = 42
+                                  Format = GraphicsFormat.SixelDcs
+                                  Column = 0
+                                  Row = 0
+                                  Columns = 8
+                                  Rows = 2
+                                  Payload = payload }
+
+                        frame cells ValueNone
+
+                    let first = "\u001bP0;1;0qFIRST\u001b\\"
+                    let second = "\u001bP0;1;0qSECOND\u001b\\"
+
+                    let expectOrder (payload: string) (caption: string) (output: string) =
+                        let picture = output.IndexOf(payload, StringComparison.Ordinal)
+                        let overlay = output.IndexOf(caption, StringComparison.Ordinal)
+                        Expect.isTrue (picture >= 0 && overlay > picture) "raster is emitted before its caption"
+
+                    let initial = sixel first "remove"
+                    let updated = sixel second "remove"
+                    let presented = FrameOutput.render full ValueNone initial
+                    expectOrder first "remove" presented
+                    let refreshed = FrameOutput.render full (ValueSome initial) updated
+                    expectOrder second "remove" refreshed
+                    expectOrder second "keep" refreshed
+
+                    let cleared = FrameOutput.render full (ValueSome updated) (sixel second "")
+                    expectOrder second "keep" cleared
+                    Expect.isFalse (cleared.Contains "remove") "uncovered raster is restored"
+
+                    Expect.isFalse
+                        (cleared.Contains "      ")
+                        "transparent cells do not paint over the refreshed raster"
+
                 testCase "a one-cell change writes only that cell"
                 <| fun () ->
                     let before =

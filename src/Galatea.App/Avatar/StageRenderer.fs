@@ -7,6 +7,18 @@ open Galatea.Terminal
 
 /// Adaptive rendering requires a hardware GPU. Errors propagate to the terminal lifecycle.
 module StageRenderer =
+    let internal createAnimator model (motionProfile: string option) =
+        let vmd, motion =
+            match motionProfile with
+            | Some path when path.EndsWith(".vmd", StringComparison.OrdinalIgnoreCase) ->
+                let clip = Vmd.load model path
+                Some clip, Some(SecondaryMotion.fromModel model)
+            | Some path -> None, Some(SecondaryMotion.load model path)
+            | None -> None, None
+
+        let springs = motion |> Option.filter (fun profile -> profile.Springs.Length > 0)
+        Animator.Evaluator(model, ?motion = springs, ?vmd = vmd)
+
     type Renderer
         (
             model: Model,
@@ -34,23 +46,7 @@ module StageRenderer =
             if not (List.contains backend [ "auto"; "vulkan"; "gl"; "dx12"; "metal" ]) then
                 invalidArg "GALATEA_GPU_BACKEND" "Use auto, vulkan, gl, dx12, or metal."
 
-        let isVmd =
-            motionProfile
-            |> Option.exists (fun p -> p.EndsWith(".vmd", StringComparison.OrdinalIgnoreCase))
-
-        let vmd =
-            if isVmd then
-                motionProfile |> Option.map (Vmd.load model)
-            else
-                None
-
-        let motion =
-            if isVmd then
-                Some(SecondaryMotion.fromModel model)
-            else
-                motionProfile |> Option.map (SecondaryMotion.load model)
-
-        let animator = Animator.Evaluator(model, ?motion = motion, ?vmd = vmd)
+        let animator = createAnimator model motionProfile
 
         let gpu =
             new GpuRaster.Renderer(

@@ -206,7 +206,7 @@ let tests =
                         ClientCommands.registry
                         |> List.find (fun entry -> entry.action = ClientAction.OpenPanel PanelKind.Rename)
 
-                    Expect.equal renameEntry.name "Rename session" "registry advertises rename panel"
+                    Expect.equal renameEntry.name "rename" "registry advertises rename panel"
 
                     let wire = ClientProtocol.encode (Request.Rename(id, body))
 
@@ -673,6 +673,40 @@ let tests =
                             Expect.equal change.permission_mode (Some expected) "next mode"
                             Expect.isNone change.model "only the mode changes"
                         | other -> failtestf "expected a bind control, got %A" other
+
+                testCase "accepted permission mode binding keeps the idle footer"
+                <| fun () ->
+                    let receive notification state =
+                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+
+                    let bound =
+                        ClientState.create "/tmp" "main" |> receive (Notification.Session session)
+
+                    let requesting, effects = act ClientAction.CyclePermissionMode bound
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(id, ControlRequest.Bind _)) -> Some id
+                            | _ -> None)
+
+                    let snapshot =
+                        { session with
+                            binding =
+                                { session.binding with
+                                    permission_mode = SessionPermissionMode.AcceptEdits } }
+
+                    let observed = requesting |> receive (Notification.Session snapshot)
+                    Expect.isTrue (observed.pending.ContainsKey id) "binding awaits acceptance"
+
+                    let accepted =
+                        observed
+                        |> receive (Notification.Accepted(id, session.session, "control-" + id, 0L))
+
+                    Expect.isFalse (accepted.pending.ContainsKey id) "acceptance removes the pending binding"
+                    Expect.isNone accepted.feedback.transient "binding receipt leaves transient feedback empty"
+                    Expect.isNone accepted.notice "binding receipt leaves the notice empty"
+                    Expect.stringContains (ClientBottomPane.supporting 120 accepted).text "accept edits" "idle footer"
 
                 testCase "typed binding controls preserve omitted set and cleared effort"
                 <| fun () ->

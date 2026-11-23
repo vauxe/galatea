@@ -279,7 +279,10 @@ let tests =
                         (editor.Text, editor.Cursor, editor.Version)
                         "editor stays intact"
 
-                    Expect.stringContains refused.notice.Value "awaiting admission" "the refusal explains the limit"
+                    Expect.stringContains
+                        refused.notice.Value
+                        "waiting for confirmation"
+                        "the refusal explains the limit"
                 testCase "the limit spans Sessions and receipts release capacity before model replies"
                 <| fun () ->
                     let initial = ClientState.create "/project" "main"

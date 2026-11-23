@@ -11,9 +11,9 @@ module internal CommandSuggestions =
         let reader = snapshot.interaction.reader (ReaderKey.Conversation snapshot.selected)
 
         let suggestion disabledReason (name, description, action) =
-            { name = safe name
-              description = safe description
-              disabledReason = Option.map safe disabledReason
+            { name = ClientChrome.singleLine name
+              description = ClientChrome.singleLine description
+              disabledReason = Option.map ClientChrome.singleLine disabledReason
               action = action }
 
         let retries =
@@ -25,8 +25,8 @@ module internal CommandSuggestions =
                     request.target = snapshot.selected && ClientState.admissionUnknown id snapshot
                     ->
                     Some(
-                        "Retry admission · " + ClientChrome.abbreviate 60 message.text,
-                        "",
+                        "Retry message · " + ClientChrome.abbreviate 60 message.text,
+                        "Retry the previous submission",
                         ClientAction.RetryPending id
                     )
                 | _ -> None)
@@ -35,7 +35,7 @@ module internal CommandSuggestions =
                     if snapshot.connected then
                         None
                     else
-                        Some "Reconnect before retrying admission"
+                        Some "Reconnect to retry"
                 )
             )
 
@@ -67,26 +67,31 @@ module internal CommandSuggestions =
               | _ -> () ]
 
         let avatarPrimaryActions, avatarSearchActions =
-            if snapshot.interaction.avatar.IsSome then
-                [ "Stage layout", "Split · Cinema · Full", ClientAction.Avatar(AvatarAction.CycleStage false)
-                  "Render mode", "Characters · Braille · Graphics", ClientAction.Avatar AvatarAction.CycleRenderMode ],
-                [ "Avatar: Reset camera", "restore default framing", ClientAction.Avatar AvatarAction.ResetCamera
-                  "Avatar: Diagnostics",
-                  "toggle FPS & renderer info",
-                  ClientAction.Avatar AvatarAction.ToggleDiagnostics ]
-            else
-                [], []
+            match snapshot.interaction.avatar with
+            | Some avatar ->
+                let overlay = if avatar.uiHidden then "Show UI" else "Hide UI"
+
+                [ overlay,
+                  (ClientKeys.keysFor KeyActionId.ToggleUiOverlay |> List.head)
+                  + " · Toggle the avatar overlay",
+                  ClientAction.Avatar AvatarAction.ToggleUiOverlay ],
+                [ "Avatar: Display",
+                  "Choose how the avatar looks",
+                  ClientAction.OpenAvatarSettings AvatarSettingField.Display
+                  "Avatar: Reset camera", "Restore default framing", ClientAction.Avatar AvatarAction.ResetCamera
+                  "Avatar: Diagnostics", "Show frame rate & details", ClientAction.Avatar AvatarAction.ToggleDiagnostics ]
+            | None -> [], []
 
         let extraActions =
             [ if not snapshot.connected then
-                  "Reconnect", "refresh backend state", ClientAction.Reconnect ]
+                  "Reconnect", "Restore the connection", ClientAction.Reconnect ]
             @ avatarPrimaryActions
             @ recoveries
             @ (if
                    FocusReturns.search snapshot.interaction.focusReturns
                    |> Option.exists (fun returning -> returning.target = snapshot.selected)
                then
-                   [ "Back to search", "", ClientAction.ReturnToSearch ]
+                   [ "Back to search", "Return to search results", ClientAction.ReturnToSearch ]
                else
                    [])
 
@@ -122,45 +127,32 @@ module internal CommandSuggestions =
                 let active = conversation.model = Some modelId
 
                 "Model: " + modelId,
-                (if active then "Active" else ""),
+                (if active then "Current model" else "Switch to this model"),
                 ClientAction.SetBinding(None, Some modelId, None))
             |> List.map (
                 suggestion (
                     if not snapshot.connected && conversation.session.IsSome then
-                        Some "Reconnect before changing Session binding"
+                        Some "Reconnect to change the model"
                     else
                         None
                 )
             )
 
-        let allRegistryChoices =
-            ClientCommands.forState snapshot
-            |> List.filter (fun command ->
-                match command.action with
-                | ClientAction.SetShellMode shell -> shell <> conversation.shellMode
-                | _ -> true)
+        let registry (commands: ClientCommand list) =
+            commands
             |> List.map (fun command ->
                 suggestion
                     (CommandAvailability.reason snapshot command.action)
                     (command.name, command.purpose, command.action))
 
-        let isRoot (choice: CommandSuggestion<ClientAction>) =
-            match choice.action with
-            | ClientAction.NewSession _
-            | ClientAction.OpenPanel(PanelKind.Sessions | PanelKind.Settings | PanelKind.Status | PanelKind.Search)
-            | ClientAction.OpenModelSettings
-            | ClientAction.SetShellMode _
-            | ClientAction.Quit -> true
-            | _ -> false
-
-        let root = (contextualActions |> List.map (suggestion None)) @ retries
+        let contextual = (contextualActions |> List.map (suggestion None)) @ retries
         let extra = extraActions |> List.map (suggestion None)
 
         if String.IsNullOrWhiteSpace query then
-            root @ (allRegistryChoices |> List.filter isRoot) @ extra
+            registry ClientCommands.root @ contextual @ extra
         else
-            root
-            @ allRegistryChoices
+            registry (ClientCommands.root @ ClientCommands.secondary)
+            @ contextual
             @ extra
             @ (avatarSearchActions |> List.map (suggestion None))
             @ sessionJumpActions ()
@@ -198,9 +190,7 @@ module internal CommandSuggestions =
             if after.Contains '\n' || after.Contains '/' then
                 None
             else
-                let choices =
-                    choicesForQuery after state
-                    |> List.filter (fun choice -> choice.disabledReason.IsNone)
+                let choices = choicesForQuery after state
 
                 let completion =
                     CommandCompletion.empty |> CommandCompletion.updateQuery after choices

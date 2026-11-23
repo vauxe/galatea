@@ -56,6 +56,15 @@ type GraphicsPlacement =
       Rows: int
       Payload: string }
 
+[<Struct>]
+type GraphicsScrim =
+    { Column: int
+      Row: int
+      Columns: int
+      Rows: int
+      Tint: struct (byte * byte * byte)
+      Amount: float }
+
 /// A grid of cells for one frame, indexed by column and row from the top left.
 /// Writes outside the grid are ignored. A wide character is never split: a
 /// write that would leave half of one replaces the remaining half with a space.
@@ -65,9 +74,31 @@ type CellBuffer(width: int, height: int) =
             invalidArg "width" "Buffer dimensions cannot be negative."
 
     let cells = Array.create (width * height) Cell.blank
+    let scrims = ResizeArray<GraphicsScrim>()
+    let mutable backdrop: Cell array option = None
     let mutable graphics: GraphicsPlacement voption = ValueNone
 
     let index x y = y * width + x
+
+    let coveredByGraphics x y =
+        graphics
+        |> ValueOption.exists (fun placement ->
+            x >= placement.Column
+            && x < placement.Column + placement.Columns
+            && y >= placement.Row
+            && y < placement.Row + placement.Rows)
+
+    let scrimBackground x y =
+        scrims
+        |> Seq.tryFindBack (fun scrim ->
+            x >= scrim.Column
+            && x < scrim.Column + scrim.Columns
+            && y >= scrim.Row
+            && y < scrim.Row + scrim.Rows)
+        |> Option.map (fun scrim ->
+            let struct (r, g, b) = scrim.Tint
+            Rgb(r, g, b))
+        |> Option.defaultValue Default
 
     /// Replace the other half of any wide character overlapping (x, y).
     let releaseAt idx x =
@@ -82,6 +113,16 @@ type CellBuffer(width: int, height: int) =
         if uint x < uint width && uint y < uint height then
             let idx = y * width + x
             let current = cells[idx]
+
+            let background =
+                match cell.Style.Background, current.Style.Background with
+                | Default, (Rgb _ as background) -> background
+                | Default, Default when cell.Text <> " " && coveredByGraphics x y -> scrimBackground x y
+                | background, _ -> background
+
+            let cell =
+                { cell with
+                    Style = Style.withBackground background cell.Style }
 
             if current.Width <> 1 then
                 releaseAt idx x
@@ -103,6 +144,12 @@ type CellBuffer(width: int, height: int) =
                     cells[idx] <- Cell.space cell.Style
             else
                 cells[idx] <- cell
+
+    member internal _.HasBackdrop = backdrop.IsSome
+
+    member internal _.CaptureBackdrop() = backdrop <- Some(Array.copy cells)
+
+    member internal _.GraphicsScrims = List.ofSeq scrims
 
     member _.Width = width
     member _.Height = height
@@ -153,51 +200,86 @@ type CellBuffer(width: int, height: int) =
                 if cells[rightIdx].Width = 2 && x1 + 1 < width then
                     cells[rightIdx + 1] <- Cell.space cells[rightIdx].Style
 
-                Array.Fill(cells, spaceCell, leftIdx, x1 - x0 + 1)
+                let length = x1 - x0 + 1
 
-    /// Dim all buffer cells toward `tint` when true-color backgrounds exist, or
-    /// mark palette/default cells with `TextAttributes.Dim` for backdrop scrims.
-    /// Modal scrims also clear hardware graphics overlays so floating menus stay unobstructed.
-    member _.Dim(tint: Color, amount: float) =
-        graphics <- ValueNone
-        let factor = max 0. (min 1. amount)
+                match backdrop with
+                | Some baseCells when
+                    style.Background = Default
+                    && not (style.Attributes.HasFlag TextAttributes.Reverse)
+                    ->
+                    Array.Copy(baseCells, leftIdx, cells, leftIdx, length)
 
-        let dimRgb color =
+                    if cells[leftIdx].Width = 0 then
+                        cells[leftIdx] <- Cell.space cells[leftIdx].Style
+
+                    if cells[rightIdx].Width = 2 then
+                        cells[rightIdx] <- Cell.space cells[rightIdx].Style
+                | _ -> Array.Fill(cells, spaceCell, leftIdx, length)
+
+    /// Dim a clipped rectangle without changing its graphics placement.
+    member _.DimRect(x, y, columns, rows, tint: Color, amount: float) =
+        let factor = Math.Clamp(amount, 0., 1.)
+        let x0, x1 = max 0 x, min width (x + columns) - 1
+        let y0, y1 = max 0 y, min height (y + rows) - 1
+
+        let dimColor color =
             match color, tint with
             | Rgb(r1, g1, b1), Rgb(r2, g2, b2) ->
                 let mix x y =
                     byte (Math.Round(float x * (1. - factor) + float y * factor))
 
-                ValueSome(Rgb(mix r1 r2, mix g1 g2, mix b1 b2))
-            | _ -> ValueNone
+                Rgb(mix r1 r2, mix g1 g2, mix b1 b2)
+            | _ -> color
 
-        for i = 0 to cells.Length - 1 do
-            let cell = cells[i]
+        let dimCell (cell: Cell) =
             let style = cell.Style
+            let attrs = style.Attributes &&& ~~~TextAttributes.Bold
 
-            let fg, attrs =
-                match dimRgb style.Foreground with
-                | ValueSome color -> color, style.Attributes &&& ~~~TextAttributes.Bold
-                | ValueNone -> style.Foreground, (style.Attributes &&& ~~~TextAttributes.Bold) ||| TextAttributes.Dim
+            let attrs =
+                match style.Foreground, tint with
+                | Rgb _, Rgb _ -> attrs
+                | _ -> attrs ||| TextAttributes.Dim
 
-            let bg =
-                match dimRgb style.Background with
-                | ValueSome color -> color
-                | ValueNone -> style.Background
+            { cell with
+                Style =
+                    { style with
+                        Foreground = dimColor style.Foreground
+                        Background = dimColor style.Background
+                        UnderlineColor = dimColor style.UnderlineColor
+                        Attributes = attrs } }
 
-            let ul =
-                match dimRgb style.UnderlineColor with
-                | ValueSome color -> color
-                | ValueNone -> style.UnderlineColor
+        if factor > 0. && x0 <= x1 && y0 <= y1 then
+            match tint with
+            | Rgb(r, g, b) when backdrop.IsSome || graphics.IsSome ->
+                scrims.Add
+                    { Column = x0
+                      Row = y0
+                      Columns = x1 - x0 + 1
+                      Rows = y1 - y0 + 1
+                      Tint = struct (r, g, b)
+                      Amount = factor }
+            | _ -> ()
 
-            cells[i] <-
-                { cell with
-                    Style =
-                        { style with
-                            Foreground = fg
-                            Background = bg
-                            UnderlineColor = ul
-                            Attributes = attrs } }
+            for row = y0 to y1 do
+                for column = x0 to x1 do
+                    let i = index column row
+
+                    let dim cell =
+                        if cell = Cell.blank && coveredByGraphics column row then
+                            Cell.blank
+                        else
+                            dimCell cell
+
+                    cells[i] <- dim cells[i]
+
+                    match backdrop with
+                    | Some baseCells -> baseCells[i] <- dim baseCells[i]
+                    | None -> ()
+
+    /// A conventional modal scrim discards hardware graphics.
+    member this.Dim(tint: Color, amount: float) =
+        graphics <- ValueNone
+        this.DimRect(0, 0, width, height, tint, amount)
 
     /// Write text on one row starting at column `x`, drawing only columns from
     /// `left` (default 0) up to `right` (default: the buffer width). Clipping on

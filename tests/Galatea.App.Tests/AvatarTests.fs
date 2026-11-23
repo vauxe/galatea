@@ -144,8 +144,6 @@ let private decodeSixel (payload: string) =
 
 let private options =
     { Model = Path.Combine(Path.GetTempPath(), "avatar-test.pmx")
-      Motion = None
-      Layout = AvatarStageMode.Split
       Display = AvatarDisplay.Chars }
 
 let private model =
@@ -172,12 +170,27 @@ let private model =
 
 let private bone name position parent = Bone.simple name position parent
 
+let private expressionModel =
+    { model with
+        Morphs = [| for name in [ "まばたき"; "笑い"; "にこり"; "わらい口"; "あ" ] -> Morph.vertex name [||] |] }
+
+let private authoredMorph (source: Model) index =
+    let clip: Vmd.Clip =
+        { ModelName = source.Name
+          MaxFrame = 0
+          BoneTracks = [||]
+          MorphTracks =
+            [| { Morph = index
+                 Keys = [| { Frame = 0; Weight = 1.f } |] } |] }
+
+    Animator.Evaluator(source, vmd = clip)
+
 let private waitFor description condition =
     task {
-        let until = DateTime.UtcNow.AddSeconds 5.
+        let elapsed = Stopwatch.StartNew()
 
         while not (condition ()) do
-            if DateTime.UtcNow > until then
+            if elapsed.Elapsed.TotalSeconds > 5.0 then
                 failtest ("Timeout: " + description)
 
             do! System.Threading.Tasks.Task.Delay(10)
@@ -480,7 +493,7 @@ let tests =
         "avatar"
         [ testList
               "unit"
-              [ testCase "stage drag uses the canvas height with or without a footer"
+              [ testCase "avatar drag covers the full backdrop height"
                 <| fun () ->
                     use renderer = new FakeRenderer()
                     use view = new AvatarView(options, renderer, ignore)
@@ -493,17 +506,16 @@ let tests =
                             member _.FocusHorizontal _ = ()
                             member _.Focus _ = () }
 
-                    for width, height, canvasHeight in [ 40, 12, 11; 24, 6, 6 ] do
+                    for width, height in [ 40, 12; 24, 8 ] do
                         let actions = ResizeArray<ClientAction>()
 
                         let stage =
-                            view.RenderStage(
+                            view.RenderBackdrop(
                                 width,
                                 height,
                                 AvatarInteraction.create options,
                                 actions.Add,
-                                ignore,
-                                ignore
+                                TerminalTheme.createForBackground None
                             )
 
                         let bounds =
@@ -536,103 +548,39 @@ let tests =
 
                         Expect.sequenceEqual
                             actions
-                            [ ClientAction.Avatar(AvatarAction.Drag(canvasHeight, 2, 3))
-                              ClientAction.PanAvatar(width, canvasHeight, 2, 3) ]
+                            [ ClientAction.Avatar(AvatarAction.Drag(height, 2, 3))
+                              ClientAction.PanAvatar(width, height, 2, 3) ]
                             "orbit and pan use the drawable rows"
 
-                testCase "the Full stage composer follows draft transitions without a renderer"
+                testCase "overlay visibility preserves the draft and Escape restores the UI"
                 <| fun () ->
                     let apply action state =
                         ClientTransition.update (ClientEvent.Act action) state
 
-                    let stage state =
-                        state.interaction.avatar |> Option.map _.stage
+                    let hidden (state: ClientSnapshot) = state.interaction.avatar.Value.uiHidden
 
-                    let initial, _ =
+                    let initial =
                         ClientState.create (Path.GetTempPath()) "main"
-                        |> apply (
-                            ClientAction.EnableAvatar
-                                { options with
-                                    Layout = AvatarStageMode.Full }
-                        )
+                        |> apply (ClientAction.EnableAvatar options)
+                        |> fst
+                        |> apply (ClientAction.InsertComposerText "draft")
+                        |> fst
 
-                    Expect.equal
-                        (ClientComposer.avatarLayout 136 38 initial)
-                        AvatarLayout.FullStage
-                        "Full starts immersive"
+                    let immersive, _ = apply (ClientAction.Avatar AvatarAction.ToggleUiOverlay) initial
+                    Expect.isFalse (hidden initial) "the UI starts visible"
+                    Expect.isTrue (hidden immersive) "the toggle hides the overlay"
+                    Expect.equal immersive.focusOrigin.region FocusRegion.Avatar "the avatar owns immersive keys"
 
-                    let openComposer, _ = apply (ClientAction.Avatar AvatarAction.OpenComposer) initial
+                    let restored, effects = apply ClientAction.Escape immersive
+                    Expect.isFalse (hidden restored) "Escape reveals the UI"
+                    Expect.isEmpty effects "restoring never interrupts the agent"
+                    Expect.equal (ClientState.composerEditor restored).Text "draft" "restoring preserves the draft"
 
-                    Expect.equal
-                        (stage openComposer)
-                        (Some(AvatarStage.Full true))
-                        "stage input opens the empty composer"
-
-                    let dismissed, effects = apply ClientAction.ComposerDismiss openComposer
-                    Expect.equal (stage dismissed) (Some(AvatarStage.Full false)) "Esc closes only the composer"
-                    Expect.isEmpty effects "empty dismissal does not interrupt the agent"
-
-                    let editing, _ = apply (ClientAction.InsertComposerText "hello") dismissed
-                    Expect.equal (stage editing) (Some(AvatarStage.Full true)) "typing opens Full mode's composer"
-
-                    let exiting, _ = apply (ClientAction.SetExiting true) editing
-                    let refused, effects = apply ClientAction.ComposerEnter exiting
-                    Expect.isEmpty effects "exit blocks submission"
-                    Expect.equal (stage refused) (Some(AvatarStage.Full true)) "refusal keeps the composer open"
-                    Expect.equal (ClientState.composerEditor refused).Text "hello" "refusal retains the draft"
-
-                    let sent, effects = apply ClientAction.ComposerEnter editing
-
-                    let messages =
-                        effects
-                        |> List.choose (function
-                            | ClientEffect.Send(Request.Message message) -> Some message.text
-                            | _ -> None)
-
-                    Expect.equal messages [ "hello" ] "submit sends the draft once"
-                    Expect.equal (stage sent) (Some(AvatarStage.Full false)) "acceptance collapses the composer"
-
-                    let returned, _ = apply (ClientAction.Avatar AvatarAction.ReturnToComposer) sent
-                    Expect.equal (stage returned) (Some AvatarStage.Split) "Esc on the stage returns to Split"
-
-                    Expect.equal
-                        (stage openComposer)
-                        (Some(AvatarStage.Full true))
-                        "later actions preserve older snapshots"
-
-                testCase "entering Full with an existing draft keeps chat visible until the draft is cleared"
-                <| fun () ->
-                    let apply action state =
-                        ClientTransition.update (ClientEvent.Act action) state |> fst
-
-                    let full =
-                        ClientState.create (Path.GetTempPath()) "main"
-                        |> apply (
-                            ClientAction.EnableAvatar
-                                { options with
-                                    Layout = AvatarStageMode.Cinema }
-                        )
-                        |> apply (ClientAction.InsertComposerText "unsent draft")
-                        |> apply (ClientAction.Avatar(AvatarAction.CycleStage false))
-
-                    Expect.equal
-                        (ClientState.composerEditor full).Text
-                        "unsent draft"
-                        "the layout switch preserves the draft"
-
-                    Expect.equal
-                        (ClientComposer.avatarLayout 136 38 full)
-                        (AvatarLayout.TopCameo 26)
-                        "the existing draft keeps chat on screen"
-
-                    let cleared = apply ClientAction.HandleInterrupt full
-
-                    Expect.equal (ClientState.composerEditor cleared).Text "" "Ctrl+C clears the idle draft"
-
-                    Expect.equal
-                        (ClientComposer.avatarLayout 136 38 cleared)
-                        AvatarLayout.FullStage
-                        "clearing restores Full"
+                    let typed, effects = apply (ClientAction.TypeComposerText " text") immersive
+                    Expect.isFalse (hidden typed) "typing reveals the UI"
+                    Expect.isEmpty effects "typing keeps input local"
+                    Expect.equal (ClientState.composerEditor typed).Text "draft text" "the first text reaches the draft"
+                    Expect.equal typed.focusOrigin.region FocusRegion.Composer "the composer receives subsequent text"
 
                 testCase "avatar commands change snapshot diagnostics and camera state"
                 <| fun () ->
@@ -734,17 +682,12 @@ let tests =
                     Expect.throws
                         (fun () -> Skinning.rotation (Matrix4x4.CreateScale 2.f) |> ignore)
                         "scaled SDEF transforms are explicit failures"
-                testCase "options accept only absolute model and motion paths and defined layout and display values"
+                testCase "options accept only absolute model paths and defined display values"
                 <| fun () ->
                     let root = Path.GetTempPath()
 
                     for model in [ "relative.pmx"; Path.Combine(root, "model.pmd"); "" ] do
                         Expect.isError (AvatarOptions.tryValidate { options with Model = model }) "invalid model path"
-
-                    for motion in [ "relative.vmd"; Path.Combine(root, "motion.txt") ] do
-                        Expect.isError
-                            (AvatarOptions.tryValidate { options with Motion = Some motion })
-                            "invalid motion path"
 
                     for json in
                         [ """{"model":"x","model":"y"}"""
@@ -760,7 +703,7 @@ let tests =
                                  display = true |}
                           JsonSerializer.Serialize
                               {| model = options.Model
-                                 layout = "wide" |}
+                                 layout = "cinema" |}
                           JsonSerializer.Serialize
                               {| model = options.Model
                                  lighting = "authored" |}
@@ -781,7 +724,10 @@ let tests =
                           AvatarDisplay.Braille, "braille"
                           AvatarDisplay.Kitty, "kitty"
                           AvatarDisplay.Sixel, "sixel" ] do
-                        let configured = { options with Display = display }
+                        let configured =
+                            { defaultOptions with
+                                Display = display }
+
                         let json = AvatarOptions.toJson (Some configured)
 
                         if display = AvatarDisplay.Auto then
@@ -798,11 +744,13 @@ let tests =
 
                         Expect.equal (AvatarOptions.parse upper) (Some configured) "display accepts uppercase"
 
-                    for layout, key in [ AvatarStageMode.Cinema, "cinema"; AvatarStageMode.Full, "full" ] do
-                        let configured = { options with Layout = layout }
-                        let json = AvatarOptions.toJson (Some configured)
-                        Expect.equal (json.GetProperty("layout").GetString()) key "layout wire value"
-                        Expect.equal (AvatarOptions.parse json) (Some configured) "layout round-trips"
+                    for key in [ "split"; "cinema"; "full" ] do
+                        let legacy =
+                            JsonSerializer.SerializeToElement
+                                {| model = options.Model
+                                   layout = key |}
+
+                        Expect.isError (AvatarOptions.tryParse legacy) "legacy layout keys are rejected"
 
                 testCase "display resolves explicit modes and auto capabilities with a sensible stage cycle"
                 <| fun () ->
@@ -1078,6 +1026,8 @@ let tests =
                                     File.WriteAllText(path, json)
                                     let profile = SecondaryMotion.load source path
                                     Expect.equal profile.Springs[0].Bone 1 "explicit index is retained"
+                                    let evaluator = StageRenderer.createAnimator source (Some path)
+                                    evaluator.Evaluate Scene.initial |> ignore
 
                                     for bad in
                                         [ json.Replace(digest, String.replicate 64 "B")
@@ -1111,17 +1061,10 @@ let tests =
 
                                     Expect.isTrue withCollider.ExplicitJson "record copies preserve the profile source"
 
-                                    Expect.throws
-                                        (fun () -> SecondaryMotion.validate source withCollider |> ignore)
-                                        "dynamic collider feedback rejected"
-
-                                    let motionOptions = { options with Motion = Some path }
-
                                     return
-                                        Expect.equal
-                                            (AvatarOptions.toJson (Some motionOptions) |> AvatarOptions.parse)
-                                            (Some motionOptions)
-                                            "motion path survives worker serialization"
+                                        Expect.throws
+                                            (fun () -> SecondaryMotion.validate source withCollider |> ignore)
+                                            "dynamic collider feedback rejected"
                                 })
 
                     }
@@ -1157,6 +1100,34 @@ let tests =
 
                         Expect.isGreaterThan silent[mouth] 0.f "expression vowel returns outside speech"
                         Expect.isGreaterThan silent[eye] 0.f "expression returns outside blink"
+                testCase "streaming and question smiles keep natural blinking"
+                <| fun () ->
+                    let evaluator = Animator.Evaluator expressionModel
+
+                    for action, speakingUntil in [ Action.Idle, 20.; Action.Nod, 0. ] do
+                        let state =
+                            { Scene.initial with
+                                Expression = Expression.Happy
+                                Action = action
+                                ActionStart = 3.25
+                                SpeakingUntil = speakingUntil }
+
+                        for time in [ 4.; 4.56; 5.; 13.96 ] do
+                            let weights = (evaluator.Evaluate { state with Time = time }).MorphWeights
+                            Expect.equal weights[1] 0.f "the closed-eye smile stays off"
+                            Expect.isGreaterThan weights[2] 0.f "the open-eyed smile stays active"
+
+                            if time = 4.56 || time = 13.96 then
+                                Expect.isGreaterThan weights[0] 0.99f "the scheduled blink still closes the eyes"
+                            else
+                                Expect.isLessThan weights[0] 0.05f "the eyes open between blinks"
+
+                            if time < speakingUntil then
+                                Expect.equal weights[3] 0.f "speech owns the mouth"
+                                Expect.isGreaterThan weights[4] 0.f "the speech vowel stays active"
+                            else
+                                Expect.isGreaterThan weights[3] 0.f "the quiet expression also smiles with the mouth"
+
                 testCase "unbound bones keep rest rotations while standard mouth binding animates"
                 <| fun () ->
                     let source =
@@ -1207,6 +1178,7 @@ let tests =
                               Rows = 20
                               CellPixelWidth = 8
                               CellPixelHeight = 16
+                              Scrims = []
                               Animating = false
                               InputChangedAt = 0L }
 
@@ -1226,6 +1198,7 @@ let tests =
                           Rows = 20
                           CellPixelWidth = 8
                           CellPixelHeight = 16
+                          Scrims = []
                           Animating = false
                           InputChangedAt = 0L }
 
@@ -1254,14 +1227,492 @@ let tests =
                             { request with
                                 State = { Scene.initial with Yaw = 0.2f } })
                         "continuous camera may lead"
-                testCase "small windows reserve no avatar rows"
+                testCase "render inputs derive sleep at the published deadline on the animation clock"
                 <| fun () ->
-                    Expect.equal (AvatarView.Height(80, 24, 12)) 0 "composer retains space"
-                    Expect.equal (AvatarView.Height(80, 25, 12)) 13 "minimum stage height"
-                    Expect.equal (AvatarView.Height(160, 60, 12)) 48 "remaining stage height"
-                    Expect.equal (AvatarView.Height(40, 60, 12)) 0 "minimum render width"
-                    Expect.equal (AvatarView.Height(100, 45, 15)) 30 "multiline composer retains space"
-                    Expect.equal (AvatarView.Height(80, 27, 15)) 0 "hide before shrinking the composer"
+                    let clock =
+                        { Anchor = 0L
+                          Seconds = 29.
+                          Paused = true }
+
+                    let inputs = RenderInputs(Scene.initial, clock, 80, 20)
+
+                    let publish time deadline =
+                        inputs.Publish(Scene.initial, { clock with Seconds = time }, 80, 20, ?sleepAt = deadline)
+
+                    Expect.isTrue (publish 29. (Some 30.)) "a deadline-only update is published"
+                    let before = inputs.Capture()
+                    Expect.equal before.State.Presence AvatarPresence.Awake "before the deadline"
+                    publish 30. (Some 30.) |> ignore
+                    let atDeadline = inputs.Capture()
+                    Expect.equal atDeadline.State.Presence AvatarPresence.Sleeping "at the deadline"
+                    Expect.equal atDeadline.State.PresenceStart 30. "the deadline is the animation anchor"
+                    Expect.equal atDeadline.State.PresenceFrom 0.f "sleep starts from awake"
+                    publish 31.2 (Some 30.) |> ignore
+                    let during = inputs.Capture()
+                    Expect.floatClose Accuracy.medium (float (AvatarPresence.sleepWeight during.State)) 0.5 "midpoint"
+                    publish 32.4 (Some 30.) |> ignore
+                    Expect.equal (AvatarPresence.sleepWeight (inputs.Capture()).State) 1.f "fully settled"
+                    publish 32.4 None |> ignore
+                    Expect.equal (inputs.Capture()).State.Presence AvatarPresence.Awake "omission clears the deadline"
+
+                    for changed in
+                        [ { before.State with
+                              Presence = AvatarPresence.Sleeping }
+                          { before.State with
+                              PresenceStart = 10. }
+                          { before.State with
+                              PresenceFrom = 0.5f } ] do
+                        Expect.isFalse
+                            (FrameAcceptance.accepts before { before with State = changed })
+                            "every transition field participates in frame acceptance"
+
+                testCase "click gaze fades to the current choreography baseline at nod expiry"
+                <| fun () ->
+                    let clock =
+                        { Anchor = 0L
+                          Seconds = 0.
+                          Paused = true }
+
+                    let nod =
+                        { Scene.initial with
+                            Action = Action.Nod
+                            ActionStart = 10.
+                            Gaze = Vector2(0.18f, -0.06f) }
+
+                    let inputs = RenderInputs(nod, clock, 80, 20)
+                    let target = Vector2(-0.5f, 0.7f)
+
+                    let capture state time =
+                        inputs.Publish(state, { clock with Seconds = time }, 80, 20, clickGaze = target)
+                        |> ignore
+
+                        inputs.Capture().State
+
+                    Expect.equal (capture nod 10.).Gaze nod.Gaze "the glance starts at the baseline"
+                    let peak = capture nod 11.5
+                    Expect.equal peak.Gaze (Vector2.Lerp(nod.Gaze, target, 0.35f)) "the glance eases toward the hit"
+
+                    let streaming =
+                        { nod with
+                            Gaze = Vector2(0.f, 0.08f)
+                            Expression = Expression.Happy }
+
+                    let fading = capture streaming 12.25
+
+                    Expect.equal
+                        fading.Gaze
+                        (Vector2.Lerp(streaming.Gaze, target, 0.175f))
+                        "the glance fades toward the new baseline"
+
+                    let settled = capture streaming 12.5
+                    Expect.equal settled.Action Action.Idle "the nod expires at two and a half seconds"
+                    Expect.equal settled.Gaze streaming.Gaze "the latest baseline is restored exactly"
+                    Expect.equal settled.Expression streaming.Expression "click expiry keeps the new expression"
+
+                testCase "procedural sleep and wake preserve pose continuity and keep sleeping feet planted"
+                <| fun () ->
+                    let at y = Vector3(0.f, y, 0.f)
+
+                    let source =
+                        { model with
+                            Bones =
+                                [| bone "センター" (at 4.f) -1
+                                   bone "下半身" (at 5.f) 0
+                                   bone "左足" (Vector3(0.7f, 4.f, 0.f)) 1
+                                   bone "左足首" (Vector3(0.7f, 0.f, 0.f)) 2
+                                   bone "上半身" (at 5.f) 0
+                                   bone "上半身2" (at 7.f) 4
+                                   bone "首" (at 8.f) 5
+                                   bone "頭" (at 9.f) 6
+                                   bone "左肩" (Vector3(1.f, 8.f, 0.f)) 5
+                                   bone "左腕" (Vector3(2.f, 7.f, 0.f)) 8
+                                   bone "左ひじ" (Vector3(3.f, 6.f, 0.f)) 9
+                                   bone "左手首" (Vector3(4.f, 5.f, 0.f)) 10
+                                   bone "両目" (at 9.5f) 7
+                                   bone "hair" (Vector3(0.f, 9.f, 0.5f)) 7 |]
+                            Morphs = [| for name in [ "まばたき"; "なごみ"; "にこり"; "笑い" ] -> Morph.vertex name [||] |]
+                            RigidBodies =
+                                [| { Name = "hair"
+                                     Bone = 13
+                                     Group = 1uy
+                                     CollisionMask = 0xffffus
+                                     Shape = 0uy
+                                     Size = Vector3(0.15f, 0.f, 0.f)
+                                     Position = Vector3(0.f, 8.5f, 0.7f)
+                                     Rotation = Vector3.Zero
+                                     Mass = 1.f
+                                     LinearDamping = 0.5f
+                                     AngularDamping = 0.5f
+                                     Mode = 1uy } |] }
+
+                    let evaluator = Animator.Evaluator source
+
+                    let sleeping =
+                        { Scene.initial with
+                            Presence = AvatarPresence.Sleeping
+                            PresenceStart = -10.
+                            PresenceFrom = 1.f }
+
+                    let settled = evaluator.Evaluate sleeping
+                    let sleepingHead = Vector3.TransformNormal(Vector3.UnitY, settled.Matrices[7])
+                    let chest = settled.Matrices[5]
+                    Expect.isGreaterThan sleepingHead.Z 0.20f "sleeping head bows"
+                    Expect.isGreaterThan (abs sleepingHead.X) 0.06f "sleeping head tilts"
+                    Expect.equal settled.MorphWeights[0] 1.f "sleep closes the eyes"
+                    Expect.equal settled.MorphWeights[1] 0.25f "sleep adds a serene expression"
+                    Expect.allEqual settled.Matrices[..3] Matrix4x4.Identity "center, lower body and leg are planted"
+
+                    let nextBreath =
+                        evaluator.Evaluate
+                            { sleeping with
+                                Time = 1.3
+                                Gaze = Vector2.One }
+
+                    Expect.notEqual nextBreath.Matrices[5] chest "sleep breathing moves the chest"
+                    Expect.allEqual nextBreath.Matrices[..3] Matrix4x4.Identity "breathing keeps the leg planted"
+
+                    Expect.equal
+                        (Vector3.TransformNormal(Vector3.UnitZ, nextBreath.Matrices[12]))
+                        (Vector3.TransformNormal(Vector3.UnitZ, nextBreath.Matrices[7]))
+                        "sleep suppresses procedural eye motion"
+
+                    Expect.equal nextBreath.MorphWeights[0] 1.f "eyes stay closed throughout sleep"
+
+                    let wake state time =
+                        let current = { state with Time = time }
+
+                        { current with
+                            Presence = AvatarPresence.Awake
+                            PresenceStart = time
+                            PresenceFrom = AvatarPresence.sleepWeight current }
+
+                    let fall =
+                        { sleeping with
+                            PresenceStart = 2.5
+                            PresenceFrom = 0.f }
+
+                    let resume = wake fall 3.4
+                    let before = evaluator.Evaluate { fall with Time = resume.Time }
+                    let priorBones = Array.copy before.Matrices
+                    let priorMorphs = Array.copy before.MorphWeights
+                    let after = evaluator.Evaluate resume
+                    Expect.isTrue (resume.PresenceFrom > 0.f && resume.PresenceFrom < 1.f) "interrupted sleep"
+                    Expect.sequenceEqual after.Matrices priorBones "interrupted sleep retains the exact bone pose"
+                    Expect.sequenceEqual after.MorphWeights priorMorphs "interrupted sleep retains the exact expression"
+
+                    let awakening = wake sleeping 0.
+
+                    let at elapsed =
+                        evaluator.Evaluate { awakening with Time = elapsed }
+
+                    Expect.equal (at 0.1).MorphWeights[0] 1.f "eyelids hold briefly"
+                    Expect.isLessThan (at 0.7).MorphWeights[0] 0.001f "eyes ease open"
+                    Expect.isGreaterThan (at 0.95).MorphWeights[0] 0.6f "post-wake settle blink"
+                    Expect.isGreaterThan (at 0.64).MorphWeights[2] 0.15f "brief welcoming expression"
+                    Expect.equal (at 1.3).MorphWeights[2] 0.f "the smile fades"
+
+                    let authored = SecondaryMotion.load source "authored"
+                    Expect.equal authored.Springs.Length 1 "authored hair spring participates in the transition"
+                    let wakeFromRest = wake sleeping 0.5
+
+                    for evaluator in [ evaluator; StageRenderer.createAnimator source (Some "authored") ] do
+                        let previous = (evaluator.Evaluate sleeping).Matrices |> Array.copy
+
+                        for frame in 1..360 do
+                            let time = float frame / 60.
+
+                            let state =
+                                if time < wakeFromRest.PresenceStart then sleeping
+                                elif time < fall.PresenceStart then wakeFromRest
+                                elif time < resume.PresenceStart then fall
+                                else resume
+
+                            let pose = evaluator.Evaluate { state with Time = time }
+
+                            for index in 0 .. pose.Matrices.Length - 1 do
+                                let matrix = pose.Matrices[index]
+                                let rotation = Quaternion.CreateFromRotationMatrix matrix
+                                let prior = Quaternion.CreateFromRotationMatrix previous[index]
+                                let dot = abs (Quaternion.Dot(rotation, prior))
+
+                                Expect.isTrue
+                                    (Single.IsFinite dot && Single.IsFinite(matrix.Translation.Length()))
+                                    "finite pose"
+
+                                Expect.isGreaterThan
+                                    dot
+                                    (cos 0.02f)
+                                    (sprintf "bone %d rotates less than 0.04 radians at frame %d" index frame)
+
+                            Array.Copy(pose.Matrices, previous, previous.Length)
+
+                testCase "missing procedural bindings are skipped and individual eyes follow gaze"
+                <| fun () ->
+                    let source =
+                        { model with
+                            Bones =
+                                [| bone "頭" Vector3.UnitY -1
+                                   bone "左目" (Vector3(0.1f, 1.2f, 0.f)) 0
+                                   bone "右目" (Vector3(-0.1f, 1.2f, 0.f)) 0 |] }
+
+                    let evaluator = Animator.Evaluator source
+
+                    let awake =
+                        evaluator.Evaluate
+                            { Scene.initial with
+                                Gaze = Vector2.One }
+
+                    Expect.notEqual
+                        awake.Matrices[1]
+                        awake.Matrices[0]
+                        "left eye follows gaze without a combined eye bone"
+
+                    Expect.notEqual
+                        awake.Matrices[2]
+                        awake.Matrices[0]
+                        "right eye follows gaze without a combined eye bone"
+
+                    let sleeping =
+                        evaluator.Evaluate
+                            { Scene.initial with
+                                Presence = AvatarPresence.Sleeping
+                                PresenceStart = -10. }
+
+                    Expect.isEmpty sleeping.MorphWeights "missing morphs are ignored"
+
+                    let gaze matrix =
+                        Vector3.TransformNormal(Vector3.UnitZ, matrix)
+
+                    Expect.allEqual
+                        (Array.map gaze sleeping.Matrices[1..])
+                        (gaze sleeping.Matrices[0])
+                        "eyes inherit only the sleeping head rotation"
+
+                testList
+                    "face click"
+                    [ for initialPresence in [ AvatarPresence.Awake; AvatarPresence.Sleeping ] ->
+                          testCaseTask (sprintf "a face click settles into open-eyed idle from %A" initialPresence)
+                          <| fun () ->
+                              task {
+                                  use renderer = new FakeRenderer()
+
+                                  let frameReady =
+                                      TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                                  use view =
+                                      new AvatarView(options, renderer, fun () -> frameReady.TrySetResult() |> ignore)
+
+                                  let idle = ClientState.create (Path.GetTempPath()) "main"
+                                  let interaction = AvatarInteraction.create options
+                                  let evaluator = Animator.Evaluator expressionModel
+
+                                  if initialPresence = AvatarPresence.Awake then
+                                      let draft =
+                                          ClientTransition.update
+                                              (ClientEvent.Act(ClientAction.InsertComposerText "draft"))
+                                              idle
+                                          |> fst
+
+                                      view.Publish(80, 20, interaction, draft)
+
+                                  view.Publish(80, 20, interaction, idle)
+                                  view.Start()
+                                  do! frameReady.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                                  Expect.isNone (view.BeforeFrame()) "the initial frame is available for picking"
+                                  let initial = renderer.Request.State
+
+                                  Expect.equal
+                                      initial.Presence
+                                      initialPresence
+                                      "the intended initial presence is visible"
+
+                                  let focus =
+                                      { new IFocusControl with
+                                          member _.FocusNext() = ()
+                                          member _.FocusPrevious() = ()
+                                          member _.FocusVertical _ = ()
+                                          member _.FocusHorizontal _ = ()
+                                          member _.Focus _ = () }
+
+                                  let bounds =
+                                      { Rect.Empty with
+                                          Width = 80
+                                          Height = 20 }
+
+                                  let bindings = Bindings(focus, bounds)
+
+                                  let stage =
+                                      view.RenderBackdrop(
+                                          80,
+                                          20,
+                                          interaction,
+                                          ignore,
+                                          TerminalTheme.createForBackground None
+                                      )
+
+                                  stage.Configure |> List.iter (fun configure -> configure bindings)
+
+                                  bindings.Click.Value
+                                      { Column = 60
+                                        Row = 3
+                                        LocalColumn = 60
+                                        LocalRow = 3
+                                        Bounds = bounds
+                                        Button = MouseButton.Left
+                                        Modifiers = Modifiers.None
+                                        ClickCount = 1 }
+
+                                  do!
+                                      waitFor "nod with glance toward the face click" (fun () ->
+                                          let state = renderer.Request.State
+                                          state.Action = Action.Nod && state.Gaze.X > 0.1f && state.Gaze.Y > 0.1f)
+
+                                  let reacting = renderer.Request.State
+                                  Expect.equal reacting.Presence AvatarPresence.Awake "clicking wakes the avatar"
+
+                                  Expect.equal
+                                      reacting.Expression
+                                      initial.Expression
+                                      "the baseline expression stays neutral"
+
+                                  if initialPresence = AvatarPresence.Sleeping then
+                                      Expect.equal reacting.PresenceFrom 1.f "the wake starts from fully asleep"
+
+                                  let reaction = (evaluator.Evaluate reacting).MorphWeights
+                                  Expect.isGreaterThan reaction[2] 0.f "the nod carries a smile"
+                                  Expect.equal reaction[1] 0.f "the nod uses an open-eyed smile"
+
+                                  let mutable settled = reacting
+
+                                  do!
+                                      waitFor "open-eyed idle without another UI update" (fun () ->
+                                          settled <- renderer.Request.State
+
+                                          settled.Action = Action.Idle
+                                          && (evaluator.Evaluate settled).MorphWeights[0] < 0.05f)
+
+                                  Expect.isLessThan
+                                      (settled.Time - reacting.ActionStart)
+                                      3.
+                                      "the eyes are open within three seconds"
+
+                                  Expect.equal
+                                      settled.Presence
+                                      AvatarPresence.Awake
+                                      "the avatar stays awake after the nod"
+
+                                  Expect.equal settled.Expression initial.Expression "the idle expression is restored"
+                                  Expect.equal settled.Gaze initial.Gaze "the gaze returns to the baseline"
+                                  let idleWeights = (evaluator.Evaluate settled).MorphWeights
+                                  Expect.equal idleWeights[1] 0.f "there is no closed-eye smile after the nod"
+                                  Expect.equal idleWeights[2] 0.f "the temporary smile has faded"
+
+                                  let nextBlink = 4.7 * ceil (settled.Time / 4.7) + 4.56
+
+                                  let blinkWeights =
+                                      (evaluator.Evaluate { settled with Time = nextBlink }).MorphWeights
+
+                                  Expect.isGreaterThan blinkWeights[0] 0.99f "normal blinking resumes"
+                              } ]
+
+                testCaseTask "an idle view starts asleep and wakes from the exact current blend"
+                <| fun () ->
+                    task {
+                        use renderer = new FakeRenderer()
+                        use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.1)
+                        let idle = ClientState.create (Path.GetTempPath()) "main"
+                        view.Publish(80, 20, AvatarInteraction.create options, idle)
+                        view.Start()
+                        do! waitFor "initial sleeping frame" (fun () -> renderer.Count > 0)
+                        let first = renderer.Request.State
+                        Expect.equal first.Presence AvatarPresence.Sleeping "idle startup presents sleep"
+                        Expect.equal first.PresenceStart -10. "initial sleep is already settled"
+                        Expect.equal first.PresenceFrom 1.f "the initial pose is fully asleep"
+
+                        view.NotifyUserActivity()
+
+                        do!
+                            waitFor "immediate wake publication" (fun () ->
+                                renderer.Request.State.Presence = AvatarPresence.Awake)
+
+                        let firstWake = renderer.Request.State
+                        Expect.equal firstWake.PresenceFrom 1.f "wake starts at the displayed blend"
+
+                        do!
+                            waitFor "automatic sleep without further UI publications" (fun () ->
+                                let scene = renderer.Request.State
+
+                                scene.Presence = AvatarPresence.Sleeping
+                                && AvatarPresence.sleepWeight scene > 0.07f)
+
+                        let falling = renderer.Request.State
+                        view.NotifyUserActivity()
+
+                        do!
+                            waitFor "interrupted sleep frame" (fun () ->
+                                renderer.Request.State.Presence = AvatarPresence.Awake)
+
+                        let resumed = renderer.Request.State
+
+                        let expected =
+                            AvatarPresence.sleepWeight
+                                { falling with
+                                    Time = resumed.PresenceStart }
+
+                        Expect.isTrue (expected > 0.f && expected < 1.f) "wake occurred while falling asleep"
+
+                        Expect.equal
+                            resumed.PresenceFrom
+                            expected
+                            "wake samples the falling pose at the animation timestamp"
+                    }
+
+                testCaseTask "active choreography or a draft starts the view awake"
+                <| fun () ->
+                    task {
+                        let idle = ClientState.create (Path.GetTempPath()) "main"
+
+                        let update event =
+                            ClientTransition.update event idle |> fst
+
+                        let draft = update (ClientEvent.Act(ClientAction.InsertComposerText "draft"))
+
+                        let panel =
+                            update (ClientEvent.Act(ClientAction.OpenAvatarSettings AvatarSettingField.Model))
+
+                        let streaming =
+                            update (ClientEvent.Received(Notification.Delta("main", None, false, "hello")))
+
+                        Expect.equal
+                            (OscilloscopeView.choreography streaming)
+                            ChoreographyState.Streaming
+                            "streaming fixture"
+
+                        for snapshot in [ draft; panel; streaming ] do
+                            use renderer = new FakeRenderer()
+                            use view = new AvatarView(options, renderer, ignore, inactivitySleepSeconds = 0.)
+                            let interaction = AvatarInteraction.create options
+                            view.Publish(80, 20, interaction, idle)
+                            view.Publish(80, 20, interaction, snapshot)
+                            view.Start()
+                            do! waitFor "active startup frame" (fun () -> renderer.Count > 0)
+                            let scene = renderer.Request.State
+
+                            Expect.equal
+                                scene.Presence
+                                AvatarPresence.Awake
+                                "active UI starts awake even with zero idle time"
+
+                            Expect.equal scene.PresenceFrom 0.f "a client with ongoing activity has no wake transition"
+                    }
+
+                testCase "the avatar backdrop requires an enabled model and a 20 by 8 viewport"
+                <| fun () ->
+                    Expect.isTrue (TerminalLayout.avatarBackdropActive 20 8 true) "inclusive minimum"
+                    Expect.isFalse (TerminalLayout.avatarBackdropActive 19 8 true) "width minimum"
+                    Expect.isFalse (TerminalLayout.avatarBackdropActive 20 7 true) "height minimum"
+                    Expect.isFalse (TerminalLayout.avatarBackdropActive 120 40 false) "model disabled"
+
                 testCase "group morphs bone morphs translation grants and bounded CCD IK evaluate deterministically"
                 <| fun () ->
                     let ikChain =
@@ -1304,20 +1755,15 @@ let tests =
                             Bones = bones
                             Morphs = [| moveTargetMorph; groupMorph |] }
 
-                    let evaluator = Animator.Evaluator source
-                    let restPose = evaluator.Evaluate Scene.initial
+                    let restPose = (Animator.Evaluator source).Evaluate Scene.initial
                     Expect.equal restPose.MorphWeights[0] 0.f "group morph inactive in neutral state"
 
-                    let happyPose =
-                        evaluator.Evaluate
-                            { Scene.initial with
-                                Time = 1.0
-                                Expression = Expression.Happy }
+                    let pose = (authoredMorph source 1).Evaluate Scene.initial
 
-                    Expect.isGreaterThan happyPose.MorphWeights[0] 0.5f "group morph expands child bone morph weight"
-                    let kneeWorld = Vector3.Transform(Vector3(0.f, 1.f, 0.f), happyPose.Matrices[1])
-                    let ankleWorld = Vector3.Transform(Vector3(0.f, 2.f, 0.f), happyPose.Matrices[2])
-                    let targetWorld = Vector3.Transform(Vector3(0.f, 2.f, 0.f), happyPose.Matrices[3])
+                    Expect.isGreaterThan pose.MorphWeights[0] 0.5f "group morph expands child bone morph weight"
+                    let kneeWorld = Vector3.Transform(Vector3(0.f, 1.f, 0.f), pose.Matrices[1])
+                    let ankleWorld = Vector3.Transform(Vector3(0.f, 2.f, 0.f), pose.Matrices[2])
+                    let targetWorld = Vector3.Transform(Vector3(0.f, 2.f, 0.f), pose.Matrices[3])
 
                     Expect.isLessThan
                         (Vector3.Distance(ankleWorld, targetWorld))
@@ -1326,7 +1772,7 @@ let tests =
 
                     Expect.isGreaterThan kneeWorld.Z 0.05f "knee joint limit bends knee forward while hip compensates"
 
-                    let followerWorld = Vector3.Transform(Vector3(1.f, 0.f, 0.f), happyPose.Matrices[4])
+                    let followerWorld = Vector3.Transform(Vector3(1.f, 0.f, 0.f), pose.Matrices[4])
                     Expect.isGreaterThan followerWorld.Z 0.1f "translation grant propagates partial displacement"
                 testCase "PMX leg knees stay continuous through a lower-body sway cycle"
                 <| fun () ->
@@ -1450,10 +1896,7 @@ let tests =
                             Bones = [| Bone.simple "root" Vector3.Zero -1 |]
                             Morphs = [| rotation; group |] }
 
-                    let pose =
-                        (Animator.Evaluator source).Evaluate
-                            { Scene.initial with
-                                Expression = Expression.Happy }
+                    let pose = (authoredMorph source 1).Evaluate Scene.initial
 
                     Expect.equal pose.MorphWeights[0] 2.f "the group applies twice the authored rotation"
 
@@ -1530,7 +1973,7 @@ let tests =
                     let authored = SecondaryMotion.load source "authored"
                     Expect.equal authored.Springs.Length 2 "two chained dynamic rigid bodies converted"
                     Expect.equal authored.Colliders.Length 1 "kinematic rigid body converted to collider"
-                    let evaluator = Animator.Evaluator(source, motion = authored)
+                    let evaluator = StageRenderer.createAnimator source (Some "authored")
                     let sphereCenter = Vector3(0.85f, -0.32f, 0.f)
 
                     for step in 0..240 do
@@ -1546,14 +1989,29 @@ let tests =
                             0.38f
                             "mid-link segment stays outside shoulder sphere"
 
-                    let authoredOptions =
-                        { options with
-                            Motion = Some "authored" }
+                    let settled = evaluator.Evaluate { Scene.initial with Time = 2. }
+                    let baseline = (StageRenderer.createAnimator source None).Evaluate Scene.initial
+                    Expect.notEqual settled.Matrices[1] baseline.Matrices[1] "authored spring rotates the strand"
 
-                    Expect.equal
-                        (AvatarOptions.toJson (Some authoredOptions) |> AvatarOptions.parse)
-                        (Some authoredOptions)
-                        "authored motion keyword round-trips"
+                testCase "authored stage motion leaves the primary pose intact without rigid bodies"
+                <| fun () ->
+                    let source =
+                        { expressionModel with
+                            Bones = [| bone "上半身" Vector3.UnitY -1 |] }
+
+                    let authored = SecondaryMotion.fromModel source
+                    Expect.isEmpty authored.Springs "no bone springs"
+                    Expect.isEmpty authored.Colliders "no colliders"
+
+                    let live = StageRenderer.createAnimator source (Some "authored")
+                    let primary = StageRenderer.createAnimator source None
+
+                    for time in [ 0.; 0.1; 1.3; 0. ] do
+                        let state = { Scene.initial with Time = time }
+                        let expected = primary.Evaluate state
+                        let actual = live.Evaluate state
+                        Expect.sequenceEqual actual.Matrices expected.Matrices "breathing pose is preserved"
+                        Expect.sequenceEqual actual.MorphWeights expected.MorphWeights "expression is preserved"
 
                 testCase "Kitty graphics frames round-trip over worker protocol and clear under modal scrims"
                 <| fun () ->
@@ -1595,12 +2053,18 @@ let tests =
                         Painter(buf1, { X = 2; Y = 1; Width = 2; Height = 1 }, { X = 0; Y = 0; Width = 10; Height = 4 })
 
                     image.Draw(painter1, enableGraphics = true)
+
+                    Expect.equal
+                        buf1[painter1.Bounds.X, painter1.Bounds.Y]
+                        Cell.blank
+                        "graphics leave transparent cells"
+
                     let frame1 = { Cells = buf1; Cursor = ValueNone }
                     let rendered1 = FrameOutput.render OutputOptions.Conservative ValueNone frame1
 
                     Expect.stringContains
                         rendered1
-                        "\u001b_Ga=T,f=100,i=42,p=1,c=2,r=1,C=1,q=2,m=0;"
+                        "\u001b_Ga=T,f=100,i=42,p=1,c=2,r=1,z=-1,C=1,q=2,m=0;"
                         "Kitty APC placement emitted"
 
                     // Multi-chunk Kitty streams (> 2048 bytes) keep q=2 on every continuation chunk and stay outside ?2026h.
@@ -1657,7 +2121,7 @@ let tests =
                     let painter2 =
                         Painter(buf2, { X = 2; Y = 1; Width = 2; Height = 1 }, { X = 0; Y = 0; Width = 10; Height = 4 })
 
-                    image.Draw(painter2, enableGraphics = true)
+                    image.Draw(painter2)
                     buf2.Dim(Rgb(0uy, 0uy, 0uy), 0.5)
                     let frame2 = { Cells = buf2; Cursor = ValueNone }
 
@@ -1790,6 +2254,12 @@ let tests =
                         )
 
                     image.Draw(painter1, enableGraphics = true)
+
+                    Expect.equal
+                        buf1[painter1.Bounds.X, painter1.Bounds.Y]
+                        Cell.blank
+                        "graphics leave transparent cells"
+
                     let frame1 = { Cells = buf1; Cursor = ValueNone }
                     let rendered1 = FrameOutput.render OutputOptions.Conservative ValueNone frame1
 
@@ -1806,7 +2276,7 @@ let tests =
 
                     Expect.isFalse
                         (rendered1.Contains("▀", StringComparison.Ordinal))
-                        "underlying cells skipped while covered"
+                        "the graphics layer leaves its cells blank"
 
                     let buf2 = CellBuffer(10, 4)
 
@@ -1820,7 +2290,7 @@ let tests =
                             { X = 0; Y = 0; Width = 10; Height = 4 }
                         )
 
-                    image.Draw(painter2, enableGraphics = true)
+                    image.Draw(painter2)
                     buf2.Dim(Rgb(0uy, 0uy, 0uy), 0.5)
                     let frame2 = { Cells = buf2; Cursor = ValueNone }
 
@@ -1834,7 +2304,66 @@ let tests =
                     Expect.stringContains rendered2 "▀▀▀▀" "uncovered cells repaint to erase Sixel bitmap" ]
           testList
               "integration"
-              [ testCaseTask "PMX retains SDEF control points and rejects nonfinite controls"
+              [ testCaseTask "authored stage motion uses rigid bodies loaded from PMX"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let path = Path.Combine(root, "rig.pmx")
+                            writePmxFixture [ 0 ] None path [ 3 ] [] []
+                            let minimal = Model.load path
+
+                            do
+                                use writer = new BinaryWriter(File.Open(path, FileMode.Append))
+                                writer.Write 1 // Rigid body count.
+                                writer.Write 0 // Local name length.
+                                writer.Write 0 // Universal name length.
+                                writer.Write 0 // Attached bone.
+                                writer.Write 1uy // Collision group.
+                                writer.Write 0xffffus
+                                writer.Write 0uy // Sphere.
+
+                                for value in
+                                    [ 0.1f
+                                      0.1f
+                                      0.1f // Size.
+                                      0.35f
+                                      0.f
+                                      0.f // Position.
+                                      0.f
+                                      0.f
+                                      0.f // Rotation.
+                                      1.f
+                                      0.5f
+                                      0.5f
+                                      0.f
+                                      0.f ] do
+                                    writer.Write value
+
+                                writer.Write 1uy // Dynamic body.
+                                writer.Write 0 // Joint count.
+
+                            let authored = Model.load path
+
+                            let measure model motion =
+                                let evaluator = StageRenderer.createAnimator model motion
+                                evaluator.Evaluate Scene.initial |> ignore
+                                (evaluator.Evaluate { Scene.initial with Time = 0.2 }).Matrices[0]
+
+                            let defaultPose = measure minimal None
+
+                            Expect.equal
+                                (measure minimal (Some "authored"))
+                                defaultPose
+                                "missing bodies preserve the pose"
+
+                            Expect.equal (measure authored None) defaultPose "the offline default preserves the pose"
+
+                            Expect.notEqual
+                                (measure authored (Some "authored"))
+                                defaultPose
+                                "the authored body moves the bone"
+                        })
+                testCaseTask "PMX retains SDEF control points and rejects nonfinite controls"
                 <| fun () ->
                     task {
                         do!
@@ -2376,6 +2905,57 @@ let tests =
                                 task { return Expect.equal (created ()) 0 "ordinary TUI has no GPU dependency" })
 
                     }
+                testCaseTask "clicking the composer or typing the first character wakes the full-terminal avatar"
+                <| fun () ->
+                    task {
+                        for click in [ true; false ] do
+                            do!
+                                withClient true false (fun device _ renderer _ _ ->
+                                    task {
+                                        do! waitFor "sleeping avatar frame" (fun () -> device.Contains "AAAAAAAA")
+
+                                        Expect.equal
+                                            renderer.Request.State.Presence
+                                            AvatarPresence.Sleeping
+                                            "no initial activity"
+
+                                        if click then
+                                            let lines = device.Text.Split('\n')
+
+                                            let row =
+                                                lines
+                                                |> Array.findIndex (fun line ->
+                                                    line.Contains("Message Galatea", StringComparison.Ordinal))
+
+                                            let column =
+                                                lines[row].IndexOf("Message Galatea", StringComparison.Ordinal)
+
+                                            device.Push(
+                                                sprintf
+                                                    "\u001b[<0;%d;%dM\u001b[<0;%d;%dm"
+                                                    (column + 1)
+                                                    (row + 1)
+                                                    (column + 1)
+                                                    (row + 1)
+                                            )
+                                        else
+                                            device.Push "hello Galatea"
+
+                                        do!
+                                            waitFor "wake frame after terminal input" (fun () ->
+                                                renderer.Request.State.Presence = AvatarPresence.Awake)
+
+                                        Expect.equal
+                                            renderer.Request.State.PresenceFrom
+                                            1.f
+                                            "wake begins from settled sleep"
+
+                                        if not click then
+                                            do!
+                                                waitFor "composer accepts text during wake" (fun () ->
+                                                    device.Contains "hello Galatea")
+                                    })
+                    }
                 testCaseTask "real conversation receives streaming text alongside avatar and survives resize"
                 <| fun () ->
                     task {
@@ -2387,6 +2967,11 @@ let tests =
                                             do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
 
                                             Expect.equal (created ()) 1 "one worker per client"
+
+                                            Expect.equal
+                                                renderer.Request.State.Presence
+                                                AvatarPresence.Sleeping
+                                                "idle client starts asleep"
 
                                             do!
                                                 peer.Notify(
@@ -2405,13 +2990,26 @@ let tests =
                                                     device.Contains "Actual backend stream")
 
                                             do! waitFor "stream animation" (fun () -> renderer.Speaking)
+
+                                            Expect.equal
+                                                renderer.Request.State.Presence
+                                                AvatarPresence.Awake
+                                                "backend choreography wakes the avatar"
+
+                                            Expect.equal
+                                                renderer.Request.State.PresenceFrom
+                                                1.f
+                                                "the stream wakes from settled sleep"
+
                                             device.Push "draft remains"
                                             do! waitFor "draft" (fun () -> device.Contains "draft remains")
                                             device.Resize(80, 21)
 
                                             do!
-                                                waitFor "small window" (fun () ->
-                                                    not (device.Contains "AAAAAAAA")
+                                                waitFor "smaller full backdrop" (fun () ->
+                                                    renderer.Request.Columns = 80
+                                                    && renderer.Request.Rows = 21
+                                                    && device.Contains "AAAAAAAA"
                                                     && device.Contains "draft remains")
 
                                             device.Resize(100, 45)
@@ -2424,7 +3022,7 @@ let tests =
                                 })
 
                     }
-                testCaseTask "multiline and wrapped drafts retain editor space beside the avatar"
+                testCaseTask "multiline and wrapped drafts retain editor space over the avatar"
                 <| fun () ->
                     task {
                         let mutable app: UiApp option = None
@@ -2441,12 +3039,10 @@ let tests =
                                         device.Resize(100, 29)
 
                                         do!
-                                            waitFor "compact cameo" (fun () ->
-                                                renderer.Request.Rows = 13
+                                            waitFor "full backdrop with footer" (fun () ->
+                                                renderer.Request.Rows = 29
                                                 && (app.Value.Bounds "footer.padding"
                                                     |> Option.exists (fun b -> b.Y = 28)))
-
-                                        let initialRows = renderer.Request.Rows
 
                                         let editorHeight () =
                                             app.Value.Bounds ComposerControl.Editor.key |> Option.map _.Height
@@ -2460,23 +3056,21 @@ let tests =
 
                                         do!
                                             waitFor "six visible input rows" (fun () ->
-                                                editorHeight () = Some 6 && List.forall device.Contains lines)
-
-
-                                        do!
-                                            waitFor "avatar yields space to the editor" (fun () ->
-                                                renderer.Request.Rows < initialRows)
+                                                editorHeight () = Some 6
+                                                && renderer.Request.Rows = 29
+                                                && List.forall device.Contains lines)
 
                                         device.Resize(80, 27)
 
                                         do!
                                             waitFor "small window keeps six input rows" (fun () ->
-                                                not (device.Contains "AAAAAAAA")
+                                                device.Contains "AAAAAAAA"
+                                                && renderer.Request.Rows = 27
                                                 && editorHeight () = Some 6
                                                 && List.forall device.Contains lines)
 
                                         device.Resize(100, 45)
-                                        let tallRows = 21
+                                        let tallRows = 45
 
                                         do!
                                             waitFor "avatar and draft restored" (fun () ->
@@ -2499,7 +3093,7 @@ let tests =
                                         device.Push "\u0003"
 
                                         return!
-                                            waitFor "stage regains space after clearing" (fun () ->
+                                            waitFor "backdrop dimensions are independent of draft height" (fun () ->
                                                 editorHeight () = Some 1 && renderer.Request.Rows = tallRows)
 
                                     })
@@ -2551,116 +3145,119 @@ let tests =
                                 })
 
                     }
-                testCaseTask "prototype actions and picking coexist with the real composer"
+                testCaseTask "pointer reaches the empty landing backdrop and hidden controls preserve the draft"
                 <| fun () ->
-                    task {
-                        do!
-                            withClient true false (fun device _ renderer _ _ ->
-                                task {
-                                    do! waitFor "avatar stage" (fun () -> device.Contains "AAAAAAAA")
+                    withClient true false (fun device _ renderer _ _ ->
+                        task {
+                            do! waitFor "full-terminal avatar" (fun () -> device.Contains "AAAAAAAA")
 
-                                    Expect.equal
-                                        renderer.Request.Rows
-                                        21
-                                        "TopCameo expands proportionally while reserving 1 row for the visible stage bar"
+                            Expect.equal
+                                (renderer.Request.Columns, renderer.Request.Rows)
+                                (100, 45)
+                                "the renderer fills the terminal"
 
-                                    device.Push "retained draft"
-                                    do! waitFor "draft" (fun () -> device.Contains "retained draft")
+                            device.Push "\u001b[<0;21;12M\u001b[<32;26;15M\u001b[<0;26;15m"
 
-                                    let key bytes predicate =
-                                        task {
-                                            device.Push bytes
+                            do!
+                                waitFor "landing pointer drag orbits and wakes" (fun () ->
+                                    renderer.Request.State.Yaw <> 0.f
+                                    && renderer.Request.State.Presence = AvatarPresence.Awake)
 
-                                            do! waitFor "avatar action" (fun () -> predicate renderer.Request.State)
+                            device.Push "\u001b[<64;21;12M"
+                            do! waitFor "landing wheel zooms" (fun () -> renderer.Request.State.Zoom > 1.f)
 
+                            device.Push "retained draft\u001bv"
 
-                                            return
-                                                Expect.isTrue
-                                                    (device.Contains "retained draft")
-                                                    "avatar controls preserve the draft"
-                                        }
+                            do!
+                                waitFor "hidden overlay" (fun () ->
+                                    device.Contains "Esc show UI" && not (device.Contains "retained draft"))
 
-                                    // Click character head -> happy nod + gaze; click body -> wave.
-                                    do!
-                                        key "\u001b[<0;21;4M\u001b[<0;21;4m" (fun state ->
-                                            state.Action = Galatea.Avatar.Action.Nod && state.Gaze <> Vector2.Zero)
+                            device.Push "\u001b[<0;21;4M\u001b[<0;21;4m"
 
-                                    do!
-                                        key "\u001b[<0;25;15M\u001b[<0;25;15m" (fun state ->
-                                            state.Action = Galatea.Avatar.Action.Wave)
+                            do!
+                                waitFor "face click nods" (fun () ->
+                                    renderer.Request.State.Action = Galatea.Avatar.Action.Nod)
 
-                                    // Clicking stage focuses it: Tab cycles framing, Space pauses/resumes, Shift+Right pans.
-                                    do! key "\t" (fun state -> state.Composition = Composition.Close)
-                                    do! key "\t" (fun state -> state.Composition = Composition.Full)
+                            Expect.equal
+                                renderer.Request.State.Expression
+                                Expression.Neutral
+                                "the click preserves idle expression"
 
-                                    device.Push " "
-                                    do! waitFor "paused clock" (fun () -> not renderer.Request.Animating)
-                                    device.Push " "
-                                    do! waitFor "resumed clock" (fun () -> renderer.Request.Animating)
+                            do!
+                                waitFor "face click settles without more terminal input" (fun () ->
+                                    let state = renderer.Request.State
+                                    state.Action = Action.Idle && state.Gaze = Vector2.Zero)
 
-                                    device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\u001b[1;2C"
-                                    do! waitFor "focused keyboard pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
+                            device.Push "\u001b[<0;25;30M\u001b[<0;25;30m"
 
-                                    Expect.equal
-                                        renderer.Request.State.Action
-                                        Galatea.Avatar.Action.Wave
-                                        "background does not trigger a greeting"
+                            do!
+                                waitFor "body click waves" (fun () ->
+                                    renderer.Request.State.Action = Galatea.Avatar.Action.Wave)
 
-                                    // Double-clicking the character resets camera framing and pan.
-                                    do!
-                                        key
-                                            "\u001b[<0;21;4M\u001b[<0;21;4m\u001b[<0;21;4M\u001b[<0;21;4m"
-                                            (fun state ->
-                                                state.Composition = Composition.UpperBody && state.Pan = Vector3.Zero)
+                            device.Push "\t"
+                            do! waitFor "framing" (fun () -> renderer.Request.State.Composition = Composition.Close)
+                            device.Push " "
+                            do! waitFor "paused clock" (fun () -> not renderer.Request.Animating)
+                            device.Push " "
+                            do! waitFor "resumed clock" (fun () -> renderer.Request.Animating)
+                            device.Push "\u001b[1;2C"
+                            do! waitFor "key pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
 
-                                    // Omni-palette toggles diagnostics without dedicated shortcut clutter while preserving draft.
-                                    device.Push "\u0010Avatar: Diagnostics\r"
-                                    do! waitFor "renderer help" (fun () -> device.Contains "Renderer: Synthetic GPU")
-                                    device.Push "\u0010Avatar: Diagnostics\r"
+                            device.Push "\u001b[<0;21;4M\u001b[<0;21;4m\u001b[<0;21;4M\u001b[<0;21;4m"
 
-                                    do!
-                                        waitFor "help closed" (fun () ->
-                                            not (device.Contains "Renderer: Synthetic GPU"))
+                            do!
+                                waitFor "double click resets camera" (fun () ->
+                                    renderer.Request.State.Composition = Composition.UpperBody
+                                    && renderer.Request.State.Pan = Vector3.Zero)
 
-                                    // Return focus from stage to composer via click/Enter and continue typing draft.
-                                    device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\r appended"
+                            device.Push "\u001b"
 
-                                    return!
-                                        waitFor "return to composer" (fun () ->
-                                            device.Contains "retained draft appended")
+                            do!
+                                waitFor "Escape restores the untouched draft" (fun () ->
+                                    device.Contains "retained draft")
 
-                                })
+                            device.Push "\u0010Avatar: Diagnostics\r"
+                            do! waitFor "diagnostic renderer label" (fun () -> device.Contains "Synthetic GPU")
+                            device.Push "\u0010Avatar: Diagnostics\r"
+                            do! waitFor "diagnostics closed" (fun () -> not (device.Contains "Synthetic GPU"))
+                            device.Push " appended"
 
-                    }
-                testCaseTask "a drawer hides the cameo and preserves the wide Split stage"
+                            do!
+                                waitFor "composer retains its content" (fun () ->
+                                    device.Contains "retained draft appended")
+                        })
+
+                testCaseTask "Config overlays the full backdrop and Escape restores a hidden drawer"
                 <| fun () ->
-                    task {
-                        do!
-                            withClientPreferences ClientPreferences.defaults true false (fun device _ _ _ _ ->
-                                task {
-                                    do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
-                                    device.Push "\u0010settings\r"
+                    withClient true false (fun device _ renderer _ _ ->
+                        task {
+                            do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                            device.Push "\u0010settings\r"
 
-                                    do!
-                                        waitFor "Config hides the cameo" (fun () ->
-                                            device.Contains "Config" && not (device.Contains "AAAAAAAA"))
+                            do!
+                                waitFor "Config with live backdrop" (fun () ->
+                                    device.Contains "◂Config▸" && device.Contains "AAAAAAAA")
 
-                                    device.Resize(136, 38)
+                            device.Resize(136, 38)
 
-                                    do!
-                                        waitFor "wide Split stage beside Config" (fun () ->
-                                            device.Contains "Config" && device.Contains "AAAAAAAA")
+                            do!
+                                waitFor "full resize with Config" (fun () ->
+                                    renderer.Request.Columns = 136
+                                    && renderer.Request.Rows = 38
+                                    && device.Contains "◂Config▸")
 
-                                    device.Push "\u001b"
+                            device.Push "\u001bv"
 
-                                    return!
-                                        waitFor "stage stays visible after closing Config" (fun () ->
-                                            device.Contains "AAAAAAAA" && not (device.Contains "◂Config▸"))
-                                })
+                            do!
+                                waitFor "Config hidden" (fun () ->
+                                    device.Contains "Esc show UI" && not (device.Contains "◂Config▸"))
 
-                    }
-                testCaseTask
-                    "slash command Render mode cycles Full Braille and Kitty Graphics live and cleans up Kitty overlay"
+                            device.Push "\u001b"
+                            do! waitFor "Config restored" (fun () -> device.Contains "◂Config▸")
+                            device.Push "\u001b"
+                            do! waitFor "Config closed" (fun () -> device.Contains "Message Galatea")
+                        })
+                testCaseTask "Avatar: Display opens Config and switches Full, Braille, and Kitty live"
                 <| fun () ->
                     task {
                         do!
@@ -2674,27 +3271,36 @@ let tests =
                                             && renderer.Request.State.Mode = AvatarRenderMode.Full
                                             && device.Contains "AAAAAAAA")
 
-                                    // Slash menu /Render mode: Full -> Braille
-                                    device.Push "/Render mode\r"
+                                    device.Push "/Avatar: Display\r"
+
+                                    do!
+                                        waitFor "Display settings focused" (fun () ->
+                                            device.Contains "←→/Enter switch")
+
+                                    device.Push "\r"
 
                                     do!
                                         waitFor "live Braille mode frame" (fun () ->
                                             renderer.Request.State.Mode = AvatarRenderMode.Braille
                                             && device.Contains "⣿⣿⣿⣿")
 
-                                    // Slash menu /Render mode: Braille -> Graphics
-                                    device.Push "/Render mode\r"
+                                    device.Push "\u001b[C"
 
                                     do!
                                         waitFor "live Kitty Graphics placement" (fun () ->
                                             renderer.Request.State.Mode = AvatarRenderMode.Graphics
                                             && device.Output.Contains(
-                                                "\u001b_Ga=T,f=100,i=42,p=1,c=59,r=37",
+                                                "\u001b_Ga=T,f=100,i=42,p=1,c=136,r=38,z=-1",
                                                 StringComparison.Ordinal
                                             ))
 
-                                    // Slash menu /Render mode: Graphics -> Full (must delete Kitty image 42 and restore cells)
-                                    device.Push "/Render mode\r"
+                                    device.Push "\u001b[D"
+
+                                    do!
+                                        waitFor "Kitty returns to Braille" (fun () ->
+                                            renderer.Request.State.Mode = AvatarRenderMode.Braille)
+
+                                    device.Push "\u001b[D"
 
                                     return!
                                         waitFor "live return to Full deletes Kitty placement" (fun () ->
@@ -2706,8 +3312,7 @@ let tests =
                                             ))
                                 })
                     }
-                testCaseTask
-                    "wide LeftStage probes Kitty graphics deletes on modal scrim and outside-clicking dimmed stage closes modal"
+                testCaseTask "full-screen Kitty remains behind the omni-palette and outside clicks close it"
                 <| fun () ->
                     task {
                         let autoPrefs =
@@ -2750,48 +3355,38 @@ let tests =
                                         device.Resize(136, 38)
 
                                         do!
-                                            waitFor "wide LeftStage Kitty placement" (fun () ->
+                                            waitFor "full-screen Kitty placement" (fun () ->
                                                 renderer.Count > 0
-                                                && renderer.Request.Columns = 59
-                                                && renderer.Request.Rows = 37
+                                                && renderer.Request.Columns = 136
+                                                && renderer.Request.Rows = 38
                                                 && device.Output.Contains(
-                                                    "\u001b_Ga=T,f=100,i=42,p=1,c=59,r=37",
+                                                    "\u001b_Ga=T,f=100,i=42,p=1,c=136,r=38,z=-1",
                                                     StringComparison.Ordinal
                                                 ))
 
+                                        let shaded = renderer.Request.Scrims
+                                        let outputStart = device.Output.Length
                                         device.Push "\u0010"
 
                                         do!
-                                            waitFor "modal scrim deletes Kitty placement" (fun () ->
-                                                device.Output.Contains(
-                                                    "\u001b_Ga=d,d=i,i=42,q=2\u001b\\",
-                                                    StringComparison.Ordinal
-                                                ))
+                                            waitFor "omni-palette overlays the existing image" (fun () ->
+                                                device.Contains "Search…" && renderer.Request.Scrims <> shaded)
 
-                                        // Clicking outside the OmniPalette onto the dimmed left avatar stage (col 10, row 10) closes the modal!
-                                        device.Push "\u001b[<0;10;10M\u001b[<0;10;10m"
+                                        Expect.isFalse
+                                            (device.Output
+                                                .Substring(outputStart)
+                                                .Contains("\u001b_Ga=d,d=i,i=42", StringComparison.Ordinal))
+                                            "a frosted modal keeps Kitty attached"
 
-                                        return!
-                                            waitFor
-                                                "clicking dimmed avatar stage closes modal and restores Kitty placement"
-                                                (fun () ->
-                                                    let lastTx =
-                                                        device.Output.LastIndexOf(
-                                                            "\u001b_Ga=T,f=100,i=42,p=1,c=59,r=37",
-                                                            StringComparison.Ordinal
-                                                        )
+                                        device.Push "\u001b[<0;1;2M\u001b[<0;1;2m"
 
-                                                    let lastDel =
-                                                        device.Output.LastIndexOf(
-                                                            "\u001b_Ga=d,d=i,i=42,q=2\u001b\\",
-                                                            StringComparison.Ordinal
-                                                        )
-
-                                                    lastTx > lastDel)
+                                        do!
+                                            waitFor "outside click closes omni-palette" (fun () ->
+                                                not (device.Contains "Search…"))
                                     })
                     }
                 testCaseTask
-                    "Sixel terminal auto-selects 10x20 cell-pixel Sixel graphics and Render mode cycles Full Braille Sixel"
+                    "Sixel terminal auto-selects 10x20 cell pixels and the hidden stage cycles Full, Braille, and Sixel"
                 <| fun () ->
                     task {
                         let autoPrefs =
@@ -2814,21 +3409,22 @@ let tests =
                                         device.Resize(136, 38)
 
                                         do!
-                                            waitFor "auto Sixel 590x740 placement on Sixel terminal" (fun () ->
+                                            waitFor "auto Sixel 1360x760 placement on Sixel terminal" (fun () ->
                                                 renderer.Count > 0
                                                 && renderer.Request.State.Mode = AvatarRenderMode.Sixel
                                                 && renderer.Request.CellPixelWidth = 10
                                                 && renderer.Request.CellPixelHeight = 20
                                                 && device.Output.Contains(
-                                                    "\u001bP0;1;0q\"1;1;590;740#",
+                                                    "\u001bP0;1;0q\"1;1;1360;760#",
                                                     StringComparison.Ordinal
                                                 )
                                                 && not (
                                                     device.Output.Contains("\u001b_Ga=T", StringComparison.Ordinal)
                                                 ))
 
-                                        // Slash menu /Render mode: Sixel -> Full (repaints character cells without Kitty APC)
-                                        device.Push "/Render mode\r"
+                                        device.Push "\u001bv"
+                                        do! waitFor "camera stage has focus" (fun () -> device.Contains "Esc show UI")
+                                        device.Push "M"
 
                                         do!
                                             waitFor "Sixel to Full repaints stage cells" (fun () ->
@@ -2838,127 +3434,60 @@ let tests =
                                                     device.Output.Contains("\u001b_Ga=T", StringComparison.Ordinal)
                                                 ))
 
-                                        // Slash menu /Render mode: Full -> Braille
-                                        device.Push "/Render mode\r"
+                                        device.Push "M"
 
                                         do!
                                             waitFor "Full to Braille" (fun () ->
                                                 renderer.Request.State.Mode = AvatarRenderMode.Braille
                                                 && device.Contains "⣿⣿⣿⣿")
 
-                                        // Slash menu /Render mode: Braille -> Sixel
-                                        device.Push "/Render mode\r"
+                                        device.Push "M"
 
                                         return!
                                             waitFor "Braille back to Sixel" (fun () ->
                                                 renderer.Request.State.Mode = AvatarRenderMode.Sixel)
                                     })
                     }
-                testCaseTask "visible stage control bar pills switch layouts and Full mode supports direct Type-to-Chat"
+                testCaseTask "Alt+V toggles the overlay and typing from the backdrop submits through the composer"
                 <| fun () ->
-                    task {
-                        do!
-                            withClientPreferences ClientPreferences.defaults true false (fun device _ renderer _ _ ->
-                                task {
-                                    device.Resize(136, 38)
+                    withClient true false (fun device peer renderer _ token ->
+                        task {
+                            do! waitFor "normal overlay" (fun () -> device.Contains "Message Galatea")
+                            device.Push "\u001bv"
 
-                                    do!
-                                        waitFor
-                                            "initial Split LeftStage (59x37) with visible discoverable strip"
-                                            (fun () ->
-                                                renderer.Count > 0
-                                                && renderer.Request.Columns = 59
-                                                && renderer.Request.Rows = 37
-                                                && device.Contains "Drag orbit"
-                                                && device.Contains " Chars "
-                                                && device.Contains " Split "
-                                                && device.Contains "Message Galatea"
-                                                && not (device.Contains "G A L A T E A"))
+                            do!
+                                waitFor "minimal hint strip" (fun () ->
+                                    device.Contains "Esc show UI"
+                                    && device.Contains "Shift+M display"
+                                    && not (device.Contains "Message Galatea"))
 
-                                    // Rapidly clicking [ Chars ] pill twice within 450ms (col 46, row 38) advances two steps (Chars -> Braille -> Graphics) without dropping the second click
-                                    device.Push "\u001b[<0;46;38M\u001b[<0;46;38m\u001b[<0;46;38M\u001b[<0;46;38m"
+                            device.Push "\u001b[109;2u"
 
-                                    do!
-                                        waitFor
-                                            "rapid double-click on mode pill advances two steps to Graphics"
-                                            (fun () ->
-                                                renderer.Request.State.Mode = AvatarRenderMode.Graphics
-                                                && device.Contains " Graphics ")
+                            do!
+                                waitFor "mode shortcut keeps the overlay hidden" (fun () ->
+                                    renderer.Request.State.Mode = AvatarRenderMode.Braille
+                                    && device.Contains "Esc show UI")
 
-                                    // Third click on [ Graphics ] pill (col 44, row 38) returns to Chars
-                                    device.Push "\u001b[<0;44;38M\u001b[<0;44;38m"
+                            device.Push "\u001bv"
+                            do! waitFor "second toggle shows composer" (fun () -> device.Contains "Message Galatea")
+                            device.Push "\u001bv"
+                            do! waitFor "hidden backdrop" (fun () -> device.Contains "Esc show UI")
+                            device.Push "message from the backdrop\r"
 
-                                    do!
-                                        waitFor "third click on mode pill returns to Chars" (fun () ->
-                                            renderer.Request.State.Mode = AvatarRenderMode.Full
-                                            && device.Contains " Chars ")
+                            let mutable submitted = None
 
-                                    // Clicking visible [ Split ] pill (1-based SGR col 55, row 38) switches Split -> Cinema
-                                    device.Push "\u001b[<0;55;38M\u001b[<0;55;38m"
+                            while submitted.IsNone do
+                                match! peer.ReadRequest token with
+                                | Request.Message message -> submitted <- Some message.text
+                                | _ -> ()
 
-                                    do!
-                                        waitFor "Cinema TopCameo stage (136x25) with [ Cinema ] pill" (fun () ->
-                                            renderer.Request.Columns = 136
-                                            && renderer.Request.Rows = 25
-                                            && device.Contains " Cinema "
-                                            && device.Contains "Message Galatea")
+                            Expect.equal
+                                submitted
+                                (Some "message from the backdrop")
+                                "all printable input arrives once"
 
-                                    // Clicking visible [ Cinema ] pill (1-based SGR col 131, row 26) switches Cinema -> Full
-                                    device.Push "\u001b[<0;131;26M\u001b[<0;131;26m"
-
-                                    do!
-                                        waitFor "Full immersive stage (136x37) with Type-to-Chat prompt" (fun () ->
-                                            renderer.Request.Columns = 136
-                                            && renderer.Request.Rows = 37
-                                            && device.Contains " Full "
-                                            && device.Contains "Type anywhere or click here")
-
-                                    // Pressing Enter in Full stage opens empty composer; Esc collapses it back to Full without exiting app
-                                    device.Push "\r"
-
-                                    do!
-                                        waitFor "Enter opens Full-mode composer" (fun () ->
-                                            renderer.Request.Rows = 25 && device.Contains "Message Galatea")
-
-                                    device.Push "\u001b"
-
-                                    do!
-                                        waitFor
-                                            "Esc on empty Full composer collapses back to Full stage without quitting"
-                                            (fun () ->
-                                                renderer.Request.Columns = 136
-                                                && renderer.Request.Rows = 37
-                                                && device.Contains " Full ")
-
-                                    // Typing directly in Full stage opens compact bottom composer with the typed text intact
-                                    device.Push "hello from full stage"
-
-                                    do!
-                                        waitFor "direct Type-to-Chat opens bottom composer in Full mode" (fun () ->
-                                            renderer.Request.Columns = 136
-                                            && renderer.Request.Rows = 25
-                                            && device.Contains "hello from full stage")
-
-                                    // Submitting with Enter sends message and automatically collapses back to Full 136x37 stage
-                                    device.Push "\r"
-
-                                    do!
-                                        waitFor "submitting message returns automatically to Full stage" (fun () ->
-                                            renderer.Request.Columns = 136
-                                            && renderer.Request.Rows = 37
-                                            && device.Contains " Full ")
-
-                                    // Pressing Esc from Full stage returns to Split workspace
-                                    device.Push "\u001b"
-
-                                    return!
-                                        waitFor "Esc exits Full stage back to Split" (fun () ->
-                                            renderer.Request.Columns = 59
-                                            && renderer.Request.Rows = 37
-                                            && device.Contains " Split "
-                                            && device.Contains "Message Galatea")
-                                })
-                    }
+                            do! waitFor "submission leaves UI visible" (fun () -> not (device.Contains "Esc show UI"))
+                        })
                 testCaseTask "frame metrics count written avatar frames and omit hidden or repeated frames"
                 <| fun () ->
                     task {
@@ -2976,6 +3505,7 @@ let tests =
                                               Rows = 1
                                               CellPixelWidth = 8
                                               CellPixelHeight = 16
+                                              Scrims = []
                                               Animating = true
                                               InputChangedAt = now }
                                           Cells = cells
@@ -3529,6 +4059,26 @@ let tests =
                                     let pQuarter = vmdEval.Evaluate { Scene.initial with Time = 0.25 }
                                     let headQuarterX = Vector3.Transform(headRest, pQuarter.Matrices[2]).X
                                     let blinkQuarter = pQuarter.MorphWeights[0]
+                                    let quarterBones = Array.copy pQuarter.Matrices
+
+                                    let asleep =
+                                        vmdEval.Evaluate
+                                            { Scene.initial with
+                                                Time = 0.25
+                                                Presence = AvatarPresence.Sleeping
+                                                PresenceStart = -10.
+                                                PresenceFrom = 1.f }
+
+                                    Expect.sequenceEqual
+                                        asleep.Matrices
+                                        quarterBones
+                                        "the loaded VMD clip retains complete bone control"
+
+                                    Expect.equal
+                                        asleep.MorphWeights[0]
+                                        blinkQuarter
+                                        "the authored blink retains precedence"
+
                                     let pThreeQ = vmdEval.Evaluate { Scene.initial with Time = 0.75 }
                                     let headThreeQX = Vector3.Transform(headRest, pThreeQ.Matrices[2]).X
                                     Expect.isLessThan headQuarterX 0.16f "cubic Bezier ease-in at 25%"
@@ -3558,7 +4108,7 @@ let tests =
                                             "invalid VMD magic rejected"
                                 })
                     }
-                testCaseTask "TUI Avatar settings enable, switch layout and display live, and reload model and motion"
+                testCaseTask "TUI Avatar settings enable, switch Display live, and replace Model"
                 <| fun () ->
                     task {
                         return!
@@ -3566,22 +4116,10 @@ let tests =
                                 task {
                                     let prefPath = Path.Combine(root, "tui.json")
                                     let assets = Directory.CreateDirectory(Path.Combine(root, "assets")).FullName
-                                    let profiles = Directory.CreateDirectory(Path.Combine(assets, "profiles")).FullName
-                                    let motion = Path.Combine(profiles, "motion.json")
                                     let modelA = Path.Combine(assets, "model-a.pmx")
                                     let modelB = Path.Combine(assets, "model-b.pmx")
                                     writePmxFixture [ 0 ] None modelA [ 3 ] [] []
                                     writePmxFixture [ 0 ] None modelB [ 3 ] [] []
-                                    let model = Model.load modelA
-
-                                    File.WriteAllText(
-                                        motion,
-                                        JsonSerializer.Serialize
-                                            {| modelSha256 = model.SourceSha256.Value
-                                               springs = Array.empty<int>
-                                               colliders = Array.empty<int> |}
-                                    )
-
                                     let presentation = TestPresentation(width = 80, height = 24)
                                     let device = presentation.Device
                                     let createdRenderers = ConcurrentQueue<AvatarOptions * FakeRenderer>()
@@ -3594,12 +4132,10 @@ let tests =
                                         if Volatile.Read(&failModelA) && config.Model = modelA then
                                             invalidOp "missing fixture model"
 
-                                        let loaded = Model.load config.Model
-
-                                        config.Motion |> Option.iter (SecondaryMotion.load loaded >> ignore)
+                                        Model.load config.Model |> ignore
 
                                         let disposeFailure =
-                                            if config.Model = modelB && createdRenderers.Count = 3 then
+                                            if config.Model = modelB && createdRenderers.Count = 1 then
                                                 Some "fixture cleanup failure"
                                             else
                                                 None
@@ -3623,8 +4159,7 @@ let tests =
                                             peer.Connection
                                             cancellation.Token
 
-                                    let button control =
-                                        PanelControlKey.button PanelKind.PathPicker control
+                                    let clearPath = PanelControlKey.button PanelKind.PathPicker PanelButton.PathClear
 
                                     let tree = PathPicker.listKey.terminalKey
                                     let pathEntry = PanelControlKey.entry PanelKind.PathPicker PanelField.PathFilter
@@ -3675,7 +4210,7 @@ let tests =
                                                         "no renderer created before configuration"
 
                                                     presentation.Push "/Avatar\r"
-                                                    do! shown "Disabled · Press Enter on Model"
+                                                    do! shown "Choose a PMX model"
 
                                                     do! enterSettingsList ()
 
@@ -3685,22 +4220,20 @@ let tests =
                                                     do! pickerRow "assets/"
                                                     presentation.Push "\u001b[C"
                                                     do! shown "model-a.pmx"
-                                                    do! click (button PanelButton.PathExpand)
+                                                    presentation.Push "\u001b[D"
                                                     do! presentation.WaitForAbsent("model-a.pmx", cancellation.Token)
-                                                    do! click (button PanelButton.PathActivate)
+                                                    presentation.Push "\r"
                                                     do! shown "model-a.pmx"
-                                                    do! click (button PanelButton.PathBack)
-                                                    do! presentation.WaitForAbsent("model-a.pmx", cancellation.Token)
-                                                    do! click (button PanelButton.PathForward)
-                                                    do! shown "model-a.pmx"
-                                                    do! presentation.WaitForFocusedMetric(tree, cancellation.Token)
                                                     presentation.Push "\u001b[1;3D"
                                                     do! presentation.WaitForAbsent("model-a.pmx", cancellation.Token)
                                                     presentation.Push "\u001b[1;3C"
                                                     do! shown "model-a.pmx"
+                                                    presentation.Push "\u007f"
+                                                    do! presentation.WaitForAbsent("model-a.pmx", cancellation.Token)
+                                                    do! pickerRow "assets/"
+                                                    presentation.Push "\u001b[1;3D"
+                                                    do! shown "model-a.pmx"
                                                     do! presentation.WaitForFocusedMetric(tree, cancellation.Token)
-                                                    do! pickerRow "profiles/"
-                                                    presentation.Push "\u001b[B"
                                                     do! pickerRow "model-a.pmx"
                                                     presentation.Push "\r"
 
@@ -3708,7 +4241,7 @@ let tests =
                                                         waitFor "avatar enabled" (fun () ->
                                                             createdRenderers.Count = 1
                                                             && presentation.ScreenContains
-                                                                "Active · Characters · model-a.pmx")
+                                                                "Avatar active · Characters")
 
                                                     let savedA =
                                                         ClientPreferences.load prefPath |> Result.defaultWith failtest
@@ -3731,51 +4264,43 @@ let tests =
                                                             cancellation.Token
                                                         )
 
-                                                    presentation.Push "\u001b[B\u001b[B\u001b[B\r"
-                                                    do! shown "Choose Motion"
-                                                    do! directPath ".vmd, .json" motion
-
                                                     let savedAvatar () =
                                                         ClientPreferences.load prefPath
                                                         |> Result.defaultWith failtest
                                                         |> _.avatar
 
+                                                    let liveRenderer = snd (created 0)
+
                                                     do!
-                                                        waitFor "motion file reloaded" (fun () ->
-                                                            createdRenderers.Count = 2
-                                                            && (snd (created 0)).Disposed
-                                                            && presentation.ScreenContains "Avatar · tui.json")
+                                                        waitFor "hot-enabled avatar renders frame" (fun () ->
+                                                            liveRenderer.Count > 0
+                                                            && presentation.ScreenContains "AAAAAAAA")
 
-                                                    Expect.equal
-                                                        (savedAvatar () |> Option.bind _.Motion)
-                                                        (Some motion)
-                                                        "motion path persisted"
-
-                                                    Expect.equal
-                                                        (fst (created 1)).Motion
-                                                        (Some motion)
-                                                        "motion path reaches the renderer"
-
-                                                    do! pickerRow "Motion"
+                                                    do! pickerRow "Model"
+                                                    presentation.Push "\u001b[B"
+                                                    do! pickerRow "Display"
+                                                    presentation.Push "\u001b[C"
+                                                    do! shown "◂ chars ▸"
                                                     presentation.Push "\r"
-                                                    do! shown "Choose Motion"
-                                                    do! click (button PanelButton.PathClear)
+                                                    do! shown "Avatar active · Braille"
 
                                                     do!
-                                                        waitFor "cleared motion reloaded" (fun () ->
-                                                            createdRenderers.Count = 3
-                                                            && (snd (created 1)).Disposed
-                                                            && presentation.ScreenContains "Avatar · tui.json")
+                                                        waitFor
+                                                            "full backdrop renders Braille under Config"
+                                                            (fun () ->
+                                                                liveRenderer.Request.State.Mode = AvatarRenderMode.Braille
+                                                                && presentation.ScreenContains "⣿⣿⣿⣿"
+                                                                && presentation.ScreenContains "◂Config▸")
 
-                                                    Expect.isNone
-                                                        (savedAvatar () |> Option.bind _.Motion)
-                                                        "motion cleared on disk"
+                                                    Expect.equal
+                                                        (savedAvatar () |> Option.map _.Display)
+                                                        (Some AvatarDisplay.Braille)
+                                                        "display persisted"
 
-                                                    Expect.isNone
-                                                        (fst (created 2)).Motion
-                                                        "replacement renderer starts without motion"
+                                                    Expect.isFalse
+                                                        (presentation.ScreenContains "Edit · Display")
+                                                        "Enter keeps Display in the list"
 
-                                                    do! pickerRow "Motion"
                                                     presentation.Push "\u001b"
 
                                                     do!
@@ -3784,80 +4309,25 @@ let tests =
                                                             cancellation.Token
                                                         )
 
-                                                    let liveRenderer = snd (created 2)
-
-                                                    do!
-                                                        waitFor "hot-enabled avatar renders frame" (fun () ->
-                                                            liveRenderer.Count > 0
-                                                            && presentation.ScreenContains "Drag orbit")
-
-                                                    presentation.Push "/Avatar\r"
-                                                    do! shown "Avatar · tui.json"
-                                                    do! enterSettingsList ()
-                                                    do! shown "Drag orbit"
-                                                    presentation.Push "\u001b[B"
-                                                    do! pickerRow "Display"
-                                                    presentation.Push "\u001b[C"
-                                                    do! shown "◂ chars ▸"
-                                                    presentation.Push "\u001b[C"
-                                                    do! shown "Active · Braille · model-a.pmx"
-
                                                     do!
                                                         waitFor
-                                                            "Split stage renders Braille alongside Config"
+                                                            "Braille remains full terminal after Config closes"
                                                             (fun () ->
-                                                                liveRenderer.Request.State.Mode = AvatarRenderMode.Braille
-                                                                && presentation.ScreenContains "Drag orbit"
-                                                                && presentation.ScreenContains "◂Config▸")
-
-                                                    Expect.equal
-                                                        (savedAvatar () |> Option.map _.Display)
-                                                        (Some AvatarDisplay.Braille)
-                                                        "display persisted"
-
-                                                    presentation.Push "\r\u001b[B"
-                                                    do! pickerRow "Layout"
-
-                                                    Expect.isFalse
-                                                        (presentation.ScreenContains "Edit · Display")
-                                                        "Enter keeps Display in the list"
-
-                                                    presentation.Push "\u001b[C"
-                                                    do! shown "◂ cinema ▸"
-                                                    do! presentation.WaitForAbsent("Drag orbit", cancellation.Token)
-
-                                                    Expect.equal
-                                                        (savedAvatar () |> Option.map _.Layout)
-                                                        (Some AvatarStageMode.Cinema)
-                                                        "layout persisted"
-
-                                                    presentation.Push "\r"
-
-                                                    Expect.isFalse
-                                                        (presentation.ScreenContains "Edit · Layout")
-                                                        "Enter keeps Layout in the list"
-
-                                                    presentation.Push "\u001b"
-
-                                                    do!
-                                                        waitFor
-                                                            "existing renderer receives Cinema and Braille"
-                                                            (fun () ->
-                                                                liveRenderer.Request.State.Mode = AvatarRenderMode.Braille
-                                                                && liveRenderer.Request.Columns = 120
-                                                                && presentation.ScreenContains " Cinema ")
+                                                                liveRenderer.Request.Columns = 120
+                                                                && liveRenderer.Request.Rows = 40
+                                                                && presentation.ScreenContains "⣿⣿⣿⣿")
 
                                                     Expect.equal
                                                         createdRenderers.Count
-                                                        3
-                                                        "Layout and Display reuse the renderer"
+                                                        1
+                                                        "Display reuses the renderer"
 
                                                     Expect.isFalse
                                                         liveRenderer.Disposed
-                                                        "renderer stays alive after both edits"
+                                                        "renderer stays alive after the display edit"
 
                                                     presentation.Push "/Avatar\r"
-                                                    do! shown "Active · Braille · model-a.pmx"
+                                                    do! shown "Avatar active · Braille"
                                                     do! enterSettingsList ()
                                                     do! pickerRow "Model"
                                                     presentation.Push "\r"
@@ -3869,46 +4339,36 @@ let tests =
                                                         waitFor
                                                             "replacement renderer created and previous renderer disposed"
                                                             (fun () ->
-                                                                createdRenderers.Count = 4 && liveRenderer.Disposed)
+                                                                createdRenderers.Count = 2 && liveRenderer.Disposed)
 
                                                     Expect.equal
-                                                        (fst (created 3)).Model
+                                                        (fst (created 1)).Model
                                                         modelB
                                                         "replacement renderer loads new model"
 
                                                     Expect.equal
-                                                        (fst (created 3)).Layout
-                                                        AvatarStageMode.Cinema
-                                                        "replacement renderer retains layout"
-
-                                                    Expect.equal
-                                                        (fst (created 3)).Display
+                                                        (fst (created 1)).Display
                                                         AvatarDisplay.Braille
                                                         "replacement renderer retains display"
 
                                                     // Clear Model path -> disables avatar and disposes the renderer.
-                                                    do!
-                                                        presentation.WaitForNoBounds(
-                                                            button PanelButton.PathClear,
-                                                            cancellation.Token
-                                                        )
-
+                                                    do! presentation.WaitForNoBounds(clearPath, cancellation.Token)
                                                     presentation.Push "\r"
 
                                                     do!
                                                         waitFor "model picker for clearing" (fun () ->
                                                             presentation.ScreenContains "Choose Model")
 
-                                                    do! click (button PanelButton.PathClear)
+                                                    do! click clearPath
 
                                                     do!
                                                         shown
                                                             "Avatar renderer cleanup failed: fixture cleanup failure"
 
-                                                    do! shown "Disabled · Press Enter on Model"
+                                                    do! shown "Choose a PMX model"
 
                                                     Expect.isTrue
-                                                        (snd (created 3)).Disposed
+                                                        (snd (created 1)).Disposed
                                                         "clearing disposes the renderer"
 
                                                     let cleared =
@@ -3932,7 +4392,7 @@ let tests =
                                                             (fun () ->
                                                                 presentation.ScreenContains
                                                                     "Avatar disabled: missing fixture model"
-                                                                && presentation.ScreenContains "Avatar · tui.json")
+                                                                && presentation.ScreenContains "Avatar")
 
                                                     Volatile.Write(&failModelA, false)
                                                     presentation.Push "\r"
@@ -3945,7 +4405,7 @@ let tests =
 
                                                     do!
                                                         waitFor "renderer recovered" (fun () ->
-                                                            createdRenderers.Count = 5)
+                                                            createdRenderers.Count = 3)
                                                 })
                                             (fun () ->
                                                 task {

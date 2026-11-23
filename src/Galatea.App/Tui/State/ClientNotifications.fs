@@ -188,7 +188,7 @@ module internal ClientNotifications =
                                     { capabilities with
                                         status = CapabilityStatus.Unavailable
                                         cursor = None
-                                        notice = Some "Working directory changed. Refresh capabilities." }) })
+                                        notice = Some "Working directory changed." }) })
                     next
             else
                 next
@@ -416,10 +416,12 @@ module internal ClientNotifications =
             | Request.Control(_, ControlRequest.Fork _) when next.selected = pending.target && pending.current ->
                 selectSession false session next
             | Request.Control(_, ControlRequest.Rewind _) -> acceptedRewind active session pending next
+            | Request.Control(_, ControlRequest.Bind _)
+            | Request.Control(_, ControlRequest.Budget _) -> next, []
             | Request.Answer(_, _, question, _) -> acceptedAnswer session question pending next
             | _ ->
                 { next with
-                    feedback = ClientFeedback.progress "Accepted; waiting for the resulting state." next.feedback },
+                    feedback = ClientFeedback.progress "Sent · waiting for reply" next.feedback },
                 []
 
     let private matchesInlineSave (pending: PendingRequest) (panel: ClientPanel) =
@@ -682,7 +684,7 @@ module internal ClientNotifications =
 
                             { ClientPanel.acceptSettings settings panel with
                                 request = panel.request |> Option.filter (fun id -> not (retired.ContainsKey id))
-                                notice = Some "Defaults saved. Restart the backend to apply them." })
+                                notice = Some ClientFeedback.defaultsSavedNotice })
                         next
 
                 { next with
@@ -935,7 +937,7 @@ module internal ClientNotifications =
 
                         match snapshot with
                         | None ->
-                            let reason = "Session metadata is unavailable. Refresh to try again."
+                            let reason = "Chat details could not load. Refresh to try again."
 
                             { next with
                                 feedback = requestFeedback pending id reason next },
@@ -976,22 +978,17 @@ module internal ClientNotifications =
             match current with
             | Some view when pending.current && view.query = requestQuery ->
                 let page =
-                    if data.session_id <> view.sessionId then
-                        Error "Capability response belongs to another Session."
-                    elif requestCursor.IsSome && view.cursor <> requestCursor then
-                        Error "Capabilities changed while paging. Refresh the list."
+                    if
+                        data.session_id <> view.sessionId
+                        || (requestCursor.IsSome && view.cursor <> requestCursor)
+                    then
+                        Error "Tool list changed. Refresh to update."
                     else
                         Ok data
 
                 let updated, feedback =
                     match page with
                     | Ok page ->
-                        let refreshedFeedback =
-                            if next.feedback.transient = Some "Refreshing capabilities..." then
-                                ClientFeedback.progress "Capabilities refreshed." next.feedback
-                            else
-                                next.feedback
-
                         { view with
                             entries =
                                 if requestCursor.IsSome then
@@ -1001,7 +998,7 @@ module internal ClientNotifications =
                             cursor = page.cursor
                             status = CapabilityStatus.Ready
                             notice = None },
-                        refreshedFeedback
+                        ClientFeedback.progress "Tools refreshed." next.feedback
                     | Error reason ->
                         { view with
                             status = CapabilityStatus.Failed
@@ -1147,10 +1144,7 @@ module internal ClientNotifications =
         match notification with
         | Notification.Quitting _ ->
             { state with
-                feedback =
-                    ClientFeedback.progress
-                        "Agent shutdown requested. External cleanup may still be running."
-                        state.feedback },
+                feedback = ClientFeedback.progress "Shutting down…" state.feedback },
             []
         | Notification.Host host when state.sessionInstance |> Option.exists ((<>) host.instance) -> state, []
         | Notification.Host host ->
@@ -1311,15 +1305,16 @@ module internal ClientNotifications =
                                             { capabilities with
                                                 status = CapabilityStatus.Unavailable
                                                 cursor = None
-                                                notice = Some "Disconnected. Refresh capabilities after reconnecting." }) })
+                                                notice = Some "Reconnect to refresh tools." }) })
                     feedback =
                         ClientFeedback.report
                             FeedbackOwner.Connection
                             (string<int64> (state.feedback.sequence + 1L))
                             None
-                            ("Disconnected: "
-                             + reason
-                             + ". Pending admission is unknown; inspect or retry the same request explicitly.")
+                            (if pendingMessages.IsEmpty then
+                                 "Connection dropped. " + reason
+                             else
+                                 "Connection dropped before confirmation. Check or retry your message.")
                             (state.pending
                              |> Map.fold
                                  (fun feedback id pending ->
@@ -1328,7 +1323,7 @@ module internal ClientNotifications =
                                              (requestOwner pending)
                                              id
                                              (Some pending.target)
-                                             "Disconnected before Session metadata arrived."
+                                             "Connection dropped while loading chat details."
                                              feedback
                                      else
                                          feedback)
@@ -1390,7 +1385,7 @@ module internal ClientNotifications =
                     |> List.distinct
                 feedback =
                     ClientFeedback.progress
-                        ("Reconnected; refreshing Session state and retained history.")
+                        ("Reconnected.")
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
         match next.panel with

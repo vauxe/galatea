@@ -163,7 +163,7 @@ let tests =
         "terminal layout interaction"
         [ testList
               "integration"
-              [ testCaseTask "Shell buttons advertise their activation without running the draft"
+              [ testCaseTask "The shell sharing button changes sharing without running the draft"
                 <| fun () ->
                     task {
                         use peer = new ClientConnectionFixture()
@@ -190,7 +190,7 @@ let tests =
 
                                         do! presentation.TabToMetric("composer:sharing", cancellation.Token)
 
-                                        do! waitFor presentation "Enter Keep local" cancellation.Token
+                                        do! waitFor presentation "Enter keep output local" cancellation.Token
 
                                         Expect.isFalse
                                             (presentation.ScreenContains "Enter Run")
@@ -198,7 +198,7 @@ let tests =
 
                                         presentation.Push "\r"
 
-                                        do! waitFor presentation "Enter Share with agent" cancellation.Token
+                                        do! waitFor presentation "Enter share output" cancellation.Token
 
                                         do! presentation.TabToMetric("composer:editor", cancellation.Token)
 
@@ -275,7 +275,7 @@ let tests =
                                                 cancellation.Token
 
                                         presentation.Push "\u0010help"
-                                        do! waitFor presentation "▍ Help" cancellation.Token
+                                        do! waitFor presentation "▍ help" cancellation.Token
                                         presentation.Push "\r"
 
                                         do!

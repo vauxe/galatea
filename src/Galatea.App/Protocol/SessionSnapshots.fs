@@ -1,5 +1,7 @@
 namespace Galatea.Protocol
 
+open System
+
 [<RequireQualifiedAccess>]
 type HostMode =
     | Standalone
@@ -46,6 +48,15 @@ type SessionSnapshot =
         owner_host: string option
         context: ContextSnapshot
     }
+
+module SessionSnapshot =
+    let matchesQuery (query: string) (snapshot: SessionSnapshot) =
+        [ defaultArg snapshot.title ""
+          snapshot.preview
+          snapshot.session
+          snapshot.selector
+          snapshot.binding.workdir ]
+        |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase))
 
 /// The accepted list ordering remains stable while later Session snapshots update its display.
 type SessionListEntry =

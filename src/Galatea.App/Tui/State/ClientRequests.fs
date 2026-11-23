@@ -127,7 +127,7 @@ module internal ClientRequests =
 
         if not state.connected then
             { state with
-                feedback = localFeedback operation "Disconnected; reconnect before sending." state },
+                feedback = localFeedback operation "Reconnect to send." state },
             []
         elif isDefaultSave request && savingDefaults state then
             state, []

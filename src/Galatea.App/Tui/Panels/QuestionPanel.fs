@@ -84,7 +84,7 @@ module internal QuestionPanel =
               if pending |> List.exists (fun (_, id, _) -> id = question.id) then
                   ()
               elif not active then
-                  yield (text "This question is no longer awaiting an answer. Your draft has been kept.")
+                  yield (text "This question was already resolved. Your draft was kept.")
 
                   if ClientState.selectedSession state |> Option.bind _.question |> Option.isSome then
                       yield
@@ -102,7 +102,7 @@ module internal QuestionPanel =
                   yield (Ui.spans Wrap [ [ Ui.span hintText (TerminalTheme.foreground frame.palette.Muted) ] ])
 
                   if not state.connected then
-                      yield (text "Disconnected. Reconnect before submitting; your answer stays here.")
+                      yield (text "Reconnect to send. Your answer was kept.")
 
                   let field = PanelField.QuestionAnswer question.id
 

@@ -57,6 +57,7 @@ module Animator =
         let rightArm = boneIndex "右腕"
         let leftElbow = boneIndex "左ひじ"
         let rightElbow = boneIndex "右ひじ"
+        let leftWrist = boneIndex "左手首"
         let rightWrist = boneIndex "右手首"
         let lowerBody = boneIndex "下半身"
         let upperBody = boneIndex "上半身"
@@ -64,8 +65,9 @@ module Animator =
         let neck = boneIndex "首"
         let head = boneIndex "頭"
         let eyes = boneIndex "両目"
+        let leftEye = boneIndex "左目"
+        let rightEye = boneIndex "右目"
         let blinkMorph = morphIndex "まばたき"
-        let smileMorph = morphIndex "笑い"
         let grinMorph = morphIndex "にこり"
         let happyMouthMorph = morphIndex "わらい口"
         let surpriseMorph = morphIndex "びっくり"
@@ -387,14 +389,44 @@ module Animator =
             let t = state.Time
             let elapsed = float32 (t - state.ActionStart)
             let oscillate frequency phase = float32 (sin (t * frequency + phase))
+            let speaking = t < state.SpeakingUntil
 
-            let envelope duration =
-                Math.Clamp(elapsed / 0.35f, 0.f, 1.f)
-                * Math.Clamp((duration - elapsed) / 0.5f, 0.f, 1.f)
-
-            let wave = if state.Action = Action.Wave then envelope 3.8f else 0.f
-            let nod = if state.Action = Action.Nod then envelope 2.5f else 0.f
+            let gesture = SceneState.actionWeight state
+            let wave = if state.Action = Action.Wave then gesture else 0.f
+            let nod = if state.Action = Action.Nod then gesture else 0.f
             let dance = if state.Action = Action.Dance then 1.f else 0.f
+            let presenceElapsed = AvatarPresence.elapsed state
+            let ease = SceneState.smoothStep
+            let wakeEnd = float32 AvatarPresence.wakeSettlesAfter
+
+            let sleep =
+                if
+                    vmdDrivesBones
+                    || (state.Presence = AvatarPresence.Sleeping
+                        && (speaking || wave + nod + dance > 0.f))
+                then
+                    0.f
+                else
+                    AvatarPresence.sleepWeight state
+
+            let awake = 1.f - sleep
+
+            let wakeBurst =
+                if
+                    not vmdDrivesBones
+                    && state.Presence = AvatarPresence.Awake
+                    && state.PresenceFrom > 0.05f
+                    && presenceElapsed < 1.35f
+                then
+                    state.PresenceFrom
+                else
+                    0.f
+
+            let wakePulse start peak finish =
+                wakeBurst
+                * ease ((presenceElapsed - start) / (peak - start))
+                * ease ((finish - presenceElapsed) / (finish - peak))
+
             Array.Fill(rotations, Quaternion.Identity)
             Array.Clear translations
             Array.Clear weights
@@ -404,51 +436,106 @@ module Animator =
                     rotations[i] <- Quaternion.CreateFromYawPitchRoll(y, x, z)
 
             if not vmdDrivesBones then
-                // Multi-harmonic natural breathing and subtle weight shift on articulated torso/head bones.
-                let breath = 0.68f * oscillate 1.65 0. + 0.32f * oscillate 3.3 -0.55
-                let sway = oscillate 0.72 0.4
+                let breath phase =
+                    0.76f * oscillate 1.65 phase + 0.24f * oscillate 3.3 (2. * phase - 0.55)
+
+                let sleepBreath phase = oscillate 1.21 phase
+                let sway = oscillate 0.48 0.4
+                let sleepSway = oscillate 0.31 1.1
+                let inhale = wakePulse 0.f 0.23f 0.45f
+                let welcomeTilt = wakePulse 0.14f 0.52f wakeEnd
                 let microGazeX = 0.009f * oscillate 1.37 0.2 + 0.005f * oscillate 3.11 1.1
                 let microGazeY = 0.007f * oscillate 1.13 0.8 + 0.004f * oscillate 2.73 2.0
+                let danceTurn = dance * oscillate 2.8 0.
+                let danceFollow = dance * oscillate 2.8 0.3
+                let wristWave = wave * sin (elapsed * 8.f)
 
-                bone leftShoulder 0.f 0.f (-0.012f * breath)
-                bone rightShoulder 0.f 0.f (0.012f * breath)
-                // The authored A-pose becomes a relaxed stance. Only articulated bones move.
-                bone leftArm (0.03f * oscillate 0.8 0.) (0.015f * breath) (-0.78f + 0.18f * dance * oscillate 2.8 0.)
+                let blend a b = a * awake + b * sleep
+
+                let shoulder side phase =
+                    side
+                    * (blend (0.016f * breath phase) (-0.026f + 0.026f * sleepBreath phase)
+                       + 0.025f * inhale)
+
+                bone leftShoulder (blend 0.f 0.025f) 0.f (shoulder -1.f -0.17)
+                bone rightShoulder (blend 0.f 0.032f) 0.f (shoulder 1.f -0.32)
+
+                bone
+                    leftArm
+                    (blend (0.025f + 0.025f * oscillate 0.8 0.) 0.06f)
+                    (blend (0.018f * breath -0.26) 0.035f)
+                    (blend (-0.76f + 0.04f * sway) -0.81f + 0.18f * danceTurn)
 
                 bone
                     rightArm
-                    (-0.12f * wave + 0.02f * oscillate 0.8 0.5)
-                    (-0.18f * wave - 0.015f * breath)
-                    (0.78f - 0.92f * wave - 0.35f * dance * oscillate 2.8 0.)
+                    (blend (0.015f + 0.02f * oscillate 0.8 0.5) 0.045f - 0.12f * wave)
+                    (blend (-0.016f * breath -0.4) -0.024f - 0.18f * wave)
+                    (blend (0.8f + 0.03f * sway) 0.82f - 0.92f * wave - 0.35f * danceTurn)
 
-                bone leftElbow (-0.08f - 0.015f * breath) 0.f -0.08f
-                bone rightElbow (-0.08f - 0.015f * breath - 0.32f * wave) (-0.22f * wave) (0.08f - 1.12f * wave)
-                bone rightWrist 0.f (0.32f * wave * sin (elapsed * 8.f)) (0.18f * wave * sin (elapsed * 8.f))
+                bone leftElbow (blend (-0.12f - 0.018f * breath -0.35) -0.20f) 0.f -0.08f
 
-                bone lowerBody 0.f (-0.008f * sway - 0.05f * dance * oscillate 2.8 0.) (-0.006f * sway)
+                bone
+                    rightElbow
+                    (blend (-0.09f - 0.015f * breath -0.48) -0.17f - 0.32f * wave)
+                    (-0.22f * wave)
+                    (0.08f - 1.12f * wave)
+
+                bone leftWrist (blend (0.012f * breath -0.48) 0.025f) 0.f (blend (-0.012f * sway) -0.02f)
+
+                bone
+                    rightWrist
+                    (blend (-0.012f * breath -0.61) 0.022f)
+                    (0.32f * wristWave)
+                    (blend (0.014f * sway) 0.018f + 0.18f * wristWave)
+
+                bone lowerBody 0.f (-0.016f * sway * awake - 0.05f * danceTurn) (-0.009f * sway * awake)
 
                 bone
                     upperBody
-                    (0.014f * breath)
-                    (0.010f * sway + 0.12f * dance * oscillate 2.8 0.)
-                    (0.008f * sway + 0.06f * dance * oscillate 2.8 0.)
+                    (blend (0.022f * breath 0.) (0.056f - 0.024f * sleepBreath 0.) - 0.034f * inhale)
+                    (blend (0.022f * sway) (0.006f * sleepSway) + 0.12f * danceTurn)
+                    (blend (0.014f * sway) (0.008f * sleepSway) + 0.06f * danceTurn)
 
                 bone
                     upperBody2
-                    (0.010f * breath)
-                    (0.04f * dance * oscillate 2.8 0.3)
-                    (0.006f * sway + 0.03f * dance * oscillate 2.8 0.3)
+                    (blend (0.013f * breath -0.14) (0.039f - 0.018f * sleepBreath -0.16)
+                     - 0.025f * inhale)
+                    (-0.006f * sway * awake + 0.04f * danceFollow)
+                    (blend (0.009f * sway) (0.005f * sleepSway) + 0.03f * danceFollow)
+
+                let headSleep =
+                    if wakeBurst > 0.f then
+                        wakeBurst * (1.f - ease ((presenceElapsed - 0.1f) / 0.95f))
+                    else
+                        sleep
+
+                let headBlend a b = a * (1.f - headSleep) + b * headSleep
 
                 bone
                     neck
-                    (0.010f * oscillate 0.9 0. + 0.12f * nod * sin (elapsed * 7.f)
-                     - state.Gaze.Y * 0.1f)
-                    (state.Gaze.X * 0.14f + 0.006f * sway)
-                    (-0.006f * sway)
+                    (headBlend (0.012f * oscillate 0.9 0. - state.Gaze.Y * 0.1f) (0.10f + 0.014f * sleepBreath -0.4)
+                     + 0.12f * nod * sin (elapsed * 7.f))
+                    (headBlend (state.Gaze.X * 0.14f + 0.008f * sway) 0.016f)
+                    (headBlend (-0.009f * sway) -0.044f - 0.014f * welcomeTilt)
 
-                bone head (-0.006f * breath) (state.Gaze.X * 0.08f) (0.035f * wave + 0.010f * sway)
+                bone
+                    head
+                    (headBlend (-0.009f * breath -0.25) (0.13f + 0.009f * sleepBreath -0.6))
+                    (headBlend (state.Gaze.X * 0.08f) -0.018f)
+                    (headBlend (0.014f * sway) -0.071f + 0.035f * wave - 0.027f * welcomeTilt)
 
-                bone eyes (-(state.Gaze.Y + microGazeY) * 0.09f) ((state.Gaze.X + microGazeX) * 0.1f) 0.f
+                let gaze i =
+                    bone
+                        i
+                        ((-state.Gaze.Y * 0.09f - microGazeY) * awake)
+                        ((state.Gaze.X * 0.1f + microGazeX) * awake)
+                        0.f
+
+                if eyes >= 0 then
+                    gaze eyes
+                else
+                    gaze leftEye
+                    gaze rightEye
 
             match vmd with
             | Some clip -> Vmd.evaluate clip t rotations translations weights
@@ -479,22 +566,37 @@ module Animator =
                 else
                     0.f
 
-            let blink =
-                if state.Expression = Expression.Happy && smileMorph >= 0 then
-                    0.f
+            let idleBlink = max primaryBlink doubleBlink
+
+            let lidSleep =
+                if wakeBurst > 0.f then
+                    wakeBurst * (1.f - ease ((presenceElapsed - 0.18f) / 0.52f))
                 else
-                    max primaryBlink doubleBlink
+                    sleep
+
+            let blink =
+                max (lidSleep + (1.f - lidSleep) * idleBlink) (0.72f * wakePulse 0.88f 0.95f 1.06f)
 
             morph blinkMorph blink
 
-            let speaking = t < state.SpeakingUntil
+            let wakeWarmth =
+                if state.Expression = Expression.Neutral then
+                    0.18f * wakePulse 0.22f 0.64f wakeEnd
+                else
+                    0.f
+
+            // The MMD "笑い" morph closes the eyes. Use "にこり" for procedural smiles.
+            let grin =
+                if state.Expression = Expression.Happy then
+                    0.75f
+                else
+                    max wakeWarmth (0.4f * nod)
+
+            morph grinMorph grin
 
             match state.Expression with
-            | Expression.Neutral -> ()
+            | Expression.Neutral -> morph calmMorph (0.25f * sleep + (if grinMorph < 0 then wakeWarmth else 0.f))
             | Expression.Happy ->
-                morph smileMorph 1.0f
-                morph grinMorph 0.75f
-
                 if not speaking then
                     morph happyMouthMorph 0.35f
             | Expression.Surprise ->

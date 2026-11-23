@@ -83,7 +83,7 @@ let tests =
                     let draft = withEditor (EditorKey.Message "main") (TextEditor("/he")) initial
                     let completed, effects = apply ClientAction.ComposerTab draft
 
-                    Expect.equal (ClientState.composerEditor completed).Text "/Help" "first Tab completes the name"
+                    Expect.equal (ClientState.composerEditor completed).Text "/help" "first Tab completes the name"
                     Expect.isNone completed.panel "completion leaves the panel closed"
                     Expect.isEmpty effects "completion starts no operation"
 
@@ -152,10 +152,7 @@ let tests =
                     Expect.isEmpty effects "a disabled choice emits no control"
                     Expect.isNone unavailable.interaction.omniPalette "acceptance closes the palette"
 
-                    Expect.equal
-                        unavailable.notice
-                        (Some "Send the first message to create this Session.")
-                        "show the reason"
+                    Expect.equal unavailable.notice (Some "Send a message to start this chat.") "show the reason"
 
                     Expect.equal (ClientState.composerEditor unavailable).Text "unsent" "keep the original draft"
 
@@ -742,14 +739,9 @@ let tests =
                     let _, stopped = apply (ClientAction.Leave true) asked
 
                     Expect.equal
-                        (stopped
-                         |> List.choose (function
-                             | ClientEffect.Send(Request.Control(_, control)) -> Some control
-                             | _ -> None))
-                        [ ControlRequest.Cancel "s" ]
-                        "stopping cancels each running Session first"
-
-                    Expect.equal (List.last stopped) ClientEffect.Quit "then the client leaves"
+                        stopped
+                        [ ClientEffect.QuitAgent true ]
+                        "the client shuts down the host to stop background tasks before leaving"
 
                     let standalone =
                         ClientState.create (absolutePath "/project") "main"
@@ -1740,10 +1732,6 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
 
-                    let model =
-                        { SessionBrowserState.Empty with
-                            stateFilter = Some SessionRunState.Running }
-
                     let initial, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
 
                     let initial =
@@ -1751,10 +1739,6 @@ let tests =
                         |> ClientPanelUpdate.update
                             PanelOwner.Active
                             (PanelAction.SetFieldText(PanelField.SessionQuery, "keep"))
-                        |> ClientPanelUpdate.update
-                            PanelOwner.Active
-                            (PanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project"))
-                        |> ClientPanels.update (ClientPanel.updateSessions (fun _ -> model))
 
                     let opened, effects = apply ClientAction.OpenAttention initial
 
@@ -1774,12 +1758,17 @@ let tests =
                         "keep"
                         "prior search is restored"
 
-                    Expect.equal
-                        (ClientState.pageText PanelField.DirectoryFilter "" reopened)
-                        (absolutePath "/project")
-                        "prior directory is restored"
+                    Expect.isFalse restored.attentionOnly "closing alert results restores the normal browser"
 
-                    Expect.equal restored.stateFilter (Some SessionRunState.Running) "prior state filter is restored"
+                    let normal, effects = apply (ClientAction.OpenPanel PanelKind.Sessions) opened
+                    Expect.isFalse normal.panel.Value.sessions.Value.attentionOnly "/resume opens ordinary results"
+
+                    Expect.isTrue
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Sessions(_, query)) -> not query.attention_only
+                             | _ -> false))
+                        "/resume queries the ordinary listing from the alert browser"
 
                 testCase "archived selection hydrates exact metadata before local shell use"
                 <| fun _ ->
@@ -1812,7 +1801,11 @@ let tests =
 
                     let refused, shellEffects = run selected
                     Expect.isEmpty shellEffects "local command waits for the real directory"
-                    Expect.stringContains refused.notice.Value "metadata" "refusal explains the prerequisite"
+
+                    Expect.stringContains
+                        refused.notice.Value
+                        "Refresh chat details"
+                        "refusal explains the prerequisite"
 
                     let archived =
                         { session with

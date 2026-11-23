@@ -30,12 +30,7 @@ module internal PathPickerTarget =
         | PanelField.Session SettingField.Workdir -> target SettingField.Workdir.label folder false
         | PanelField.Default SettingField.LocalRoot -> target SettingField.LocalRoot.label folder true
         | PanelField.Default SettingField.AuthFile -> target SettingField.AuthFile.label (file [ ".json" ]) true
-        | PanelField.Avatar avatar ->
-            match avatar with
-            | AvatarSettingField.Model -> target avatar.label (file [ ".pmx" ]) true
-            | AvatarSettingField.Motion -> target avatar.label (file [ ".vmd"; ".json" ]) true
-            | AvatarSettingField.Layout
-            | AvatarSettingField.Display -> None
+        | PanelField.Avatar AvatarSettingField.Model -> target AvatarSettingField.Model.label (file [ ".pmx" ]) true
         | _ -> None
 
     let matchesFile kind path =
@@ -66,7 +61,7 @@ type PathListing =
 
 [<RequireQualifiedAccess>]
 type PathPickerRead =
-    | Start of target: PathPickerKind * current: string * model: string option * workdir: string
+    | Start of target: PathPickerKind * current: string * workdir: string
     | List of directory: string
     | Home
     | ChooseFolder of directory: string
@@ -113,7 +108,6 @@ type PathPickerAction =
     | ToggleAllFiles
     | SelectFolder
     | Clear
-    | Authored
 
 type PathTreeRow =
     { entry: PathEntry
@@ -121,15 +115,17 @@ type PathTreeRow =
       last: bool
       expanded: bool }
 
+[<RequireQualifiedAccess>]
+type PathTreeItem =
+    | Parent
+    | Entry of PathTreeRow
+
 module internal PathPicker =
     let maximumEntries = 512
 
     let listKey =
         { panel = PanelKind.PathPicker
           slot = PanelListSlot.Main }
-
-    let motion field =
-        field = PanelField.Avatar AvatarSettingField.Motion
 
     let isPath (input: string) =
         Path.IsPathFullyQualified input
@@ -141,6 +137,15 @@ module internal PathPicker =
     let filter (input: string) =
         let query = input.Trim()
         if isPath query then "" else query
+
+    let parentDirectory (picker: PathPickerState) =
+        picker.root
+        |> Option.bind (fun listing -> Path.GetDirectoryName listing.directory |> Option.ofObj)
+
+    let treeKey =
+        function
+        | PathTreeItem.Parent -> ".."
+        | PathTreeItem.Entry row -> row.entry.path
 
     let rows input (picker: PathPickerState) =
         let query = filter input
@@ -182,3 +187,9 @@ module internal PathPicker =
                               ancestorsContinue = not last :: row.ancestorsContinue } ]
 
         picker.root |> Option.map branches |> Option.defaultValue []
+
+    let tree input picker =
+        [ if filter input = "" && (parentDirectory picker).IsSome then
+              yield PathTreeItem.Parent
+
+          yield! rows input picker |> List.map PathTreeItem.Entry ]

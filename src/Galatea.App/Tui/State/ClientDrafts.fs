@@ -37,12 +37,12 @@ module internal ClientDrafts =
 
     let messageReason target (state: ClientSnapshot) =
         if not state.connected then
-            Some "Disconnected; reconnect before sending."
+            Some "Reconnect to send."
         elif
             selectedSession { state with selected = target }
             |> Option.exists (fun session -> session.state = SessionRunState.Closed)
         then
-            Some "This Session has ended. Start a new conversation to send a message."
+            Some "This chat has ended. Start a new chat."
         else
             None
 
@@ -52,7 +52,7 @@ module internal ClientDrafts =
         match state.conversations.TryFind target, messageReason target state with
         | None, _ ->
             { state with
-                feedback = localFeedback ClientOperation.Message "The originating conversation is unavailable." state },
+                feedback = localFeedback ClientOperation.Message "This chat is no longer available." state },
             []
         | Some _, Some reason ->
             { state with
@@ -92,9 +92,9 @@ module internal ClientDrafts =
                     localFeedback
                         ClientOperation.Message
                         (if contextOnly then
-                             "Too many messages are awaiting admission. Shell output remains local."
+                             "Too many messages are waiting for confirmation. Shell output was kept here."
                          else
-                             "Too many messages are awaiting admission. The draft has been kept; wait for receipts or resolve unconfirmed messages.")
+                             "Too many messages are waiting for confirmation. Your draft was kept.")
                         state },
             []
         | Some view, None ->
@@ -188,7 +188,7 @@ module internal ClientDrafts =
             feedback =
                 if restored then
                     ClientFeedback.progress
-                        "Admission confirmed. Review the restored draft before sending again."
+                        "Your message went through. Check the restored draft before sending it again."
                         next.feedback
                 else
                     next.feedback }
@@ -237,13 +237,13 @@ module internal ClientDrafts =
             { state with
                 feedback =
                     if state.connected then
-                        localFeedback ClientOperation.Retry "No unconfirmed request is available to retry." state
+                        localFeedback ClientOperation.Retry "No unconfirmed message to retry." state
                     else
                         ClientFeedback.report
                             FeedbackOwner.Connection
                             (string<int64> (state.feedback.sequence + 1L))
                             None
-                            "Reconnect before retrying admission. The request has not been resent."
+                            "Reconnect to retry your message."
                             state.feedback },
             []
 

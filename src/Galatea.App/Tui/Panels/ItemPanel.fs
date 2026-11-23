@@ -73,10 +73,10 @@ module internal ItemPanel =
         [ if diagnostics && toolDetails.IsNone then
               let sourceTitle =
                   match retained with
-                  | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant -> "Retained Markdown"
+                  | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant -> "Saved Markdown"
                   | Some item when ClientItem.isShell item -> "Literal output"
                   | Some item when item.kind = ItemKind.Tool -> "Tool output"
-                  | _ -> "Retained source"
+                  | _ -> "Saved text"
 
               yield
                   (buttons
@@ -85,7 +85,7 @@ module internal ItemPanel =
                             button PanelButton.CopyOutput "Copy output" (fun () ->
                                 dispatch (ClientAction.CopyItem(item.id, CopyContent.ShellOutput)))
                         | Some item when item.kind = ItemKind.User || item.kind = ItemKind.Assistant ->
-                            button PanelButton.CopyMarkdown "Copy retained Markdown" (fun () ->
+                            button PanelButton.CopyMarkdown "Copy Markdown" (fun () ->
                                 dispatch (
                                     ClientAction.CopyItem(item.id, CopyContent.Record(ClientItem.textField item))
                                 ))
@@ -275,7 +275,7 @@ module internal ItemPanel =
 
                       let content = item.fullText.TryFind field |> Option.defaultValue preview
                       yield (display (ReaderSlot.Part index) (sprintf "Part %d" (index + 1)) content)
-                  | HistoryPart.Image(reference, _, _) -> yield (text ("Retained file · " + reference))
+                  | HistoryPart.Image(reference, _, _) -> yield (text ("Saved file · " + reference))
               | _ -> () ]
 
     let itemLinks (selectedText: string) =
@@ -339,7 +339,7 @@ module internal ItemPanel =
 
           let sourceText =
               sourceItem
-              |> Option.map (ClientItem.displayText "Output preview unavailable. Load the retained text to inspect it.")
+              |> Option.map (ClientItem.displayText "Preview unavailable. Open the full output to read it.")
               |> Option.defaultValue contextText
 
           let toolDetails = retained |> Option.filter (fun item -> item.kind = ItemKind.Tool)
@@ -361,7 +361,7 @@ module internal ItemPanel =
                   && not (item.fullText.ContainsKey(ClientItem.textField item)))
 
           if diagnostics && chunked then
-              yield (text "Preview shown. Copy loads the complete retained text.")
+              yield (text "Preview shown. Copy includes the full text.")
 
               for item in sourceItem |> Option.toList do
                   yield

@@ -18,7 +18,7 @@ open Galatea.App.Common
 type internal IWorkerRenderer =
     inherit IDisposable
     abstract Camera: WorkerCamera
-    abstract Render: SceneState * int * int * int * int -> CellFrame
+    abstract Render: SceneState * int * int * int * int * GraphicsScrim list -> CellFrame
 
 type internal WorkerDeadlines =
     { Startup: TimeSpan
@@ -114,10 +114,11 @@ module internal WorkerProcess =
                                 while requests.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult() do
                                     let request = requests.Reader.ReadAsync().AsTask().GetAwaiter().GetResult()
 
-                                    let state, columns, rows, cellPixelWidth, cellPixelHeight =
+                                    let state, columns, rows, cellPixelWidth, cellPixelHeight, scrims =
                                         WorkerProtocol.decodeRequest request
 
-                                    use frame = renderer.Render(state, columns, rows, cellPixelWidth, cellPixelHeight)
+                                    use frame =
+                                        renderer.Render(state, columns, rows, cellPixelWidth, cellPixelHeight, scrims)
 
                                     WorkerProtocol.writeFrame pipe frame CancellationToken.None
                                     |> fun work -> work.GetAwaiter().GetResult()
@@ -259,6 +260,32 @@ module internal WorkerProcess =
                 compressedStream.Dispose()
                 pngStream.Dispose()
 
+    let internal tintGraphics columns rows (scrims: GraphicsScrim list) width height (samples: uint32 array) =
+        for scrim in scrims do
+            let x0 = scrim.Column * width / columns
+            let x1 = (scrim.Column + scrim.Columns) * width / columns
+            let y0 = scrim.Row * height / rows
+            let y1 = (scrim.Row + scrim.Rows) * height / rows
+            let struct (r, g, b) = scrim.Tint
+
+            let blend tint shift =
+                Array.init 256 (fun channel ->
+                    uint32 (Math.Round(float channel * (1. - scrim.Amount) + float tint * scrim.Amount))
+                    <<< shift)
+
+            let red, green, blue = blend r 0, blend g 8, blend b 16
+
+            for y = y0 to y1 - 1 do
+                for x = x0 to x1 - 1 do
+                    let i = (y * width + x) * 2
+                    let word = samples[i]
+
+                    samples[i] <-
+                        (word &&& 0xff000000u)
+                        ||| red[int (byte word)]
+                        ||| green[int (byte (word >>> 8))]
+                        ||| blue[int (byte (word >>> 16))]
+
     let private create options =
         let model = Model.load options.Model
         let face, bounds = Camera.faceAnchor model, Camera.fullBounds model
@@ -268,7 +295,7 @@ module internal WorkerProcess =
         let renderer =
             new StageRenderer.Renderer(
                 model,
-                ?motionProfile = options.Motion,
+                motionProfile = "authored",
                 glyphMode = AvatarGlyphMode.Full,
                 bounds = bounds
             )
@@ -280,7 +307,11 @@ module internal WorkerProcess =
                   Height = model.Height
                   Bounds = bounds }
 
-            member _.Render(state, columns, rows, cellPixelWidth, cellPixelHeight) =
+            member _.Render(state, columns, rows, cellPixelWidth, cellPixelHeight, scrims) =
+                let encode encoder width height samples =
+                    tintGraphics columns rows scrims width height samples
+                    encoder width height samples
+
                 match state.Mode with
                 | AvatarRenderMode.Graphics ->
                     renderer.SetGlyphMode AvatarGlyphMode.Full
@@ -291,7 +322,7 @@ module internal WorkerProcess =
                         rows,
                         cellPixelWidth,
                         cellPixelHeight,
-                        pngScratch.EncodeUtf8,
+                        encode pngScratch.EncodeUtf8,
                         graphicsFormat = GraphicsFormat.KittyPng
                     )
                 | AvatarRenderMode.Sixel ->
@@ -303,7 +334,7 @@ module internal WorkerProcess =
                         rows,
                         cellPixelWidth,
                         cellPixelHeight,
-                        sixelEncoder.EncodeUtf8,
+                        encode sixelEncoder.EncodeUtf8,
                         graphicsFormat = GraphicsFormat.SixelDcs
                     )
                 | AvatarRenderMode.Braille ->

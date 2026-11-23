@@ -25,7 +25,11 @@ module internal TerminalPanels =
               dispatch = dispatch
               palette = palette }
 
-        let header = renderHeading frame @ renderMissingMetadata frame
+        let header =
+            if panel.name = PanelKind.PromptHistory then
+                []
+            else
+                renderHeading frame @ renderMissingMetadata frame
 
         let body =
             match panel.state with
@@ -39,6 +43,7 @@ module internal TerminalPanels =
             | PanelState.Rename -> RenamePanel.view frame
             | PanelState.Sessions browser -> SessionsPanel.view frame header browser
             | PanelState.Search page -> HistorySearchPanel.view frame page
+            | PanelState.PromptHistory -> PromptHistoryPanel.view frame
             | PanelState.Settings(settings, _, _) -> SettingsPanel.view frame settings
             | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
             | PanelState.Rewind -> RewindPanel.view frame

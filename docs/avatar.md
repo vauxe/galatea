@@ -1,6 +1,6 @@
 # Avatar rendering and display
 
-The optional avatar appears above the real conversation and composer.
+The optional avatar fills the terminal behind the conversation and composer.
 It uses the same client connection, Session selection, and message submission as the ordinary terminal client.
 It generates no replies and sends no model requests.
 The terminal is its only product display; pixel captures are offline diagnostics.
@@ -31,16 +31,14 @@ dotnet build src/Galatea.App/Galatea.App.fsproj -c Release --no-restore
 3. Configure the avatar either inside the running terminal client or in `tui.json`:
 
 - Type `/avatar` or choose **Avatar** from Ctrl+P to focus **Avatar · Model** in Config. Press Enter to choose a PMX 2.0 file with the [settings path picker](terminal-client.md#settings-path-picker). Local Avatar settings also work while disconnected.
-  The **Avatar** group shows renderer status. Once a model is configured, the group also shows **Display**, **Layout**, and **Motion**.
-  The client validates changes, writes `tui.json` atomically, and applies them live. Use **Clear** in the Model picker to disable the stage and dispose of the renderer. In the Motion picker, **Authored (PMX physics)** enables embedded physics and **Clear (off)** disables secondary motion.
+  The focused Avatar row shows its description and renderer status when active or unavailable. Once a model is configured, the group also shows **Display**.
+  The client validates changes, writes `tui.json` atomically, and applies them live. Use **Clear** in the Model picker to disable the stage and dispose of the renderer.
 - **Manually in `tui.json`**: add an `avatar` object to the selected application directory's `tui.json`:
 
 ```json
 {
   "avatar": {
     "model": "/absolute/path/character/model.pmx",
-    "motion": "authored",
-    "layout": "cinema",
     "display": "braille"
   }
 }
@@ -57,7 +55,7 @@ dotnet run --project src/Galatea.App -c Release --no-build
 ```
 
 Avatar options load from `tui.json` at client startup and apply live when edited through the **Avatar** group in Config.
-Layout and Display update on the running renderer. Changing Model or Motion replaces the renderer.
+Display updates on the running renderer. Changing Model replaces the renderer.
 Restart the client only after editing `tui.json` externally.
 Omit `avatar` to disable the feature and skip GPU library loading.
 Interface preference saves preserve the avatar options.
@@ -65,11 +63,9 @@ Interface preference saves preserve the avatar options.
 | Field | Behavior |
 |---|---|
 | `model` | Required absolute path to a `.pmx` 2.0 model |
-| `motion` | Defaults to `off`. Use `authored` for PMX physics, an absolute [secondary-motion profile](#secondary-motion) `.json` path, or an absolute `.vmd` clip path. |
-| `layout` | Defaults to `split`. Use `cinema` for a larger stage above a compact dialog strip or `full` for the full stage with subtitles and a composer that opens when typing. |
 | `display` | Defaults to `auto`, which selects Kitty PNG when supported, then Sixel when supported, then Chars. Use `chars`, `braille`, `kitty`, or `sixel` to select a mode explicitly. |
 
-Saves omit the default motion, layout, and display values. Layout and display names are case-insensitive.
+Saves omit the default display value. Display names are case-insensitive.
 Chars uses the packaged 86-template atlas. Braille draws Oklab halftone dots on a dark stage.
 The renderer selects the GPU automatically and caps rendering at 60 FPS, 30 for Kitty and 24 for Sixel.
 
@@ -87,7 +83,7 @@ A profile `toon` band, an `sdfMap`, or the analytic facial SDF replaces the term
 The default key light favors the front of the model.
 Diffuse fill and restrained shadows keep facial features readable in small character grids.
 Unknown or duplicate avatar fields fail preference loading.
-Remove `materials`, `font`, `gpu`, `render_fps`, and `output_fps` from older files.
+Remove `motion`, `layout`, `toons`, `materials`, `font`, `gpu`, `render_fps`, and `output_fps` from older files.
 Replace `graphics` and `glyphs` with the corresponding `display` value.
 For example, use `"display": "chars"` for `"graphics": false` with full glyphs, or `"display": "braille"` for Braille glyphs.
 Missing assets or GPU initialization failures disable the avatar and report a client notice.
@@ -98,6 +94,26 @@ The avatar reports loading until its first frame arrives.
 The PMX loader requires finite vertex attributes and skin weights, and computes height from the distance between the lowest and highest vertices.
 A model must have positive finite height.
 Repeated texture paths share one decoded image.
+
+## Idle, sleep, and awakening
+
+The avatar starts asleep when the selected conversation and the interface are idle.
+It starts awake if the composer has a draft, a panel or the command palette is open, or the conversation is working, streaming, or waiting for an answer.
+Keys, typing, paste, mouse presses, drags, and scrolling wake it. Passive pointer movement leaves it asleep.
+
+After 30 seconds of inactivity on the animation clock, the avatar eases into sleep over 2.4 seconds.
+Pausing the animation or resizing below the minimum backdrop size suspends the clock.
+Activity during the transition starts awakening from the current pose.
+
+While awake, the avatar breathes, shifts its weight, and blinks.
+While asleep, it breathes more slowly with its feet planted, head bowed, and eyes closed.
+The sleep blend eases out over 1.15 seconds. The inhale, head lift, and brief smile and blink settle within 1.25 seconds.
+The pose uses common Japanese MMD bone and Morph names and skips missing bindings.
+Explicit actions and expressions retain their own cues. The terminal worker automatically layers [authored PMX secondary motion](#secondary-motion) over the primary pose.
+
+Clicking the avatar's face wakes it and plays a 2.5-second nod with a gentle, open-eyed smile.
+The glance toward the click fades back to the current conversation gaze as the nod ends.
+The avatar smiles and continues to blink while streaming a response or waiting for an answer.
 
 ## Material profiles
 
@@ -216,12 +232,15 @@ Save front, side, and moving comparisons before accepting an override.
 
 ## Secondary motion
 
-An optional `motion` setting enables secondary bone dynamics or `.vmd` motion-clip playback.
-Setting `"motion": "authored"` converts dynamic PMX rigid bodies (`mode > 0`) and their 6DOF spring joints into up to 256 bounded bone springs (including multi-link curved-hair chains, free-hanging T-pose joints, and up to 256 horizontal sibling skirt/cloth cross-joint distance constraints) and converts kinematic (`mode = 0`) or locked non-simulated rigid bodies (excluding planar Bullet guard walls and internal hair-root anchors masked out by descendant chains) into up to 96 sphere or capsule colliders.
-Supplying an absolute `.vmd` path loads a bounded MMD Vocaloid Motion Data v1 or v2 clip (`<= 64` MiB, up to `500,000` Shift-JIS bone and Morph keyframes, 30 FPS looping playback with cubic Bezier channel interpolation) and automatically pairs it with `"authored"` secondary physics; morph-only `.vmd` presets retain procedural idle posture while bone-driven `.vmd` clips preserve procedural blinking and expressions on tracks not overridden by the clip.
-Alternatively, supplying an absolute JSON profile path binds explicit springs and capsules to exact PMX bytes and bone indices.
-Motion loads before GPU initialization.
-Without it, unbound bones retain their authored rest rotations.
+The terminal worker automatically derives a secondary-motion profile from the configured PMX before GPU initialization.
+It converts eligible dynamic rigid bodies and their 6DOF spring joints into up to 256 bone springs for hair, ribbons, and garments, with up to 256 sibling skirt or cloth cross-joint constraints.
+Eligible kinematic and locked rigid bodies provide up to 96 sphere or capsule colliders.
+Models that yield no springs use the primary animation without allocating a solver.
+
+Offline tools can pass `authored`, an absolute `.vmd` path, or an absolute JSON profile path to the renderer.
+A VMD path loads an MMD Vocaloid Motion Data v1 or v2 clip up to 64 MiB with up to 500,000 Shift-JIS bone and Morph keyframes. It plays back in a loop at 30 FPS with cubic Bezier channel interpolation and uses the model's authored secondary physics.
+VMD bone tracks take precedence over procedural posing. Morph-only clips retain procedural idle posture, and procedural blinking and expressions continue on tracks the clip leaves free.
+An explicit JSON profile binds springs and capsules to exact PMX bytes and bone indices.
 JSON profiles cannot exceed 128 KiB. Unknown fields, duplicate fields, and mismatched bone names fail loading.
 
 ```json
@@ -245,7 +264,7 @@ An equal capsule start and end defines a sphere.
 Primary pose evaluation runs first; spring rotations then propagate in topological parent-to-child order so multi-link chains articulate naturally.
 The same resulting pose drives color, shadows, picking, and SDEF.
 
-Profiles permit 64 springs and 32 capsules.
+Explicit JSON profiles permit 64 springs and 32 capsules.
 Spring bones must be unique and cannot inherit another bone's rotation.
 Capsules cannot attach below a simulated bone.
 Stiffness accepts zero through 400 per second squared; damping accepts zero through 50 per second.
@@ -274,35 +293,34 @@ Pose evaluation expands Group Morphs, applies Bone Morphs, propagates rotation a
 
 ## Interaction
 
-The conversation reserves space for normal input padding, status, required controls, and at least four reading rows.
-The composer grows with explicit newlines or wrapped text, up to six visible input rows.
-Stage placement adapts to viewport geometry and the selected `AvatarStageMode` (`avatar.layout`, the clickable `[Split]`/`[Cinema]`/`[Full]` pill in the stage footer bar, background double-click, or `Stage layout` in `/` and `Ctrl+P`) through `AvatarLayout`:
-- `Split` (default): on wide viewports (`>= 110` columns and `>= 18` rows), `LeftStage` allocates `44%` of terminal width (`32`–`112` columns while preserving at least `66` conversation columns) without a vertical divider rule. On medium viewports (`60`–`109` columns) with at least `12` rows remaining above the minimum conversation area, `TopCameo` expands up to half the viewport height and yields height as the multiline composer grows.
-- `Cinema`: on viewports with `>= 60` columns and at least `12` rows above a compact bottom dialog strip (`25%` height, bounded to `12`–`15` rows), `TopCameo` spans full terminal width across ~`70%`–`80%` of the screen while keeping live conversation reading and the composer docked below.
-- `Full`: `FullStage` fills the terminal above a 1-row footer strip that displays live assistant subtitles or a `Type anywhere or click here to message Galatea…` prompt alongside clickable mode and layout pills. Typing any text, pasting, clicking the prompt, or pressing `Enter` automatically expands the bottom composer without leaving `Full` mode; submitting the message (or pressing `Esc` on an empty composer) collapses the composer back to the full-screen stage, while pressing `Esc` on `FullStage` or clicking `[Full]` returns to `Split`.
-- `Hidden`: insufficient width or height hides the stage and pauses its animation clock. A drawer hides `TopCameo` and `FullStage`. In wide Split layouts, `LeftStage` stays visible beside the drawer for live adjustments.
+The avatar fills the terminal whenever a model is active and the viewport is at least 20 columns by 8 rows.
+The conversation starts at the top edge. The composer statusline and drawers occupy the bottom of the viewport.
+The composer grows to six visible input rows.
+On an empty landing screen, the bottom controls receive a scrim and the character stays fully lit above them.
+Messages, drawers, and command cards receive a dark scrim within their own bounds.
+Without an active backdrop, the empty conversation uses the CPU Braille oscilloscope.
 
-When `width >= 28` and `height >= 7`, the bottom row of the stage sits outside the 3D pixel rectangle so Sixel and Kitty graphics never occlude its controls. In `Split` and `Cinema` modes this strip shows mouse guidance (`Drag orbit · Right-drag pan · Scroll zoom`) on the left and clickable `[Chars]`/`[Braille]`/`[Graphics]`, `[Split]`/`[Cinema]`/`[Full]`, and contextual `[Reset]` (shown whenever the camera moves away from its default pose) pills on the right.
-
-When no GPU avatar stage is active, empty zero-state conversations and active spine tips render a deterministic pure-CPU `2×4` Braille oscilloscope and formant waveform (`OscilloscopeView`) driven by the same six choreography states (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`).
-
-Session-state choreography drives gaze, expression, and nodding cues automatically from the selected Session snapshot (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`). The avatar registers no dedicated global shortcut keys, avoiding conflicts with terminal emulators and multiplexers.
+Press `Alt+V` to toggle the Agent UI while keeping the avatar and current conversation active.
+The idle composer advertises **Alt+V Hide UI** when the hint fits.
+With the UI hidden, the bottom row shows **Esc show UI** and **Shift+M display** when space permits. Wider windows also show the camera controls and the latest reply or activity.
+Press `Esc`, press `Alt+V`, or click the hint to restore the UI.
+Typing or pasting restores the composer and dismisses any drawer or command menu that would take focus.
 
 | Input | Action |
 |---|---|
-| Click `[Chars]` / `[Braille]` / `[Graphics]` pill | Cycle live render mode (also in `/` or `Ctrl+P` → `Render mode`) |
-| Click `[Split]` / `[Cinema]` / `[Full]` pill | Cycle stage layout (also via background double-click or `Stage layout`) |
-| Click `[Reset]` pill or double-click character | Restore the default camera |
-| Left drag | Orbit camera |
-| Right drag or `Shift` + left drag | Pan camera |
-| Mouse wheel | Zoom camera in or out |
-| Click character head / body | Update gaze and trigger a happy nod or wave |
-| Type anywhere / click prompt in `Full` mode | Expand bottom composer in-place; submitting collapses back to `Full` |
-| `Ctrl+P` → `Avatar: Diagnostics` | Toggle renderer FPS and diagnostic overlay |
+| Left drag | Orbit the camera on the empty landing canvas or with the overlay hidden |
+| Right drag or `Shift` + left drag | Pan the camera |
+| Mouse wheel | Zoom in or out |
+| Click character head or body | Update gaze and trigger a nod or wave |
+| Double-click the character | Restore the default camera |
+| Arrows or Shift+Arrows with overlay hidden | Orbit or pan the camera |
+| `+` / `-` with overlay hidden | Zoom in or out |
+| Tab with overlay hidden | Cycle camera framing |
+| Space with overlay hidden | Pause or resume animation |
+| `Shift+M` with UI hidden | Cycle Chars, Braille, and the available graphics protocol |
+| Search **Avatar: Display** with `/` or `Ctrl+P` | Focus **Display** in Config. Left and Right cycle through the saved options. Enter, Space, or a click selects the next option. |
+| `Ctrl+P`, then **Avatar: Diagnostics** | Show framing, action, expression, and renderer timing |
 
-Typing ordinary text while the stage has focus forwards input directly into the composer so mouse camera adjustments never block conversation typing. When the stage canvas has focus in `Split` or `Cinema`, `Arrows` orbit, `Shift+Arrows` pan, `+`/`-` zoom, `Tab` cycles framing, `Space` pauses or resumes animation, and `Esc` returns focus to the composer.
-
-By default the stage renders clean artwork without HUD text (`PAUSED · Space` or loading labels appear only when paused or awaiting frames). Choosing `Avatar: Diagnostics` in `/` or `Ctrl+P` toggles the diagnostic overlay showing framing, action, expression, render rate, and render duration.
 The rate counts GPU frames; it does not measure physical screen refresh.
 Render duration includes communication with the renderer process; the first frame also includes initialization.
 Set `GALATEA_FRAME_METRICS` to an output file before launch to record frame timing on exit.
@@ -353,10 +371,16 @@ GPU passes perform Vertex and primary UV Morphs, skinning, opaque rasterization,
 Scene, bloom, and resolve passes run on supersampled targets; [frame targets](#resources-and-builds) define the scale.
 Downsampling box-filters each 8×16 sampling-grid pixel from its supersampled samples and takes picking data from the covered sample nearest its center.
 Ordinary terminal rendering returns only packed characters, colors, and picking data to the CPU.
-When pixel graphics rendering is active (selected by Display or through `Render mode`), the worker instead reads back resolved pixels alongside packed hit-testing cells and encodes either a Sub-filtered ZLib PNG payload for Kitty (`a=T,f=100,i=42,q=2` across 2048-byte `q=2` chunks) or an adaptive 64-color RLE Sixel DCS stream (`ESC P 0;1;0 q " 1;1;Ph;Pv ... ESC \`).
+When pixel graphics rendering is active, the worker reads back resolved pixels alongside packed hit-testing cells and encodes either a Sub-filtered ZLib PNG payload for Kitty (`a=T,f=100,i=42,z=-1,q=2` across 2048-byte `q=2` chunks) or an adaptive 64-color RLE Sixel DCS stream (`ESC P 0;1;0 q " 1;1;Ph;Pv ... ESC \`).
 Both formats carry pixels at the terminal's logical `CSI 16 t` cell-pixel dimensions (8×16 when unreported), area-filtered on the GPU from the supersampled targets (or bilinearly interpolated when the capped targets are smaller) and scaled down uniformly to at most 8,388,608 pixels and 8192 pixels per side.
 Hit-testing cells still come from the 8×16 sampling grid.
-`FrameOutput` closes DEC mode 2026 synchronized text updates before streaming graphics payloads so terminal sync buffers never overflow mid-frame, deletes Kitty image `42` or repaints uncovered cells to erase Sixel whenever a mode transition, resize, or modal scrim removes the graphic, and wraps bottom-edge Sixel output in `?8452h`/`?8452l` so full-height stages do not scroll the alternate screen.
+The worker applies the UI scrim rectangles to the raster before encoding either format.
+Chars and Braille dim the corresponding cells in the terminal buffer.
+Kitty places the raster at `z=-1`, beneath terminal text.
+Sixel emits its raster before redrawing covered UI cells, including unchanged text on raster updates.
+If text is removed from a Sixel placement, the previous raster is emitted again to reveal those pixels.
+Graphics payloads are sent outside DEC mode 2026. Sixel uses `?8452h` and `?8452l` at the bottom edge.
+On a mode switch or geometry change, the client deletes the old Kitty placement or repaints the cells that covered the old Sixel.
 The child sends frames to the client through a private pipe restricted to the same user.
 On macOS the pipe uses a short absolute path under `/private/tmp` within the Unix socket address limit.
 Only one frame request can be outstanding; there is no frame request backlog.
@@ -470,7 +494,8 @@ The PMX importer supports BDEF1, BDEF2, BDEF4, and SDEF.
 Unsupported skinning types fail loading.
 Procedural animation evaluates Group, Vertex, Bone, primary UV, and Material Morphs alongside rotation and translation grants and bounded CCD IK chains; additional UV channels (`UV1`–`UV4`), Flip Morphs, and Impulse Morphs are skipped.
 Animation binds common Japanese MMD bone and expression names; missing bindings skip the corresponding motion.
-Secondary motion uses either an explicit indexed bone profile or `"motion": "authored"` rigid-body and joint conversion; it does not classify fingers or hair by name.
+The terminal worker derives secondary motion from rigid bodies and joints without classifying bones by name.
+Offline tools can also load an explicit indexed bone profile.
 Portrait framing targets the rest-position head bone, or estimates a target from mesh bounds when that bone is absent.
 Material names do not classify body parts or change outlines, lighting, or framing.
 
@@ -569,37 +594,46 @@ Capture actual terminal screenshots separately when qualifying terminal presenta
 
 ## Character fitting
 
-Chars converts resolved RGB24 samples to Oklab and adds a fixed 4×4 Bayer offset to lightness across occupied cells.
+Chars converts resolved RGB24 samples to Oklab. A 4×4 Bayer pattern adds a small lightness offset to gentle gradients in fully occupied cells.
+The offset fades out on uniform colors and strong Oklab contrast. Partly occupied silhouette cells skip it.
 The atlas describes foreground coverage within a cell. The fitter interpolates the foreground and background in Oklab according to this coverage.
 Candidate colors are clamped and rounded to RGB24, then converted back to Oklab for scoring.
+The squared-error metric scales lightness differences by 1.25 before squaring, which gives ink lines and contours priority over small chroma differences.
 The renderer uses Björn Ottosson's [Oklab conversion](https://bottosson.github.io/posts/oklab/).
 The default templates were sampled from Fairfax HD in a 64×128 cell at a 128-pixel font size.
 The terminal renderer uses the packaged Fairfax HD atlas. Renderer diagnostics can supply a TTF or OTF file to `FontAtlas`, which uses SkiaSharp to supersample glyph coverage at 64×128 and resample it to 8×16.
 Frame rendering does not scan system fonts or measure glyph coverage per frame.
 
 Each GPU search evaluates every template in the curated atlas directly. The 86 default templates fit in one sweep of the 128 workgroup lanes.
-Equal fitting scores select the lowest atlas index; no runtime deduplication table is required.
+On smooth interior cells, Space wins when its direct weighted per-sample RMS is at most 0.012. The cutoff fades as contrast rises.
+Half-blocks and the full block have a small selection advantage over detailed templates when their errors are nearly equal. This advantage also fades as contrast rises.
+Equal selection scores choose the lowest atlas index.
 Equal horizontal coverage runs merge vertically into rectangles before upload.
 Integral-image sums recover each rectangle's sample statistics.
 Binary templates use the Oklab means of the covered and uncovered regions.
 Other templates use bounded two-color least squares within an Oklab box.
 Floating-point score evaluation can affect near ties.
-The optional CPU oracle fits the same templates from direct per-sample sums.
+The optional CPU oracle fits the same templates from direct per-sample sums and checks the weighted error independently of the selection bias.
 
 Temporal selection compares reconstructed samples, including foreground and background colors.
-When reuse needs a fitted bound, an independent solve establishes the current frame's best candidate error.
+When reuse needs a fitted bound, an independent solve establishes the current frame's selected candidate and measures its direct error.
 A second solve gives equal weight to current samples and the previous displayed reconstruction.
-The squared-error allowance is 12 percent of the independent Oklab error, bounded to a per-sample RMS of 0.006 to 0.012.
+The squared-error allowance is 12 percent of the independent weighted Oklab error, bounded to a per-sample weighted RMS of 0.006 to 0.012.
 Direct residuals enforce this bound against the current samples.
 The previous displayed reconstruction wins whenever it meets the bound.
 If its residual is within the fixed minimum allowance, the renderer skips both searches.
 Unchanged samples reuse their output; material picking updates independently.
 Discrete scene resets and camera jumps exceeding 0.35 radians discard history, while continuous small camera drags retain temporal history.
 
-Braille divides each cell into a 2×4 grid of 4×4-pixel subcells. Occupancy, Oklab lightness and local contrast determine dot density against a screen-continuous 4×4 Bayer threshold.
-The fitter weights lit subcells by occupancy and chroma, then gently lifts darker foreground colors in Oklab while keeping their hue.
-It samples the dark stage from unoccupied pixels and blends toward a fixed dark stage color as occupancy approaches 100 percent. At full occupancy the background takes a 13 percent surface tint in Oklab, and even flat interiors use dots.
-Per-dot hysteresis uses the previous Braille bit mask to stabilize changes near each threshold.
+Braille divides each cell into a 2×4 grid of 4×4-pixel subcells. An S-curve maps Oklab lightness to the full range of a screen-continuous 4×4 Bayer pattern.
+Deep shadows can leave sparse or empty cells, and specular highlights reach the highest dot densities.
+Local contrast boosts bright detail and carves gaps where subcells are darker than the occupied cell mean. Dark pixels within a subcell and material boundaries strengthen the carving.
+Coverage fades in smoothly over 3.5 to 9.5 occupied samples per subcell. A cell with fewer than eight surface samples can still retain a dot for a hair tip with at least two samples in one subcell.
+The fitter weights lit subcells by occupancy and chroma. It lifts dark foregrounds and increases their Oklab chroma proportionally while preserving hue before RGB24 conversion.
+It caps the sampled stage's Oklab lightness and blends toward a fixed dark stage as coverage approaches 100 percent.
+The interior background receives a 9 to 14 percent Oklab tint from the darker surface color, with less tint under brighter surfaces.
+The previous Braille bit mask shifts per-dot density by up to ±0.045, tapering toward the darkest and brightest endpoints and on thin coverage.
+Cells that lose all surface coverage clear their dots.
 
 `glyphs.bin` begins with three little-endian words. They contain magic `0x414C5447`, record count, and record stride `144`.
 Each record contains a Unicode scalar, origin (`0` geometric, `1` imported), width `8`, and height `16`.
@@ -630,8 +664,9 @@ artifacts/avatar-native/wgpu-build/check-glyphs src/Galatea.App/Avatar/Assets/sh
 ```
 
 The check exercises every template against synthetic samples, including saturated, flat, low-contrast, diagonal, and random colors.
-It uses the production loader and shader, including custom antialiased coverage fixtures, with an independent CPU oracle for quantized Oklab fitting.
-It also checks Braille interiors, silhouettes, local contrast, Bayer phase, and both directions of per-dot hysteresis.
+It uses the production loader and shader, including custom antialiased coverage fixtures, with an independent double-precision CPU oracle for lightness-weighted, quantized Oklab fitting.
+For the default atlas it also checks Space and half-block selection, gradient dithering, and sharp sextants and diagonals through the renderer's entry point.
+It also checks shadow stipple, highlight density, dark chroma lift, interior tint, silhouettes, contour carving, Bayer phase, and both directions of per-dot hysteresis.
 
 After the native and Debug App builds, run the temporal hardware regression:
 

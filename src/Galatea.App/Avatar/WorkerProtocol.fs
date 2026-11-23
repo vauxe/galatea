@@ -29,7 +29,9 @@ module internal WorkerProtocol =
     let graphicsFrame = 6uy
     let sixelFrame = 7uy
     let controlLimit = 65536
-    let requestLimit = 82
+    let private requestHeaderSize = 98
+    let private scrimSize = 27
+    let requestLimit = requestHeaderSize + 16 * scrimSize
     let maximumGraphicsFrameBytes = 8 * 1024 * 1024
 
     let private sixelPrefix = "\u001bP0;1;0q\""B
@@ -127,6 +129,8 @@ module internal WorkerProtocol =
 
     let private actions = [| Action.Idle; Action.Wave; Action.Nod; Action.Dance |]
 
+    let private presences = [| AvatarPresence.Awake; AvatarPresence.Sleeping |]
+
     let private expressions =
         [| Expression.Neutral; Expression.Happy; Expression.Surprise; Expression.Shy |]
 
@@ -175,6 +179,25 @@ module internal WorkerProtocol =
         | AvatarRenderMode.Graphics -> 2
         | AvatarRenderMode.Sixel -> 3
 
+    let private presenceCode =
+        function
+        | AvatarPresence.Awake -> 0
+        | AvatarPresence.Sleeping -> 1
+
+    let private checkScrim columns rows (scrim: GraphicsScrim) =
+        if
+            scrim.Column < 0
+            || scrim.Row < 0
+            || scrim.Columns < 1
+            || scrim.Rows < 1
+            || scrim.Columns > columns - scrim.Column
+            || scrim.Rows > rows - scrim.Row
+            || not (Double.IsFinite scrim.Amount)
+            || scrim.Amount <= 0.
+            || scrim.Amount > 1.
+        then
+            raise (InvalidDataException "Invalid avatar scrim.")
+
     let encodeRequest (request: FrameRequest) =
         dimensions request.Columns request.Rows |> ignore
 
@@ -186,7 +209,12 @@ module internal WorkerProtocol =
         then
             raise (InvalidDataException "Invalid avatar cell pixel dimensions.")
 
-        let buf = Array.zeroCreate<byte> requestLimit
+        let length = requestHeaderSize + List.length request.Scrims * scrimSize
+
+        if length > requestLimit then
+            raise (InvalidDataException "Too many avatar scrims.")
+
+        let buf = Array.zeroCreate<byte> length
         let span = buf.AsSpan()
         let state = request.State
         BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(0, 8), state.Time)
@@ -208,6 +236,25 @@ module internal WorkerProtocol =
         BinaryPrimitives.WriteInt32LittleEndian(span.Slice(76, 4), request.Rows)
         span[80] <- byte request.CellPixelWidth
         span[81] <- byte request.CellPixelHeight
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(82, 4), presenceCode state.Presence)
+        BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(86, 8), state.PresenceStart)
+        BinaryPrimitives.WriteSingleLittleEndian(span.Slice(94, 4), state.PresenceFrom)
+
+        let mutable offset = requestHeaderSize
+
+        for scrim in request.Scrims do
+            checkScrim request.Columns request.Rows scrim
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(offset, 4), scrim.Column)
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(offset + 4, 4), scrim.Row)
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(offset + 8, 4), scrim.Columns)
+            BinaryPrimitives.WriteInt32LittleEndian(span.Slice(offset + 12, 4), scrim.Rows)
+            let struct (r, g, b) = scrim.Tint
+            span[offset + 16] <- r
+            span[offset + 17] <- g
+            span[offset + 18] <- b
+            BinaryPrimitives.WriteDoubleLittleEndian(span.Slice(offset + 19, 8), scrim.Amount)
+            offset <- offset + scrimSize
+
         buf
 
     let private readFiniteSingle (span: ReadOnlySpan<byte>) offset =
@@ -235,13 +282,13 @@ module internal WorkerProtocol =
         values[index]
 
     let decodeRequest (body: byte array) =
-        if body.Length < requestLimit then
+        if body.Length < requestHeaderSize then
             raise (EndOfStreamException())
 
-        if body.Length > requestLimit then
+        if body.Length > requestLimit || (body.Length - requestHeaderSize) % scrimSize <> 0 then
             raise (InvalidDataException "Trailing avatar worker data.")
 
-        let span = ReadOnlySpan<byte>(body, 0, requestLimit)
+        let span = ReadOnlySpan<byte> body
 
         let state =
             { Time = readFiniteDouble span 0
@@ -252,6 +299,9 @@ module internal WorkerProtocol =
               Composition = readChoice span 32 compositions
               Action = readChoice span 36 actions
               ActionStart = readFiniteDouble span 40
+              Presence = readChoice span 82 presences
+              PresenceStart = readFiniteDouble span 86
+              PresenceFrom = readFiniteSingle span 94
               Expression = readChoice span 48 expressions
               SpeakingUntil = readFiniteDouble span 52
               Gaze = Vector2(readFiniteSingle span 60, readFiniteSingle span 64)
@@ -265,13 +315,29 @@ module internal WorkerProtocol =
 
         if
             state.Zoom <= 0.f
+            || state.PresenceFrom < 0.f
+            || state.PresenceFrom > 1.f
             || cellPixelWidth < 1
             || cellPixelWidth > 128
             || cellPixelHeight < 1
         then
             raise (InvalidDataException "Invalid avatar scene values.")
 
-        state, columns, rows, cellPixelWidth, cellPixelHeight
+        let mutable scrims = []
+
+        for offset in requestHeaderSize..scrimSize .. body.Length - scrimSize do
+            let scrim =
+                { Column = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset, 4))
+                  Row = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + 4, 4))
+                  Columns = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + 8, 4))
+                  Rows = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(offset + 12, 4))
+                  Tint = struct (span[offset + 16], span[offset + 17], span[offset + 18])
+                  Amount = readFiniteDouble span (offset + 19) }
+
+            checkScrim columns rows scrim
+            scrims <- scrim :: scrims
+
+        state, columns, rows, cellPixelWidth, cellPixelHeight, List.rev scrims
 
     let encodeCamera (value: WorkerCamera) =
         encode (fun writer ->

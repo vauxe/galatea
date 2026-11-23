@@ -16,10 +16,7 @@ module internal NoticePanel =
 
         let content = ClientState.noticeDetails state
 
-        [ yield
-              (buttons
-                  [ button PanelButton.CopyNotice "Copy full notice" (fun () -> dispatch (ClientAction.Copy content))
-                    button PanelButton.DismissNotice "Hide notice" (fun () -> dispatch ClientAction.DismissNotice) ])
+        [ yield (button PanelButton.DismissNotice "Hide notice" (fun () -> dispatch ClientAction.DismissNotice))
 
           yield (display ReaderSlot.Summary "Notice" content)
 
@@ -30,11 +27,8 @@ module internal NoticePanel =
                   yield (text (sprintf "Delivery: %s" recovered.admission.label))
 
                   yield
-                      (buttons
-                          [ button (PanelButton.RestoreRecovered id) "Restore to empty composer" (fun () ->
-                                dispatch (ClientAction.RestoreRecovered id))
-                            button (PanelButton.CopyRecovered id) "Copy recovered message" (fun () ->
-                                dispatch (ClientAction.CopyRecovered id)) ])
+                      (button (PanelButton.RestoreRecovered id) "Restore to empty composer" (fun () ->
+                          dispatch (ClientAction.RestoreRecovered id)))
 
           for KeyValue(id, pending) in state.pending do
               if pending.target = state.selected && ClientState.admissionUnknown id state then
@@ -42,7 +36,7 @@ module internal NoticePanel =
                   | Request.Message _ ->
                       if state.connected then
                           yield
-                              (button (PanelButton.RetryAdmission id) "Retry admission" (fun () ->
+                              (button (PanelButton.RetryAdmission id) "Retry message" (fun () ->
                                   dispatch (ClientAction.RetryPending id)))
                       else
                           yield (text "Reconnect before sending this message again.")

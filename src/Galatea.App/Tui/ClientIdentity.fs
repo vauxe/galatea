@@ -9,6 +9,7 @@ type PanelKind =
     | Reference
     | Sessions
     | Search
+    | PromptHistory
     | Status
     | Question
     | Tools
@@ -30,6 +31,7 @@ type PanelKind =
         | PanelKind.Reference -> "reference"
         | PanelKind.Sessions -> "sessions"
         | PanelKind.Search -> "search"
+        | PanelKind.PromptHistory -> "prompt-history"
         | PanelKind.Status -> "status"
         | PanelKind.Question -> "question"
         | PanelKind.Tools -> "tools"
@@ -123,22 +125,16 @@ type SettingField =
 [<RequireQualifiedAccess>]
 type AvatarSettingField =
     | Model
-    | Motion
-    | Layout
     | Display
 
     member this.key =
         match this with
         | AvatarSettingField.Model -> "model"
-        | AvatarSettingField.Motion -> "motion"
-        | AvatarSettingField.Layout -> "layout"
         | AvatarSettingField.Display -> "display"
 
     member this.label =
         match this with
         | AvatarSettingField.Model -> "Model"
-        | AvatarSettingField.Motion -> "Motion"
-        | AvatarSettingField.Layout -> "Layout"
         | AvatarSettingField.Display -> "Display"
 
 [<RequireQualifiedAccess>]
@@ -163,7 +159,7 @@ type AdmissionState =
 
     member this.label =
         match this with
-        | AdmissionState.Unknown -> "unknown"
+        | AdmissionState.Unknown -> "unconfirmed"
         | AdmissionState.NotSent -> "not sent"
         | AdmissionState.Refused -> "refused"
 
@@ -179,9 +175,9 @@ type PanelField =
     | TokenBudget
 
     | Query
+    | PromptHistoryQuery
     | SettingsFilter
     | SessionQuery
-    | DirectoryFilter
     | PathFilter
 
     member this.key =
@@ -195,24 +191,24 @@ type PanelField =
         | PanelField.SessionTitle -> "title"
         | PanelField.TokenBudget -> "budget"
         | PanelField.Query -> "query"
+        | PanelField.PromptHistoryQuery -> "prompt-history-query"
         | PanelField.SettingsFilter -> "settings-filter"
         | PanelField.SessionQuery -> "session-query"
-        | PanelField.DirectoryFilter -> "directory-filter"
         | PanelField.PathFilter -> "path-filter"
 
     member this.isClosedChoice =
         match this with
         | PanelField.Default SettingField.Kind
-        | PanelField.Avatar(AvatarSettingField.Layout | AvatarSettingField.Display) -> true
+        | PanelField.Avatar AvatarSettingField.Display -> true
         | _ -> false
 
     member this.searchLike =
         match this with
         | PanelField.Query
+        | PanelField.PromptHistoryQuery
         | PanelField.CapabilityQuery
         | PanelField.SettingsFilter
         | PanelField.SessionQuery
-        | PanelField.DirectoryFilter
         | PanelField.PathFilter -> true
         | _ -> false
 
@@ -307,29 +303,25 @@ type AvatarControl =
 type ComposerControl =
     | Editor
     | Sharing
-    | MessageMode
 
     /// Control keys are `<region>:<control>`, so the editor key differs from its region key.
     member this.key =
         match this with
         | ComposerControl.Editor -> "composer:editor"
         | ComposerControl.Sharing -> "composer:sharing"
-        | ComposerControl.MessageMode -> "composer:message-mode"
 
     static member tryOfKey key =
-        [ ComposerControl.Editor; ComposerControl.Sharing; ComposerControl.MessageMode ]
+        [ ComposerControl.Editor; ComposerControl.Sharing ]
         |> List.tryFind (fun control -> control.key = key)
 
 [<RequireQualifiedAccess>]
 type OmniControl =
     | Editor
-    | Preview
     | Card
 
     member this.key =
         match this with
         | OmniControl.Editor -> "omni:editor"
-        | OmniControl.Preview -> "omni:preview"
         | OmniControl.Card -> "omni:card"
 
 [<RequireQualifiedAccess>]
@@ -345,7 +337,6 @@ type PanelButton =
     | CopySource
     | InspectCall
     | LoadText
-    | CopyNotice
     | DismissNotice
     | Reconnect
     | NextQuestion
@@ -355,32 +346,21 @@ type PanelButton =
     | OpenAttentionReason
     | FollowUpParent
     | MoreSessions
-    | NewSession
-    | CopyStatus
     | OpenParent
     | MoreCapabilities
     | RefreshCapabilities
     | KeepWork
     | StopWork
     | ToggleChildren
-    | ToggleAttention
-    | CycleSessionState
-    | PathBack
-    | PathForward
-    | PathParent
     | PathHome
-    | PathActivate
-    | PathExpand
     | PathHidden
     | PathAllFiles
     | PathSelectFolder
     | PathClear
-    | PathAuthored
     | Tab of PanelKind
     | LoadPartText of string * int
     | CopyPartText of string * int
     | RestoreRecovered of string
-    | CopyRecovered of string
     | RetryAdmission of string
     | RetryAnswer of string
     | ReconnectAnswer of string
@@ -398,7 +378,6 @@ type PanelButton =
         | PanelButton.CopySource -> "copy-source"
         | PanelButton.InspectCall -> "inspect-call"
         | PanelButton.LoadText -> "load-text"
-        | PanelButton.CopyNotice -> "copy-notice"
         | PanelButton.DismissNotice -> "dismiss-notice"
         | PanelButton.Reconnect -> "reconnect"
         | PanelButton.NextQuestion -> "next-question"
@@ -408,32 +387,21 @@ type PanelButton =
         | PanelButton.OpenAttentionReason -> "open-attention-reason"
         | PanelButton.FollowUpParent -> "follow-up-parent"
         | PanelButton.MoreSessions -> "more-sessions"
-        | PanelButton.NewSession -> "new-session"
-        | PanelButton.CopyStatus -> "copy-status"
         | PanelButton.OpenParent -> "open-parent"
         | PanelButton.MoreCapabilities -> "more-capabilities"
         | PanelButton.RefreshCapabilities -> "refresh-capabilities"
         | PanelButton.KeepWork -> "keep-work"
         | PanelButton.StopWork -> "stop-work"
         | PanelButton.ToggleChildren -> "toggle-children"
-        | PanelButton.ToggleAttention -> "toggle-attention"
-        | PanelButton.CycleSessionState -> "cycle-session-state"
-        | PanelButton.PathBack -> "path-back"
-        | PanelButton.PathForward -> "path-forward"
-        | PanelButton.PathParent -> "path-parent"
         | PanelButton.PathHome -> "path-home"
-        | PanelButton.PathActivate -> "path-activate"
-        | PanelButton.PathExpand -> "path-expand"
         | PanelButton.PathHidden -> "path-hidden"
         | PanelButton.PathAllFiles -> "path-all-files"
         | PanelButton.PathSelectFolder -> "path-select-folder"
         | PanelButton.PathClear -> "path-clear"
-        | PanelButton.PathAuthored -> "path-authored"
         | PanelButton.Tab(panel) -> "tab:" + panel.key
         | PanelButton.LoadPartText(id, index) -> "load-part-text:" + id + ":" + string<int> index
         | PanelButton.CopyPartText(id, index) -> "copy-part-text:" + id + ":" + string<int> index
         | PanelButton.RestoreRecovered(id) -> "restore-recovered:" + id
-        | PanelButton.CopyRecovered(id) -> "copy-recovered:" + id
         | PanelButton.RetryAdmission(id) -> "retry-admission:" + id
         | PanelButton.RetryAnswer(id) -> "retry-answer:" + id
         | PanelButton.ReconnectAnswer(id) -> "reconnect-answer:" + id
@@ -441,12 +409,10 @@ type PanelButton =
 [<RequireQualifiedAccess>]
 type PanelScroll =
     | Content
-    | SessionDetails
 
     member this.key =
         match this with
         | PanelScroll.Content -> "content"
-        | PanelScroll.SessionDetails -> "session-details"
 
 [<RequireQualifiedAccess>]
 type PanelControlKey =

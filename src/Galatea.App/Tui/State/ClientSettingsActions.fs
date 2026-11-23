@@ -70,7 +70,7 @@ module internal ClientSettingsActions =
                         feedback = ClientFeedback.progress msg next.feedback }
                 | None -> next
 
-            if directoryChanged || effort = Some None then
+            if directoryChanged || (effort = Some None && next.connected) then
                 queryConfiguration next
             else
                 next, []
@@ -271,7 +271,7 @@ module internal ClientSettingsActions =
                 state, []
             else
                 applyDefault RequestContext.Default version field value state
-        | PanelField.Avatar field -> applyAvatarField None field value state
+        | PanelField.Avatar AvatarSettingField.Model -> applyAvatarField None AvatarSettingField.Model value state
         | _ -> state, []
 
     let actStepSetting field delta (state: ClientSnapshot) =
@@ -335,7 +335,7 @@ module internal ClientSettingsActions =
 
                 ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetField(PanelField.CustomModel, editor)) state,
                 []
-            | ModelPickerAction.ApplySession model ->
+            | ModelPickerAction.Apply model ->
                 let model = model.Trim()
 
                 if model = "" then
@@ -351,25 +351,20 @@ module internal ClientSettingsActions =
                     if (conversation state).session.IsSome && effects.IsEmpty then
                         next, effects
                     else
-                        let closed, closeEffects = closePanel next
-                        closed, effects @ closeEffects
-            | ModelPickerAction.SaveDefault model ->
-                let model = model.Trim()
-                let operation = ClientOperation.Settings SettingsOperation.SetDefaults
+                        let next, saveEffects =
+                            match modelPickerSettings panel state with
+                            | Some snapshot when next.connected && snapshot.version <> "" && not (savingDefaults next) ->
+                                querySettings
+                                    RequestContext.Default
+                                    (SettingsRequest.SetDefaults(
+                                        snapshot.version,
+                                        [ SettingEdit.Model(Some model); SettingEdit.ReasoningEffort(optional effort) ]
+                                    ))
+                                    next
+                            | _ -> next, []
 
-                if model = "" then
-                    reportValidation operation "Enter a model ID." state
-                else
-                    match settings with
-                    | Some settings when settings.version <> "" ->
-                        querySettings
-                            RequestContext.Default
-                            (SettingsRequest.SetDefaults(
-                                settings.version,
-                                [ SettingEdit.Model(Some model); SettingEdit.ReasoningEffort(optional effort) ]
-                            ))
-                            state
-                    | _ -> reportValidation operation "Load configuration before editing defaults." state
+                        let closed, closeEffects = closePanel next
+                        closed, effects @ saveEffects @ closeEffects
         | _ -> state, []
 
     let actToggleTool tool (state: ClientSnapshot) =

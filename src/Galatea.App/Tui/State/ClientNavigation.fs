@@ -73,6 +73,8 @@ module ClientNavigation =
         | PanelKind.Status -> Some(PanelControlKey.button PanelKind.Status (PanelButton.Tab PanelKind.Status))
         | PanelKind.ModelPicker -> Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main)
         | PanelKind.Rewind -> Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
+        | PanelKind.PromptHistory -> Some(PanelControlKey.entry PanelKind.PromptHistory PanelField.PromptHistoryQuery)
+        | PanelKind.Sessions -> Some(PanelControlKey.entry PanelKind.Sessions PanelField.SessionQuery)
         | PanelKind.Tools ->
             let entries =
                 (ClientState.conversation state).capabilities
@@ -233,8 +235,8 @@ module ClientNavigation =
                 && destination.notice.IsNone
                 && (origin before).key = Some pathInputKey
                 && pathInput destination = ""
-                && not (PathPicker.rows "" ready).IsEmpty
-                && (((PathPicker.rows "" previous).IsEmpty && pathInput from = "")
+                && not (PathPicker.tree "" ready).IsEmpty
+                && (((PathPicker.tree "" previous).IsEmpty && pathInput from = "")
                     || PathPicker.isPath ((pathInput from).Trim()))
                 ->
                 requestFocus
@@ -253,21 +255,46 @@ module ClientNavigation =
                 | _ -> result
             | _ -> result
 
+        let wasHidden = before.interaction.avatar |> Option.exists _.uiHidden
+        let isHidden = next.interaction.avatar |> Option.exists _.uiHidden
+
+        let rememberOverlayFocus focus (snapshot: ClientSnapshot) =
+            { snapshot with
+                interaction =
+                    { snapshot.interaction with
+                        focusReturns = FocusReturns.setAvatarOverlay focus snapshot.interaction.focusReturns } }
+
         let result =
             match rawAction with
-            | Some(ClientAction.Avatar(AvatarAction.OpenComposer | AvatarAction.ReturnToComposer)) ->
-                region FocusRegion.Composer result
-            | Some(ClientAction.Avatar(AvatarAction.CycleStage true)) when
-                next.interaction.avatar
-                |> Option.exists (fun avatar -> avatar.stage.mode <> Galatea.Avatar.AvatarStageMode.Full)
-                ->
-                region FocusRegion.Composer result
+            | _ when isHidden && not wasHidden ->
+                let focus =
+                    if next.interaction.omniPalette.IsNone then
+                        effectiveOrigin
+                    else
+                        origin before
+
+                result
+                |> rememberOverlayFocus (Some focus)
+                |> setFocus
+                    true
+                    { key = None
+                      region = FocusRegion.Avatar }
             | Some(ClientAction.FocusRegion target) -> region target result
+            | _ when
+                wasHidden
+                && not isHidden
+                && before.interaction.omniPalette.IsSome = next.interaction.omniPalette.IsSome
+                ->
+                match FocusReturns.avatarOverlay before.interaction.focusReturns with
+                | Some focus -> setFocus true focus result
+                | None -> region FocusRegion.Composer result
+            | Some(ClientAction.SwitchPanel(PanelKind.Status | PanelKind.Settings as name)) when newPanel = Some name ->
+                panelFocus (PanelControlKey.button name (PanelButton.Tab name)) result
             | Some(ClientAction.OpenPanel name | ClientAction.SwitchPanel name) when
                 newPanel = Some name && (initialPanelKey result name).IsSome
                 ->
                 focusOpenedPanel name result
-            | Some ClientAction.OpenAvatarSettings when newPanel = Some PanelKind.Settings ->
+            | Some(ClientAction.OpenAvatarSettings _) when newPanel = Some PanelKind.Settings ->
                 panelFocus (PanelControlKey.list PanelKind.Settings PanelListSlot.SettingsFields) result
             | Some(ClientAction.PathPicker PathPickerAction.SubmitInput) when
                 next.panel
@@ -290,6 +317,12 @@ module ClientNavigation =
                 ->
                 region FocusRegion.Composer result
             | _ -> result
+
+        let result =
+            if wasHidden && not isHidden then
+                rememberOverlayFocus None result
+            else
+                result
 
         result |> ClientRequests.retainReferenceOrigin
 

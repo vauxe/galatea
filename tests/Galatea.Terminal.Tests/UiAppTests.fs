@@ -64,6 +64,7 @@ let private view (sample: Sample) () =
                   { Items = [ "first"; "second"; "third" ]
                     ValueColumns = []
                     SectionHeaders = Set.empty
+                    Dividers = Set.empty
                     ActivateOnClick = true
                     ActiveWhenUnfocused = false
                     ViewKey = None
@@ -2683,6 +2684,7 @@ let tests =
                                       { Items = [ "kind"; "model" ]
                                         ValueColumns = []
                                         SectionHeaders = Set.empty
+                                        Dividers = Set.empty
                                         ActivateOnClick = true
                                         ActiveWhenUnfocused = false
                                         ViewKey = None
@@ -2727,6 +2729,7 @@ let tests =
                         { Items = [ "A"; "B" ]
                           ValueColumns = []
                           SectionHeaders = Set.empty
+                          Dividers = Set.empty
                           ActivateOnClick = true
                           ActiveWhenUnfocused = false
                           ViewKey = None
@@ -3005,6 +3008,9 @@ let tests =
                         let hovered column row =
                             device.Cell(column, row).Style.Foreground = hover
 
+                        let mutable activity = 0
+                        app.UserActivity <- fun () -> Interlocked.Increment(&activity) |> ignore
+
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
                         let running = app.RunAsync cancellation.Token
 
@@ -3030,6 +3036,22 @@ let tests =
 
                                         move 0 0
                                         do! waitUntil "hover leaves list" (fun () -> not (hovered 0 5))
+                                        Expect.equal (Volatile.Read(&activity)) 0 "hover never reports activity"
+
+                                        let inputs =
+                                            [ "\u001b[A"
+                                              "x"
+                                              "\u001b[200~paste\u001b[201~"
+                                              "\u001b[<0;1;3M"
+                                              "\u001b[<32;2;3M"
+                                              "\u001b[<64;2;3M" ]
+
+                                        for index, input in List.indexed inputs do
+                                            device.Push input
+
+                                            do!
+                                                waitUntil "active input notification" (fun () ->
+                                                    Volatile.Read(&activity) = index + 1)
                                     })
                                 (fun () ->
                                     task {

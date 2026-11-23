@@ -14,7 +14,7 @@ module internal TerminalClientView =
           copy: string -> unit
           currentReader: ReaderKey -> TranscriptState
           prepareReader: ReaderKey -> TranscriptState -> unit
-          renderAvatar: (int -> int -> AvatarInteraction -> bool -> (string * bool) option -> Element) option }
+          renderAvatar: (int -> int -> AvatarInteraction -> Element * Element option) option }
 
     let private safe = CommandSuggestions.safe
     let private bindAction = TerminalKeys.bindAction
@@ -127,6 +127,25 @@ module internal TerminalClientView =
 
             bindings.Bind(KeyPress.Of Key.Tab, fun () -> dispatch ClientAction.ComposerTab)
 
+            if ClientState.panelFree snapshot then
+                bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
+                    dispatch ClientAction.CyclePermissionMode)
+
+            if not (ClientState.omniPaletteVisible snapshot) then
+                bindAction bindings KeyActionId.PromptHistory (fun () ->
+                    dispatch (ClientAction.OpenPanel PanelKind.PromptHistory))
+
+            if
+                editor.Length = 0
+                && not conversation.shellMode
+                && snapshot.panel.IsNone
+                && not (ClientState.omniPaletteVisible snapshot)
+            then
+                bindings.Bind(
+                    KeyPress.Of(Key.Character "?"),
+                    fun () -> dispatch (ClientAction.OpenPanel PanelKind.Help)
+                )
+
             let copySelection () =
                 dispatch ClientAction.CopyComposerSelection
 
@@ -198,7 +217,7 @@ module internal TerminalClientView =
                 if conversation.shellMode then
                     "Enter a shell command"
                 else if not snapshot.connected then
-                    "Draft kept locally · reconnect to send"
+                    "Offline · reconnect to send"
                 else
                     "Message Galatea"
               Wrap = true
@@ -207,7 +226,7 @@ module internal TerminalClientView =
         |> Ui.composerKey ComposerControl.Editor
         |> Ui.bind configureComposer
 
-    let private conversationWidget (inputs: FrameInputs) (snapshot: ClientSnapshot) avatarStage columns =
+    let private conversationWidget (inputs: FrameInputs) (snapshot: ClientSnapshot) backdropActive columns =
         let dispatch = inputs.dispatch
         let conversation = ClientState.conversation snapshot
         let readerKey = ReaderKey.Conversation snapshot.selected
@@ -222,7 +241,7 @@ module internal TerminalClientView =
 
         let emptySigil =
             if
-                avatarStage = AvatarLayout.Hidden
+                not backdropActive
                 && snapshot.panel.IsNone
                 && conversation.session.IsNone
                 && reader.Entries.IsEmpty
@@ -240,7 +259,7 @@ module internal TerminalClientView =
                 let glyph = ClientChrome.pulseGlyph framePulse
 
                 let waveTail =
-                    if inputs.renderAvatar.IsNone && columns >= 64 then
+                    if not backdropActive && columns >= 64 then
                         [ Ui.span
                               ("  " + OscilloscopeView.compactStrip choreo framePulse)
                               (TerminalTheme.foreground inputs.palette.Accent
@@ -271,6 +290,11 @@ module internal TerminalClientView =
             (fun () -> dispatch (ClientAction.FocusRegion FocusRegion.Composer))
             (fun bindings ->
                 TerminalKeys.configureNavigation bindings
+
+                if ClientState.panelFree snapshot then
+                    bindAction bindings KeyActionId.PanelPreviousControl (fun () ->
+                        dispatch ClientAction.CyclePermissionMode)
+
                 bindings.Remove(KeyPress.Of Key.Space)
                 bindings.Remove(KeyPress.Of Key.Escape)
 
@@ -289,7 +313,7 @@ module internal TerminalClientView =
         |> Ui.inRegion FocusRegion.Conversation
         |> Ui.fill
 
-    let private fullStageSubtitle snapshot (reader: TranscriptState) =
+    let private avatarSubtitle snapshot (reader: TranscriptState) =
         let latestAssistantLine () =
             reader.Entries
             |> List.tryFindBack (fun entry ->
@@ -312,31 +336,80 @@ module internal TerminalClientView =
             | _ -> Some(safe desc, false)
         | None -> latestAssistantLine () |> Option.map (fun line -> safe line, true)
 
-    let render (inputs: FrameInputs) (snapshot: ClientSnapshot) =
+    let private avatarHint (palette: TerminalPalette) columns dispatch snapshot reader =
+        let showUi () =
+            dispatch (ClientAction.Avatar(AvatarAction.SetUiHidden false))
+
+        let restore = "Esc show UI"
+        let display = " · " + ClientKeys.avatarDisplayHint
+        let camera = " · Arrows orbit · +/- zoom · Space pause"
+
+        let secondary =
+            if TextWidth.measure (restore + camera + display) <= columns then
+                camera + display
+            elif TextWidth.measure (restore + display) <= columns then
+                display
+            else
+                ""
+
+        let controls =
+            Ui.spans
+                Ellipsis
+                [ [ Ui.span restore (TerminalTheme.foreground palette.Accent)
+                    Ui.span secondary (TerminalTheme.foreground palette.Muted) ] ]
+            |> Ui.fixedWidth (TextWidth.measure (restore + secondary))
+            |> Ui.bind (fun bindings -> bindings.Click <- Some(fun _ -> showUi ()))
+
+        Ui.horizontal
+            [ controls
+              match avatarSubtitle snapshot reader with
+              | Some(message, reply) ->
+                  let color = if reply then palette.Foreground else palette.Muted
+
+                  Ui.spans Ellipsis [ [ Ui.span ("  ·  " + message) (TerminalTheme.foreground color) ] ]
+                  |> Ui.fillWidth
+              | None -> () ]
+        |> Ui.fixedHeight 1
+
+    let private agentLayers (inputs: FrameInputs) (snapshot: ClientSnapshot) columns lines backdropActive =
         let dispatch = inputs.dispatch
         let escape () = dispatch ClientAction.Escape
         let framePulse = inputs.pulse
-        let fullColumns, fullLines = max 1 inputs.columns, max 1 inputs.lines
-        let avatarStage = ClientComposer.avatarLayout fullColumns fullLines snapshot
-
-        let columns, lines =
-            match avatarStage with
-            | AvatarLayout.LeftStage stageCols when fullColumns > stageCols ->
-                max 1 (fullColumns - stageCols), fullLines
-            | AvatarLayout.TopCameo stageRows when fullLines > stageRows -> fullColumns, max 1 (fullLines - stageRows)
-            | _ -> fullColumns, fullLines
-
         let conversation = ClientState.conversation snapshot
         let reader = snapshot.interaction.reader (ReaderKey.Conversation snapshot.selected)
         let layout = ClientComposer.layout columns lines snapshot
-        let conversationWidget = conversationWidget inputs snapshot avatarStage columns
-        let editorWidget = composerWidget inputs.palette dispatch snapshot
 
         let childSessions = ClientChrome.childSessions snapshot
         let parentSessionId = ClientState.selectedSession snapshot |> Option.bind _.parent
-
         let frameOmni = snapshot.interaction.omniPalette
         let frameSlashCompletion = CommandSuggestions.slash snapshot
+
+        let emptyLanding =
+            reader.Entries.IsEmpty
+            && snapshot.panel.IsNone
+            && frameOmni.IsNone
+            && frameSlashCompletion.IsNone
+            && not (ClientState.hasQuestions snapshot)
+
+        let frost amount child =
+            if backdropActive then
+                Ui.frostedScrim inputs.palette.Scrim amount child
+            else
+                child
+
+        let chrome child =
+            frost (if emptyLanding then 0.72 else 0.76) child
+
+        let scrim child = frost 0.76 child
+        let cardSurface = if backdropActive then Some scrim else None
+
+        let conversationWidget =
+            if backdropActive && emptyLanding then
+                Ui.empty |> Ui.fill
+            else
+                conversationWidget inputs snapshot backdropActive columns
+
+        let editorWidget = composerWidget inputs.palette dispatch snapshot
 
         let effectiveWorkRows = max 1 layout.workRows
 
@@ -400,7 +473,9 @@ module internal TerminalClientView =
             |> Option.map (fun (_, _, rows) -> lines - layout.headerRows - 1 - rows)
             |> Option.defaultValue effectiveWorkRows
 
-        let hasRackSignals = not childSessions.IsEmpty || parentSessionId.IsSome
+        let hasRackSignals =
+            (not backdropActive || not emptyLanding)
+            && (not childSessions.IsEmpty || parentSessionId.IsSome)
 
         let liveRackVisible =
             snapshot.panel.IsNone
@@ -409,13 +484,11 @@ module internal TerminalClientView =
             && hasRackSignals
 
         let subagentStripVisible =
-            not liveRackVisible
-            && (not childSessions.IsEmpty || parentSessionId.IsSome)
-            && conversationRows >= 8
+            not liveRackVisible && hasRackSignals && conversationRows >= 8
 
         let conversationView =
             let padding = if conversationRows >= 8 then 1 else 0
-            let padded = Ui.pad 1 1 padding padding conversationWidget |> Ui.fill
+            let padded = Ui.pad 1 1 0 padding conversationWidget |> Ui.fill
 
             let withRack =
                 if liveRackVisible then
@@ -426,13 +499,19 @@ module internal TerminalClientView =
                 else
                     padded
 
-            if subagentStripVisible then
-                Ui.vertical
-                    [ buildSubagentStrip inputs.palette parentSessionId childSessions
-                      withRack |> Ui.fill ]
-                |> Ui.fill
+            let content =
+                if subagentStripVisible then
+                    Ui.vertical
+                        [ buildSubagentStrip inputs.palette parentSessionId childSessions
+                          withRack |> Ui.fill ]
+                    |> Ui.fill
+                else
+                    withRack
+
+            if reader.Entries.IsEmpty && not hasRackSignals then
+                content
             else
-                withRack
+                scrim content
 
         let renderPanel (panel: ClientPanel) content =
             let content =
@@ -481,10 +560,11 @@ module internal TerminalClientView =
                         [ conversationView |> Ui.fill
                           divider
                           Ui.pad 1 1 0 0 (renderPanel gatePanel (panelWidget gatePanel))
-                          |> Ui.fixedHeight dockedGateRows ]
+                          |> Ui.fixedHeight dockedGateRows
+                          |> scrim ]
                     |> Ui.fill
                 else
-                    renderPanel gatePanel (panelWidget gatePanel)
+                    renderPanel gatePanel (panelWidget gatePanel) |> scrim
             | _ ->
                 match drawer with
                 | Some(active, panel, rows) ->
@@ -505,7 +585,8 @@ module internal TerminalClientView =
                           |> Ui.pad 2 2 0 0
                           |> Ui.key "inspector.sheet"
                           |> Ui.focusScope
-                          |> Ui.fixedHeight rows ]
+                          |> Ui.fixedHeight rows
+                          |> scrim ]
                     |> Ui.fill
                 | None -> conversationView
 
@@ -519,9 +600,9 @@ module internal TerminalClientView =
                 framePulse
                 content
                 editorWidget
+                (if backdropActive then Some chrome else None)
                 { dispatch = dispatch
                   reconnect = (fun () -> dispatch ClientAction.Reconnect)
-                  exitShell = (fun () -> dispatch (ClientAction.SetShellMode false))
                   jumpToLatest = (fun () -> dispatch ClientAction.JumpToLatest) }
 
         let tooSmall =
@@ -540,10 +621,10 @@ module internal TerminalClientView =
                       Ui.layer (
                           CommandCard.render
                               inputs.palette
+                              cardSurface
                               dispatch
-                              snapshot
-                              (columns, lines)
-                              (fun height -> max layout.headerRows (layout.headerRows + layout.workRows - height))
+                              (columns, layout.workRows)
+                              (fun height -> max 0 (layout.workRows - height))
                               None
                               slashComp
                               (ClientAction.AcceptSlash >> dispatch)
@@ -555,64 +636,77 @@ module internal TerminalClientView =
                         let popup = panelWidget panel
 
                         let height = min (max 1 layout.workRows) (UiMeasure.height popup (columns - 2) + 2)
-                        let top = max layout.headerRows (layout.headerRows + layout.workRows - height)
+                        let top = max 0 (layout.workRows - height)
 
                         [ Ui.layer screen
                           Ui.layer (
                               Ui.placed
                                   1
                                   top
-                                  (Ui.paint
-                                      { Style.Default with
-                                          Background = Color.Default }
-                                      popup
+                                  (Ui.paint Style.Default popup
                                    |> Ui.fixedWidth (max 1 (columns - 2))
-                                   |> Ui.fixedHeight height)
+                                   |> Ui.fixedHeight height
+                                   |> scrim)
                           ) ]
                     | _ -> [ Ui.layer screen ]
 
 
-        let viewport = Ui.layers conversationLayers
+        [ yield! conversationLayers
 
-        let baseViewport =
-            match inputs.renderAvatar, snapshot.interaction.avatar, avatarStage with
-            | Some renderAvatar, Some avatar, AvatarLayout.FullStage ->
-                renderAvatar fullColumns fullLines avatar true (fullStageSubtitle snapshot reader)
-            | Some renderAvatar, Some avatar, AvatarLayout.LeftStage stageCols when fullColumns > stageCols ->
-                Ui.horizontal [ renderAvatar stageCols fullLines avatar false None; viewport |> Ui.fill ]
-            | Some renderAvatar, Some avatar, AvatarLayout.TopCameo stageRows when
-                stageRows > 0 && fullLines > stageRows
-                ->
-                Ui.vertical [ renderAvatar fullColumns stageRows avatar false None; viewport |> Ui.fill ]
-            | _ -> viewport
-
-        let rootLayers =
-            match frameOmni with
-            | Some omni when not tooSmall && fullLines >= 6 ->
-                [ Ui.layer baseViewport
+          match frameOmni with
+          | Some omni when not tooSmall && lines >= 6 ->
+              yield
                   Ui.scrimModal
                       (Some(fun () -> dispatch ClientAction.CloseOmniPalette))
                       (CommandCard.render
                           inputs.palette
+                          cardSurface
                           dispatch
-                          snapshot
-                          (fullColumns, fullLines)
-                          (fun height -> max 0 ((fullLines - height) / 2))
+                          (columns, lines)
+                          (fun height -> max 0 ((lines - height) / 2))
                           (Some omni.editor)
                           (CommandSuggestions.omni omni snapshot)
                           (Some >> ClientAction.AcceptOmni >> dispatch)
-                          (ClientAction.MoveOmni >> dispatch)) ]
-            | _ -> [ Ui.layer baseViewport ]
+                          (ClientAction.MoveOmni >> dispatch))
+          | _ -> () ]
 
-        Ui.layers rootLayers
-        |> Ui.paint
-            { Style.Default with
-                Background = inputs.palette.Background }
+    let render (inputs: FrameInputs) (snapshot: ClientSnapshot) =
+        let dispatch = inputs.dispatch
+        let columns, lines = max 1 inputs.columns, max 1 inputs.lines
+
+        let backdrop =
+            match inputs.renderAvatar, snapshot.interaction.avatar with
+            | Some render, Some avatar when TerminalLayout.avatarBackdropActive columns lines true ->
+                let character, diagnostics = render columns lines avatar
+                Some(avatar, Ui.backdrop character, diagnostics)
+            | _ -> None
+
+        let layers =
+            match backdrop with
+            | Some({ uiHidden = true }, character, _) ->
+                let reader = snapshot.interaction.reader (ReaderKey.Conversation snapshot.selected)
+
+                [ character
+                  avatarHint inputs.palette columns dispatch snapshot reader
+                  |> Ui.fixedWidth columns
+                  |> Ui.frostedScrim inputs.palette.Scrim 0.72
+                  |> Ui.placed 0 (lines - 1)
+                  |> Ui.layer ]
+            | Some(_, character, diagnostics) ->
+                [ yield character
+                  yield! diagnostics |> Option.map Ui.layer |> Option.toList
+                  yield! agentLayers inputs snapshot columns lines true ]
+            | None -> agentLayers inputs snapshot columns lines false
+
+        Ui.layers layers
         |> Ui.bind (fun bindings ->
             TerminalKeys.configureNavigation bindings
 
+            if backdrop.IsSome then
+                bindAction bindings KeyActionId.ToggleUiOverlay (fun () ->
+                    dispatch (ClientAction.Avatar AvatarAction.ToggleUiOverlay))
+
+            bindAction bindings KeyActionId.OpenModelPicker (fun () -> dispatch ClientAction.OpenModelSettings)
             bindAction bindings KeyActionId.OmniPalette (fun () -> dispatch ClientAction.ToggleOmniPalette)
-
-            bindAction bindings KeyActionId.PanelDismiss escape
-
+            bindAction bindings KeyActionId.PanelDismiss (fun () -> dispatch ClientAction.Escape)
             bindAction bindings KeyActionId.ComposerInterrupt (fun () -> dispatch ClientAction.DismissOrInterrupt))

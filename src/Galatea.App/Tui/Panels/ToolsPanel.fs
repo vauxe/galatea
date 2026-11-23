@@ -89,13 +89,13 @@ module internal ToolsPanel =
                         for view in Option.toList capabilities do
                             if view.query = query && view.status = CapabilityStatus.Ready then
                                 for cursor in Option.toList view.cursor do
-                                    renderButton frame PanelButton.MoreCapabilities "More capabilities" (fun () ->
+                                    renderButton frame PanelButton.MoreCapabilities "Load more" (fun () ->
                                         dispatch (ClientAction.RefreshCapabilities(query, Some cursor))) ]
 
           let hint =
               if canToggle then
-                  "↑↓ tool · Enter/Space toggle · Enter in search to query host · Esc back"
+                  "↑↓ choose · Enter/Space toggle · Esc back"
               else
-                  "Enter in search to query host · Esc back"
+                  "Enter search · Esc back"
 
           yield renderMenuHint frame hint ]

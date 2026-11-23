@@ -289,7 +289,7 @@ let tests =
 
                                         do!
                                             terminal.WaitFor(
-                                                "Waiting for pending message admission before exit.",
+                                                "Waiting for message confirmation before closing.",
                                                 lifetime.Token
                                             )
 
@@ -372,7 +372,7 @@ let tests =
                                         terminal.Push "newer draft"
                                         do! terminal.WaitFor("newer draft", lifetime.Token)
                                         peer.Disconnect()
-                                        do! terminal.WaitFor("Disconnected", lifetime.Token)
+                                        do! terminal.WaitFor("Offline", lifetime.Token)
                                         terminal.Push "\u0015\u0010warnings\r"
                                         do! terminal.WaitFor("Restore to empty composer", lifetime.Token)
                                         terminal.Push "\u001b"

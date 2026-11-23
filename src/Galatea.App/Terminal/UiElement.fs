@@ -304,6 +304,7 @@ type ListSpec =
         Items: string list
         /// Rows used as section headings are skipped by selection and activation.
         SectionHeaders: Set<int>
+        Dividers: Set<int>
         ActivateOnClick: bool
         /// Optional `(valueStartIndex, tone)` per item for right-aligned value coloring.
         ValueColumns: (int * ListValueTone) option list
@@ -322,6 +323,7 @@ type ListSpec =
         index >= 0
         && index < this.Items.Length
         && not (this.SectionHeaders.Contains index)
+        && not (this.Dividers.Contains index)
 
 
 type EditSpec =
@@ -375,13 +377,23 @@ type Element =
     }
 
 and Layer =
-    {
-        Content: Element
-        /// A modal layer dims underlying layers, receives all keys, and routes
-        /// pointer input outside its content to `OnOutsideClick`.
-        Modal: bool
-        OnOutsideClick: (unit -> unit) option
-    }
+    { Content: Element
+      Kind: LayerKind }
+
+    member this.Modal =
+        match this.Kind with
+        | LayerKind.Modal _ -> true
+        | _ -> false
+
+    member this.OnOutsideClick =
+        match this.Kind with
+        | LayerKind.Modal action -> action
+        | _ -> None
+
+and [<RequireQualifiedAccess>] LayerKind =
+    | Backdrop
+    | Overlay
+    | Modal of onOutsideClick: (unit -> unit) option
 
 and Node =
     | Empty
@@ -394,6 +406,7 @@ and Node =
     | Bordered of BorderSpec * Element
     /// Fill the area with a style, which text inside inherits.
     | Painted of Style * Element
+    | FrostedScrim of tint: Color * amount: float * Element
     | Canvas of CanvasSpec
     | Button of ButtonSpec
     | ListBox of ListSpec
@@ -453,13 +466,15 @@ module Ui =
 
     let layer content =
         { Content = content
-          Modal = false
-          OnOutsideClick = None }
+          Kind = LayerKind.Overlay }
+
+    let backdrop content =
+        { Content = content
+          Kind = LayerKind.Backdrop }
 
     let scrimModal onOutside content =
         { Content = content
-          Modal = true
-          OnOutsideClick = onOutside }
+          Kind = LayerKind.Modal onOutside }
 
     let pad left right top bottom child =
         { element (Padded(left, right, top, bottom, child)) with
@@ -473,6 +488,11 @@ module Ui =
 
     let paint style child =
         { element (Painted(style, child)) with
+            Width = child.Width
+            Height = child.Height }
+
+    let frostedScrim tint amount child =
+        { element (FrostedScrim(tint, amount, child)) with
             Width = child.Width
             Height = child.Height }
 

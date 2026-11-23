@@ -105,18 +105,19 @@ let tests =
                         let inputs: TerminalClientView.FrameInputs =
                             { columns = width
                               lines = height
-                              palette = TerminalTheme.createForBackground None
+                              palette = TerminalTheme.createForBackground (Some(10uy, 15uy, 21uy))
                               pulse = 0
                               dispatch = ignore
                               copy = ignore
                               currentReader = state.interaction.reader
                               prepareReader = fun _ _ -> ()
                               renderAvatar =
-                                Some(fun columns rows _ _ _ ->
+                                Some(fun columns rows _ ->
                                     Ui.text "stage"
                                     |> Ui.key "test.stage"
                                     |> Ui.fixedWidth columns
-                                    |> Ui.fixedHeight rows) }
+                                    |> Ui.fixedHeight rows,
+                                    None) }
 
                         let bounds =
                             { X = 0
@@ -176,21 +177,149 @@ let tests =
                     let wide = frame 126 40 config
                     let stage = bounds "test.stage" wide
                     let drawer = bounds "inspector.sheet" wide
-                    Expect.equal (stage.X, stage.Y, stage.Height) (0, 0, 40) "the live stage keeps the left pane"
+
+                    Expect.equal
+                        (stage.X, stage.Y, stage.Width, stage.Height)
+                        (0, 0, 126, 40)
+                        "the backdrop spans the terminal"
 
                     Expect.equal
                         (drawer.X, drawer.Width, drawer.Y + drawer.Height)
-                        (stage.Width, 126 - stage.Width, 40)
-                        "Config stays inside the right pane"
+                        (0, 126, 40)
+                        "Config spans the backdrop"
 
                     Expect.isTrue
                         (drawer.Height > (bounds "inspector.sheet" (frame 126 40 picker)).Height)
                         "Config grows beyond the compact model drawer"
 
                     let narrow = frame 90 40 config
-                    Expect.isNone (find "test.stage" narrow) "a drawer hides the cameo stage"
+                    Expect.equal (bounds "test.stage" narrow).Width 90 "the backdrop stays active under compact Config"
                     let short = frame 80 12 config |> bounds "inspector.sheet"
-                    Expect.equal (short.Y, short.Height) (2, 10) "a tall drawer stops below header and separator"
+                    Expect.equal (short.Y, short.Height) (1, 11) "a tall drawer stops below the separator"
+
+                testCase "the full backdrop is bright in the empty center and frosted only where covered"
+                <| fun () ->
+                    let viewport =
+                        { X = 0
+                          Y = 0
+                          Width = 82
+                          Height = 25 }
+
+                    let palette = TerminalTheme.createForBackground (Some(10uy, 15uy, 21uy))
+                    let bright = Rgb(250uy, 240uy, 230uy)
+
+                    let render (state: ClientSnapshot) =
+                        let inputs: TerminalClientView.FrameInputs =
+                            { columns = viewport.Width
+                              lines = viewport.Height
+                              palette = palette
+                              pulse = 0
+                              dispatch = ignore
+                              copy = ignore
+                              currentReader = state.interaction.reader
+                              prepareReader = fun _ _ -> ()
+                              renderAvatar =
+                                Some(fun _ _ _ ->
+                                    Ui.canvas
+                                        { Measure = fun _ -> viewport.Height
+                                          Focusable = false
+                                          Draw =
+                                            fun painter -> painter.FillAll(Style.withBackground bright Style.Default) }
+                                    |> Ui.fill,
+                                    None) }
+
+                        let root =
+                            UiLayout.arrange
+                                UiViewState.Empty
+                                ""
+                                (TerminalClientView.render inputs state)
+                                viewport
+                                viewport
+
+                        let cells = CellBuffer(viewport.Width, viewport.Height)
+                        let theme = TerminalTheme.theme palette
+                        let path = System.Collections.Generic.HashSet<Arranged>(HashIdentity.Reference)
+
+                        UiDraw.draw theme UiViewState.Empty "" path ValueNone theme.Text cells root
+                        |> ignore
+
+                        cells
+
+                    let enableAvatar =
+                        act (
+                            ClientAction.EnableAvatar(AvatarSettingFields.defaultsForModel (absolutePath "/model.pmx"))
+                        )
+                        >> fst
+
+                    let enabled = ClientState.create (absolutePath "/project") "first" |> enableAvatar
+
+                    let empty = render enabled
+                    Expect.equal empty[81, 10].Style.Background bright "landing center is unfiltered"
+                    Expect.equal empty[81, 0].Style.Background bright "the backdrop stays bright at the top edge"
+                    Expect.equal empty[81, 23].Style.Background (Rgb(77uy, 78uy, 80uy)) "footer is subtly frosted"
+
+                    let childSession = withSession SessionRunState.Idle [] []
+
+                    let child =
+                        { childSession.sessions["session-1"] with
+                            parent = Some "parent" }
+
+                    let childLanding =
+                        { childSession with
+                            sessions = Map.add child.session child childSession.sessions }
+                        |> enableAvatar
+                        |> render
+
+                    Expect.equal
+                        childLanding[81, 10].Style.Background
+                        bright
+                        "subagent indicators leave the empty backdrop bright"
+
+                    let reader =
+                        TranscriptState()
+                            .SetEntries(
+                                [ { id = "reply"
+                                    kind = TranscriptKind.AssistantMessage
+                                    summary = TranscriptSummary.plain ""
+                                    text = "Conversation"
+                                    state = ItemState.Complete
+                                    complete = true
+                                    expanded = true } ]
+                            )
+                            .Layout(80, 16)
+
+                    let occupied =
+                        ClientTransition.commitReaders (Map.ofList [ ReaderKey.Conversation "first", reader ]) enabled
+
+                    let shaded = render occupied
+                    let frost = Rgb(68uy, 69uy, 71uy)
+
+                    Expect.equal
+                        shaded[81, 10].Style.Background
+                        frost
+                        "occupied conversation dims the backdrop uniformly"
+
+                    Expect.equal shaded[81, 0].Style.Background frost "the transcript begins at the top edge"
+
+                    Expect.isTrue
+                        ([ 0..24 ]
+                         |> List.exists (fun row -> (shaded.RowText row).Contains "Conversation"))
+                        "transcript text is visible through the same frame"
+
+                    let config, _ = act (ClientAction.OpenPanel PanelKind.Settings) enabled
+                    let drawer = render config
+                    Expect.equal drawer[81, 24].Style.Background frost "Config frosts the backdrop to the edge"
+
+                    let hidden, _ = act (ClientAction.Avatar AvatarAction.ToggleUiOverlay) occupied
+                    let unobstructed = render hidden
+                    Expect.equal unobstructed[81, 0].Style.Background bright "hiding clears the top row scrim"
+                    Expect.equal unobstructed[81, 10].Style.Background bright "hiding removes the conversation scrim"
+                    let hint = unobstructed.RowText 24
+                    Expect.stringContains hint "Esc show UI" "restore hint remains visible"
+                    Expect.stringContains hint "Shift+M display" "the hint names the exact key to press"
+
+                    let restored, _ = act ClientAction.Escape hidden
+                    Expect.equal ((render restored)[81, 10]) shaded[81, 10] "Escape restores the conversation layer"
 
                 testCase "settings survives a picker and does not steal the view on response"
                 <| fun _ ->
@@ -289,10 +418,11 @@ let tests =
                     let short = TerminalLayout.calculate 12 6 true true false
                     let compact = TerminalLayout.calculate 7 6 false false false
 
+                    Expect.equal ordinary.headerRows 0 "conversation starts at row zero"
                     Expect.equal ordinary.composerRows 6 "ordinary editor stops at six rows"
-                    Expect.equal ordinary.composerGapRows 1 "ordinary input has one row of padding on each side"
-                    Expect.equal short.composerGapRows 1 "12-row layout retains padding on both sides"
-                    Expect.equal compact.composerGapRows 0 "tiny windows prioritize readable work and input"
+                    Expect.equal ordinary.composerGapRows 1 "ordinary input retains the horizon"
+                    Expect.equal short.composerGapRows 1 "12-row layout retains the horizon"
+                    Expect.equal compact.composerGapRows 1 "tiny windows retain the horizon"
                     Expect.equal ordinary.supportingRows 1 "ordinary height reserves the stable footer row"
                     Expect.equal contextual.supportingRows 1 "a contextual footer reuses the reserved row"
                     Expect.equal shortIdle.supportingRows 1 "the 12-row idle footer keeps its geometry"
@@ -324,6 +454,26 @@ let tests =
                             (CommandCompletion.selected updated |> Option.map _.name)
                             (Some entry.name)
                             entry.name
+                testCase "legacy slash names resolve to canonical command actions"
+                <| fun _ ->
+                    let initial = ClientState.create "/project" "main"
+
+                    for legacy, canonical in
+                        [ "new", "clear"
+                          "sessions", "resume"
+                          "settings", "config"
+                          "permissions", "tools"
+                          "quit", "exit" ] do
+                        let typed, _ =
+                            ClientTransition.update
+                                (ClientEvent.Act(ClientAction.TypeComposerText("/" + legacy)))
+                                initial
+
+                        let selected =
+                            CommandSuggestions.slash typed |> Option.bind CommandCompletion.selected
+
+                        Expect.equal (selected |> Option.map _.name) (Some canonical) legacy
+
                 testCase "pause and stop stay available for future or outstanding work"
                 <| fun _ ->
                     for sessionState, runningCalls, blockedCalls in

@@ -259,18 +259,16 @@ type HistoryTarget =
     static member displayed record entry = { record = record; entry = Some entry }
 
 type SessionBrowserState =
-    { page: SessionPage option
+    { page: (string * SessionPage) option
       expandedSessions: Set<string>
       focusedSessionId: string option
-      attentionOnly: bool
-      stateFilter: SessionRunState option }
+      attentionOnly: bool }
 
     static member Empty =
         { page = None
           expandedSessions = Set.empty
           focusedSessionId = None
-          attentionOnly = false
-          stateFilter = None }
+          attentionOnly = false }
 
 type ReferenceSearch =
     { id: string
@@ -296,8 +294,7 @@ module ItemInspectionState =
 type ModelPickerAction =
     | StepEffort of int
     | EditCustom
-    | ApplySession of string
-    | SaveDefault of string
+    | Apply of string
 
 [<RequireQualifiedAccess>]
 type PanelState =
@@ -306,6 +303,7 @@ type PanelState =
     | PathPicker of PathPickerState
     | Reference of ReferenceSearch option
     | Search of HistoryPage option
+    | PromptHistory
     | Rewind
     | Question of QuestionSnapshot option
     | Sessions of SessionBrowserState
@@ -327,6 +325,7 @@ type PanelState =
         | PanelState.PathPicker _ -> PanelKind.PathPicker
         | PanelState.Reference _ -> PanelKind.Reference
         | PanelState.Search _ -> PanelKind.Search
+        | PanelState.PromptHistory -> PanelKind.PromptHistory
         | PanelState.Rewind -> PanelKind.Rewind
         | PanelState.Question _ -> PanelKind.Question
         | PanelState.Sessions _ -> PanelKind.Sessions
@@ -349,6 +348,7 @@ module PanelState =
         | PanelKind.PathPicker -> invalidArg "kind" "A path picker requires a setting target."
         | PanelKind.Reference -> PanelState.Reference None
         | PanelKind.Search -> PanelState.Search None
+        | PanelKind.PromptHistory -> PanelState.PromptHistory
         | PanelKind.Rewind -> PanelState.Rewind
         | PanelKind.Question -> PanelState.Question None
         | PanelKind.Sessions -> PanelState.Sessions SessionBrowserState.Empty
@@ -405,7 +405,7 @@ type ClientPanel =
         | PanelState.Sessions browser -> Some browser
         | _ -> None
 
-    member this.sessionPage = this.sessions |> Option.bind _.page
+    member this.sessionPage = this.sessions |> Option.bind _.page |> Option.map snd
 
     member this.sessionRows =
         this.sessionPage
@@ -465,7 +465,7 @@ module ClientPanel =
         updateSessions (fun browser ->
             let previous =
                 if query.cursor.IsSome then
-                    browser.page |> Option.map _.entries |> Option.defaultValue []
+                    browser.page |> Option.map (snd >> _.entries) |> Option.defaultValue []
                 else
                     []
 
@@ -476,7 +476,7 @@ module ClientPanel =
                 |> List.rev
 
             { browser with
-                page = Some { page with entries = entries } })
+                page = Some(defaultArg query.query "", { page with entries = entries }) })
 
 module internal SettingFields =
     let field name (value: ProviderSettings option) =
@@ -559,13 +559,11 @@ module internal SettingFields =
         | SettingField.LocalRoot -> Ok(SettingEdit.LocalRoot value)
         | SettingField.ContextWindow -> integer SettingEdit.ContextWindow
         | SettingField.MaxTokens -> integer SettingEdit.MaxTokens
-        | _ -> Error "This field is a Session binding, not a saved default."
+        | _ -> Error "This setting only applies to the current chat."
 
 module internal AvatarSettingFields =
     let defaultsForModel model : AvatarOptions =
         { Model = model
-          Motion = None
-          Layout = AvatarStageMode.Split
           Display = AvatarDisplay.Auto }
 
     let rawValue field (avatar: AvatarOptions option) =
@@ -574,22 +572,17 @@ module internal AvatarSettingFields =
         | Some options ->
             match field with
             | AvatarSettingField.Model -> options.Model
-            | AvatarSettingField.Motion -> defaultArg options.Motion ""
-            | AvatarSettingField.Layout -> AvatarOptions.layoutKey options.Layout
             | AvatarSettingField.Display -> AvatarOptions.displayKey options.Display
 
     let displayValue field avatar =
         match avatar, field with
         | None, AvatarSettingField.Model -> "disabled"
         | None, _ -> "not set"
-        | Some { Motion = None }, AvatarSettingField.Motion -> "off"
         | _ -> rawValue field avatar
 
     let choices field =
         match field with
         | AvatarSettingField.Model -> []
-        | AvatarSettingField.Motion -> [ ""; "authored" ]
-        | AvatarSettingField.Layout -> [ "split"; "cinema"; "full" ]
         | AvatarSettingField.Display -> [ "auto"; "chars"; "braille"; "kitty"; "sixel" ]
 
     let apply field (draft: string) (preferences: ClientPreferences) =
@@ -601,11 +594,7 @@ module internal AvatarSettingFields =
         | AvatarSettingField.Model, _ when draft = "" -> Ok { avatar = None }
         | AvatarSettingField.Model, None -> validate (defaultsForModel draft)
         | AvatarSettingField.Model, Some options -> validate { options with Model = draft }
-        | _, None -> Error "Choose a PMX file in the Avatar Model row first."
-        | AvatarSettingField.Motion, Some options -> validate { options with Motion = Some draft }
-        | AvatarSettingField.Layout, Some options ->
-            AvatarOptions.parseLayout draft
-            |> Result.map (fun layout -> { avatar = Some { options with Layout = layout } })
+        | AvatarSettingField.Display, None -> Error "Choose a PMX file in the Avatar Model row first."
         | AvatarSettingField.Display, Some options ->
             AvatarOptions.parseDisplay draft
             |> Result.map (fun display -> { avatar = Some { options with Display = display } })
@@ -618,7 +607,6 @@ type PanelAction =
     | SetPart of int option
     | ClearSelectedField
     | SelectList of PanelListKey * string
-    | SetStateFilter of SessionRunState option
     | SetFocusedSession of string option
     | ToggleExpandedSession of string
 
@@ -644,9 +632,6 @@ module internal PanelInteraction =
                             { inspection with
                                 selectedPartIndex = index } }
             | _ -> panel
-        | PanelAction.SetStateFilter value ->
-            panel
-            |> ClientPanel.updateSessions (fun browser -> { browser with stateFilter = value })
         | PanelAction.SetFocusedSession id ->
             panel
             |> ClientPanel.updateSessions (fun browser -> { browser with focusedSessionId = id })
@@ -868,6 +853,7 @@ type SearchReturn =
 type FocusReturn =
     | Surface of ClientFocus
     | Omni of ClientFocus
+    | AvatarOverlay of ClientFocus
     | Search of SearchReturn
 
 module FocusReturns =
@@ -879,6 +865,11 @@ module FocusReturns =
     let omni =
         List.tryPick (function
             | FocusReturn.Omni focus -> Some focus
+            | _ -> None)
+
+    let avatarOverlay =
+        List.tryPick (function
+            | FocusReturn.AvatarOverlay focus -> Some focus
             | _ -> None)
 
     let search =
@@ -909,6 +900,14 @@ module FocusReturns =
             FocusReturn.Omni
             value
 
+    let setAvatarOverlay value =
+        replace
+            (function
+            | FocusReturn.AvatarOverlay _ -> true
+            | _ -> false)
+            FocusReturn.AvatarOverlay
+            value
+
     let setSearch value =
         replace
             (function
@@ -937,7 +936,6 @@ type SessionDestination =
 [<RequireQualifiedAccess>]
 type ClientAction =
     | SearchSessions of cursor: string option
-    | ToggleSessionAttention
     | OpenBrowserSession of displayed: string option * initial: string option
     | SearchHistory of cursor: string option
     | AppendQuestionAnswer of question: string * text: string
@@ -946,7 +944,7 @@ type ClientAction =
     | OpenLink of string
     | OpenConversationLink of session: string * target: string
     | OpenModelSettings
-    | OpenAvatarSettings
+    | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
     | BrowseTools
     | SubmitInlineSetting
@@ -955,7 +953,6 @@ type ClientAction =
     | SearchCapabilities
     | ToggleTool of string
     | StepSetting of PanelField * int
-    | CycleSessionState
     | PanelGesture of scope: obj * actions: ClientAction list
     | AnswerQuestion of session: string * question: string * text: string
     | NewSession of string
@@ -993,6 +990,7 @@ type ClientAction =
     | MoveOmni of int
     | AcceptOmni of ClientAction option
     | AcceptSlash of ClientAction
+    | UsePromptHistory of string option
     | CloseOmniPalette
     | MoveSlash of int
     | RevealSearchResult of HistoryTarget
@@ -1173,7 +1171,7 @@ type ClientEffect =
     | SavePreferences of operation: string * preferences: ClientPreferences
     | ApplyAvatar of AvatarOptions option
     | Quit
-    | QuitAgent
+    | QuitAgent of closeWindow: bool
 
 /// Each retained page has one state record. Navigation and requests hold its identity.
 module internal ClientPanels =
@@ -1340,86 +1338,74 @@ type ClientCommand =
       action: ClientAction }
 
 module ClientCommands =
-    let registry =
-        [ { name = "New session"
-            purpose = "New conversation"
+    let root =
+        [ { name = "clear"
+            purpose = "Start a new chat"
             action = ClientAction.NewSession "" }
-          { name = "Sessions"
-            purpose = "Switch Session"
+          { name = "resume"
+            purpose = "Resume a previous chat"
             action = ClientAction.OpenPanel PanelKind.Sessions }
-          { name = "Model"
-            purpose = "Model & reasoning"
+          { name = "model"
+            purpose = "Switch model & effort"
             action = ClientAction.OpenModelSettings }
-          { name = "Avatar"
-            purpose = "3D avatar model & display"
-            action = ClientAction.OpenAvatarSettings }
-          { name = "Settings"
-            purpose = "Session, global & avatar configuration"
+          { name = "config"
+            purpose = "Edit settings"
             action = ClientAction.OpenPanel PanelKind.Settings }
-          { name = "Tools"
-            purpose = "Allowed tools & host capabilities"
+          { name = "tools"
+            purpose = "Manage allowed tools"
             action = ClientAction.OpenPanel PanelKind.Tools }
-          { name = "Status"
-            purpose = "Session, connection & usage"
+          { name = "avatar"
+            purpose = "Configure 3D character"
+            action = ClientAction.OpenAvatarSettings AvatarSettingField.Model }
+          { name = "status"
+            purpose = "Show session & model info"
             action = ClientAction.OpenPanel PanelKind.Status }
-          { name = "Search"
-            purpose = "Find messages in conversation"
-            action = ClientAction.OpenPanel PanelKind.Search }
-          { name = "Edit previous prompt"
-            purpose = "Rewind & edit prompt"
-            action = ClientAction.OpenPanel PanelKind.Rewind }
-          { name = "Fork conversation"
-            purpose = "Branch into new Session"
-            action = ClientAction.ForkConversation }
-          { name = "Compact context"
-            purpose = "Compact model context"
+          { name = "compact"
+            purpose = "Summarize chat to free context"
             action = ClientAction.CompactContext }
-          { name = "Permission mode"
-            purpose = "Cycle default, accept edits, plan, auto"
-            action = ClientAction.CyclePermissionMode }
-          { name = "Copy reply"
+          { name = "rewind"
+            purpose = "Jump back to an earlier prompt"
+            action = ClientAction.OpenPanel PanelKind.Rewind }
+          { name = "cd"
+            purpose = "Change working directory"
+            action = ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir) }
+          { name = "copy"
             purpose = "Copy last reply"
             action = ClientAction.CopyLatest }
-          { name = "Shell"
-            purpose = "Local shell mode"
-            action = ClientAction.SetShellMode true }
-          { name = "Message"
-            purpose = "Agent message mode"
-            action = ClientAction.SetShellMode false }
-          { name = "Answer question"
-            purpose = "Pending question or approval"
-            action = ClientAction.OpenPanel PanelKind.Question }
-          { name = "Warnings"
-            purpose = "Notices & failures"
-            action = ClientAction.OpenPanel PanelKind.Notice }
-          { name = "Rename session"
-            purpose = "Session title"
-            action = ClientAction.OpenPanel PanelKind.Rename }
-          { name = "Stop"
-            purpose = "Stop execution"
-            action = ClientAction.StopAgent }
-          { name = "Close session"
-            purpose = "End Session"
-            action = ClientAction.OpenPanel PanelKind.Close }
-          { name = "Help"
-            purpose = "Keyboard shortcuts"
-            action = ClientAction.OpenPanel PanelKind.Help }
-          { name = "Quit"
-            purpose = "Leave client"
-            action = ClientAction.Quit }
-          { name = "Quit agent"
-            purpose = "Stop agent & all Sessions"
-            action = ClientAction.QuitAgent } ]
+          { name = "search"
+            purpose = "Find text in this chat"
+            action = ClientAction.OpenPanel PanelKind.Search }
+          { name = "exit"
+            purpose = "Exit Galatea"
+            action = ClientAction.Quit } ]
 
-    let forState (state: ClientSnapshot) =
-        registry
-        |> List.map (fun command ->
-            if command.action <> ClientAction.Quit then
-                command
-            else
-                { command with
-                    purpose =
-                        match state.host |> Option.map _.mode with
-                        | Some HostMode.Standalone -> "Stop this agent and all its Sessions"
-                        | Some HostMode.Shared -> "Disconnect; shared agent work continues"
-                        | None -> "Leave client" })
+    let secondary =
+        [ { name = "rename"
+            purpose = "Edit the session title"
+            action = ClientAction.OpenPanel PanelKind.Rename }
+          { name = "fork"
+            purpose = "Branch into a new chat"
+            action = ClientAction.ForkConversation }
+          { name = "warnings"
+            purpose = "Review alerts"
+            action = ClientAction.OpenPanel PanelKind.Notice }
+          { name = "stop"
+            purpose = "Stop the current reply"
+            action = ClientAction.StopAgent }
+          { name = "close"
+            purpose = "End this chat"
+            action = ClientAction.OpenPanel PanelKind.Close }
+          { name = "help"
+            purpose = "Show keyboard shortcuts"
+            action = ClientAction.OpenPanel PanelKind.Help }
+          { name = "stop-host"
+            purpose = "Stop work in all chats"
+            action = ClientAction.QuitAgent }
+          { name = "answer"
+            purpose = "Answer a question or approval"
+            action = ClientAction.OpenPanel PanelKind.Question }
+          { name = "permission-mode"
+            purpose = "Cycle the permission mode"
+            action = ClientAction.CyclePermissionMode } ]
+
+    let registry = root @ secondary

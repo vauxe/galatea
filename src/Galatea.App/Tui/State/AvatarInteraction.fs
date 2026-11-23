@@ -5,22 +5,9 @@ open Galatea.Avatar
 open Galatea.Terminal
 
 [<RequireQualifiedAccess>]
-type AvatarStage =
-    | Split
-    | Cinema
-    | Full of composerOpen: bool
-
-    member this.mode =
-        match this with
-        | AvatarStage.Split -> AvatarStageMode.Split
-        | AvatarStage.Cinema -> AvatarStageMode.Cinema
-        | AvatarStage.Full _ -> AvatarStageMode.Full
-
-[<RequireQualifiedAccess>]
 type AvatarAction =
-    | CycleStage of fromCanvas: bool
-    | OpenComposer
-    | ReturnToComposer
+    | ToggleUiOverlay
+    | SetUiHidden of bool
     | ToggleDiagnostics
     | TogglePause
     | CycleRenderMode
@@ -41,7 +28,7 @@ type AvatarCamera =
       composition: Composition }
 
 type AvatarInteraction =
-    { stage: AvatarStage
+    { uiHidden: bool
       diagnostics: bool
       paused: bool
       mode: AvatarRenderMode
@@ -65,12 +52,6 @@ module internal AvatarInteraction =
             Composition = avatar.camera.composition
             Mode = avatar.mode }
 
-    let private stageFor =
-        function
-        | AvatarStageMode.Split -> AvatarStage.Split
-        | AvatarStageMode.Cinema -> AvatarStage.Cinema
-        | AvatarStageMode.Full -> AvatarStage.Full false
-
     let private renderMode display (capabilities: TerminalCapabilities option) =
         match display, capabilities with
         | AvatarDisplay.Auto, Some caps when caps.KittyGraphics -> AvatarRenderMode.Graphics
@@ -91,7 +72,7 @@ module internal AvatarInteraction =
             AvatarRenderMode.Graphics
 
     let create (options: AvatarOptions) =
-        { stage = stageFor options.Layout
+        { uiHidden = false
           diagnostics = false
           paused = false
           mode = renderMode options.Display None
@@ -108,13 +89,6 @@ module internal AvatarInteraction =
 
         AvatarAction.ConfigureGraphics(graphicsMode options.Display capabilities, automatic)
 
-    let setComposer openComposer avatar =
-        match avatar.stage with
-        | AvatarStage.Full wasOpen when wasOpen <> openComposer ->
-            { avatar with
-                stage = AvatarStage.Full openComposer }
-        | _ -> avatar
-
     let update action avatar =
         let camera = avatar.camera
 
@@ -123,21 +97,10 @@ module internal AvatarInteraction =
                 camera = applyToScene avatar Scene.initial |> change |> cameraFromScene }
 
         match action with
-        | AvatarAction.CycleStage _ ->
-            let stage =
-                match avatar.stage with
-                | AvatarStage.Split -> AvatarStage.Cinema
-                | AvatarStage.Cinema -> AvatarStage.Full false
-                | AvatarStage.Full _ -> AvatarStage.Split
-
-            { avatar with stage = stage }
-        | AvatarAction.OpenComposer -> setComposer true avatar
-        | AvatarAction.ReturnToComposer ->
-            match avatar.stage with
-            | AvatarStage.Full _ ->
-                { avatar with
-                    stage = AvatarStage.Split }
-            | _ -> avatar
+        | AvatarAction.ToggleUiOverlay ->
+            { avatar with
+                uiHidden = not avatar.uiHidden }
+        | AvatarAction.SetUiHidden hidden -> { avatar with uiHidden = hidden }
         | AvatarAction.ToggleDiagnostics ->
             { avatar with
                 diagnostics = not avatar.diagnostics }
@@ -158,17 +121,10 @@ module internal AvatarInteraction =
                 graphicsMode = preferred
                 mode = defaultArg automatic avatar.mode }
         | AvatarAction.ApplyOptions(previous, next, capabilities) ->
-            let updated =
-                if next.Layout = previous.Layout then
-                    avatar
-                else
-                    { avatar with
-                        stage = stageFor next.Layout }
-
             if next.Display = previous.Display then
-                updated
+                avatar
             else
-                { updated with
+                { avatar with
                     mode = renderMode next.Display capabilities
                     graphicsMode = graphicsMode next.Display capabilities }
         | AvatarAction.CycleComposition ->

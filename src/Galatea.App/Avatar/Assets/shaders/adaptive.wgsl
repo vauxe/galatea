@@ -16,7 +16,9 @@ var<workgroup> maximumError:f32;
 var<workgroup> frozenError:f32;
 var<workgroup> fits:array<Fit,128>;
 var<workgroup> integral:array<vec4<f32>,153>;
-var<workgroup> occupied:u32;
+var<workgroup> surfaceSamples:u32;
+var<workgroup> charsOffset:f32;
+var<workgroup> simplicity:f32;
 var<workgroup> keep:u32;
 var<workgroup> historyAllowed:u32;
 var<workgroup> historyCodepoint:u32;
@@ -56,12 +58,11 @@ fn packed_linear(rgb:vec3<f32>)->u32 {
 fn packed_lab(lab:vec3<f32>)->u32 { return packed_linear(lab_to_linear(lab)); }
 fn unpack_linear(word:u32)->vec3<f32> { return srgb_to_linear(source_rgb(word).zyx); }
 fn unpack_lab(word:u32)->vec3<f32> { return linear_to_lab(unpack_linear(word)); }
-fn distance_sq(a:vec3<f32>,b:vec3<f32>)->f32 {
-    let delta=a-b;
-    return dot(delta,delta);
+fn weighted_dot(a:vec3<f32>,b:vec3<f32>)->f32 {
+    return dot(a*b,vec3(1.5625,1.0,1.0));
 }
 fn stability_allowance(error:f32,count:f32)->f32 {
-    // Limit the added squared error to a per-sample RMS of 0.006 to 0.012.
+    // Limit the added weighted squared error to a per-sample RMS of 0.006 to 0.012.
     return clamp(error*0.12,count*0.000036,count*0.000144);
 }
 fn glyphCount()->u32 { return glyphs[0]; }
@@ -81,7 +82,7 @@ fn build_integral(lane:u32) {
         var sum=vec4(0.0);
         for(var x=0u;x<8u;x++) {
             let color=samples[lane*8u+x]-origin;
-            sum+=vec4(color,dot(color,color));
+            sum+=vec4(color,weighted_dot(color,color));
             integral[(lane+1u)*9u+x+1u]=sum;
         }
     }
@@ -160,8 +161,8 @@ fn evaluate(g:u32)->Fit {
     let background=unpack_lab(bgCode);
     let b=background-origin;
     let delta=unpack_lab(fgCode)-background;
-    let error=total.w-2.0*dot(b,total.xyz)+128.0*dot(b,b)
-        -2.0*dot(delta,sf-b*(f32(sum)/255.0))+a*dot(delta,delta);
+    let error=total.w-2.0*weighted_dot(b,total.xyz)+128.0*weighted_dot(b,b)
+        -2.0*weighted_dot(delta,sf-b*(f32(sum)/255.0))+a*weighted_dot(delta,delta);
     return Fit(g,max(error,0.0),fgCode,bgCode);
 }
 // Direct residuals avoid cancellation when admitting history against a near-perfect fit.
@@ -170,23 +171,48 @@ fn residual(fit:Fit)->f32 {
     let bg=unpack_lab(fit.background);
     var partial:array<f32,8>;
     for(var p=0u;p<128u;p++) {
-        partial[p%8u]+=distance_sq(samples[p],mix(bg,fg,glyph_coverage(fit.index,p)));
+        let delta=samples[p]-mix(bg,fg,glyph_coverage(fit.index,p));
+        partial[p%8u]+=weighted_dot(delta,delta);
     }
     return ((partial[0]+partial[1])+(partial[2]+partial[3]))+
            ((partial[4]+partial[5])+(partial[6]+partial[7]));
 }
-fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.index<b.index); }
+fn selection_score(fit:Fit)->f32 {
+    if simplicity==0.0 || fit.index==0u || fit.index==0xffffffffu { return fit.error; }
+    switch codepoint(fit.index) {
+        case 0x2580u,0x2584u,0x2588u,0x258cu,0x2590u: { return fit.error; }
+        default: { return fit.error+simplicity*(0.000018*128.0); }
+    }
+}
+fn better(a:Fit,b:Fit)->bool {
+    let scoreA=selection_score(a);
+    let scoreB=selection_score(b);
+    return scoreA<scoreB || (scoreA==scoreB && a.index<b.index);
+}
 
 fn bayer4(x:u32,y:u32)->f32 {
     let m0=(((x^y)&1u)<<1u)|(y&1u);
     let m1=((((x>>1u)^(y>>1u))&1u)<<1u)|((y>>1u)&1u);
     return f32((m0<<2u)|m1);
 }
-fn bayer_offset(x:u32,y:u32)->f32 {
-    return (bayer4(x,y)-7.5)*(0.006/16.0);
+fn prepare_chars(cell:vec2<u32>) {
+    charsOffset=0.0;
+    simplicity=0.0;
+    if surfaceSamples!=128u { return; }
+    var low=samples[0];
+    var high=low;
+    for(var i=1u;i<128u;i++) {
+        low=min(low,samples[i]);
+        high=max(high,samples[i]);
+    }
+    let span=high-low;
+    let contrast=sqrt(weighted_dot(span,span));
+    simplicity=1.0-smoothstep(0.035,0.065,contrast);
+    let gradient=smoothstep(0.003,0.014,contrast)*(1.0-smoothstep(0.035,0.085,contrast));
+    charsOffset=(bayer4(cell.x,cell.y)-7.5)*(0.014/16.0)*gradient;
 }
 
-struct BrailleSample { color:vec3<f32>, count:u32 }
+struct BrailleSample { color:vec3<f32>, minLightness:f32, count:u32, material:u32, mixed:bool }
 struct BrailleFit { mask:u32, foreground:u32, background:u32 }
 
 fn braille_bit(q:u32)->u32 {
@@ -200,19 +226,27 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
     var stageSum=vec3(0.0);
     var surfaceCount=0u;
     var lightnessSum=0.0;
-    var minLuma=1.0;
-    var maxLuma=0.0;
+    var maxLightness=-1.0;
+    var brightMaterial=0u;
     var bestSub=0u;
     var bestWeight=0.0;
     for(var q=0u;q<8u;q++) {
         var shade=vec3(0.0);
         var count=0u;
+        var material=0u;
+        var mixed=false;
+        var minLightness=1.0;
         for(var dy=0u;dy<4u;dy++) {
             let row=((q&3u)*4u+dy)*8u+(q>>2u)*4u;
             for(var dx=0u;dx<4u;dx++) {
                 let i=row+dx;
-                if picks[i].x!=0u {
-                    shade+=samples[i];
+                let id=picks[i].x;
+                if id!=0u {
+                    if count==0u { material=id; }
+                    mixed=mixed || id!=material;
+                    let sample=samples[i];
+                    shade+=sample;
+                    minLightness=min(minLightness,sample.x);
                     count+=1u;
                 } else {
                     stageSum+=samples[i];
@@ -221,25 +255,26 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
         }
         if count==0u { continue; }
         let lab=shade/f32(count);
-        subcells[q]=BrailleSample(lab,count);
+        subcells[q]=BrailleSample(lab,minLightness,count,material,mixed);
         surfaceCount+=count;
-        let subLuma=lab.x;
         lightnessSum+=shade.x;
-        minLuma=min(minLuma,subLuma);
-        maxLuma=max(maxLuma,subLuma);
-        let weight=f32(count)*(0.25+subLuma);
-        if weight>bestWeight { bestWeight=weight;bestSub=q; }
+        if count>=8u && lab.x>maxLightness {
+            maxLightness=lab.x;
+            brightMaterial=material;
+        }
+        let weight=f32(count)*(0.25+lab.x);
+        if count>=2u && weight>bestWeight { bestWeight=weight;bestSub=q; }
     }
 
-    let interior=clamp((f32(surfaceCount)-116.0)/12.0,0.0,1.0);
+    let interior=smoothstep(116.0,128.0,f32(surfaceCount));
     var stageBg=unpack_lab(0x0a0e16u);
     if surfaceCount<128u {
-        let sampled=lab_to_linear(stageSum/f32(128u-surfaceCount));
-        let darkStage=linear_to_lab(min(sampled,unpack_linear(0x12161eu)));
+        let sampled=stageSum/f32(128u-surfaceCount);
+        let limit=unpack_lab(0x12161eu).x;
+        let darkStage=sampled*(limit/max(sampled.x,limit));
         stageBg=mix(darkStage,stageBg,interior);
     }
-    let meanLuma=lightnessSum/f32(max(surfaceCount,1u));
-    let spread=maxLuma-minLuma;
+    let meanLightness=lightnessSum/f32(max(surfaceCount,1u));
     let prevMask=select(0u,historyCodepoint-0x2800u,historyAllowed!=0u && historyCodepoint>=0x2801u);
     var dotMask=0u;
     var activeSum=vec3(0.0);
@@ -250,21 +285,24 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
         let sub=subcells[q];
         if sub.count==0u { continue; }
         let count=f32(sub.count);
-        let subLuma=sub.color.x;
+        let lightness=sub.color.x;
         let bit=braille_bit(q);
         var dotOn=false;
-        if sub.count>=4u {
-            let occWeight=smoothstep(3.0,9.0,count);
-            let rawDelta=subLuma-meanLuma;
-            let negGain=select(1.1,2.6,subLuma<0.32);
-            let posGain=select(1.6,2.6,spread>0.12);
-            let localEdge=select(max(rawDelta*negGain,-0.42),rawDelta*posGain,rawDelta>=0.0);
-            let hyst=select(0.0,select(-0.045,0.045,(prevMask&bit)!=0u),historyAllowed!=0u);
-            let density=clamp((0.26+0.67*subLuma+localEdge)*occWeight+hyst,0.0,1.0);
-            let bayer=bayer4(cell.x*2u+(q>>2u),cell.y*4u+(q&3u));
-            dotOn=density>=0.08+(bayer+0.5)*(0.74/16.0);
-        } else if surfaceCount<8u && q==bestSub && sub.count>=2u {
+        if surfaceCount<8u && q==bestSub && sub.count>=2u {
             dotOn=true;
+        } else if sub.count>=4u {
+            let occWeight=smoothstep(3.5,9.5,count);
+            let delta=lightness-meanLightness;
+            let ink=1.0-smoothstep(0.32,0.56,sub.minLightness);
+            let materialEdge=sub.mixed || (brightMaterial!=0u && sub.material!=brightMaterial);
+            let carve=smoothstep(0.035,0.20,-delta)*(0.46*ink+select(0.08,0.29,materialEdge));
+            let shine=0.16*smoothstep(0.025,0.25,delta);
+            let tone=clamp(smoothstep(0.08,1.0,lightness)+shine-carve,0.0,1.0);
+            let headroom=smoothstep(0.0,0.08,min(tone,1.0-tone));
+            let hyst=select(0.0,select(-0.045,0.045,(prevMask&bit)!=0u),historyAllowed!=0u);
+            let density=clamp(tone+hyst*headroom,0.0,1.0)*occWeight;
+            let bayer=bayer4(cell.x*2u+(q>>2u),cell.y*4u+(q&3u));
+            dotOn=density>=(bayer+0.5)/16.0;
         }
         if dotOn {
             let weight=count*(1.0+5.0*length(sub.color.yz));
@@ -276,26 +314,18 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
             inactiveWeight+=count;
         }
     }
-    if dotMask==0u {
-        if surfaceCount<6u {
-            let bg=packed_lab(stageBg);
-            return BrailleFit(0u,bg,bg);
-        }
-        dotMask=braille_bit(bestSub);
-        activeSum=subcells[bestSub].color;
-        activeWeight=1.0;
-    }
-
-    let rawFg=activeSum/activeWeight;
-    let darkness=1.0-rawFg.x;
-    let liftedFg=vec3(rawFg.x+0.09*darkness*darkness,rawFg.yz);
+    let rawFg=activeSum/max(activeWeight,1.0);
     var darkRef=rawFg;
     if inactiveWeight>0.0 {
         let inactive=inactiveSum/inactiveWeight;
-        if inactive.x<darkRef.x { darkRef=inactive; }
+        if dotMask==0u || inactive.x<darkRef.x { darkRef=inactive; }
     }
-    let bg=mix(stageBg,darkRef,0.13*interior);
-    return BrailleFit(dotMask,packed_lab(liftedFg),packed_lab(bg));
+    let tint=mix(0.14,0.09,smoothstep(0.25,0.85,meanLightness));
+    let bg=packed_lab(mix(stageBg,darkRef,tint*interior));
+    if dotMask==0u { return BrailleFit(0u,bg,bg); }
+    let darkness=1.0-rawFg.x;
+    let liftedFg=vec3(rawFg.x+0.09*darkness*darkness,rawFg.yz*(1.0+0.16*darkness));
+    return BrailleFit(dotMask,packed_lab(liftedFg),bg);
 }
 
 @compute @workgroup_size(128) fn main(@builtin(workgroup_id) group:vec3<u32>,@builtin(local_invocation_index) lane:u32) {
@@ -311,7 +341,7 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
     workgroupBarrier();
 
     if lane==0u {
-        occupied=0u;
+        surfaceSamples=0u;
         var changed=options.reset;
         var selected=vec2(0u);
         var nearest=1000u;
@@ -321,7 +351,7 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
         for(var i=0u;i<128u;i++) {
             changed|=changes[i];
             if picks[i].x!=0u {
-                occupied=1u;
+                surfaceSamples++;
                 let point=vec2<i32>(vec2(i%8u,i/8u))*2-vec2(7,15);
                 let distance=u32(point.x*point.x+point.y*point.y);
                 if distance<nearest { nearest=distance;selected=picks[i]; }
@@ -353,9 +383,6 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
 
     previousSource[sampleIndex]=word;
     var color=linear_to_lab(srgb_to_linear(source_rgb(word)));
-    if options.mode!=1u && material!=0u {
-        color.x=clamp(color.x+bayer_offset(group.x,group.y),0.0,1.0);
-    }
     samples[lane]=color;
     workgroupBarrier();
 
@@ -368,7 +395,7 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
         }
         return;
     }
-    if occupied==0u {
+    if surfaceSamples==0u {
         if lane==0u {
             var sum=vec3(0.0);
             for(var i=0u;i<128u;i++) { sum+=samples[i]; }
@@ -379,6 +406,12 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
         }
         return;
     }
+
+    if lane==0u { prepare_chars(group.xy); }
+    workgroupBarrier();
+    color.x=clamp(color.x+charsOffset,0.0,1.0);
+    samples[lane]=color;
+    workgroupBarrier();
 
     if lane==0u && historyAllowed!=0u {
         frozenError=residual(Fit(historyIndex,0.0,historyForeground,historyBackground));
@@ -400,23 +433,30 @@ fn fit_braille(cell:vec2<u32>)->BrailleFit {
 
         build_integral(lane);
         var best=Fit(0xffffffffu,1e30,0u,0u);
+        var space:Fit;
         for(var g=lane;g<glyphCount();g+=128u) {
             let candidate=evaluate(g);
+            if g==0u { space=candidate; }
             if better(candidate,best) { best=candidate; }
         }
         fits[lane]=best;
+        // The atlas starts with Space, whose direct error determines whether detail is visible.
+        let preferSpace=lane==0u && simplicity>0.0 && residual(space)<=128.0*0.000144*simplicity;
         workgroupBarrier();
         for(var step=64u;step>0u;step/=2u) {
             if lane<step && better(fits[lane+step],fits[lane]) { fits[lane]=fits[lane+step]; }
             workgroupBarrier();
         }
 
-        if iteration==0u && lane==0u {
-            currentBest=fits[0];
-            if historyAllowed!=0u {
-                let error=residual(currentBest);
-                maximumError=error+stability_allowance(error,128.0);
-                keep=select(0u,1u,frozenError<=maximumError);
+        if lane==0u {
+            if preferSpace { fits[0]=space; }
+            if iteration==0u {
+                currentBest=fits[0];
+                if historyAllowed!=0u {
+                    let error=residual(currentBest);
+                    maximumError=error+stability_allowance(error,128.0);
+                    keep=select(0u,1u,frozenError<=maximumError);
+                }
             }
         }
         workgroupBarrier();

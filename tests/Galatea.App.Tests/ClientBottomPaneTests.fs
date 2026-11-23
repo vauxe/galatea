@@ -1,5 +1,6 @@
 module Galatea.App.ClientBottomPaneTests
 
+open System.IO
 open Expecto
 open Galatea.Terminal
 open Galatea.Tui
@@ -34,24 +35,24 @@ let tests =
         "client bottom pane"
         [ testList
               "unit"
-              [ testCase "shared terminal retains normal composer geometry and required controls"
+              [ testCase "full terminal retains composer geometry and required controls"
                 <| fun _ ->
                     for draftRows in 1..6 do
                         for shell in [ false; true ] do
                             for jump in [ false; true ] do
                                 let full = TerminalLayout.calculate 45 draftRows true shell jump
-                                let rows = TerminalLayout.minimumConversationRows 45 full
+                                let rows = 18
                                 let shared = TerminalLayout.calculate rows draftRows true shell jump
                                 Expect.equal shared.composerRows draftRows "all input rows remain visible"
-                                Expect.equal shared.composerGapRows full.composerGapRows "symmetric input padding"
+                                Expect.equal shared.composerGapRows full.composerGapRows "horizon row"
                                 Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
                                 Expect.equal shared.supportingRows full.supportingRows "supporting controls"
                                 Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
-                testCase "idle footer advertises / commands"
+                testCase "idle footer advertises commands and shortcuts"
                 <| fun _ ->
                     let empty = draft ""
                     let wide = footer 80 empty
-                    Expect.stringContains wide.text "/ commands" "idle footer advertises / commands"
+                    Expect.stringContains wide.text "/ commands · ? shortcuts" "both menus are discoverable"
 
                     let narrow = footer 40 empty
                     Expect.stringContains narrow.text "/ commands" "40-column idle footer retains / commands"
@@ -60,6 +61,36 @@ let tests =
                         (TextWidth.measure narrow.text)
                         38
                         "narrow hint fits available footer width"
+                testCase "the idle composer advertises Alt+V only when the avatar is active and the hint fits"
+                <| fun _ ->
+                    let active (state: ClientSnapshot) =
+                        let avatar =
+                            Path.Combine(Path.GetTempPath(), "avatar.pmx")
+                            |> AvatarSettingFields.defaultsForModel
+                            |> AvatarInteraction.create
+
+                        { state with
+                            interaction =
+                                { state.interaction with
+                                    avatar = Some avatar } }
+
+                    let empty = draft ""
+
+                    Expect.stringContains
+                        (footer 80 (active empty)).text
+                        "default · project · / commands · ? shortcuts · Alt+V Hide UI"
+                        "hint follows commands"
+
+                    Expect.isFalse
+                        ((footer 20 (active empty)).text.Contains "Alt+V")
+                        "narrow footer drops the complete hint"
+
+                    Expect.isFalse ((footer 80 empty).text.Contains "Alt+V") "disabled avatar has no overlay shortcut"
+
+                    Expect.stringStarts
+                        (footer 80 (active (draft "hello"))).text
+                        "Enter Send"
+                        "typing shows the send action"
                 testCase "compact drafts retain the Send hint"
                 <| fun _ ->
                     Expect.equal
@@ -69,7 +100,7 @@ let tests =
                 testCase "draft hints follow the send binding and focused surface"
                 <| fun _ ->
                     let state = draft "Explain this code"
-                    Expect.equal (footer 80 state).text "Enter Send" "typing has an explicit next action"
+                    Expect.stringStarts (footer 80 state).text "Enter Send" "typing has an explicit next action"
                     let reading = footer 80 (focus "conversation" state)
                     Expect.isFalse (reading.text.Contains "Send") "reading does not advertise a composer key"
                     Expect.stringContains reading.text "Esc Back" "reading exposes its return key"
@@ -96,7 +127,7 @@ let tests =
 
                     let shown = footer 40 state
                     Expect.equal shown.action (Some FooterAction.Reconnect) "recovery stays actionable"
-                    Expect.stringContains shown.text "Draft kept locally" "offline is distinct from admission"
+                    Expect.equal shown.text "Offline" "the footer reports the connection state"
                     Expect.equal (ClientState.composerEditor state).Text "中文 draft" "presentation is read-only"
 
                     let focused =
@@ -120,7 +151,7 @@ let tests =
                 <| fun _ ->
                     for width in [ 20; 28; 40; 60; 80 ] do
                         let shown = footer width (draft "text")
-                        Expect.equal shown.text "Enter Send" "the primary action fits the minimum window"
+                        Expect.stringStarts shown.text "Enter Send" "the primary action fits the minimum window"
                         Expect.isLessThanOrEqual (TextWidth.measure shown.text) (width - 2) "hints respect cell width"
                 testCase "composer wrapping uses its actual two-cell prompt width"
                 <| fun _ ->
@@ -148,7 +179,7 @@ let tests =
 
                     Expect.isGreaterThanOrEqual crowded.workRows 4 "reading remains usable with shell and jump"
 
-                    Expect.equal crowded.composerGapRows 1 "symmetric padding fits beside shell and jump rows"
+                    Expect.equal crowded.composerGapRows 1 "the horizon fits beside shell and jump rows"
 
                     for rows in [ 6..40 ] do
                         for shell, jump in [ false, false; true, true; false, true ] do
@@ -158,10 +189,10 @@ let tests =
                                 let allocated =
                                     layout.workRows
                                     + layout.composerRows
-                                    + 2 * layout.composerGapRows
+                                    + layout.composerGapRows
                                     + layout.bottomPaddingRows
                                     + layout.supportingRows
-                                    + 1
+                                    + layout.headerRows
                                     + (if shell then 1 else 0)
                                     + (if jump then 1 else 0)
 

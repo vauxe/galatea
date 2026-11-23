@@ -278,6 +278,13 @@ let tests =
                         |> fst
                         |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "original"))
                         |> fst
+                        |> ClientPanels.update (fun panel ->
+                            { ClientPanel.acceptSessions
+                                  { SessionsQuery.empty with
+                                      query = Some "original" }
+                                  { entries = []; cursor = Some "next" }
+                                  panel with
+                                request = None })
 
                     let originalId = state.panel.Value.scope
                     let queued = ResizeArray<ClientAction>()
@@ -286,7 +293,7 @@ let tests =
                         { dispatch = queued.Add
                           palette = TerminalTheme.createForBackground None }
 
-                    let toggleAttention =
+                    let loadMore =
                         TerminalPanels.render
                             actions.dispatch
                             actions.palette
@@ -297,10 +304,10 @@ let tests =
                             18
                             (fun key -> state.interaction.reader key)
                             (fun _ _ -> ())
-                        |> findButton "Attention only: off"
+                        |> findButton "Load more"
                         |> Option.get
 
-                    toggleAttention ()
+                    loadMore ()
                     let queuedActions = List.ofSeq queued
 
                     let accepted, effects =
@@ -322,7 +329,7 @@ let tests =
 
                     reject state
                     queued.Clear()
-                    toggleAttention ()
+                    loadMore ()
 
                     Expect.equal
                         (List.ofSeq queued)
@@ -723,15 +730,8 @@ let tests =
                         |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "original"))
                         |> fst
 
-                    let original =
-                        updatePage
-                            (PanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project"))
-                            original
-                        |> fst
-
                     let previousModel =
                         { original.panel.Value.sessions.Value with
-                            stateFilter = Some SessionRunState.Idle
                             focusedSessionId = Some "session-a" }
 
                     let original =
@@ -783,16 +783,6 @@ let tests =
                         "original query returns"
 
                     Expect.isFalse restored.panel.Value.sessions.Value.attentionOnly "original filter returns"
-
-                    Expect.equal
-                        (ClientState.pageText PanelField.DirectoryFilter "" restored)
-                        (absolutePath "/project")
-                        "directory returns"
-
-                    Expect.equal
-                        restored.panel.Value.sessions.Value.stateFilter
-                        (Some SessionRunState.Idle)
-                        "state filter returns"
 
                     Expect.equal
                         restored.panel.Value.sessions.Value.focusedSessionId
@@ -862,30 +852,35 @@ let tests =
                         (parent.panel |> Option.map _.name)
                         (Some PanelKind.Status)
                         "original navigation stack remains intact"
-                testCase "cycling Sessions state immediately queries each server filter"
+                testCase "Resume searches by the entered text and rejects an earlier search cursor"
                 <| fun () ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
-                    let sessions = initial |> act (ClientAction.OpenPanel PanelKind.Sessions) |> fst
-                    let mutable current = sessions
+                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Sessions) initial
 
-                    for expected in
-                        [ Some SessionRunState.Running
-                          Some SessionRunState.Waiting
-                          Some SessionRunState.Idle
-                          None ] do
-                        let next, effects = act ClientAction.CycleSessionState current
-                        current <- next
+                    let loaded, _ =
+                        ClientTransition.update
+                            (ClientEvent.Received(
+                                Notification.Sessions(
+                                    opened.panel.Value.request.Value,
+                                    { entries = []; cursor = Some "30" }
+                                )
+                            ))
+                            opened
 
-                        match effects with
-                        | [ ClientEffect.Send(Request.Sessions(_, query)) ] ->
-                            Expect.equal query.state expected "the request carries the new state filter"
-                            Expect.isNone query.cursor "the new filter starts at its first page"
-                        | _ -> failtestf "Expected a Sessions query, got %A" effects
+                    let typed, _ =
+                        updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "  project/sub  ")) loaded
 
-                        Expect.equal
-                            next.panel.Value.sessions.Value.stateFilter
-                            expected
-                            "the visible filter matches the query"
+                    let _, staleEffects = act (ClientAction.SearchSessions(Some "30")) typed
+                    Expect.isEmpty staleEffects "an earlier search cursor cannot page the new query"
+
+                    let _, effects = act (ClientAction.SearchSessions None) typed
+
+                    match effects with
+                    | [ ClientEffect.Send(Request.Sessions(_, query)) ] ->
+                        Expect.equal query.query (Some "project/sub") "the host receives the trimmed directory text"
+                        Expect.isNone query.cursor "the search starts at the first page"
+                        Expect.isNone query.directory "the host uses text search for directories"
+                    | _ -> failtestf "Expected a Sessions query, got %A" effects
 
                 testCase "opening Sessions omits inactive filters and starts fresh after dismissal"
                 <| fun _ ->
@@ -905,10 +900,6 @@ let tests =
                     let filtered =
                         opened
                         |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "hello"))
-                        |> fst
-                        |> updatePage (PanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project"))
-                        |> fst
-                        |> updatePage (PanelAction.SetStateFilter(Some SessionRunState.Idle))
                         |> fst
                         |> act ClientAction.ClosePanel
                         |> fst

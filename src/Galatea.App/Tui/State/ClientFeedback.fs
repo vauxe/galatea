@@ -84,7 +84,9 @@ type ClientFeedback =
 
 module ClientFeedback =
     [<Literal>]
-    let demoEchoNotice = "Demo echo · /settings"
+    let demoEchoNotice = "Demo mode · /config"
+
+    let defaultsSavedNotice = "Saved · restart to apply"
 
     let actionTransient (feedback: ClientFeedback) =
         feedback.transient |> Option.filter (fun t -> t <> "" && t <> demoEchoNotice)

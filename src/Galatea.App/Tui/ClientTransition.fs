@@ -15,22 +15,6 @@ module ClientTransition =
     open ClientSettingsActions
     open ClientState
 
-    let private setFullComposer openComposer (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    avatar =
-                        state.interaction.avatar
-                        |> Option.map (AvatarInteraction.setComposer openComposer) } }
-
-    let private closeEmptyFullComposer (state: ClientSnapshot) =
-        (state.interaction.avatar
-         |> Option.exists (fun avatar -> avatar.stage = AvatarStage.Full true))
-        && state.panel.IsNone
-        && not (ClientState.omniPaletteVisible state)
-        && (ClientState.composerEditor state).Length = 0
-        && not (ClientState.conversation state).shellMode
-
     let private referenceOpen (state: ClientSnapshot) =
         state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
 
@@ -57,20 +41,6 @@ module ClientTransition =
 
                 refreshed, effects @ gitEffects
 
-        let next =
-            match state.interaction.avatar, next.interaction.avatar with
-            | Some { stage = AvatarStage.Full _ }, Some { stage = AvatarStage.Full openComposer } ->
-                let hasDraft = (ClientState.composerEditor next).Length > 0
-
-                match event with
-                | ClientEvent.Act ClientAction.ComposerEnter when
-                    not hasDraft && openComposer && (composerEditor state).Length > 0
-                    ->
-                    setFullComposer false next
-                | _ when hasDraft && not openComposer -> setFullComposer true next
-                | _ -> next
-            | _ -> next
-
         ClientPresentation.present next.presentationUpdates (Some state) next, effects
 
     let rec private dispatch routed event (state: ClientSnapshot) =
@@ -90,7 +60,9 @@ module ClientTransition =
             | None -> thenAct suggestion.action start
 
         let acceptSlash suggestion =
-            runChoice suggestion (setComposer (TextEditor()))
+            match suggestion.disabledReason with
+            | Some reason -> act (ClientAction.Notice reason) state
+            | None -> setComposer (TextEditor()) |> thenAct suggestion.action
 
 
         let changeOmni change (state: ClientSnapshot) =
@@ -113,6 +85,24 @@ module ClientTransition =
             []
 
         match event with
+        | ClientEvent.Act ClientAction.Escape when state.interaction.avatar |> Option.exists _.uiHidden ->
+            act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
+        | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.PasteComposerText _ as action) when
+            state.interaction.avatar |> Option.exists _.uiHidden
+            ->
+            let restored =
+                act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
+                |> thenAct ClientAction.CloseOmniPalette
+
+            let restored =
+                if TerminalLayout.hasDrawer ((fst restored).panel |> Option.map _.name) then
+                    ClientPanels.showConversation (fst restored), snd restored
+                else
+                    restored
+
+            restored
+            |> thenAct action
+            |> thenAct (ClientAction.FocusRegion FocusRegion.Composer)
         | ClientEvent.Act(ClientAction.PanelGesture(scope, actions)) ->
             if
                 state.panel
@@ -123,18 +113,21 @@ module ClientTransition =
             else
                 state, []
         | ClientEvent.Act(ClientAction.OpenBrowserSession(displayed, initial)) ->
-            match state.panel |> Option.bind _.sessions with
-            | Some browser ->
+            match state.panel with
+            | Some({ state = PanelState.Sessions browser } as panel) ->
                 match browser.focusedSessionId |> Option.orElse initial with
                 | Some id when
                     displayed |> Option.forall ((=) id)
-                    && (browser.page
+                    && (panel.sessionPage
                         |> Option.exists (fun page ->
-                            page.entries |> List.exists (fun entry -> entry.snapshot.session = id)))
+                            page.entries
+                            |> List.exists (fun entry ->
+                                entry.snapshot.session = id
+                                && ClientState.sessionSearchMatches (ClientState.sessionQueryText panel) entry state)))
                     ->
                     act (ClientAction.SelectSession id) state
                 | _ -> state, []
-            | None -> state, []
+            | _ -> state, []
         | ClientEvent.Act(ClientAction.AcceptOmni target) ->
             state.interaction.omniPalette
             |> Option.bind (fun palette -> choice target (CommandSuggestions.omni palette state))
@@ -145,6 +138,37 @@ module ClientTransition =
             |> Option.bind (choice (Some action))
             |> Option.map acceptSlash
             |> Option.defaultValue (state, [])
+        | ClientEvent.Act(ClientAction.UsePromptHistory target) ->
+            match state.panel with
+            | Some({ state = PanelState.PromptHistory } as panel) ->
+                let prompts = promptHistory panel state
+
+                let chosen =
+                    match target with
+                    | Some prompt -> prompts |> Array.tryFind ((=) prompt)
+                    | None -> prompts |> Array.tryItem (selectedPrompt panel prompts)
+
+                match chosen with
+                | Some prompt ->
+                    let editor = (composerEditor state).Replace prompt
+
+                    let start =
+                        if prompt.StartsWith("/", StringComparison.Ordinal) then
+                            finish (dismissSlash prompt)
+                        else
+                            state, []
+
+                    let returned = start |> thenAct ClientAction.ClosePanel
+
+                    let returned =
+                        if referenceOpen (fst returned) then
+                            returned |> thenAct ClientAction.ClosePanel
+                        else
+                            returned
+
+                    returned |> thenAct (ClientAction.SetEditor(composerKey state, editor))
+                | None -> state, []
+            | _ -> state, []
         | ClientEvent.Act ClientAction.ComposerEnter ->
             match CommandSuggestions.slash state with
             | Some completion ->
@@ -190,10 +214,6 @@ module ClientTransition =
                     setComposer (TextEditor())
                 else
                     finish (dismissSlash text)
-        | ClientEvent.Act(ClientAction.Escape | ClientAction.DismissOrInterrupt | ClientAction.HandleInterrupt) when
-            closeEmptyFullComposer state
-            ->
-            setFullComposer false state, []
         | ClientEvent.Act(ClientAction.SetOmniEditor editor) ->
             finish (
                 changeOmni (fun palette ->
@@ -214,6 +234,9 @@ module ClientTransition =
                             |> CommandCompletion.selected
                             |> Option.map _.action })
             )
+        | ClientEvent.Act ClientAction.ToggleOmniPalette when state.interaction.avatar |> Option.exists _.uiHidden ->
+            act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
+            |> thenAct ClientAction.OpenOmniPalette
         | ClientEvent.Act ClientAction.ToggleOmniPalette ->
             act
                 (if omniPaletteVisible state then
@@ -231,7 +254,11 @@ module ClientTransition =
                                 if omniPaletteVisible state then
                                     state.interaction.focusReturns
                                 else
-                                    FocusReturns.setOmni (Some state.focusOrigin) state.interaction.focusReturns } },
+                                    let focus =
+                                        FocusReturns.avatarOverlay state.interaction.focusReturns
+                                        |> Option.defaultValue state.focusOrigin
+
+                                    FocusReturns.setOmni (Some focus) state.interaction.focusReturns } },
                 [])
         | ClientEvent.Act(ClientAction.OpenConversationLink(session, target)) ->
             state,
@@ -401,7 +428,6 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.RefreshCapabilities(queryText, cursor)) ->
             finish (actRefreshCapabilities queryText cursor)
         | ClientEvent.Act(ClientAction.SearchSessions cursor) -> finish (actSearchSessions cursor)
-        | ClientEvent.Act ClientAction.ToggleSessionAttention -> finish actToggleSessionAttention
         | ClientEvent.Act(ClientAction.SearchHistory cursor) -> finish (actSearchHistory cursor)
         | ClientEvent.Act(ClientAction.AppendQuestionAnswer(question, text)) ->
             finish (actAppendQuestionAnswer question text)
@@ -410,8 +436,11 @@ module ClientTransition =
                 actAnswerQuestion session question (panelText (PanelField.QuestionAnswer question) "" state) state)
         | ClientEvent.Act ClientAction.SubmitSessionTitle -> finish actSubmitSessionTitle
         | ClientEvent.Act(ClientAction.OpenLink target) -> finish (fun state -> state, [ ClientEffect.OpenLink target ])
+        | ClientEvent.Act ClientAction.OpenModelSettings when state.interaction.avatar |> Option.exists _.uiHidden ->
+            act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
+            |> thenAct ClientAction.OpenModelSettings
         | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
-        | ClientEvent.Act ClientAction.OpenAvatarSettings -> finish actOpenAvatarSettings
+        | ClientEvent.Act(ClientAction.OpenAvatarSettings field) -> finish (actOpenAvatarSettings field)
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act ClientAction.SubmitInlineSetting -> finish actSubmitInline
@@ -422,7 +451,6 @@ module ClientTransition =
             finish (fun state ->
                 actRefreshCapabilities ((pageText PanelField.CapabilityQuery "" state).Trim()) None state)
         | ClientEvent.Act(ClientAction.ToggleTool tool) -> finish (actToggleTool tool)
-        | ClientEvent.Act ClientAction.CycleSessionState -> finish actCycleSessionState
         | ClientEvent.Act(ClientAction.AnswerQuestion(session, question, text)) ->
             finish (actAnswerQuestion session question text)
         | ClientEvent.Act(ClientAction.LoadHistory(cursor, around)) -> finish (actLoadHistory cursor around)
@@ -467,7 +495,7 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.FocusRegion _) -> finish (fun state -> state, [])
         | ClientEvent.Act ClientAction.Quit -> finish actQuit
         | ClientEvent.Act(ClientAction.Leave stop) -> finish (actLeave stop)
-        | ClientEvent.Act ClientAction.QuitAgent -> finish (fun state -> state, [ ClientEffect.QuitAgent ])
+        | ClientEvent.Act ClientAction.QuitAgent -> finish (fun state -> state, [ ClientEffect.QuitAgent false ])
         | ClientEvent.LoadConfiguration -> finish queryConfiguration
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)

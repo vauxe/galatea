@@ -21,6 +21,9 @@ type KeyActionId =
     | ConversationSelect
     | ConversationClearSelection
     | OmniPalette
+    | ToggleUiOverlay
+    | OpenModelPicker
+    | PromptHistory
 
 [<RequireQualifiedAccess>]
 type KeyScope =
@@ -47,6 +50,9 @@ module ClientKeys =
 
     let private ctrl character =
         KeyPress.Of(Key.Character character, Modifiers.Ctrl)
+
+    let private alt character =
+        KeyPress.Of(Key.Character character, Modifiers.Alt)
 
     let actions =
         [ action KeyActionId.ComposerSend KeyScope.Composer "Send or execute" [ KeyPress.Of Key.Enter ]
@@ -82,13 +88,22 @@ module ClientKeys =
               KeyScope.Conversation
               "Clear selection"
               [ KeyPress.Of Key.Escape ]
-          action KeyActionId.OmniPalette KeyScope.Global "Open command palette" [ ctrl "P" ] ]
+          action KeyActionId.OmniPalette KeyScope.Global "Open command palette" [ ctrl "P" ]
+          action KeyActionId.ToggleUiOverlay KeyScope.Global "Toggle avatar UI overlay" [ alt "V" ]
+          action KeyActionId.OpenModelPicker KeyScope.Global "Open model picker" [ alt "P" ]
+          action KeyActionId.PromptHistory KeyScope.Composer "Search prompt history" [ ctrl "R" ] ]
 
     let private actionsById =
         actions |> List.map (fun item -> item.id, item) |> Map.ofList
 
     let pressesFor id = actionsById[id].presses
     let keysFor id = actionsById[id].keys
+
+    let avatarDisplayText = "M"
+
+    let avatarDisplayHint =
+        KeyChord.format (KeyPress.Of(Key.Character avatarDisplayText, Modifiers.Shift))
+        + " display"
 
     let composerPresses =
         actions
@@ -128,6 +143,7 @@ module TerminalKeys =
         for id in
             [ KeyActionId.ComposerInterrupt
               KeyActionId.OmniPalette
+              KeyActionId.ToggleUiOverlay
               KeyActionId.PanelNextControl
               KeyActionId.PanelPreviousControl ] do
             for press in ClientKeys.pressesFor id do

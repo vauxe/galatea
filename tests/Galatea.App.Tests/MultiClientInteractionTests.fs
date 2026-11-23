@@ -337,21 +337,22 @@ let tests =
                                                     "first peer receives the submitted text"
 
                                                 firstPeer.Disconnect()
-                                                do! waitFor presentation "Disconnected" cancellation.Token
+                                                do! waitFor presentation "Offline" cancellation.Token
 
                                                 do! presentation.TabToMetric("footer.details", cancellation.Token)
 
                                                 presentation.Push("\r")
+                                                do! presentation.WaitFor("Hide notice", cancellation.Token)
 
                                                 do!
                                                     waitFor
                                                         presentation
-                                                        "Pending admission is unknown"
+                                                        "Connection dropped before confirmation. Check or retry your message."
                                                         cancellation.Token
 
                                                 presentation.Push("\u001b")
 
-                                                do! presentation.WaitForAbsent("Copy full notice", cancellation.Token)
+                                                do! presentation.WaitForAbsent("Hide notice", cancellation.Token)
 
 
                                                 Expect.equal
@@ -367,7 +368,9 @@ let tests =
                                                     running.IsCompleted
                                                     "terminal stays active after backend disconnect"
 
-                                                presentation.Push("\u0010reconnect")
+                                                presentation.Push("\u0010")
+                                                do! presentation.WaitForFocusedRegion("omni", cancellation.Token)
+                                                presentation.Push("reconnect")
                                                 do! waitFor presentation "▍ Reconnect" cancellation.Token
                                                 presentation.Push("\r")
                                                 let secondReader = secondPeer
@@ -385,12 +388,12 @@ let tests =
                                                     (presentation.ScreenContains "uncertain-payload")
                                                     "reconnect retains the pending text"
 
-                                                presentation.Push("\u0010retry admission")
+                                                presentation.Push("\u0010retry message")
 
                                                 do!
                                                     waitFor
                                                         presentation
-                                                        "Retry admission · uncertain-payload"
+                                                        "Retry the previous submission"
                                                         cancellation.Token
 
                                                 presentation.Push("\r")

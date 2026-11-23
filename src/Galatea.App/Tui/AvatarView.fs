@@ -10,9 +10,24 @@ open Galatea.Terminal
 
 /// Client-owned presentation. It cannot submit messages or change Runtime state.
 type internal AvatarView
-    (options: AvatarOptions, renderer: IAvatarRenderer, invalidate: unit -> unit, ?measurements: FrameMeasurements) =
+    (
+        options: AvatarOptions,
+        renderer: IAvatarRenderer,
+        invalidate: unit -> unit,
+        ?measurements: FrameMeasurements,
+        ?inactivitySleepSeconds: float
+    ) =
     let clock = AnimationClock()
-    let mutable animation = Scene.initial
+    let inactivitySleepSeconds = defaultArg inactivitySleepSeconds 30.
+
+    let mutable animation =
+        { Scene.initial with
+            Presence = AvatarPresence.Sleeping
+            PresenceStart = -10.
+            PresenceFrom = 1.f }
+
+    let mutable lastActive = 0.
+    let mutable activeUi = false
 
     let mutable cellPixelWidth, cellPixelHeight = 8, 16
 
@@ -30,21 +45,58 @@ type internal AvatarView
 
     let mutable image: TerminalFrame.Image option = None
     let mutable columns, rows = 0, 0
+    let mutable scrims: GraphicsScrim list = []
     let mutable observedItems: Map<string, ClientItem> option = None
     let mutable assistantStreaming = false
     let mutable reported = false
     let mutable lastChoreography: ChoreographyState option = None
+    let mutable clickGaze: Vector2 option = None
     let fpsWindow = Stopwatch.StartNew()
     let mutable lastSequence = 0L
     let mutable renderFps, renderMs = 0, 0.
 
-    static member Height(width, height, conversationRows) =
-        let available = height - conversationRows
-        if width < 60 || available < 13 then 0 else available
+    let sleepDeadline () =
+        if activeUi then
+            Double.PositiveInfinity
+        else
+            let inactiveAt = max lastActive (SceneState.actionEndsAt animation)
+            let deadline = inactiveAt + inactivitySleepSeconds
 
-    /// Reserves one bottom row for the visible stage control strip when the stage is large enough.
-    static member CanvasHeight(width, height) =
-        if width >= 28 && height >= 7 then height - 1 else height
+            if animation.Presence = AvatarPresence.Awake && animation.PresenceFrom > 0.f then
+                // A new sleep transition starts at zero weight, so let the wake finish first.
+                max deadline (animation.PresenceStart + AvatarPresence.wakeSettlesAfter)
+            else
+                deadline
+
+    let wake time =
+        let current = AvatarPresence.atTime time (sleepDeadline ()) animation
+
+        if current.Presence = AvatarPresence.Sleeping then
+            animation <-
+                { animation with
+                    Presence = AvatarPresence.Awake
+                    PresenceStart = time
+                    PresenceFrom = AvatarPresence.sleepWeight current }
+
+    let noteActivity now =
+        wake now
+        lastActive <- now
+
+    let publishScene () =
+        if
+            inputs.Publish(
+                animation,
+                clock.Snapshot,
+                columns,
+                rows,
+                cellPixelWidth,
+                cellPixelHeight,
+                sleepAt = sleepDeadline (),
+                ?clickGaze = clickGaze,
+                scrims = scrims
+            )
+        then
+            coordinator.Wake()
 
     member _.Start() = coordinator.Start()
     member _.Options = options
@@ -57,6 +109,10 @@ type internal AvatarView
         let cw, ch = capabilities.CellPixels |> Option.defaultValue (8, 16)
         cellPixelWidth <- Math.Clamp(cw, 1, 128)
         cellPixelHeight <- Math.Clamp(ch, 1, 255)
+
+    member _.NotifyUserActivity() =
+        noteActivity clock.Time
+        publishScene ()
 
     member _.Publish(width, height, avatar: AvatarInteraction, snapshot: ClientSnapshot) =
         let items = (ClientState.conversation snapshot).items
@@ -93,31 +149,63 @@ type internal AvatarView
             else
                 None
 
+        if columns <> width || rows <> height then
+            scrims <- []
+
         columns <- width
         rows <- height
         clock.Paused <- avatar.paused || rows < 6 || columns < 20
+        let now = clock.Time
+
+        let active =
+            choreographyState <> ChoreographyState.Idle
+            || (ClientState.composerEditor snapshot).Length > 0
+            || snapshot.panel.IsSome
+            || ClientState.omniPaletteVisible snapshot
+            || ClientState.hasQuestions snapshot
+
+        if active then
+            if image.IsNone && animation.Presence = AvatarPresence.Sleeping then
+                animation <-
+                    { animation with
+                        Presence = AvatarPresence.Awake
+                        PresenceStart = 0.
+                        PresenceFrom = 0.f }
+            else
+                wake now
+
+        if active || activeUi then
+            lastActive <- now
+
+        activeUi <- active
 
         animation <-
             match choreographed with
             | Some(expression, gaze, actionOpt) ->
+                if actionOpt.IsSome then
+                    clickGaze <- None
+
                 { animation with
                     SpeakingUntil = if assistantStreaming then Double.MaxValue else 0.
                     Expression = expression
                     Gaze = gaze
                     Action = defaultArg actionOpt animation.Action
-                    ActionStart =
-                        if actionOpt.IsSome then
-                            clock.Time
-                        else
-                            animation.ActionStart }
+                    ActionStart = if actionOpt.IsSome then now else animation.ActionStart }
             | None ->
                 { animation with
                     SpeakingUntil = if assistantStreaming then Double.MaxValue else 0. }
 
-        let scene = AvatarInteraction.applyToScene avatar animation
+        animation <- AvatarInteraction.applyToScene avatar animation
+        publishScene ()
 
-        if inputs.Publish(scene, clock.Snapshot, columns, rows, cellPixelWidth, cellPixelHeight) then
-            coordinator.Wake()
+    member _.PublishScrims(width, height, drawnScrims) =
+        if width = columns && height = rows then
+            match animation.Mode with
+            | AvatarRenderMode.Graphics
+            | AvatarRenderMode.Sixel -> scrims <- drawnScrims
+            | _ -> scrims <- []
+
+            publishScene ()
 
     member _.BeforeFrame() =
         if rows = 0 then
@@ -150,509 +238,170 @@ type internal AvatarView
     member _.FrameCompleted(timing) =
         measurements |> Option.iter (fun value -> value.Observe timing)
 
-    member _.RenderStage
-        (
-            width: int,
-            height: int,
-            avatar: AvatarInteraction,
-            dispatch: ClientAction -> unit,
-            onTypeToChat: string -> unit,
-            onPasteToChat: string -> unit,
-            ?palette: TerminalPalette,
-            ?isFullStage: bool,
-            ?fullStageSubtitle: string * bool
-        ) =
-        let isFullStage = defaultArg isFullStage false
-        let stageMode = avatar.stage.mode
-        let paused = avatar.paused
-        let help = avatar.diagnostics
-        let showStrip = width >= 28 && height >= 7
-        let canvasHeight = if showStrip then height - 1 else height
+    member _.RenderDiagnostics(avatar: AvatarInteraction, palette: TerminalPalette) =
+        if avatar.diagnostics && not avatar.uiHidden then
+            let state = AvatarInteraction.applyToScene avatar (inputs.Capture().State)
+
+            let details =
+                [ sprintf "GPU %d fps / %.1f ms" renderFps renderMs
+                  sprintf "%A / %.0f%% · %A / %A" state.Composition (state.Zoom * 100.f) state.Action state.Expression
+                  renderer.Description
+                  "Drag orbit · Right-drag pan · Wheel zoom" ]
+
+            let heading = Ui.span "GALATEA / AVATAR" (TerminalTheme.foreground palette.Accent)
+
+            let body =
+                details
+                |> List.map (fun text -> [ Ui.span text (TerminalTheme.foreground palette.Muted) ])
+
+            Ui.spans Ellipsis ([ heading ] :: body)
+            |> Ui.fixedWidth (details |> List.map TextWidth.measure |> List.max)
+            |> Ui.fixedHeight (List.length details + 1)
+            |> Ui.frostedScrim palette.Scrim 0.76
+            |> Ui.placed 2 1
+            |> Some
+        else
+            None
+
+    member _.RenderBackdrop
+        (width: int, height: int, avatar: AvatarInteraction, dispatch: ClientAction -> unit, palette: TerminalPalette)
+        =
+        let image = image
 
         let displayed =
             image
-            |> Option.filter (fun frame -> frame.Width = width && frame.Height = canvasHeight)
-
-        let state = AvatarInteraction.applyToScene avatar animation
-
-        let foreground =
-            palette
-            |> Option.map _.Foreground
-            |> Option.filter ((<>) Color.Default)
-            |> Option.defaultValue (Rgb(226uy, 236uy, 245uy))
-
-        let muted =
-            palette
-            |> Option.map _.Muted
-            |> Option.filter ((<>) Color.Default)
-            |> Option.defaultValue (Rgb(144uy, 164uy, 184uy))
-
-        let accent =
-            palette
-            |> Option.map _.Accent
-            |> Option.filter ((<>) Color.Default)
-            |> Option.defaultValue (Rgb(99uy, 224uy, 200uy))
+            |> Option.filter (fun frame -> frame.Width = width && frame.Height = height)
 
         let background =
-            palette
-            |> Option.map _.RecessedWell
-            |> Option.filter ((<>) Color.Default)
-            |> Option.defaultValue (Rgb(7uy, 11uy, 16uy))
+            if palette.RecessedWell = Color.Default then
+                Rgb(7uy, 11uy, 16uy)
+            else
+                palette.RecessedWell
 
-        let hairline =
-            palette
-            |> Option.map _.Hairline
-            |> Option.filter ((<>) Color.Default)
-            |> Option.defaultValue (Rgb(34uy, 52uy, 68uy))
-
-        let stripControls () =
-            let modeLabel =
-                match state.Mode with
-                | AvatarRenderMode.Full -> " Chars "
-                | AvatarRenderMode.Braille -> " Braille "
-                | AvatarRenderMode.Graphics
-                | AvatarRenderMode.Sixel -> " Graphics "
-
-            let stageLabel =
-                match stageMode with
-                | AvatarStageMode.Split -> " Split "
-                | AvatarStageMode.Cinema -> " Cinema "
-                | AvatarStageMode.Full -> " Full "
-
-            let cameraMoved =
-                abs (state.Zoom - 1.f) > 0.01f
-                || state.Pan <> Vector3.Zero
-                || abs state.Yaw > 0.01f
-                || abs state.Pitch > 0.01f
-                || state.Composition <> Composition.UpperBody
-
-            let stageEnd = max 0 (width - 1)
-            let stageStart = max 0 (stageEnd - stageLabel.Length)
-            let modeEnd = max 0 (stageStart - 1)
-            let modeStart = max 0 (modeEnd - modeLabel.Length)
-
-            let resetLabel = " Reset "
-
-            let resetSpan =
-                if cameraMoved && modeStart >= resetLabel.Length + 10 then
-                    let rEnd = modeStart - 1
-                    let rStart = rEnd - resetLabel.Length
-                    ValueSome(struct (rStart, rEnd))
-                else
-                    ValueNone
-
-            let leftLimit =
-                match resetSpan with
-                | ValueSome(struct (rStart, _)) -> max 0 (rStart - 1)
-                | ValueNone -> max 0 (modeStart - 1)
-
-            struct (modeLabel,
-                    struct (modeStart, modeEnd),
-                    stageLabel,
-                    struct (stageStart, stageEnd),
-                    resetSpan,
-                    leftLimit)
+        let act action = dispatch (ClientAction.Avatar action)
+        let showUi () = act (AvatarAction.SetUiHidden false)
 
         Ui.canvas
             { Measure = fun _ -> height
-              Focusable = true
+              Focusable = avatar.uiHidden
               Draw =
                 fun painter ->
-                    let expectedFormat =
-                        if state.Mode = AvatarRenderMode.Sixel then
-                            ValueSome GraphicsFormat.SixelDcs
-                        elif state.Mode = AvatarRenderMode.Graphics then
-                            ValueSome GraphicsFormat.KittyPng
-                        else
-                            ValueNone
-
                     let useGraphics =
-                        not help
-                        && not paused
-                        && (match expectedFormat, displayed with
-                            | ValueSome fmt, Some frame -> frame.GraphicsPayload.IsSome && frame.GraphicsFormat = fmt
-                            | _ -> false)
-
-                    painter.FillAll(Style.Default |> Style.withBackground background)
+                        displayed
+                        |> Option.exists (fun frame ->
+                            frame.GraphicsPayload.IsSome
+                            && (match avatar.mode, frame.GraphicsFormat with
+                                | AvatarRenderMode.Graphics, GraphicsFormat.KittyPng
+                                | AvatarRenderMode.Sixel, GraphicsFormat.SixelDcs -> true
+                                | _ -> false))
 
                     match displayed with
                     | Some frame -> frame.Draw(painter, enableGraphics = useGraphics)
-                    | None -> ()
+                    | None ->
+                        painter.FillAll(Style.Default |> Style.withBackground background)
 
-                    // Holographic plinth glow along the bottom edge of the 3D canvas when no strip is shown.
-                    if
-                        not showStrip
-                        && not help
-                        && not useGraphics
-                        && canvasHeight >= 8
-                        && painter.Width >= 14
-                    then
-                        let plinthLen = min 18 (max 8 (painter.Width / 2))
-                        let plinthX = max 0 ((painter.Width - plinthLen) / 2)
-                        let plinthY = canvasHeight - 1
-
-                        let plinthBg =
-                            displayed
-                            |> Option.map (fun frame ->
-                                frame.Background(
-                                    Math.Clamp(plinthX, 0, frame.Width - 1),
-                                    Math.Clamp(plinthY, 0, frame.Height - 1)
-                                ))
-                            |> Option.defaultValue background
-
-                        let plinthRule = String.replicate plinthLen "─"
-
-                        painter.Write(
-                            plinthX,
-                            plinthY,
-                            plinthRule,
-                            Style.foreground hairline
-                            |> Style.withBackground plinthBg
-                            |> Style.withAttributes TextAttributes.Dim
-                        )
-                        |> ignore
-
-                    let label x y text color =
-                        if y >= 0 && y < canvasHeight && x >= 0 && x < painter.Width then
-                            let bg =
-                                displayed
-                                |> Option.map (fun frame ->
-                                    frame.Background(
-                                        Math.Clamp(x, 0, frame.Width - 1),
-                                        Math.Clamp(y, 0, frame.Height - 1)
-                                    ))
-                                |> Option.defaultValue background
-
-                            painter.Write(x, y, text, Style.foreground color |> Style.withBackground bg)
-                            |> ignore
-
-                    if help then
-                        let statusText =
-                            if displayed.IsNone then
-                                if image.IsNone then
-                                    "Loading avatar..."
-                                else
-                                    "Resizing avatar..."
-                            elif paused then
-                                "PAUSED · Space Resume"
+                        let message =
+                            if image.IsNone then
+                                "Loading avatar..."
                             else
-                                "LIVE 3D"
+                                "Resizing avatar..."
 
-                        let lines =
-                            [| "Drag: orbit | Right-drag or Shift+drag: pan | Wheel: zoom"
-                               "Click character: nod / wave | Double-click character: reset"
-                               "Bottom bar buttons switch Chars/Braille/Graphics & Split/Cinema/Full"
-                               "In Full mode, just start typing anywhere to message Galatea"
-                               "Mode: "
-                               + string<AvatarRenderMode> state.Mode
-                               + " · Stage: "
-                               + string<AvatarStageMode> stageMode
-                               "Renderer: " + renderer.Description
-                               "FPS counts rendered frames, not screen refresh." |]
-
-                        if canvasHeight < 18 then
-                            label 2 0 "GALATEA / AVATAR" accent
-                            label (max 22 (width - 35)) 0 (sprintf "GPU %d fps / %.1f ms" renderFps renderMs) muted
-
-                            label
-                                2
-                                1
-                                (sprintf
-                                    "%A / %.0f%% · %A / %A · %s"
-                                    state.Composition
-                                    (state.Zoom * 100.f)
-                                    state.Action
-                                    state.Expression
-                                    statusText)
-                                muted
-
-                            for index in 0 .. min (lines.Length - 1) (max -1 (canvasHeight - 3)) do
-                                label 2 (2 + index) lines[index] muted
-                        else
-                            label 2 1 "GALATEA / AVATAR" accent
-                            label (max 22 (width - 35)) 1 (sprintf "GPU %d fps / %.1f ms" renderFps renderMs) muted
-                            label 2 2 (sprintf "%A / %.0f%%" state.Composition (state.Zoom * 100.f)) muted
-                            label 2 3 (sprintf "%A / %A" state.Action state.Expression) muted
-                            label 2 4 statusText muted
-
-                            for index in 0 .. min (lines.Length - 1) (canvasHeight - 7) do
-                                label 2 (6 + index) lines[index] muted
-                    elif displayed.IsNone then
-                        label
-                            2
-                            (max 0 (canvasHeight - 2))
-                            (if image.IsNone then
-                                 "Loading avatar..."
-                             else
-                                 "Resizing avatar...")
-                            muted
-                    elif paused then
-                        label 2 (max 0 (canvasHeight - 2)) "PAUSED · Space" muted
-
-                    // Visible 1-row stage control strip below the 3D pixel rectangle (never occluded by Sixel/Kitty).
-                    if showStrip then
-                        let stripY = height - 1
-
-                        let struct (modeLabel, struct (modeStart, _), stageLabel, struct (stageStart, _), resetSpan,
-                                    leftLimit) =
-                            stripControls ()
-
-                        let pillStyle = Style.foreground accent |> Style.withBackground hairline
-                        let resetStyle = Style.foreground foreground |> Style.withBackground hairline
-
-                        match resetSpan with
-                        | ValueSome(struct (rStart, _)) ->
-                            painter.Write(rStart, stripY, " Reset ", resetStyle) |> ignore
-                        | ValueNone -> ()
-
-                        if modeStart > 0 then
-                            painter.Write(modeStart, stripY, modeLabel, pillStyle) |> ignore
-
-                        if stageStart > 0 then
-                            painter.Write(stageStart, stripY, stageLabel, pillStyle) |> ignore
-
-                        let maxLeftCols = max 0 (leftLimit - 2)
-
-                        if maxLeftCols >= 8 then
-                            if isFullStage then
-                                match fullStageSubtitle with
-                                | Some(subText, isReply) when subText <> "" ->
-                                    let prefix = if isReply then "◇ " else "◐ "
-                                    let prefixStyle = Style.foreground accent |> Style.withBackground background
-
-                                    let bodyStyle =
-                                        Style.foreground (if isReply then foreground else muted)
-                                        |> Style.withBackground background
-
-                                    let x1 = painter.Write(1, stripY, prefix, prefixStyle)
-                                    let bodyBudget = max 1 (leftLimit - x1 - 1)
-
-                                    let clipped =
-                                        if TextWidth.measure subText <= bodyBudget then
-                                            subText
-                                        else
-                                            ClientChrome.abbreviate bodyBudget subText
-
-                                    let x2 = painter.Write(x1, stripY, clipped, bodyStyle)
-
-                                    let replyHint = "  · Type to reply"
-
-                                    if leftLimit - x2 >= replyHint.Length + 1 then
-                                        painter.Write(
-                                            x2,
-                                            stripY,
-                                            replyHint,
-                                            Style.foreground muted
-                                            |> Style.withBackground background
-                                            |> Style.withAttributes TextAttributes.Dim
-                                        )
-                                        |> ignore
-                                | _ ->
-                                    let promptText =
-                                        if maxLeftCols >= 44 then
-                                            "› Type anywhere or click here to message Galatea…"
-                                        else
-                                            "› Type or click to chat…"
-
-                                    painter.Write(
-                                        1,
-                                        stripY,
-                                        ClientChrome.abbreviate maxLeftCols promptText,
-                                        Style.foreground muted |> Style.withBackground background
-                                    )
-                                    |> ignore
-                            else
-                                let hintText =
-                                    if maxLeftCols >= 41 then
-                                        "Drag orbit · Right-drag pan · Scroll zoom"
-                                    elif maxLeftCols >= 24 then
-                                        "Drag orbit · Scroll zoom"
-                                    else
-                                        "Drag · Scroll"
-
-                                painter.Write(
-                                    1,
-                                    stripY,
-                                    hintText,
-                                    Style.foreground muted
-                                    |> Style.withBackground background
-                                    |> Style.withAttributes TextAttributes.Dim
-                                )
-                                |> ignore }
+                        painter.Write(2, height - 2, message, TerminalTheme.foreground palette.Muted)
+                        |> ignore }
         |> Ui.key AvatarControl.Stage.key
         |> Ui.inRegion FocusRegion.Avatar
-        |> Ui.fixedWidth (max 1 width)
-        |> Ui.fixedHeight (max 1 height)
+        |> Ui.fill
         |> Ui.bind (fun bindings ->
-            let act action = dispatch (ClientAction.Avatar action)
-
-            let focusComposer () =
-                dispatch (ClientAction.FocusRegion FocusRegion.Composer)
-
-            let activateChat text =
-                act AvatarAction.OpenComposer
-                onTypeToChat text
-
             let pan dx dy () =
-                dispatch (ClientAction.PanAvatar(width, canvasHeight, dx, dy))
+                dispatch (ClientAction.PanAvatar(width, height, dx, dy))
 
-            bindings.Bind(KeyPress.Of Key.Tab, fun () -> act AvatarAction.CycleComposition)
-            bindings.Bind(KeyPress.Of Key.Space, fun () -> act AvatarAction.TogglePause)
-            bindings.Bind(KeyPress.Of Key.Enter, fun () -> if isFullStage then activateChat "" else focusComposer ())
-            bindings.Bind(KeyPress.Of Key.Escape, fun () -> act AvatarAction.ReturnToComposer)
-            bindings.Bind(KeyPress.Of Key.Left, fun () -> act (AvatarAction.Orbit(-0.15f, 0.f)))
-            bindings.Bind(KeyPress.Of Key.Right, fun () -> act (AvatarAction.Orbit(0.15f, 0.f)))
-            bindings.Bind(KeyPress.Of Key.Up, fun () -> act (AvatarAction.Orbit(0.f, 0.10f)))
-            bindings.Bind(KeyPress.Of Key.Down, fun () -> act (AvatarAction.Orbit(0.f, -0.10f)))
-            bindings.Bind("Shift+Left", pan -6 0)
-            bindings.Bind("Shift+Right", pan 6 0)
-            bindings.Bind("Shift+Up", pan 0 -3)
-            bindings.Bind("Shift+Down", pan 0 3)
+            if avatar.uiHidden then
+                bindings.Bind(KeyPress.Of Key.Tab, fun () -> act AvatarAction.CycleComposition)
+                bindings.Bind(KeyPress.Of Key.Space, fun () -> act AvatarAction.TogglePause)
+                bindings.Bind(KeyPress.Of Key.Enter, showUi)
+                bindings.Bind(KeyPress.Of Key.Left, fun () -> act (AvatarAction.Orbit(-0.15f, 0.f)))
+                bindings.Bind(KeyPress.Of Key.Right, fun () -> act (AvatarAction.Orbit(0.15f, 0.f)))
+                bindings.Bind(KeyPress.Of Key.Up, fun () -> act (AvatarAction.Orbit(0.f, 0.10f)))
+                bindings.Bind(KeyPress.Of Key.Down, fun () -> act (AvatarAction.Orbit(0.f, -0.10f)))
+                bindings.Bind("Shift+Left", pan -6 0)
+                bindings.Bind("Shift+Right", pan 6 0)
+                bindings.Bind("Shift+Up", pan 0 -3)
+                bindings.Bind("Shift+Down", pan 0 3)
+                bindings.Bind("+", fun () -> act (AvatarAction.Zoom 1.f))
+                bindings.Bind("-", fun () -> act (AvatarAction.Zoom -1.f))
 
-            bindings.Text <-
-                Some(fun text ->
-                    if isFullStage then
-                        activateChat text
-                        true
-                    elif text = "+" || text = "=" then
-                        act (AvatarAction.Zoom 1.f)
-                        true
-                    elif text = "-" || text = "_" then
-                        act (AvatarAction.Zoom -1.f)
-                        true
-                    elif text.Length > 0 then
-                        activateChat text
-                        true
-                    else
-                        false)
+                bindings.Text <-
+                    Some(fun text ->
+                        if text = ClientKeys.avatarDisplayText then
+                            act AvatarAction.CycleRenderMode
+                        else
+                            dispatch (ClientAction.TypeComposerText text)
 
-            bindings.Paste <-
-                Some(fun text ->
-                    if text.Length > 0 then
-                        act AvatarAction.OpenComposer
-                        onPasteToChat text
-                        true
-                    else
-                        false)
+                        true)
+
+                bindings.Paste <-
+                    Some(fun text ->
+                        dispatch (ClientAction.PasteComposerText text)
+                        true)
 
             bindings.Wheel <- Some(fun delta _ -> act (AvatarAction.Zoom(-float32 delta / 3.f)))
 
-            let handleStripClick (args: MouseArgs) =
-                let struct (_, struct (modeStart, modeEnd), _, struct (stageStart, stageEnd), resetSpan, leftLimit) =
-                    stripControls ()
-
-                let x = args.LocalColumn
-
-                let hitReset =
-                    match resetSpan with
-                    | ValueSome(struct (rStart, rEnd)) -> x >= rStart && x < rEnd
-                    | ValueNone -> false
-
-                if hitReset then
-                    act AvatarAction.ResetCamera
-
-                    if not isFullStage then
-                        focusComposer ()
-                elif x >= modeStart && x < modeEnd then
-                    act AvatarAction.CycleRenderMode
-
-                    if not isFullStage then
-                        focusComposer ()
-                elif x >= stageStart && x < stageEnd then
-                    act (AvatarAction.CycleStage true)
-                elif isFullStage && x >= 0 && x <= leftLimit then
-                    activateChat ""
+            let hit (args: MouseArgs) =
+                displayed
+                |> Option.bind (fun frame ->
+                    let struct (material, worldY) = frame.Hit(args.LocalColumn, args.LocalRow)
+                    if material >= 0 then Some worldY else None)
 
             bindings.DoubleClick <-
                 Some(fun args ->
-                    if showStrip && args.LocalRow = height - 1 then
-                        handleStripClick args
-                    elif args.ClickCount % 2 = 0 then
-                        let hitsCharacter =
-                            match displayed with
-                            | Some frame when
-                                args.LocalColumn >= 0
-                                && args.LocalColumn < frame.Width
-                                && args.LocalRow >= 0
-                                && args.LocalRow < frame.Height
-                                ->
-                                let struct (material, _) = frame.Hit(args.LocalColumn, args.LocalRow)
-                                material >= 0
-                            | _ -> false
-
-                        if hitsCharacter then
-                            act AvatarAction.ResetCamera
-                        else
-                            act (AvatarAction.CycleStage true))
+                    if args.ClickCount % 2 = 0 && (hit args).IsSome then
+                        act AvatarAction.ResetCamera)
 
             bindings.Click <-
                 Some(fun args ->
-                    if showStrip && args.LocalRow = height - 1 then
-                        handleStripClick args
-                    else
-                        match displayed with
-                        | Some frame when
-                            args.LocalColumn >= 0
-                            && args.LocalColumn < frame.Width
-                            && args.LocalRow >= 0
-                            && args.LocalRow < frame.Height
-                            ->
-                            let struct (material, worldY) = frame.Hit(args.LocalColumn, args.LocalRow)
+                    hit args
+                    |> Option.iter (fun worldY ->
+                        let face = worldY > renderer.ModelHeight * 0.8f
+                        let now = clock.Time
+                        noteActivity now
 
-                            if material >= 0 then
-                                animation <-
-                                    { animation with
-                                        Gaze =
-                                            Vector2(
-                                                Math.Clamp(
-                                                    float32 args.LocalColumn / float32 frame.Width * 2.f - 1.f,
-                                                    -1.f,
-                                                    1.f
-                                                ),
-                                                Math.Clamp(
-                                                    1.f - float32 args.LocalRow / float32 frame.Height * 2.f,
-                                                    -1.f,
-                                                    1.f
-                                                )
-                                            )
-                                        Action =
-                                            if worldY > renderer.ModelHeight * 0.8f then
-                                                Galatea.Avatar.Action.Nod
-                                            else
-                                                Galatea.Avatar.Action.Wave
-                                        ActionStart = clock.Time
-                                        Expression =
-                                            if worldY > renderer.ModelHeight * 0.8f then
-                                                Expression.Happy
-                                            else
-                                                animation.Expression }
+                        clickGaze <-
+                            Some(
+                                Vector2(
+                                    float32 args.LocalColumn / float32 width * 2.f - 1.f,
+                                    1.f - float32 args.LocalRow / float32 height * 2.f
+                                )
+                            )
 
-                                invalidate ()
-                        | _ -> ())
+                        animation <-
+                            { animation with
+                                Action =
+                                    if face then
+                                        Galatea.Avatar.Action.Nod
+                                    else
+                                        Galatea.Avatar.Action.Wave
+                                ActionStart = now }
+
+                        publishScene ()
+                        invalidate ()))
 
             let drag forcePan (start: MouseArgs) =
-                if showStrip && start.LocalRow = height - 1 then
-                    None
-                else
-                    let panning = forcePan || start.Modifiers.HasFlag Modifiers.Shift
-                    let mutable prior = start
+                let panning = forcePan || start.Modifiers.HasFlag Modifiers.Shift
+                let mutable prior = start
 
-                    Some
-                        { Move =
-                            fun next ->
-                                if
-                                    prior.Bounds.Width = next.Bounds.Width
-                                    && prior.Bounds.Height = next.Bounds.Height
-                                then
-                                    let dx, dy = next.Column - prior.Column, next.Row - prior.Row
+                Some
+                    { Move =
+                        fun next ->
+                            if prior.Bounds = next.Bounds then
+                                let dx, dy = next.Column - prior.Column, next.Row - prior.Row
 
-                                    if panning then
-                                        dispatch (ClientAction.PanAvatar(next.Bounds.Width, canvasHeight, dx, dy))
-                                    else
-                                        act (AvatarAction.Drag(canvasHeight, dx, dy))
+                                if panning then
+                                    pan dx dy ()
+                                else
+                                    act (AvatarAction.Drag(height, dx, dy))
 
-                                prior <- next
-                          Finish = ignore }
+                            prior <- next
+                      Finish = ignore }
 
             bindings.Drag <- Some(drag false)
             bindings.RightDrag <- Some(drag true))

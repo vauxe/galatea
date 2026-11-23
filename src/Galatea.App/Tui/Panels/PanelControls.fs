@@ -24,6 +24,12 @@ type private PanelRowText =
     | Plain of string
     | WithValue of label: string * value: PanelValue
 
+[<RequireQualifiedAccess>]
+type internal PanelListRow<'item> =
+    | Item of 'item
+    | Heading of string
+    | Divider
+
 module internal PanelControls =
     let safeDisplay = DisplayText.sanitize true (Some '�')
 
@@ -206,12 +212,7 @@ module internal PanelControls =
     let renderPageEntryAccept frame label field value onAccept =
         renderPanelEntry frame label field value (Some onAccept)
 
-    let private renderRows
-        (frame: PanelRenderFrame)
-        slot
-        activateOnClick
-        (values: (PanelRowText * (string * (unit -> unit)) option) list)
-        =
+    let private renderRows (frame: PanelRenderFrame) slot describe (values: PanelListRow<'item> list) =
         let panel = frame.panel
         let height = frame.height
         let changePage = renderChangePage frame
@@ -220,7 +221,7 @@ module internal PanelControls =
             match panel.name with
             | PanelKind.Sessions -> max 1 (height - 9)
             | PanelKind.Search -> max 1 (height - 6)
-            | PanelKind.PathPicker -> max 2 (height - 11)
+            | PanelKind.PathPicker -> max 2 (height - 8)
             | PanelKind.Settings ->
                 let inlineOpen = panel.settingField.IsSome
                 let reserve = if inlineOpen then 14 else 11
@@ -237,24 +238,37 @@ module internal PanelControls =
         else
             let key = { panel = panel.name; slot = slot }
 
-            let sectionHeaders =
+            let headers, dividers =
                 values
                 |> List.indexed
-                |> List.choose (fun (index, (_, action)) -> if action.IsNone then Some index else None)
-                |> Set.ofList
+                |> List.fold
+                    (fun (headers, dividers) (index, row) ->
+                        match row with
+                        | PanelListRow.Heading _ -> Set.add index headers, dividers
+                        | PanelListRow.Divider -> headers, Set.add index dividers
+                        | PanelListRow.Item _ -> headers, dividers)
+                    (Set.empty, Set.empty)
 
-            let first = values |> List.findIndex (snd >> Option.isSome)
+            let displayItems, columns, actions =
+                values
+                |> List.map (function
+                    | PanelListRow.Item item ->
+                        let id, text, activate = describe item
+                        let label, column = formatListRow frame.width text
+                        label, column, Some(id, activate)
+                    | PanelListRow.Heading title -> safeDisplay title, None, None
+                    | PanelListRow.Divider -> "", None, None)
+                |> List.unzip3
+
+            let first = actions |> List.findIndex Option.isSome
 
             let selected =
                 match listSelections.TryFind key with
                 | Some saved ->
-                    values
-                    |> List.tryFindIndex (fun (_, action) -> action |> Option.exists (fst >> (=) saved))
+                    actions
+                    |> List.tryFindIndex (Option.exists (fst >> (=) saved))
                     |> Option.defaultValue first
                 | None -> first
-
-            let displayItems, columns =
-                values |> List.map (fst >> formatListRow frame.width) |> List.unzip
 
             let valueColumns = if List.exists Option.isSome columns then columns else []
 
@@ -262,20 +276,21 @@ module internal PanelControls =
                 Ui.listBox
                     { Items = displayItems
                       ValueColumns = valueColumns
-                      SectionHeaders = sectionHeaders
-                      ActivateOnClick = activateOnClick
+                      SectionHeaders = headers
+                      Dividers = dividers
+                      ActivateOnClick = true
                       ActiveWhenUnfocused = false
                       ViewKey = Some(panel.listViewKey slot)
                       Selected = selected
                       OnFocus =
                         fun index ->
-                            List.tryItem index values
-                            |> Option.bind snd
+                            List.tryItem index actions
+                            |> Option.flatten
                             |> Option.iter (fun (id, _) -> changePage (PanelAction.SelectList(key, id)))
                       OnActivate =
                         fun index ->
-                            List.tryItem index values
-                            |> Option.bind snd
+                            List.tryItem index actions
+                            |> Option.flatten
                             |> Option.iter (fun (_, activate) -> activate ()) }
                 |> Ui.key key.terminalKey
                 |> Ui.bind (fun bindings ->
@@ -289,31 +304,29 @@ module internal PanelControls =
             widget.FixedHeight(rows)
 
     let renderListNamed frame slot values =
-        values
-        |> List.map (fun (id, label, activate) -> PanelRowText.Plain label, Some(id, activate))
-        |> renderRows frame slot true
+        let describe (id, label, activate) = id, PanelRowText.Plain label, activate
+
+        values |> List.map PanelListRow.Item |> renderRows frame slot describe
 
     let renderList frame values =
         renderListNamed frame PanelListSlot.Main values
 
+    let private describeMenuRow (id, (label, value), activate) =
+        id, PanelRowText.WithValue(label, value), activate
+
     let renderMenuList frame slot values =
-        values
-        |> List.map (fun (id, (label, value), activate) -> PanelRowText.WithValue(label, value), Some(id, activate))
-        |> renderRows frame slot true
+        values |> List.map PanelListRow.Item |> renderRows frame slot describeMenuRow
 
-    let renderGroupedMenuList frame slot groups =
-        [ for title, rows in groups do
-              if not (List.isEmpty rows) then
-                  yield PanelRowText.Plain title, None
+    let flattenMenuGroups groups =
+        [ for index, (title, items) in groups |> List.filter (snd >> List.isEmpty >> not) |> List.indexed do
+              if index > 0 then
+                  yield PanelListRow.Divider
 
-                  for id, (label, value), activate in rows do
-                      yield PanelRowText.WithValue(label, value), Some(id, activate) ]
-        |> renderRows frame slot true
+              yield PanelListRow.Heading title
+              yield! List.map PanelListRow.Item items ]
 
-    let renderPathTree frame values =
-        values
-        |> List.map (fun (id, label, activate) -> PanelRowText.Plain label, Some(id, activate))
-        |> renderRows frame PanelListSlot.Main false
+    let renderGroupedMenuList frame slot describe rows =
+        renderRows frame slot (describe >> describeMenuRow) rows
 
     let renderClose (frame: PanelRenderFrame) () =
         renderDispatch frame ClientAction.ClosePanel
@@ -463,6 +476,7 @@ module internal PanelControls =
               let title =
                   match panel.name with
                   | PanelKind.Settings -> "Config"
+                  | PanelKind.Sessions -> "Resume chat"
                   | PanelKind.Tools ->
                       let count =
                           ClientState.selectedSession state
@@ -480,12 +494,13 @@ module internal PanelControls =
                           else
                               "Draft"
 
-                      "Select model · " + scope + " · " + defaultArg model "Backend default"
+                      "Select model · " + scope + " · " + defaultArg model "Default"
                   | PanelKind.PathPicker ->
                       match panel.state with
                       | PanelState.PathPicker picker -> "Choose " + picker.target.label
                       | _ -> "Choose path"
                   | PanelKind.Notice -> "Alerts"
+                  | PanelKind.Help -> "Shortcuts"
                   | PanelKind.Close -> "Close session"
                   | PanelKind.Leave -> "Leave"
                   | PanelKind.Item -> "Message actions"
@@ -538,7 +553,7 @@ module internal PanelControls =
 
               if panel.name <> PanelKind.PathPicker then
                   for n in panel.notice |> Option.toList do
-                      let isSuccess = n.StartsWith("Defaults saved", StringComparison.Ordinal)
+                      let isSuccess = n = ClientFeedback.defaultsSavedNotice
                       let color = if isSuccess then palette.Accent else palette.Attention
                       let prefix = if isSuccess then "✓ " else ""
 

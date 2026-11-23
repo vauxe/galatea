@@ -150,17 +150,17 @@ current verification boundaries.
 | foregrounds and hints | Test dark, light, and unknown terminal backgrounds and palette reduction (`TrueColor`, `Palette256`, `Palette16`). Verify native terminal background preservation, semantic foreground separation, fixed bindings, and hints for current actions and unavailability. Test grapheme clipping, CJK punctuation, and glyphs with ambiguous widths. |
 
 Exercise layout at 120×40, 80×24, 60×40, 160×16, and 40×12, plus both sides of
-split thresholds. Include long paths, six-line drafts, references, Shell
-controls, notices, menus, and empty startup. Verify Inspector views in the right split
-drawer (`>= 108` columns) and in the full-height sheet beneath the top header (`< 108` columns). Verify that every control
-remains reachable. Verify preservation of the source cursor, reading anchor, and
-selection.
+the Live Rack threshold. Include long paths, six-line drafts, references, Shell
+controls, notices, menus, and empty startup. Verify that the transcript uses the top edge
+and that each drawer anchors to the bottom. Verify that every control remains reachable.
+Check preservation of the source cursor, reading anchor, and selection.
 
-Check that focus changes preserve the composer's size. Check symmetric input
-padding, one shared supporting row, the full-width horizon gauge (`context %` of the input budget before compaction and token counts without currency estimates), and the blank outer bottom row.
-Short windows reclaim decoration before required controls. Optional telemetry cannot
-displace identity/problems/attention. Inspection, browser, and configuration panels open in a right split drawer at `108` or more columns (`>= 10` work rows) and full-height sheets beneath the top header below that width, inline `DockedGate` bars (`Question`, `Rewind`, `Rename`, `Close`) keep the conversation visible without centered scrim modals, leading `/` at composer start opens the dual-pane command menu inline above the composer (while `Ctrl+P` preserves non-slash drafts), `Up`/`Down` + `Left`/`Right` + `Enter` + `Esc`/`Ctrl+C` provide orthogonal menu navigation with single-level step-back, and `Config` / `Model` expose live row filtering. Full values remain in Status, and
-sheet or drawer views retain inspectable conditions.
+Check that focus changes preserve the composer's size. Check the horizon directly above the editor,
+the supporting row directly below it, and the blank outer bottom row when space permits.
+Verify context percentage, token counts, and clickable attention in the horizon.
+Test the two-column command card through both `/` and Ctrl+P.
+Exercise focus return after Alt+P, Ctrl+R, and `/cd`, and verify Shift+Tab with both closed and open drawers.
+Full values remain in Status.
 
 Composer and bottom-pane regressions also check these observable contracts:
 
@@ -250,7 +250,7 @@ For transport measurements, record receipt latency, event delivery, input respon
 
 These tests cover the terminal and script clients.
 
-Test host shutdown (**Quit agent**, `galatea stop`, and supported termination signals) during model requests, tools, and child agents.
+Test host shutdown (**Stop background host**, `galatea stop`, and supported termination signals) during model requests, tools, and child agents.
 Verify that no new work starts after shutdown begins and that no process other than the background host detaches to continue it.
 Check owned process trees and terminal restoration, including failed or timed-out cleanup. Forced termination cannot establish that shutdown handlers ran.
 
@@ -261,7 +261,7 @@ Verify the exit status and the absence of hidden execution after exit.
 Test restart after interrupted tasks: their outcomes are unknown or cancelled, and no tool call is replayed.
 Test attached-client Quit, silent connection loss, and slow-client eviction. Disconnection leaves the shared host's work unchanged.
 Quit with running Sessions offers to keep or stop that work. The background host starts once per application data directory, survives its launching terminal, and exits after its idle period; process tests that start it stop it with `galatea stop`.
-Verify the distinction between Stop work, Close Session, and Quit agent. Reconnect refreshes history without resubmitting actions.
+Verify the distinction between Stop work, Close Session, and Stop background host. Reconnect refreshes history without resubmitting actions.
 
 Test several terminal windows and script clients submitting to one Session: ordered messages, synchronized results, local drafts, and one loop.
 Test two hosts on one data directory: a Session another host runs is read-only, names its owner, and refuses requests that need it.

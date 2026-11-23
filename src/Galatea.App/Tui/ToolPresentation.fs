@@ -135,7 +135,7 @@ module ToolPresentation =
             item.fullText.TryFind RecordField.Arguments
             |> Option.orElse item.arguments
             |> Option.map readable
-            |> Option.defaultValue "No retained arguments."
+            |> Option.defaultValue "No saved inputs."
 
         let output = item.fullText.TryFind RecordField.Text |> Option.defaultValue item.text
 

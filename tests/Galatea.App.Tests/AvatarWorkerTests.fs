@@ -16,8 +16,6 @@ open Galatea.Tui
 
 let private options =
     { Model = Path.Combine(Path.GetTempPath(), "unused-worker-model.pmx")
-      Motion = None
-      Layout = AvatarStageMode.Split
       Display = AvatarDisplay.Chars }
 
 let private deadlines =
@@ -31,6 +29,7 @@ let private request =
       Rows = 13
       CellPixelWidth = 8
       CellPixelHeight = 16
+      Scrims = []
       Animating = true
       InputChangedAt = 0L }
 
@@ -76,7 +75,10 @@ let private temporary action =
             Directory.Delete(root, true)
     }
 
-let private fake mode marker _ =
+let private fake mode marker (received: AvatarOptions) =
+    if received <> options then
+        invalidOp "The worker did not receive the configured model and display."
+
     let phase name =
         File.WriteAllText(marker, string Environment.ProcessId + "\n" + name)
 
@@ -95,7 +97,7 @@ let private fake mode marker _ =
                        for y in [ 0.f; 2.f ] do
                            for z in [ -1.f; 1.f ] -> Vector3(x, y, z) |] }
 
-        member _.Render(_, columns, rows, _, _) =
+        member _.Render(_, columns, rows, _, _, _) =
             phase "render"
 
             if mode = "crash" then
@@ -175,20 +177,40 @@ let tests =
                         { request with
                             CellPixelWidth = 10
                             CellPixelHeight = 20
+                            Scrims =
+                                [ { Column = 2
+                                    Row = 1
+                                    Columns = 6
+                                    Rows = 1
+                                    Tint = struct (10uy, 15uy, 21uy)
+                                    Amount = 0.76 } ]
                             State =
                                 { Scene.initial with
                                     Action = Galatea.Avatar.Action.Dance
+                                    Presence = AvatarPresence.Sleeping
+                                    PresenceStart = -10.
+                                    PresenceFrom = 0.4f
                                     Expression = Expression.Shy
                                     Gaze = Vector2(0.2f, 0.5f)
                                     Mode = AvatarRenderMode.Sixel } }
 
                     let bytes = WorkerProtocol.encodeRequest value
-                    let state, columns, rows, cw, ch = WorkerProtocol.decodeRequest bytes
+                    let state, columns, rows, cw, ch, scrims = WorkerProtocol.decodeRequest bytes
 
                     Expect.equal
                         (state, columns, rows, cw, ch)
                         (value.State, value.Columns, value.Rows, 10, 20)
                         "complete scene and cell pixel dimensions"
+
+                    Expect.equal scrims value.Scrims "clipped scrims reach the raster encoder"
+
+                    let invalidScrim =
+                        { value.Scrims.Head with
+                            Columns = value.Columns }
+
+                    Expect.throwsT<InvalidDataException>
+                        (fun () -> WorkerProtocol.encodeRequest { value with Scrims = [ invalidScrim ] } |> ignore)
+                        "scrims must fit the request grid"
 
                     Expect.throwsT<InvalidDataException>
                         (fun () -> WorkerProtocol.decodeRequest (Array.append bytes [| 0uy |]) |> ignore)
@@ -206,6 +228,57 @@ let tests =
                     Expect.throwsT<InvalidDataException>
                         (fun () -> WorkerProtocol.decodeRequest invalid |> ignore)
                         "nonfinite time"
+                testCase "raster scrims use the cell bounds at the encoded pixel size"
+                <| fun () ->
+                    let samples = Array.create (6 * 4 * 2) 0xFF5A82D2u
+
+                    let scrim =
+                        { Column = 1
+                          Row = 1
+                          Columns = 1
+                          Rows = 1
+                          Tint = struct (10uy, 30uy, 50uy)
+                          Amount = 0.5 }
+
+                    WorkerProcess.tintGraphics 3 2 [ scrim ] 6 4 samples
+
+                    for y in 0..3 do
+                        for x in 0..5 do
+                            let i = (y * 6 + x) * 2
+
+                            let expected =
+                                if x >= 2 && x < 4 && y >= 2 then
+                                    0xFF46506Eu
+                                else
+                                    0xFF5A82D2u
+
+                            Expect.equal samples[i] expected "only covered color is blended"
+                            Expect.equal samples[i + 1] 0xFF5A82D2u "picking data is preserved"
+                testCase "presence decoding rejects invalid choices and transition parameters"
+                <| fun () ->
+                    let rejects value =
+                        Expect.throwsT<InvalidDataException>
+                            (fun () -> WorkerProtocol.decodeRequest value |> ignore)
+                            "invalid presence rejected at the worker boundary"
+
+                    for start, weight in
+                        [ Double.NaN, 0.f
+                          Double.PositiveInfinity, 0.f
+                          0., Single.NaN
+                          0., Single.NegativeInfinity
+                          0., -0.01f
+                          0., 1.01f ] do
+                        WorkerProtocol.encodeRequest
+                            { request with
+                                State =
+                                    { Scene.initial with
+                                        PresenceStart = start
+                                        PresenceFrom = weight } }
+                        |> rejects
+
+                    let invalid = WorkerProtocol.encodeRequest request
+                    BinaryPrimitives.WriteInt32LittleEndian(invalid.AsSpan(82, 4), 2)
+                    rejects invalid
                 testCase "packed frames require a visible single-column glyph in every cell"
                 <| fun () ->
                     let bytes = Array.zeroCreate<byte> (WorkerProtocol.dimensions 2 1)

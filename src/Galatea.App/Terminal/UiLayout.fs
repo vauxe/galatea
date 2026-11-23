@@ -325,6 +325,10 @@ type UiViewState =
             Lists = this.Lists.Add(key, struct (spec.Selected, index)) },
         index
 
+    member this.ListIndexAt(key: string, spec: ListSpec, localRow: int) =
+        let top = this.Scrolls |> Map.tryFind (spec.StateKey key) |> Option.defaultValue 0
+        top + localRow
+
     member this.WithScroll(key, offset) =
         { this with
             Scrolls = this.Scrolls.Add(key, offset) }
@@ -500,6 +504,7 @@ module internal UiLayout =
             | Padded(left, right, _, _, child) -> left + right + naturalWidth child
             | Bordered(spec, child) -> 2 + max (naturalWidth child) (TextWidth.measure spec.Title)
             | Painted(_, child)
+            | FrostedScrim(_, _, child)
             | Scroll child
             | Placed(_, _, child) -> naturalWidth child
             | Canvas _ -> 0
@@ -597,6 +602,7 @@ module internal UiLayout =
             | Padded(left, right, top, bottom, child) -> top + bottom + heightFor child (width - left - right)
             | Bordered(_, child) -> 2 + heightFor child (width - 2)
             | Painted(_, child)
+            | FrostedScrim(_, _, child)
             | Scroll child
             | Placed(_, _, child) -> heightFor child width
             | Canvas spec -> spec.Measure width
@@ -737,7 +743,8 @@ module internal UiLayout =
                     Height = max 0 (bounds.Height - 2) }
                   inner ]
             |> node
-        | Painted(_, child) -> [ arrange state focused child bounds clip ] |> node
+        | Painted(_, child)
+        | FrostedScrim(_, _, child) -> [ arrange state focused child bounds clip ] |> node
         | Placed(column, row, child) ->
             let width =
                 match child.Width with
@@ -869,7 +876,7 @@ module internal UiLayout =
                 |> List.tryPick (fun (index, (layer, child)) ->
                     match pathAt column row child with
                     | Some found when layer.Modal || index = bottom -> Some found
-                    | Some found when not (transparent (List.last found).Element) -> Some found
+                    | Some found when found |> List.exists (fun node -> not (transparent node.Element)) -> Some found
                     | None when layer.Modal -> Some [ child ]
                     | _ -> None)
                 |> Option.map (fun rest -> arranged :: rest)
@@ -916,6 +923,7 @@ module internal UiPrepare =
                 let earliest = max 0 (current - height + 1)
                 let mutable heading = current
 
+                // Reveal the heading when it fits, without pulling in its preceding divider.
                 while heading > earliest && spec.SectionHeaders.Contains(heading - 1) do
                     heading <- heading - 1
 
@@ -1105,6 +1113,10 @@ module internal UiDraw =
             let style = resolve inherited style
             painter.FillAll style
             children style
+        | FrostedScrim(tint, amount, _) ->
+            let area = arranged.Clip
+            buffer.DimRect(area.X, area.Y, area.Width, area.Height, tint, amount)
+            children inherited
         | Bordered(spec, _) ->
             let style =
                 match spec.FocusedStyle with
@@ -1198,7 +1210,10 @@ module internal UiDraw =
             for y = 0 to height - 1 do
                 let index = top + y
 
-                if index < count then
+                if index < count && spec.Dividers.Contains index then
+                    painter.Write(0, y, String.replicate painter.Width "─", resolve inherited theme.Border)
+                    |> ignore
+                elif index < count then
                     let header = spec.SectionHeaders.Contains index
                     let selected = not header && index = current
 
@@ -1352,11 +1367,17 @@ module internal UiDraw =
             List.zip layers arranged.Children
             |> List.fold
                 (fun cursor (layer, child) ->
-                    if layer.Modal then
+                    if layer.Modal && not buffer.HasBackdrop then
                         buffer.Dim(theme.Scrim, 0.52)
 
-                    match draw theme state focused focusWithin hover inherited buffer child with
-                    | ValueSome position -> ValueSome position
+                    let position = draw theme state focused focusWithin hover inherited buffer child
+
+                    match layer.Kind with
+                    | LayerKind.Backdrop -> buffer.CaptureBackdrop()
+                    | _ -> ()
+
+                    match position with
+                    | ValueSome _ -> position
                     | ValueNone -> cursor)
                 ValueNone
         | Stack _

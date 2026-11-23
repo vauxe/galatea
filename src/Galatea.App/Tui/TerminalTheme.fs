@@ -203,6 +203,27 @@ module TerminalTheme =
 
     let createForBackground reportedBackground = createPalette reportedBackground None
 
+    let avatarPalette =
+        let palette = createForBackground (Some(10uy, 15uy, 21uy))
+        let white = hex 0xFFFFFF
+        let brightestScrim = blend white palette.Scrim 0.72
+
+        let readable color =
+            if contrast color brightestScrim >= 4.5 then
+                color
+            else
+                blend color white 0.6
+
+        { palette with
+            Muted = readable palette.Muted
+            SecondaryAccent = readable palette.SecondaryAccent
+            Error = readable palette.Error
+            Keyword = readable palette.Keyword
+            Comment = readable palette.Comment
+            Number = readable palette.Number
+            Function = readable palette.Function
+            Removed = readable palette.Removed }
+
     let foreground color = Style.foreground color
 
     /// Paint a selected text range using `SelectionTint` so legible syntax

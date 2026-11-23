@@ -117,7 +117,11 @@ module SecondaryMotion =
 
     /// Converts authored PMX rigid bodies and spring joints into a bounded spring-and-capsule profile.
     let fromModel (model: Model) : Profile =
-        if not (Single.IsFinite model.Height) || model.Height <= 0.f then
+        if
+            model.RigidBodies.Length = 0
+            || not (Single.IsFinite model.Height)
+            || model.Height <= 0.f
+        then
             { Springs = [||]
               Colliders = [||]
               ExplicitJson = false }

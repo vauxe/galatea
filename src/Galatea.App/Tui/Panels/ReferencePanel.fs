@@ -39,6 +39,7 @@ module internal ReferencePanel =
                   { Items = candidates
                     ValueColumns = []
                     SectionHeaders = Set.empty
+                    Dividers = Set.empty
                     ActivateOnClick = true
                     ActiveWhenUnfocused = true
                     ViewKey = Some(panel.listViewKey PanelListSlot.Completion)

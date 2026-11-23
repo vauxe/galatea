@@ -32,8 +32,7 @@ module ClientPresentation =
 
         let availability =
             match item.availability with
-            | Some ContentAvailability.Chunked when exactText.IsNone ->
-                [ "Partial output · retained text is longer than this preview." ]
+            | Some ContentAvailability.Chunked when exactText.IsNone -> [ "Partial output · more is available." ]
             | _ -> []
 
         body :: availability
@@ -51,9 +50,9 @@ module ClientPresentation =
             | ItemState.Running
             | ItemState.Streaming -> "No output is available yet."
             | ItemState.Failed
-            | ItemState.Blocked -> "The observation failed without retained output."
+            | ItemState.Blocked -> "The action failed without saving any output."
             | ItemState.Unknown -> "No output is available yet; the outcome remains unresolved."
-            | _ -> "No output was retained."
+            | _ -> "No output was saved."
 
         let result =
             if hasOutput then
@@ -161,7 +160,7 @@ module ClientPresentation =
             else
                 match item.availability with
                 | Some ContentAvailability.Chunked when not (item.fullText.ContainsKey(ClientItem.textField item)) ->
-                    body + "\n\nPreview · View retained content."
+                    body + "\n\nPreview · Open to see more."
                 | _ -> body
           state = item.state
           complete =
