@@ -222,6 +222,7 @@ let private streamableHttp =
                         while not closed do
                             let! request = listener.GetContextAsync().WaitAsync stop.Token
                             use response = request.Response
+                            response.ContentLength64 <- 0L
 
                             Expect.equal
                                 request.Request.Headers["Authorization"]

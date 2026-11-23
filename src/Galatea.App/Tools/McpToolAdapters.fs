@@ -291,6 +291,15 @@ module McpToolAdapters =
 
         member _.Close() = close.Value
 
+    let private isConnectionFailure (failure: exn) =
+        match failure with
+        | :? ClientTransportClosedException
+        | :? IOException -> true
+        | :? HttpRequestException as http ->
+            http.StatusCode = Nullable HttpStatusCode.NotFound
+            || not http.StatusCode.HasValue
+        | _ -> false
+
     let private failureReason maximum (failure: exn) =
         match failure.GetBaseException() with
         | :? McpException as error when
@@ -427,14 +436,10 @@ module McpToolAdapters =
                                 with failure ->
                                     cancellation.ThrowIfCancellationRequested()
 
-                                    match failure with
-                                    | :? ClientTransportClosedException -> active |> Option.iter _.Retire()
-                                    | :? HttpRequestException as http when
-                                        http.StatusCode = Nullable HttpStatusCode.NotFound
-                                        || not http.StatusCode.HasValue
-                                        ->
+                                    if
+                                        isConnectionFailure failure || isConnectionFailure (failure.GetBaseException())
+                                    then
                                         active |> Option.iter _.Retire()
-                                    | _ -> ()
 
                                     return Error(failureReason (responseLimit options.transport) failure)
                             }
