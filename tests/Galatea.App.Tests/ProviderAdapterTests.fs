@@ -242,15 +242,6 @@ let private renderingTests =
               Expect.equal (str (at "3.id" sameInput)) "msg_1" "message identity replays"
               Expect.equal (str (at "4.call_id" sameInput)) "call_1" "call replays"
 
-              let prior =
-                  turn.native
-                  |> Option.map (fun value -> value.Replace("\"kind\":\"openai\"", "\"kind\":\"openai-responses\""))
-
-              let replayed =
-                  ResponsesDialect.render model noImages (continuation "fixture-model" { turn with native = prior })
-
-              Expect.equal replayed (same.ToJsonString()) "stored Responses data survives the kind rename"
-
               let other = resolved ProviderKind.OpenAi "other-model"
 
               let changed =

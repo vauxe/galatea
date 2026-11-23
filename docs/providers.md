@@ -88,7 +88,7 @@ See the [Messages schema limits](https://platform.claude.com/docs/en/build-with-
 Chat Completions sends `system` instructions, `max_tokens`, and `reasoning_effort` when set.
 The adapter reads `reasoning_content` on full assistant messages and streaming deltas. It replays nonempty native reasoning from a matching turn on its assistant message.
 
-The store keeps the complete conversation, including replay data. Saved OpenAI and ChatGPT Responses items continue to replay after their provider kind is renamed.
+The store keeps the complete conversation, including replay data.
 
 [Configuration](configuration.md#model-providers) defines accepted model fields.
 

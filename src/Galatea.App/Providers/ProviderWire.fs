@@ -214,12 +214,6 @@ module internal Native =
 
             match Json.peekText "kind" root, Json.peekText "model" root, data with
             | Some kind, Some model, Some data ->
-                let kind =
-                    match kind, data with
-                    | "openai-responses", NativeData.ResponsesItems _ -> ProviderKind.OpenAi.key
-                    | "openai-chatgpt", NativeData.ResponsesItems _ -> ProviderKind.ChatGpt.key
-                    | _ -> kind
-
                 Some
                     { kind = kind
                       model = model
