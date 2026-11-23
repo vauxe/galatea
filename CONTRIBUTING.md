@@ -1,58 +1,43 @@
 # Contributing
 
-Start with [README.md](README.md) to understand the project.
-This guide explains how to propose changes and submit pull requests.
-[AGENTS.md](AGENTS.md) lists the required reading, build commands, and checks.
+Start with [README.md](README.md) for a product overview and [AGENTS.md](AGENTS.md) for required reading, build targets, and verification rules.
 
-Report security vulnerabilities through the private process in [SECURITY.md](SECURITY.md).
-Do not report vulnerability details in a public issue.
+Report security vulnerabilities privately following [SECURITY.md](SECURITY.md); never post vulnerability details in a public issue.
 
 ## Local development credentials
 
-Ordinary test suites use fake providers and need no provider credentials.
-For ChatGPT access, follow [the login procedure](docs/configuration.md#chatgpt-plan).
-For local API-key development:
+Standard test suites use fake providers and need no credentials. For ChatGPT access, see [ChatGPT plan](docs/configuration.md#chatgpt-plan). For local API-key runs:
 
-1. Copy `.env.example` to `.env` in the repository root.
-2. Set the variables required by your configured provider.
+1. Copy `.env.example` to `.env` at the repository root.
+2. Fill in the environment variables required by your configured provider.
 
-Git ignores `.env`. The application reads environment variables.
-It does not load `.env` files itself.
-
-With [uv](https://docs.astral.sh/uv/) installed, run this command from the repository root:
+Git ignores `.env`. Galatea reads environment variables directly and does not load `.env` files itself. With [uv](https://docs.astral.sh/uv/) installed, launch from the repository root with:
 
 ```sh
 uv run --no-project --env-file .env -- dotnet run --project src/Galatea.App
 ```
 
-The background host keeps the environment of the command that started it.
-After a credential change, run `galatea stop` (`dotnet run --project src/Galatea.App -- stop`); the next launch starts a host with the new environment.
-[Configuration](docs/configuration.md) defines provider settings and workspace model defaults.
+Because the background host inherits its startup environment, run `galatea stop` (`dotnet run --project src/Galatea.App -- stop`) after changing credentials or configuration so the next launch picks them up. See [Configuration](docs/configuration.md) for provider settings and workspace defaults.
 
 ## Propose a change
 
 - Describe the concrete trigger, user impact, and expected behavior.
-- Identify which component and documentation need to change.
-- For a broad semantic, persistence, security, or compatibility change, agree on the direction before preparing a large implementation.
+- Identify which components and owning documents will change.
+- For broad semantic, persistence, security, or compatibility changes, align on direction before implementing.
 
-A small fix can go directly to a pull request.
+Small fixes can go straight to a pull request.
 
 ## Open a pull request
 
-Keep pull requests focused.
-Update code and its owning documentation together.
-Include this information:
+Keep pull requests focused and update owning documentation alongside code. Include:
 
-- What changed, why it changed, and which observable behavior or contract it affects.
-- The exact verification commands and results, including relevant checks that were not run.
-- Any compatibility or deployment action required from users.
+- What changed, why it changed, and which observable behavior or contract is affected.
+- Exact verification commands and results, including any relevant checks that were not run.
+- Any compatibility or migration steps required from users.
 
-If a related issue exists, link to it.
-Exclude unrelated cleanup and generated output.
-Do not include credentials, authentication files, user application configuration, or generated stores.
+Link related issues, omit unrelated cleanup and generated output, and never commit credentials, auth files, user config, or generated stores.
 
 ## Prepare commits
 
 - Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
-- Make atomic commits.
-- Stage only the reviewed scope.
+- Make atomic commits and stage only the reviewed scope.

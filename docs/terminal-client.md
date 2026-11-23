@@ -1,199 +1,130 @@
 # Terminal client
 
-This document defines interaction principles and controls.
-[Client architecture](../src/Galatea.App/Tui/README.md) owns state and rendering;
-[Client protocol](client.md) owns operation fields;
-[Client acceptance](testing.md#client-acceptance) owns component regression cases and real-terminal journeys.
-[Status](status.md#client) records implementation and acceptance gaps.
-Use [README](../README.md) to launch and [keys and commands](#keys-and-commands) for controls.
+This guide covers how to use Galatea's terminal interface, its key bindings, panels, and local commands.
 
-The terminal client attaches to the background host. Use `/exit` to leave. While work is running, choose **Leave running** to come back later with `galatea attach`. **Stop tasks & exit** requests host shutdown and closes the window after the host confirms the request. Other attached windows lose their connection.
-Run `/stop-host` to stop the host and all its Sessions. Several windows can attach to one host. They share the conversation, and each window owns its drafts, selection, and reading position.
+For related details, see [Client protocol](client.md) for wire messages, [TUI architecture](tui-architecture.md) for state and rendering, [Client acceptance](testing.md#client-acceptance) for test requirements, and [Implementation status](status.md#client) for known gaps.
+
+The terminal client attaches to the shared background host. Use `/exit` to leave: if work is running, choose **Leave running** to detach and return later via `galatea attach`, or **Stop tasks & exit** to shut down the host and close once confirmed. Run `/stop-host` at any time to stop the host and all its Sessions. Multiple windows can attach to one host, sharing conversations while keeping independent drafts, selections, and scroll positions.
 
 ## Scope
 
-The required workflow is compose, send, inspect progress and retained evidence, control work, and recover.
-Preserve drafts, request identities, explicit targets, and source completeness.
-Keyboard access, selectable conversation text, copyable diagnostics, and native clipboard access are baseline.
+The baseline workflow is compose, send, inspect progress and retained outputs, control work, and recover from errors—fully reachable by keyboard, with selectable conversation text and native clipboard support.
 
-Path input and source inspection are baseline. The client has no file browser or diff viewer; the agent's tools and the user's editor cover those.
-Arbitrary selection in every panel, folded paste, timing-based paste detection, custom palettes, and OSC 52 are optional.
-Qualify each claimed operating system, terminal, and assistive technology combination separately.
+Path completion (`@path`) and retained-output inspection are baseline. The client intentionally has no file browser or diff viewer; use the agent's tools or your own editor instead. Arbitrary selection in every panel, folded paste, timing-based paste detection, custom themes, and OSC 52 are optional.
 
 ## Interaction principles
 
-Independence and ownership:
-
-- Keep editing, reading, and execution independent. Inspection never submits work, changes authority, or starts a model request.
-- Give consumed input one interaction owner. Preserve the target selected when an operation begins; navigation and late results cannot redirect it.
-- Late replies must match the request, Session, directory, and editor revision that issued them. They cannot replace newer state or clear a newer failure.
-- Leaving a view neither cancels work nor creates a retry policy. Background updates never reorder rows under the pointer or change action targets.
-
-Explicit effects:
-
-- Require explicit acceptance for sending, configuration, and execution controls. Show the target, effect, pending state, and supported recovery.
-- Stop and Compact execute directly; Close confirms because it ends the Session. Settings applies cyclic options (`Left`/`Right`) immediately and commits inline text edits directly on `Enter`.
-- Distinguish admission, execution, retained content, and model-context inclusion. A receipt, process exit, answered question, or completed child report does not establish task success.
-- Report unknown effects, failed saves, and failed copies honestly, and surface live action confirmations (`✓`) and errors (`!`) both in the supporting footer and inline in open panel headers without shifting control positions. A failed operation never falls back to partial or different content.
-
-Drafts and recovery:
-
-- Preserve local drafts and reading positions through navigation, refresh, resize, and shared Session updates. Invalidate a source selection only when its source changes or disappears.
-- Submission clears the draft revision it sent. A refusal or uncertain admission restores the prompt if the composer is empty. If newer typing occupies the composer, Alerts offers the earlier prompt for copying or restoring to an empty composer.
-- Unresolved recoveries and unconfirmed history changes prevent guarded keyboard exit; `/exit` remains available.
-
-Content and sources:
-
-- Keep literal content separate from decoration. Copy source whitespace, punctuation, and newlines; never copy soft wraps or substitute current files for retained evidence.
-- Identify incomplete content: folded, paged, truncated, or unavailable sources say so, and unknown totals stay unknown. Disclosure, loading, and copying never rerun work.
-- Show unresolved failures and required actions before routine progress. Update progress in place without invented percentages; missing values are unavailable, never zero.
-- Follow new output only at the bottom without a text selection. Reading older output keeps its anchor, and opening a reader always requires an action.
-
-Presentation:
-
-- Labels carry meaning without hover, motion, or custom fonts, pairing semantic foreground colors with bold, dim, underline, and reverse-video cues on the native terminal background.
-- Measure cells and clip at grapheme boundaries. Wrap prose at language boundaries while keeping code, paths, and diffs literal.
-- Tool entries render the host summary generically; the client has one argument and result formatter and never interprets tool names.
-- Keyboard and cell-grid tests alone do not establish screen-reader support.
+- **Independent inspection**: Browsing panels, reading history, and copying text never submit messages, change permissions, or start model requests. Leaving a view never cancels work.
+- **Explicit targets and effects**: Operations stay bound to the Session, directory, request, and editor revision active when triggered; late replies never overwrite newer state or clear newer errors. Stop and Compact run directly, Close confirms before ending a Session, and Config applies choices immediately (`Left`/`Right`) and commits text edits on `Enter`.
+- **Honest status and draft recovery**: Admission, execution, and task success are distinct states. Sending clears the submitted draft; if admission fails or is unconfirmed, the prompt restores into an empty composer or appears in Alerts for copying/restoring when newer text is present. Unresolved recoveries guard keyboard exit, while `/exit` remains available.
+- **Literal content**: Copying preserves original source whitespace, newlines, and punctuation without soft wraps or UI decoration, and never substitutes live disk files for retained evidence. Folded, paged, truncated, or unavailable sources are labeled explicitly.
+- **Follow and presentation**: The transcript auto-scrolls only when at the bottom with no selection. Labels rely on text and ANSI styling (bold, dim, underline, reverse) rather than color alone, and tool entries render host summaries generically without hardcoding tool names.
 
 ## Local shell commands
 
-Type `!` at the start of the composer to enter Shell mode. Commands run under your local account in the displayed folder without interactive input.
-Press Esc to return to chat when no command is running. Backspace also returns to chat when the shell draft is empty. Both drafts stay available.
-Its stdin reaches EOF immediately, and `cd` affects only that invocation. Backend and model output cannot launch local commands.
-Agent Stop does not stop a local command; Esc interrupts it, and client exit cleans up the command and its descendants.
-Use **Share output** to choose whether the agent can see the result. Galatea uses the setting when you launch the command. Shared output becomes part of the chat without starting a reply.
-With sharing off, output stays in this window. The command still affects the local system.
-[Process lifetime](execution.md#subprocess-lifetime) define the supported environment.
+Type `!` at the start of the composer to switch to Shell mode. Commands run under your local user account in the displayed folder with immediate EOF on stdin (`cd` affects only that command). Press `Esc` when idle—or `Backspace` on an empty shell draft—to switch back to chat; chat and shell drafts stay separate.
+
+- Agent Stop never interrupts your local `!` command; press `Esc` to interrupt it, and closing the client cleans up running commands and descendants.
+- Toggle **Share output** before launching to include the command's output as chat context without triggering a model reply. With sharing off, output stays local to the window.
+- See [Subprocess lifetime](execution.md#subprocess-lifetime) for process cleanup behavior.
 
 ## Keys and commands
 
-Bindings are fixed; aliases such as Ctrl+I/Tab and Ctrl+M/Enter have the same action.
-Every operation is keyboard-reachable through suggestions or visible controls.
-One focused interaction consumes each key. Menus retain focus until dismissal; Tab/Shift+Tab
-traverse visible controls/readers and stay within an open menu. Passive status takes no focus.
+Bindings are fixed (standard terminal aliases like `Ctrl+I`/`Tab` and `Ctrl+M`/`Enter` work identically). Open menus trap focus until dismissed; `Tab`/`Shift+Tab` cycle visible controls inside the active surface.
 
-| key | effect |
+| key | action |
 |---|---|
-| Enter | run the selected `/` or omni-palette command, otherwise send a message or execute in Shell mode; commit an inline setting or confirm a panel action |
-| Alt+Enter, Shift+Enter | insert a newline inside the editor (when the terminal reports the chord) |
-| `/` at composer start | open the command menu inline above the composer |
-| Ctrl+P | Open the command menu and keep the draft. |
-| `?` in empty chat input | Open the **Shortcuts** drawer. |
-| Ctrl+R | Search previous prompts from the composer. |
-| Shift+Tab | Cycle the current Session's permission mode from the composer or conversation. Move to the previous control while a drawer, gate, or palette is open. |
-| Alt+P | Open the model and reasoning effort picker. |
-| Alt+V | Hide or show the UI over an active avatar. The idle composer shows **Alt+V Hide UI** when space permits. |
-| Shift+M | Cycle avatar display modes while the UI is hidden. |
-| Esc, Ctrl+C | Inside menus, clear a focused non-empty filter, cancel an inline edit, or step back to the covered panel or conversation. In the composer, `Esc` clears a bare `/` command prefix, dismisses `/query` completion while keeping literal text, interrupts the current model step or local Shell command without clearing the draft, leaves idle Shell mode, or (pressed twice when empty and idle) edits a previous prompt; `Ctrl+C` interrupts execution, clears composer text, or exits an empty eligible composer. |
-| Ctrl+D | Leave from an empty, focused conversation composer with no open picker, asking first when Sessions are running. Otherwise, delete the character at the cursor in a focused editor. |
-| Tab | Complete the selected `/` command, insert the selected `@` path, or move to the next visible control. |
-| Up, Down | Select a `/` or omni-palette command when open; inside menus, navigate list items or move vertically between rows (tabs, filter, list, editor, and action buttons); browse history from an empty composer. |
-| Left, Right | Switch submenu tabs directly when focused on the tab bar (`Status · Config`), open the focused Session on `Right` in the `Sessions` list, cycle and apply option values in Config, move between buttons on an action row, or move by a character in an editor. |
-| Alt+Left, Alt+Right (`Alt+[`, `Alt+]`) | Switch between deck tabs (`Status · Config`) from any Inspector control. In the path picker, go Back or Forward in folder history. |
-| Ctrl+Left, Ctrl+Right | move by a word in an editor |
-| Shift+arrows | extend the focused editor or reader selection when the terminal reports the chord; never replace text with a recalled input |
-| Home, End | reach the current logical editor line boundary; Ctrl+Home/End reach the draft boundary |
-| Ctrl+A, Ctrl+E | move to the start or end of the current editor line |
-| Ctrl+U, Ctrl+K | remove text before or after the cursor on the current line, with undo |
-| Ctrl+W | remove the preceding word, with undo |
-| Ctrl+_ | undo the last editor change |
-| PageUp, PageDown | move the reading viewport; Space starts or finishes a reader selection |
-| Right-click | copy the current pointer selection and clear it after confirmed success |
+| `Enter` | Run selected `/` or `Ctrl+P` command, send chat/shell input, commit an inline setting, or confirm a panel action |
+| `Shift+Enter`, `Alt+Enter` | Insert a newline in the editor (when reported by the terminal) |
+| `/` (composer start) | Open the inline command menu above the composer (paths with a second `/` like `/etc/hosts` stay literal) |
+| `!` (composer start) | Switch to local Shell mode |
+| `?` (empty chat composer) | Open the **Shortcuts** drawer |
+| `@` (start or after space) | Open local working-directory path completion; choosing inserts literal `@path ` text |
+| `Ctrl+P` | Open the command palette while preserving the draft |
+| `Ctrl+R` | Search previous prompts for the active input mode (chat or shell) |
+| `Alt+P` | Open the model and reasoning effort picker |
+| `Shift+Tab` | Cycle Session permission mode (`default`, `acceptEdits`, `plan`, `auto`) from composer/conversation; move to previous control inside panels |
+| `Alt+V` | Hide or show the UI over an active avatar |
+| `Shift+M` | Cycle avatar display modes while the UI is hidden |
+| `Esc` | Dismiss menus, cancel inline edits, clear filters, dismiss `/` completion, interrupt running work, leave idle Shell mode, or (double-press when empty and idle) rewind/edit a prior prompt |
+| `Ctrl+C` | Inside menus, same filter/edit/back behavior as `Esc`. In the composer, interrupt running work, clear draft text (undoable), or exit an empty eligible composer |
+| `Ctrl+D` | Exit from an empty focused chat composer (asking if work is running); otherwise delete forward |
+| `Tab` | Complete selected `/` command or `@` path, or move to the next control |
+| `Up`, `Down` | Navigate command lists, panel rows, or prompt history from an empty composer |
+| `Left`, `Right` | Switch `Status · Config` tabs on the tab bar, open focused Session on `Right`, cycle Config options, move across action buttons, or move cursor in editors |
+| `Alt+Left`, `Alt+Right` (`Alt+[`, `Alt+]`) | Switch `Status · Config` tabs from any Inspector control; go Back/Forward in the path picker |
+| `Ctrl+Left`, `Ctrl+Right` | Move by word in an editor |
+| `Shift+Arrows` | Extend selection in an editor or reader |
+| `Home`, `End` / `Ctrl+Home`, `Ctrl+End` | Move to line boundary / draft boundary |
+| `Ctrl+A`, `Ctrl+E` | Move to start / end of logical editor line |
+| `Ctrl+U`, `Ctrl+K`, `Ctrl+W`, `Ctrl+_` | Kill to line start, kill to line end, kill previous word, undo |
+| `PageUp`, `PageDown`, `Space` | Scroll reader viewport; `Space` starts or finishes keyboard selection |
+| Right-click | Copy active pointer selection and clear it on success |
 
-| composer input | behavior |
-|---|---|
-| `/` at composer start | open the command menu inline; paths containing a second `/` (such as `/etc/hosts`) remain literal message text |
-| `!` at composer start | enter Shell mode and keep both drafts |
-| `?` in empty chat input with no drawer or menu open | show **Shortcuts** |
-| `@` at message start or after whitespace | complete a path in the conversation's working directory, outside code, paste, and Shell; the chosen path is inserted as `@path ` text, and the agent reads it with its own tools |
-| `Enter` / trailing `\` | `Enter` submits the message; a trailing `\` stays literal text. Use `Shift+Enter` or `Alt+Enter` to insert a newline. |
-| bracketed paste | one literal undoable insertion, including `/`, `!`, `@`, `?`, and newlines |
+Additional input details:
 
-In Sessions, Search, Tools, and Config, Ctrl+C and Esc clear a focused non-empty filter first. The next press steps back if the filter is empty. Inside an inline settings editor, either key cancels the edit. In the composer, Ctrl+C interrupts the current model step or local Shell command. While interruption is pending it cannot clear or exit.
-When idle it clears focused composer text with undo, or exits an empty eligible composer.
-Ctrl+D exits only from an empty focused conversation composer without an open interaction;
-otherwise it deletes forward. Neither is a copy shortcut. No double-press exit gesture exists.
-
-Up recalls history only from an empty composer or unchanged recalled text with no selection and
-cursor at a draft boundary. Down beyond newest restores the empty draft. Editing ends recall.
-Message and Shell histories remain separate.
-
-Press Ctrl+R to open **Filter history…** with the search field focused. The drawer lists distinct prompts from the current input mode, newest first. Type to filter, then use Up and Down from either the filter or the list. Enter fills the composer for editing and closes the drawer. Esc clears the filter first. Esc on an empty filter returns to the existing draft.
+- **Filter clearing (`Esc` / `Ctrl+C`)**: In **Sessions** and **Search**, `Esc`/`Ctrl+C` clears a non-empty filter when the filter field is focused. In **Config**, **Tools**, and **Prompt history**, it clears a non-empty filter regardless of which control has focus. Pressing again on an empty filter steps back. Inside an inline settings editor, either key cancels the edit.
+- **Prompt history**: `Up` recalls history only from an empty composer or unchanged recalled text at a boundary (`Down` past newest restores empty). `Ctrl+R` opens **Filter history…** (distinct prompts for the active mode, newest first); `Enter` loads the match for editing, `Esc` clears the filter or returns to your draft.
+- **Paste and newlines**: Bracketed paste inserts one literal, undoable edit (including `/`, `!`, `@`, `?`, and newlines). A trailing `\` stays literal on `Enter`; use `Shift+Enter` or `Alt+Enter` for newlines.
+- **Guarded exit**: While an interruption is pending, `Ctrl+C` neither clears nor exits. `Ctrl+D` exits only from an empty focused chat composer with no open overlay; neither is a copy shortcut, and there is no double-press exit gesture.
 
 ### Avatar overlay
 
-The [avatar](avatar.md#interaction) fills the terminal behind the Agent UI at 20 columns by 8 rows or larger.
-Drag or scroll in the center of the empty landing screen to move the camera.
-Press `Alt+V` to hide the UI while keeping the current draft and conversation.
-A one-row hint lists the camera controls.
-While the UI is hidden, `Esc` restores it before any other dismissal or interrupt.
-Typing or pasting restores the composer. Space pauses or resumes animation, `+` and `-` zoom, and `Shift+M` cycles the display.
+When enabled at 20×8 cells or larger, the [avatar](avatar.md#interaction) fills the terminal behind the UI. Drag or scroll on the empty landing screen to move the camera, press `Alt+V` to hide or show the UI (keeping your draft intact), and press `Esc`, `Alt+V`, or `Enter`—or start typing/pasting—to restore it. See [Terminal avatar](avatar.md#interaction) for full camera and display controls.
 
-### Contextual key hints
+### Layout and status bars
 
-- Derive hints from the same focus, mode, bindings, and availability as dispatch.
-  They describe current actions, including `/` command discovery, `@` completion, sending, path insertion, dismissal,
-  and local-shell interruption. Keep them in the supporting row or owning panel. Press `?` on empty chat input for the common bindings. Both command menus explain unavailable actions in the description column.
-- The conversation starts at the top edge. The horizon above the composer shows the model, reasoning effort, context percentage, and token spend or budget when available. It also shows connection and Session badges, active subagent count, and a compact title as space permits. Select `!N` at the right to open attention items. Routine idle and unbudgeted zero-token states stay silent.
-- The supporting row below the composer gives required actions and notices priority. An idle composer shows the permission mode, workspace folder, Git branch, and shortcuts as space permits. A draft shows **Enter Send** and applicable mode or interruption hints. **Answer question** appears when a structured Question cannot dock.
-- Question, Rewind, Rename, and Close dock below the transcript so the conversation stays visible. Question approvals require a focused choice and Enter. Rewind highlights the selected prompt, dims later turns, and offers **Fork before prompt**.
-- Inspector, Tools, Model, path pickers, and browsers open as bottom drawers and replace the composer. Most drawers fit their content up to the available pane height. A full-width rule separates the drawer from any transcript rows above it. Focus traversal and pointer input stay in the drawer while it is open. Covering a panel preserves its filters and focus. A dismissed browser starts fresh when reopened.
-- **Status** opens on its tab. **Config** opens directly on **Filter**. Switching tabs with Left, Right, or Alt+Arrow focuses the newly active tab. From the Config tab, press Down to reach Filter and Down again to enter the settings list. Up from the first setting returns to Filter.
-- **Config** groups **Session**, **Global**, and **Avatar** settings. Filter searches visible rows by group, label, key, displayed value, and description. Use Left and Right to cycle choices. On **Provider** and **Display**, Enter, Space, or a click also applies the next choice. Activating other rows opens the corresponding editor or picker. Escape cancels an edit, clears the filter, or closes the drawer. See [configuration scopes](configuration.md#terminal-client-preferences) and [Avatar setup](avatar.md).
-- **Avatar** shows **Model**, with **Display** available once a PMX is configured. The client saves these fields as `model` and `display` in `tui.json`. The worker applies the PMX's authored secondary physics automatically.
-- **Allowed tools** opens a checklist. Enter or Space toggles the highlighted tool for the current Session. **Search tools…** filters loaded names, and Enter in that field searches the host catalog. Use **Load more** to see more tools. Escape clears a nonempty search first, then returns to the originating row or closes the drawer.
-- **Select model** opens on the model list. Use Up and Down to choose a model and Left and Right to set effort. Enter applies the selection to the current chat and saves it as the default when a versioned settings snapshot is available and no save is pending. **Custom model…** opens a model ID editor with the same Enter action. Drafts can change model and effort while offline.
-- **Resume chat** opens on **Search…**. Type to filter loaded chats by title, excerpt, ID, or working directory. Enter in Search queries the host. Enter on a row opens the chat. Use **Show children**, **View alert**, or **Load more** when available. **Follow up in parent** is available when browsing from a closed child Session.
-- **Status** shows Session identity, directory and Git branch, connection, model and reasoning effort, and context usage. It includes the provider, endpoint, and credential reference when settings are available. Active work, alerts, and token charges appear when relevant. Status labels child and root charges separately. Use **Open parent** in a child Session or **Reconnect** when disconnected.
-- Select text in Alerts to copy it. Use `/copy` to copy the last completed reply or use the copy action on a code block.
-- Galatea uses the terminal's native background and selects foreground colors from the reported background. It uses ANSI 16 colors when the terminal does not report a background. On wide screens the Live Rack shows child Sessions beside the conversation.
-- The `@` and `/` pickers open above the composer. Dismissing `@` completion or choosing a path restores any gate it covered.
+- **Top-to-bottom layout**: The transcript starts at row 0 and grows downward. On wide terminals, the Live Rack shows active child Sessions beside the transcript. Colors adapt automatically to the terminal's native background (falling back to ANSI 16 when the background is unreported).
+- **Horizon bar** (above the composer): Shows model, reasoning effort, context percentage, token spend or budget, connection/Session badges, active subagent count, compact title, and clickable `!N` alerts when relevant. Idle zero-state clutter stays hidden.
+- **Supporting footer** (below the composer): Prioritizes required actions and live notices (`✓` confirmation, `!` error), otherwise showing permission mode, working directory, Git branch, and contextual shortcuts (`Enter Send`, `Alt+V Hide UI`, **Answer question**, etc.).
+- **Docked gates**: `Question`, `Rewind`, `Rename`, `Close`, and `Leave` dock below the transcript so the conversation stays visible. Permission approvals require selecting a choice and pressing `Enter`. `Rewind` highlights the selected prompt, dims later turns, and offers **Fork before prompt**.
+
+### Panels and drawers
+
+Inspector, Tools, Model, path pickers, and browsers open as full-width bottom drawers replacing the composer, keeping focus and pointer input trapped until dismissed. Covering a panel preserves its filters and focus; reopening a dismissed browser starts fresh.
+
+- **Status** (`Status · Config` deck): Opens on the tab bar. Displays Session ID, directory, Git branch, connection state, model, effort, context estimate, active work, alerts, and token charges (separating child and root spend), plus **Open parent** or **Reconnect** when applicable.
+- **Config**: Opens directly on **Filter**, searching visible rows across **Session** (applies next turn), **Global** (writes `config.json`, applies after restart), and **Avatar** (writes `tui.json`, applies live). Use `Left`/`Right` to cycle options (`Enter`/`Space`/click also advances **Provider** and **Display**); activate other rows to edit or open a picker.
+- **Tools (`/tools`)**: Searchable checklist over the host tool catalog. `Enter`/`Space` toggles a tool for the current Session, `Enter` in **Search tools…** queries the host, and **Load more** pages results.
+- **Select model (`/model`)**: `Up`/`Down` selects a model (or **Custom model…**), `Left`/`Right` sets reasoning effort, and `Enter` applies to the current chat—also saving both defaults to `config.json` when connected with a versioned snapshot and no pending write. Drafts can still change model/effort offline.
+- **Resume chat (`/resume`)**: Opens on **Search…** to filter loaded chats by title, excerpt, ID, or directory (`Enter` queries the host). Includes **Show children**, **View alert**, **Load more**, and **Follow up in parent** (from a closed child).
+- **Alerts**: Select text inside Alerts to copy it; use `/copy` or code-block copy buttons for conversation text.
 
 ### Settings path picker
 
-Run `/cd` from the composer or press Enter on a path row in Config to browse the local filesystem. The picker starts at the saved folder or the parent of the saved file. The fallbacks are the conversation's working directory and your home folder.
-The picker reserves the available drawer height and uses one action bar. Its controls stay in place through loading, errors, and changes in the tree. Compact windows use shorter button labels.
+Run `/cd` from the composer or activate any path row in Config to browse the local filesystem (starting from the saved path, conversation working directory, or home folder). Controls stay fixed in one top action bar while listings load.
 
-| action | keyboard and mouse |
+| action | input |
 |---|---|
-| Navigate the tree | Up and Down move between rows. Left and Right collapse and expand a folder inline. Space toggles expansion. |
-| Open a folder or choose a file | Press Enter on the row or click it. |
-| Go Back or Forward | Press Alt+Left or Alt+Right. Opening a different folder after going Back replaces the forward history. |
-| Go to the parent or home folder | Activate the top `../` row or press Backspace anywhere in the tree. Use Alt+Home or click **Home** for your home folder. |
-| Filter or jump | Type in **Filter / Path** to match visible names, or paste an absolute path or `~/...` and press Enter to open a folder or choose a file. |
-| Choose a folder or clear a field | Use **Select this folder** for the open folder. Use **Clear** for optional paths. Clearing Avatar **Model** disables the avatar. |
+| Navigate and expand | `Up`/`Down` move rows; `Left`/`Right` collapse/expand folders inline; `Space` toggles expansion |
+| Open folder or pick file | `Enter` or click |
+| Folder history | `Alt+Left` / `Alt+Right` (Back / Forward) |
+| Parent or home | Activate `../`, press `Backspace` in the tree, or `Alt+Home` / **Home** |
+| Filter or jump | Type in **Filter / Path**, or paste an absolute/`~/...` path and press `Enter` |
+| Confirm or clear | **Select this folder** confirms the open folder; **Clear** clears optional fields (clearing Avatar **Model** disables the avatar) |
 
-With an empty name filter, the tree shows `../` whenever a parent exists. A newly opened folder selects the first real entry unless there is a saved highlight. An empty folder selects `../`.
-Folder pickers show files marked with `·` as previews. **Filter / Path** matches both file and folder names.
-File pickers show matching extensions by default. **All files** (Alt+A) reveals other files. File selection still checks the field's extensions. **Show dotfiles** (Alt+H) reveals hidden entries, as does a filter starting with `.`. Large listings show a truncation message. Browsing only reads local filesystem metadata. Confirming or pressing Esc returns to the composer or originating Config row.
+Folder pickers preview files marked with `·`. File pickers filter to matching extensions by default; `Alt+A` (**All files**) shows all files and `Alt+H` (**Show dotfiles**) reveals hidden entries. Browsing reads only local metadata and returns to the composer or originating Config row on confirm or `Esc`.
 
 ### Slash and omni-palette commands
 
-Type `/` at the start of the composer or press Ctrl+P to keep an existing draft.
-Each row shows the command name and a one-line description. An unavailable command shows its reason in the description column. The root lists these commands in order.
+Type `/` at composer start or press `Ctrl+P` to open the two-column command menu (unavailable actions explain why in the description column). Root commands in display order:
 
 | command | action |
 |---|---|
-| `/clear` (`/new`) | Start a new chat in the launch directory. |
-| `/resume` (`/sessions`) | Resume a previous chat. |
-| `/model` | Switch model and reasoning effort. |
-| `/config` (`/settings`) | Edit settings. |
-| `/tools` (`/permissions`, `/access`) | Manage allowed tools. |
-| `/avatar` | Configure the 3D character. |
-| `/status` | Show Session, connection, model, and usage details. |
-| `/compact` | Summarize the chat to free context. |
-| `/rewind` | Jump back to an earlier prompt. |
-| `/cd` | Open the working directory picker. |
-| `/copy` | Copy the last completed reply. |
-| `/search` | Find text in this chat. |
-| `/exit` (`/quit`) | Exit Galatea. Choose whether running work continues when prompted. |
+| `/clear` (`/new`) | Start a new chat in the launch directory (keeps existing chats running) |
+| `/resume` (`/sessions`) | Resume a previous chat |
+| `/model` | Switch model and reasoning effort |
+| `/config` (`/settings`) | Edit Session, Global, and Avatar settings |
+| `/tools` (`/permissions`, `/access`) | Manage allowed tools for the Session |
+| `/avatar` | Open Avatar settings in Config |
+| `/status` | Inspect Session, connection, model, and usage |
+| `/compact` | Summarize the chat to free context |
+| `/rewind` | Rewind or fork from an earlier prompt |
+| `/cd` | Open the working-directory picker |
+| `/copy` | Copy the last completed assistant Markdown reply (without reasoning or decoration) |
+| `/search` | Search text in the current chat |
+| `/exit` (`/quit`) | Leave Galatea (prompts when work is running) |
 
-Search for `rename`, `fork`, `warnings`, `stop`, `close`, `help`, `stop-host`, or `answer` for additional actions. The active avatar adds **Hide UI** or **Show UI**. Search for **Avatar: Display** to open the display setting.
-Shift+Tab or `permission-mode` advances an existing Session through default, accept edits, plan, and auto. Bypass requires explicit configuration.
+Search in `Ctrl+P` or `/` for secondary commands: `rename`, `fork`, `warnings`, `stop`, `close`, `help`, `stop-host`, `answer`, `permission-mode`, plus **Hide UI** / **Show UI**, **Avatar: Display**, **Avatar: Diagnostics**, and **Avatar: Reset camera** when an avatar is configured.
 
-A retained-text copy completes for its originating item even after switching Sessions. Reconnecting refreshes metadata against the connected host instance. Backend rules remain authoritative after selection, including controls for idle Sessions and Sessions another host runs. Read-only Status and Warnings remain usable offline.
-`/clear` preserves previous chats and running work.
-`/copy` copies committed agent Markdown without reasoning, tool output, or decoration, and reports
-absent, unfinished, or failed output without claiming success.
-Esc dismisses slash completion and keeps a nonempty query as literal draft text. A leading `!` opens local Shell input.
+Read-only Status and Alerts stay usable offline, and backend rules remain authoritative when executing any selected action.

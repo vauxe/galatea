@@ -1,0 +1,94 @@
+# Terminal and TUI architecture
+
+Galatea's terminal interface splits into two layers inside `Galatea.App`:
+
+- **`Galatea.Terminal`** (`src/Galatea.App/Terminal/`): Generic terminal UI runtime—raw-mode I/O, input decoding, grapheme-aware editing, layout, focus routing, differential frame output, and bounded subprocess output capture. Has no dependency on `Galatea.Agent`, `Galatea.Protocol`, or conversation policy.
+- **`Galatea.Tui`** (`src/Galatea.App/Tui/`): Interactive client state, panels, transcript formatting, and local shell integration. Depends only on `Galatea.Protocol`, `Galatea.Terminal`, and `Galatea.Avatar`—never on `Galatea.Agent`, storage, or transports. App injects typed backend operations and owns host lifetime.
+
+See [Terminal client](terminal-client.md) for user interactions, [Client protocol](client.md) for wire synchronization, [Avatar architecture](avatar-architecture.md) for the optional GPU worker, and `src/Galatea.App/Galatea.App.fsproj` for the authoritative file list and compile order.
+
+## MVU state and data flow
+
+`Galatea.Tui` follows Model–View–Update over one immutable `ClientSnapshot`, owned exclusively by the `UiApp` event loop:
+
+```text
+User input / backend notification
+               |
+    ClientTransition.update
+          /         \
+  new snapshot     effects (async I/O via injected ops)
+       |               |
+  TerminalClientView   +--> result events -> update
+       |
+  Terminal.UiApp -> UiLayout -> CellBuffer -> FrameOutput -> TerminalWriter
+```
+
+Start reading with `ClientTransition.update` and `TerminalClient.runWith` (or `UiApp` and `TextEditor` in `Galatea.Terminal`).
+
+- **Pure transitions (`ClientTransition.update event state`)**: Decides navigation, editing, admission, and response handling, returning `(updatedState, effects)` with no device, socket, or process access. Terminal dimensions are supplied only to `TerminalClientView.render` and `ClientPresentation.prepareReaderLayouts`.
+- **Explicit layout commits**: Frame preparation returns updated viewport and reader geometry committed via `ClientTransition.commitTerminal` and `commitReaders`. Layout commits run no reducer, emit no effects, and schedule no extra frames.
+- **Effect isolation**: `TerminalClientRuntime` runs side effects off-loop (host requests, local `!` commands, Git branch checks, `@` path searches, path-picker reads, clipboard writes, preference saves) and posts results back through `UiMailbox`.
+
+## State ownership and invariants
+
+| state | owner |
+|---|---|
+| Execution facts, committed message order, permissions, budgets | Host (clients hold synchronized display copies) |
+| Selected Session, active panel stack, pending requests, local shell processes | Client (`ClientSnapshot` and runtime) |
+| Message/shell drafts, cursor/selection/undo, scroll anchors, retained reads | Originating conversation or panel inside `ClientSnapshot` |
+
+Key invariants across `Galatea.Tui`:
+
+- **Record synchronization (`SessionRecords`, `RecordProjection`)**: Subscribes to the selected Session (or root selector before first turn), merges live `message`/`task` records with paged history, derives display `ClientItem`s and `Call`s via `RecordProjection`, and repairs gaps or rewinds from `head` changes per [Client protocol](client.md#synchronization). Provisional `delta` events append directly to the open step and are replaced cleanly by the committed assistant turn.
+- **Typed identities and origins**: Panel kinds, setting fields, focus keys (`PanelControlKey`), record IDs (`RecordId`), and operation keys use discriminated unions mapped to terminal widget keys only at presentation boundaries. Pending requests carry target, origin (composer vs shell share entry), and revision so late replies retire without overwriting newer state.
+- **Draft admission and recovery**: Sending captures conversation, draft revision, and text, clearing that revision on local acceptance. Global admission capacity spans all conversations and releases only on receipt or refusal. Failed or unconfirmed prompts restore into an empty composer or move into Alerts (`ClientFeedback`) without clobbering newer typing.
+- **Retained text reads (`ClientReads`)**: Full content reads (`record_text`) match on `(target, RetainedEntry { record; entry }, field)` and UTF-8 byte offsets to page large outputs and finish deferred copies even after switching Sessions.
+- **Panels and covered stack**: `ClientSnapshot` holds one active `PanelState` and a stack of covered panels preserving filters, editors, scroll, and `FocusReturn`. Opening `PathPicker` from Config covers Config; `/cd` opens it directly from the composer. `PathPicker` bounds listings to 512 entries per folder and 12 inline expansions, cancelling superseded reads in one dedicated worker.
+- **Settings writes**: Global `config.json` edits validate locally and submit one versioned write at a time, retiring stale reads on success while keeping edits open on failure. Avatar preferences (`model`, `display` in `tui.json`) save atomically off-loop and update `AvatarView` live.
+- **Generic tool presentation**: Tool items render host `summary` text through one generic argument/result formatter; no TUI code branches on tool names.
+
+## Event processing and transcript layout
+
+Events commit strictly in order on the `UiApp` loop:
+
+1. Decoded key batches apply focus, dismissal, and mode changes between keys, coalescing only adjacent plain grapheme insertions.
+2. Each event reconciles only affected conversations/controls, commits the new snapshot, and schedules effects (queueing synchronous effect results until all triggered effects are scheduled).
+3. `TerminalClientRuntime` uses `AfterUpdate` and `BeforeFrame` hooks to forward activity/sleep transitions to `AvatarView` and latch completed avatar frames without polling.
+4. Exiting a standalone client stops its host; exiting an attached client leaves the shared host running unless the user chooses **Stop tasks & exit** (or `/stop-host`). Local `!` commands always stop on client exit (via `UserShell` and `CommandProcess`, using `/usr/bin/setsid` process-group termination on Linux/WSL2 when available and process-tree fallback on macOS).
+
+`TerminalClientView` composes four layers: the optional full-terminal avatar backdrop, the top-aligned conversation transcript (or zero-state Braille oscilloscope), docked gates (`Question`, `Rewind`, `Rename`, `Close`, `Leave`) or bottom-sheet drawers replacing the composer, and the centered `Ui.scrimModal` overlay for `Ctrl+P`.
+
+- **Markdown and selections**: Markdig parses Markdown with source ranges at a 74-column prose measure with full-width code/diff/table blocks, syntax highlighting, rolling 4-line active `Reasoning`/`Tool` windows collapsing to 1-line summaries on completion, and expandable compacted seams excluded from copies. Source-based selections and scroll anchors survive appends and resizes independently of layout caches.
+- **Avatar scrims**: Occupied UI surfaces pass frosted scrim bounds to `CellBuffer.DimRect` (Chars/Braille) or to the graphics worker (Kitty/Sixel) so empty landing areas stay full brightness while overlaid text stays readable.
+
+## Terminal runtime (`Galatea.Terminal`)
+
+### Input decoding and pointer capture
+
+- `InputDecoder` consumes OSC, DCS, and Kitty graphics APC replies (`ESC _ G … ST`), emitting events only for recognized replies (`a=q`, DA1, `CSI 16 t`). `ESC` followed by any other printable byte (including `_` and `^`) decodes as `Alt+<key>`.
+- Ambiguous prefixes (`ESC`, `ESC [`, `ESC O`, `ESC _`) flush as `Esc`, `Alt+[`, `Alt+O`, or `Alt+_` after a 30 ms quiet period so subsequent keys are not swallowed.
+- Elements opt into right-button dragging via `Bindings.RightDrag`. Accepted drags capture that button across movement, redraw, and resize until release (or removal/covering of the control), suppressing `RightClick`; stationary releases invoke `RightClick`.
+
+### Event loop and mailbox (`UiApp`, `UiMailbox`)
+
+Each `UiApp.RunAsync` atomically claims exclusive ownership of the terminal device (`starting` -> `running` -> `stopping` -> `stopped`); concurrent calls fail, and already-cancelled tokens exit without touching the device. Cleanup always runs if `Start` was attempted, waiting for reader, writer, subscriptions, and cancellation callbacks before releasing ownership.
+
+- **Bounded admission (`UiMailbox`)**: Input and posted actions share an ordered queue. Input allows 32 batches and 1 MiB of accounted payload (2 bytes per UTF-16 code unit plus 64 bytes per event), pausing reads when full without dropping input. Oversized pastes wait for exclusive admission up to a 33 MiB hard cap (covering the 16 MiB paste limit), and device reads cap at 8,192 bytes.
+- **Posted actions**: Reserve 256 slots separate from input (`TryPost` returns `false` when full/closed; `Post` throws; `PostAsync` awaits capacity). Repaint, resize, and output-ready signals coalesce outside the queue and are checked between bounded input slices.
+- **Frame pacing and hooks**: `UiApp` coalesces invalidations on `frameInterval` (default 16 ms; `0` disables pacing) and draws nothing while idle. `AfterUpdate` runs after input/action/resize batches; `BeforeFrame` runs before frame composition; `FrameCompleted` reports monotonic write-completion timestamps.
+
+### Differential output and capability probing
+
+`TerminalWriter` serializes all startup, capability-query, frame, and cleanup bytes with at most one write in flight. While output is busy, input processing continues and marks state dirty for the next deadline. `TerminalPresentation` tracks the last successfully written baseline, repaint generation, and hit-test layout so partial writes never commit and stale deltas are rejected. `ITerminalDevice.Write` honors cancellation; cleanup closes incomplete escape sequences and restores modes within a 250 ms write budget, falling back to OS terminal restoration if blocked. Repeated glyphs can pre-validate segmentation via `PreparedGlyph`.
+
+At startup, `TerminalCapabilities` enters raw mode and the alternate screen, enables mouse, bracketed paste, and focus reporting, and runs one bounded capability probe before the first frame:
+
+| capability | when reported | fallback |
+|---|---|---|
+| foreground/background colors (`OSC 10/11`) | Derive dark/light semantic foregrounds on native canvas | Default canvas with named ANSI 16 semantic colors |
+| color depth | 24-bit TrueColor | 256-color or 16-color palette |
+| synchronized output (`DEC 2026`) | Wrap cell updates as one atomic write | Write changed cells directly |
+| enhanced keyboard reporting | Distinguish chords like `Shift+Enter` | Standard documented bindings |
+| color-scheme change notifications | Live light/dark palette updates | Keep startup colors until restart |
+
+Known-broken capabilities in specific terminals or multiplexers are disabled automatically, and all changed modes are restored on exit or fatal error. See [Testing](testing.md#client-acceptance) for terminal and client test coverage.

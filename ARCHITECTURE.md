@@ -1,167 +1,255 @@
 # Architecture
 
-Galatea is a single-user harness around a language model. It keeps the conversation, runs tools, gates their effects, and lets the user interrupt and steer the work.
-The model chooses its strategy and judges its progress. The harness supplies execution, context, permissions, and control.
-[Implementation status](docs/status.md) records where the running code differs from this design.
+Galatea is a single-user harness around a language model. The model chooses its strategy and judges progress; the harness owns conversation state, context limits, tool execution, permissions, and user control.
+
+See [Implementation status](docs/status.md) where running code differs from this design.
 
 ## Derivation
 
-Every mechanism traces to one of four facts and names the failure it prevents. A mechanism that cannot is removed.
+Every core mechanism traces to one of four facts and prevents a concrete failure. Mechanisms that do not belong outside the core.
 
 | fact | consequence |
 |---|---|
-| F1. The model is a stateless function from context to text and tool calls. Its window is finite, its calls cost money, and content can mislead it. | The harness owns the conversation, bounds the context, shows spend, and gates effects. |
-| F2. Only the harness acts. Many effects are irreversible and partly unobservable. | Record intent before an effect and its result after it. Never replay an effect automatically. |
-| F3. The user holds authority and has limited attention. | The user can interrupt and stop work at any time. Permission rules and `Auto` mode reduce prompts. |
-| F4. Processes crash, networks fail, and the world changes independently. | Persist the conversation. Recover interrupted effects as unknown. Retry only requests that provably did not start. |
+| F1. The model is a stateless function with a finite context window, metered calls, and untrusted inputs. | The harness owns the conversation, bounds context, tracks spend, and gates effects. |
+| F2. Only the harness acts; many side effects are irreversible and partly unobservable. | Record intent before acting and the result afterward. Never replay an effect automatically. |
+| F3. The user holds authority and has limited attention. | Allow interruption at any time; reduce prompt fatigue with permission rules and `Auto` mode. |
+| F4. Processes crash, networks fail, and external state drifts independently. | Persist every turn and task. Recover interrupted effects as unknown; retry only unstarted requests. |
 
-Product features that do not follow from these facts stay outside the core and depend on it, never the reverse.
-They include the terminal client, the avatar, shared hosts, MCP, Skills, and specific providers.
+Product features that build on these facts—the terminal client, avatar, shared hosts, MCP, Skills, and specific providers—stay outside the core and depend on it, never the reverse.
 
 ## Storage and compute
 
 ```text
-storage (source of truth)                    compute (one stateless host)
-  agent/agent.sqlite (WAL): messages,      Session loops and model requests
-    sessions, tasks                            running tool processes
-  agent/sessions/<id>/: attachments, saved     client connections and cancellation
-    results, task output files                 caches derivable from storage
++-------------------------------------+     +---------------------------------+
+| Interactive Client (TUI, N windows) |     | Headless Script (ScriptClient)  |
+|  MVU: Tui -> Terminal               |     |  stdin/stdout (Text or JSONL)   |
+|  Local: drafts, scroll, selection   |     +----------------+----------------+
+|  Optional: Avatar -> GPU Worker     |                      |
+|            (wgpu over Unix IPC)     |                      | InProcessTransport
++------------------+------------------+                      | (standalone host)
+                   | host.sock (UTF-8 NDJSON)                |
+                   v                                         v
++=============================================================================+
+|  GALATEA HOST  (1 instance per GALATEA_HOME, guarded by OS file lock)       |
+|                                                                             |
+|  +-----------------------------------------------------------------------+  |
+|  | App.Backend (AgentService, Projection, Presentation, Composition)     |  |
+|  +-----------------------------------+-----------------------------------+  |
+|                                      |                                      |
+|  +-----------------------------------v-----------------------------------+  |
+|  | Galatea.Agent Core  (Stateless compute: live handles & session loops) |  |
+|  |   Host <-> Loop / Context / Permissions / Classifier / Recovery       |  |
+|  +---------------+-------------------+-------------------+---------------+  |
+|                  |                   |                   |                  |
+|  +---------------v---------------+   |   +---------------v---------------+  |
+|  | App.Providers (ModelAdapter)  |   |   | App.Tools & Lifecycle Hooks   |  |
+|  |  anthropic / openai /         |   |   |  read, edit, write (SHA-256)  |  |
+|  |  openai-compat / chatgpt      |   |   |  shell (Sandbox), MCP, Skills |  |
+|  +---------------+---------------+   |   +---------------+---------------+  |
++==================|===================|===================|==================+
+                   | HTTPS Stream      | Store (R/W WAL)   | Subprocess / FS
+                   v                   |                   v
+      +-------------------------+      |      +-------------------------+
+      | External Model APIs     |      |      | Workspace & OS Sandbox  |
+      +-------------------------+      |      | (bubblewrap / Seatbelt) |
+                                       |      +-------------------------+
+                                       v
++=============================================================================+
+|  STORAGE  (Single Source of Truth, survives host crash or exit)             |
+|   - agent/agent.sqlite (WAL, split R/W conns, schema v4):                   |
+|       sessions, messages, tasks, trigram search index                       |
+|   - agent/sessions/<id>/: attachments, saved results, task output files     |
++=============================================================================+
 ```
 
-Storage holds everything needed to continue a Session: settings, messages, task records, task output, and spend.
-It holds no policy. A host holds only live handles: model streams, tool processes, sockets, and cancellation tokens.
-When the host exits or crashes, its live handles are lost. The store remains the source of truth.
+Storage holds everything needed to continue a Session: settings, messages, task records, task outputs, and spend. It holds no policy. The host holds only live handles (model streams, subprocesses, sockets, cancellation tokens) and loses them on exit or crash while storage remains authoritative.
 
-One host serves an application data directory. Shared and standalone hosts take the same operating-system lock before opening the store.
-The operating system releases it when the process exits. On startup, the host recovers every Session once. Running tasks become unknown and waiting or pending tasks become cancelled. The host never replays effects.
+One host serves each application data directory, guarded by an OS file lock that the kernel releases on process exit. On startup, the host recovers flagged Sessions once: running tasks become `Unknown`, waiting or pending tasks become `Cancelled`, and no effect is replayed.
 
 ## Model
 
 ```text
-Session ── settings (model, effort, working directory, tools, permission mode), spend, budget
-        ── head ──> Message ──parent──> Message ──parent──> …   (a tree; rewind and fork branch from an earlier message)
-Task     ── one tool invocation or child agent: pending | waiting | running | done, with an output file
+Session (settings, spend, budget)
+   |
+   +--> head ---> [M4: assistant] --parent--> [M3: tool] --parent--> [M2] --> [M1]
+                                                  ^
+Fork (new Session) ---------> [M5': new branch] --+
+Rewind (move head) ---------> moves head back to an earlier message (no replay)
+
+Task lifecycle & crash recovery (never auto-replay effects):
+   pending / waiting ----(host crash & restart)----> cancelled
+   running           ----(host crash & restart)----> unknown (report to model)
 ```
 
-A **Session** is one conversation with its settings. A child Session belongs to its parent and shares the parent's root.
-A **message** is user or agent input, an assistant turn, a tool result, a compaction summary, or a harness notice.
-Messages form a tree: the Session points at its head, and the active conversation is the walk from the head back to the latest summary.
-Rewind moves the head to an earlier message; fork creates a new Session whose head is that message. Neither replays tools.
-A **task** is one tool invocation or child agent. Its record holds the call, the permission state, the output file, and the outcome.
+A **Session** is one conversation with its settings; a child Session belongs to its parent and shares its root. A **message** is user or agent input, an assistant turn, a tool result, a compaction summary, or a harness notice.
 
-Session state is derived for display and never stored: idle, running, waiting for the user, or closed.
+Messages form a parent-linked tree. The Session points to its `head`, and the active conversation is the walk from `head` back to the latest summary. Rewind moves `head` to an earlier message; fork creates a new Session rooted at that prefix. Neither replays tools.
+
+A **task** represents one tool invocation or child agent, recording its call, permission state, output file, and outcome. Session display state (`idle`, `running`, `waiting`, or `closed`) is derived on demand and never stored.
 
 ## Loop
 
-A Session has at most one model step in flight. Tasks run independently in the background.
+Each Session has at most one model step in flight while tasks run asynchronously in the background.
 
-1. New input, a task notification, or a permission answer wakes the Session.
-2. If the budget is spent, the host appends a notice and stops.
-3. The step builds the request from the active conversation, a Session instruction snapshot, and ordered tools. Near the context window it first tries clearing old tool results from the request, then asks the model for a summary if more space is needed.
-4. The provider streams the turn. Rate-limit and overload failures that did not start retry with bounded backoff.
-5. The host appends the assistant turn, then decides each tool call: deny, ask the user, classify (`Auto`), or allow.
-6. Allowed calls become tasks. The host runs them in batches and records a result per call: the finished outcome or a handle naming the task and its output file.
-7. Input accepted during the step attaches at its end. A turn with calls starts another step. When a turn has no calls, a configured Stop hook can request a revision before the Session becomes idle.
-8. A task that finishes after its handle was recorded appends a notification and wakes the Session.
+```text
+      Wake (user input / task notification / permission answer)
+                            |
+                            v
+                 +---------------------+   spend >= budget
+                 |  1. Budget Check    | ------------------> [Notice, Idle]
+                 +----------+----------+
+                            | ok
+                            v
+                 +---------------------+
+                 |  2. Build Request   |  Active branch (head -> summary)
+                 |     (Context)       |  Microcompact old results / summarize
+                 +----------+----------+
+                            |
+                            v
+                 +---------------------+
+                 |  3. Model Stream    |  1 step in flight; retry if unstarted
+                 +----------+----------+  New user input queues until step end
+                            |
+                            v
+                 +---------------------+
+                 |  4. Persist Turn    |
+                 +----------+----------+
+                            |
+              +-------------+-------------+
+              | has tool calls            | no tool calls
+              v                           v
+  +-----------------------+   +-----------------------+
+  | 5. Permission Gate    |   | 6. Stop Hook (if set) |
+  |  Deny -> Plan -> Ask  |   +-----+-----------+-----+
+  |  -> Allow -> Mode/Auto|  revise |           | pass
+  +--+--------+--------+--+         |           v
+     |        |        |            |         [Idle]
+   deny      ask     allow          |
+     |        |        |            |
+     v        v        v            |
+ [Refuse] [Handle] [Batch /         |
+     |        |     Async*]         |
+     +--------+--------+            |
+              |                     |
+              v                     |
+   [Record results/handles          |
+    + attach queued input]          |
+              |                     |
+              +----------+----------+
+                         |
+                         v
+                  (Loop to Step 1)
 
-Interrupt stops the current model step. Background tasks continue until the model or user stops them, the Session closes, or the host exits.
-A permission prompt does not block the Session: the call's result is a handle, and approval starts the task.
-A shell call can return a handle immediately with `background: true`. In the final batch, shell waits up to three seconds before returning a handle.
-A child agent is a task that runs a child Session; its final answer is the task outcome.
-The host owns the lifecycle points for [user-configured hooks](docs/execution.md#lifecycle-hooks). App runs the configured commands.
-The host pins the tool-result cutoff in memory to preserve the request prefix across steps. Each cleared result points to its stored message ID.
-SQLite retains the conversation and its tool results for rewind and read-only inspection through [`session_history`](docs/agent.md#session-history).
-[Agent core](docs/agent.md) defines the exact contracts.
+* Async tasks finish independently and wake the Session; slots gate leaf tools only.
+```
+
+1. New input, a task notification, or a prompt answer wakes the Session.
+2. If recorded spend has reached the budget, the host appends a notice and stops.
+3. The step builds a request from the active branch, a frozen instruction snapshot, and ordered tool specs. Near the context window, it first microcompacts old tool results from the request, then asks the model for a summary if more room is needed.
+4. The provider streams the turn. Unstarted rate-limit and overload failures retry with bounded backoff.
+5. The host persists the assistant turn, then decides each tool call: deny, ask the user, classify (`Auto`), or allow.
+6. Allowed calls become tasks executed in batches, recording either a finished outcome or a handle naming the task and its output file.
+7. Input received during the step queues and attaches at the end so tool-call pairing stays intact. Turns with tool calls start another step; turns without calls check any configured `Stop` hook before going idle.
+8. Tasks that finish after returning a handle append a notification and wake the Session.
+
+Interrupt stops only the active model step; background tasks keep running until stopped, the Session closes, or the host exits. Permission prompts do not block the loop: the call returns a handle and approval starts the task. Shell calls return a handle immediately with `background: true` and wait up to three seconds in the final batch before moving to the background. Child agents run as tasks backed by child Sessions whose final answer becomes the task outcome.
+
+Microcompaction pins its cutoff in memory to preserve the model request prefix across steps, leaving placeholders that point to original SQLite message IDs for read-only inspection via [`session_history`](docs/agent.md#session-history). [Agent core](docs/agent.md) defines the exact contracts.
 
 ## Permissions
 
-Tools declare what they do: read, edit, execute, sandboxed execute, agent, harness, or external.
-Rules from user and host configuration allow, ask, or deny a tool or a tool with a path or command pattern.
-The decision order is deny rules, the Plan restriction, ask rules, allow rules, then the permission mode's default.
-Deny applies in every mode. `Plan` never permits edits or commands. `Auto` sends each undecided call to one classifier request; a block or a classifier failure asks the user.
-Project files cannot grant authority. Tool output and file contents are evidence, never permission.
+Tools declare a kind (`read`, `edit`, `execute`, `sandboxed`, `agent`, `harness`, or `external`). Rules in user configuration allow, ask, or deny a tool or a tool with a path or command pattern.
 
-The agent shell requires the [OS workspace write sandbox](docs/execution.md#workspace-write-sandbox). Its commands run without a prompt except in `Plan` mode or under a rule.
-By default, file tools may edit files inside the working directory after resolving links and checking protected paths.
+Decision order is: deny rules, `Plan` restrictions, ask rules, allow rules, then the mode's default. Deny applies in every mode. `Plan` never allows edits or commands. `Auto` sends undecided calls to one classifier request and falls back to asking on a block or error. Project files cannot grant authority, and tool or file output is always evidence rather than permission.
+
+The agent shell requires the [OS workspace write sandbox](docs/execution.md#workspace-write-sandbox) and runs without prompting except under `Plan` or an explicit rule. By default, file tools can edit inside the working directory after resolving links and excluding protected paths.
 
 ## Clients
 
-Clients submit messages and controls and present the results. The terminal client and the script interface are client forms.
-An interactive launch attaches to the background host of the application data directory and starts it when none runs, as Claude Code does for background sessions.
-That host outlives the terminal, accepts a bounded number of attached clients over a private Unix socket, and exits after an idle period with no clients and no active Sessions.
-Leaving a client with running work asks whether to keep the work or stop it. Attached clients see the same conversation; each keeps its own drafts and view.
-A script runs a headless host in its own process; exiting waits for accepted work and then stops it.
-The shared host publishes its private endpoint in the application data directory. Attached clients share its Session state and receive its live notifications.
-Each client owns its drafts, selection, and scroll position. A disconnected client keeps unsent drafts and cannot claim that input was accepted.
-[Client protocol](docs/client.md) defines the wire messages.
+Clients submit messages and controls and render results. Both the interactive terminal client and headless script mode speak the same [client protocol](docs/client.md).
+
+An interactive launch attaches to the background host for the data directory over a private Unix socket, starting it if needed. That host outlives the terminal, accepts a bounded number of concurrent clients, and exits after an idle period with no clients and no active Sessions. Leaving a client while work is running asks whether to keep it running or stop it. Attached clients share Session state and live notifications while keeping their own drafts, selections, and scroll positions. A script runs a standalone in-process host that drains accepted model steps on EOF before stopping.
 
 ## Persistence and recovery
 
-SQLite in WAL mode holds three tables: Sessions, messages, and tasks. Files live under each Session's directory.
-A user message is committed before its receipt is confirmed. A client message ID makes redelivery idempotent.
-Input accepted while a model step runs is stored as queued and attached at the step's end, so provider tool-call pairing stays intact.
-Nothing is deleted automatically; only an explicit delete removes a Session.
-Backup and restore copy the database and Session directories while no host has the store open.
+SQLite in WAL mode stores Sessions, messages (plus a trigram search index), and tasks; large files live under each Session's directory. User messages commit before confirmation, with client message IDs making redelivery idempotent. Nothing is deleted automatically until explicit deletion. Backup and restore require no host to have the store open.
 
-A task is recorded before it starts and settled when it ends.
-Interruption between those writes leaves an unknown outcome, which recovery reports to the model instead of replaying.
-Late results cannot rewrite a recorded outcome.
+Every task is recorded before execution and settled on completion. A crash between those writes leaves an `Unknown` outcome that recovery reports to the model instead of replaying, and late results cannot overwrite a settled outcome.
 
 ## Spend and limits
 
-Budget is post-hoc accounting: a Session whose recorded spend reaches its budget starts no new model step. One step can overshoot.
-Children charge their root. Spend is not an exact provider bill.
-Fixed limits protect memory, context, and processes: host task concurrency, child depth, inline result size, response sizes, and client queues.
-There are no count limits that protect no resource.
+Budgets are post-hoc: once recorded spend reaches the budget, no new step starts, though one in-flight step can overshoot. Child spend charges the root Session. Spend is an accounting estimate rather than an exact provider invoice. Fixed bounds protect memory, context, processes, and client queues.
 
 ## Responsibilities and dependencies
 
-`Galatea.Agent` is the core. `Galatea.App` supplies providers, tools, configuration, transports, and the clients, and depends on the core.
-Compile-time dependencies point inward:
+`Galatea.Agent` is the core; `Galatea.App` supplies providers, tools, configuration, transports, and clients. Compile-time dependencies point strictly inward:
 
 ```text
-Galatea.App -> Galatea.Agent
-App.Tui -> App.Protocol
-App.Tui -> App.Terminal
-App.Tui -> App.Avatar
++-----------------------------------------------------------------------------+
+| Galatea.App  (CLI entry, adapters, transports, protocol, UI)                |
+|                                                                             |
+|  +-----------------------------------------------------------------------+  |
+|  | Program / Supervisor / Config / ScriptClient / Maintenance            |  |
+|  +--------------+----------------------------------------+---------------+  |
+|                 |                                        |                  |
+|                 v                                        v                  |
+|  +-----------------------------+         +-------------------------------+  |
+|  | App.Tui (MVU state & views) |         | Backend (AgentBackend,        |  |
+|  |    |         |          |   |         |  Projection, Composition)     |  |
+|  |    v         v          |   |         |    |          |           |   |  |
+|  | Terminal   Avatar       |   |         |    v          v           v   |  |
+|  | (generic)  (wgpu)       |   |         | Transport  Providers    Tools |  |
+|  +-------------------------|---+         +----|----------+-----------|---+  |
+|                            |                  |          |           |      |
+|                            v                  v          |           |      |
+|             +------------------------------------+       |           |      |
+|             | App.Protocol (wire types & codecs) |       |           |      |
+|             +------------------------------------+       |           |      |
+|               (Tui has no dependency on Agent)           |           |      |
++----------------------------------------------------------|-----------|------+
+                            compile-time dep (inward only) v           v
++-----------------------------------------------------------------------------+
+| Galatea.Agent  (Core engine, zero dependency on App)                        |
+|  Pure logic : Types, Context, Permissions, Transcript, Classifier,          |
+|               HostState, Loop, SessionHistory, Recovery.plan                |
+|  Effects    : Host (runtime loops/handles), Store (SQLite WAL), Backup      |
++-----------------------------------------------------------------------------+
 ```
 
 | source path | responsibility |
 |---|---|
-| `src/Galatea.Agent` | Core types, context and permission rules, store, recovery, backup, the Session loop, and the host |
-| `src/Galatea.App/Common` | JSON, text, bounded I/O, local paths, application data directory, and subprocesses |
-| `src/Galatea.App/Media` | Image type detection and image preparation |
-| `src/Galatea.App/Providers` | Provider kinds, model adapters, capability catalog, and ChatGPT credentials |
-| `src/Galatea.App/Tools` | File tools, sandboxed shell execution, lifecycle hook execution, MCP mounts and tool translation, and Skills |
+| `src/Galatea.Agent` | Core types, context and permission rules, store, recovery, backup, Session loop, and host |
+| `src/Galatea.App/Common` | JSON, text, bounded I/O and line framing, local paths, data directory, and subprocesses |
+| `src/Galatea.App/Media` | Image detection and preparation |
+| `src/Galatea.App/Providers` | Provider kinds, model adapters, capability catalog, and ChatGPT OAuth credentials |
+| `src/Galatea.App/Tools` | File tools, sandboxed shell, lifecycle hooks, MCP mounts, and Skills |
 | `src/Galatea.App/Transport` | Host discovery, Unix socket NDJSON, and in-process client connections |
 | `src/Galatea.App/Backend` | Client protocol on the core host: projection, presentation, and composition |
-| `src/Galatea.App` | Configuration and settings, maintenance and authentication commands, script client, host supervision, and program entry |
-| `src/Galatea.App/Protocol` | Client wire types, codecs, and bounded framing |
-| `src/Galatea.App/Terminal` | Input, editing, layout, cell drawing, frame output, and bounded output capture |
-| `src/Galatea.App/Tui` | Client state, conversation presentation, and interaction |
-| `src/Galatea.App/Avatar` | Optional character assets, animation, GPU rendering, and renderer process ownership |
+| `src/Galatea.App` | Configuration, settings, maintenance, auth commands, script client, host supervision, and CLI entry |
+| `src/Galatea.App/Protocol` | Client wire types and JSON codecs |
+| `src/Galatea.App/Terminal` | Input decoding, editing, layout, cell drawing, frame output, and bounded output capture |
+| `src/Galatea.App/Tui` | MVU client state, conversation presentation, and panels |
+| `src/Galatea.App/Avatar` | Optional PMX assets, animation, GPU rendering, and renderer worker ownership |
 
-App delegates MCP protocol handling to ModelContextProtocol.Core and ChatGPT OIDC signature and token validation to Microsoft.IdentityModel.JsonWebTokens.
-App owns mount configuration, transport resource limits, and the OIDC checks specific to the ChatGPT registration.
+App delegates MCP wire handling to `ModelContextProtocol.Core` and ChatGPT OIDC JWT verification to `Microsoft.IdentityModel.JsonWebTokens`, while owning mount config, resource bounds, and ChatGPT registration checks.
 
-The core has no dependency on App. Its decisions are pure modules (`Context`, `Permissions`, `Loop`, `HostState`, `Recovery.plan`); the `Host` and `Store` types own the effects.
-Terminal has no client-protocol or conversation dependencies. Tui uses Protocol values and Terminal primitives without reaching the core.
-[Client architecture](src/Galatea.App/Tui/README.md) owns client state and rendering; [Terminal avatar](docs/avatar.md) owns the renderer.
-Add an assembly only for an independent consumer, packaging requirement, or dependency constraint that justifies its cost.
+`Galatea.Agent` has no dependency on App: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `HostState`, `Recovery.plan`), while `Host` and `Store` own effects. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol`, `Terminal`, and `Avatar` without reaching `Galatea.Agent`. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
+
+### Startup path
+
+`Program` routes CLI commands and owns foreground shutdown signals. Interactive launches, `attach`, `list`, and `delete` find or start the background host via `Supervisor` (`Galatea.App.Transport`) and attach over `SocketClientConnection`. `host` runs `AgentBackend.start` over `SocketInput` under `supervisor.lock`, while redirected `galatea` runs `AgentBackend.standalone` over `InProcessTransport` with `ScriptClient`. `AgentBackend` loads config, wires providers and tools through `Composition`, opens `Store`, runs startup recovery, and serves requests via `AgentService`, `BackendProjection`, and `BackendPresentation`. See `src/Galatea.App/Galatea.App.fsproj` for compile order.
 
 ## Guarantees and limits
 
-| boundary | supported property | limit |
+| boundary | guarantee | limit |
 |---|---|---|
-| admission | Acknowledged input has a committed identity and payload. | Requires intact storage. |
-| history | Messages distinguish requests, results, and sources. | History does not describe unobserved external changes. |
-| host lifetime | One host serves a data directory. A crash releases its lock and startup settles interrupted work. | Clients reconnect to the shared host. |
-| interrupt and stop | The current step stops; stopped tasks receive cancellation. | External effects and physical termination remain tool-specific. |
-| recovery | Interrupted work is settled as unknown or cancelled. | Unknown effects require observation, not replay. |
-| budget | No new step starts after spend reaches the budget. | One step can exceed it. |
+| admission | Confirmed input has a committed ID and payload. | Requires intact storage. |
+| history | Messages distinguish requests, results, and sources. | Does not capture unobserved external changes. |
+| host lifetime | One host per data directory; crash releases lock and startup settles interrupted work. | Clients must reconnect after host restart. |
+| interrupt and stop | Active model step stops; stopped tasks receive cancellation. | Physical termination of external effects is tool-specific. |
+| recovery | Interrupted work settles as `Unknown` or `Cancelled`. | Unknown effects require observation, not replay. |
+| budget | No new step starts once spend reaches the budget. | One step can overshoot. |
 
 ## Evolution
 
-Add a mechanism only for a named requirement with a concrete failure and an acceptance test.
-Prefer an existing provider, tool, or execution-environment capability before adding harness policy.
-Delete strategies and switches that no longer improve measured outcomes.
+Add mechanisms only for concrete requirements backed by a named failure mode and acceptance test. Prefer existing provider, tool, or OS capabilities over new harness policy, and delete strategies that no longer improve measured outcomes.

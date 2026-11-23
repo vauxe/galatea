@@ -1,199 +1,111 @@
 # Providers
 
-A model adapter turns one model request into one assistant turn and streams text as it arrives.
-`ProviderScope` creates adapters for the configured provider. Each Session's settings select the model and reasoning effort.
-[Configuration](configuration.md#model-providers) defines the model fields; [Agent core](agent.md#loop) defines how the host uses turns and failures.
+A model adapter translates one `ModelRequest` into one `AssistantTurn` while streaming output as it arrives. `ProviderScope` builds adapters for the configured provider; each Session supplies its model ID and reasoning effort.
+
+See [Configuration](configuration.md#model-providers) for `config.json` fields and [Agent core](agent.md#loop) for how the host retries errors and commits turns.
 
 ## Adapter contract
 
 ```fsharp
 type ModelAdapter =
-    { stream: ModelRequest -> (Delta -> unit) -> CancellationToken -> Task<Result<AssistantTurn, ProviderError>> }
+    { stream: ModelRequest -> (bool -> string -> unit) -> CancellationToken -> Task<Result<AssistantTurn, ProviderError>> }
 ```
 
-A `ModelRequest` holds the Session settings, the instruction prefix, the offered tool specs, and the active path of messages.
-An `AssistantTurn` holds the model name, text parts, tool calls, visible reasoning, opaque replay data (`native`), usage, and a stop reason.
+The streaming callback takes `(isReasoning: bool) (text: string)`. `ModelRequest` carries Session settings, the instruction prefix, offered tool specs, and the active message path. `AssistantTurn` returns:
 
 | field | contract |
 |---|---|
-| calls | Each call has a provider identity, a tool name, and arguments that are one JSON object; an empty argument string means no arguments. A repeated identity in one turn, invalid JSON, or a truncated trailing call is not accepted. |
-| reasoning | Display text from reasoning summaries, `thinking` blocks, or Chat Completions `reasoning_content`. It never contains opaque replay data. |
-| native | The producing provider kind and model plus dialect data: Responses output items, Messages content blocks (including signed `thinking` and `redacted_thinking`), or Chat Completions reasoning. It is replayed only to the same provider kind and model; data this build cannot read is ignored. |
-| usage | `input` counts every input token, including cached ones; `cacheRead` and `cacheWrite` are subsets of it; `output` counts generated tokens. Unreported fields are zero. |
-| stop | `Natural`, `ToolUse`, `OutputLimit`, `ContextLimit`, or `Other` with the provider's raw value. |
+| `calls` | Each call has a provider ID, tool name, and one JSON object of arguments (empty string means `{}`). Duplicate IDs in one turn, invalid JSON, or truncated trailing calls are rejected. |
+| `reasoning` | Visible display text from reasoning summaries, `thinking` blocks, or `reasoning_content`. Never contains opaque replay data. |
+| `native` | Provider kind, model name, and opaque dialect replay data (Responses output items, Messages content blocks including signed/redacted thinking, or Chat Completions reasoning). Replayed only to the same provider kind and model; unreadable payloads are ignored. |
+| `usage` | `input` counts all input tokens (with `cacheRead` and `cacheWrite` as subsets); `output` counts generated tokens. Unreported fields default to zero. |
+| `stop` | `Natural`, `ToolUse`, `OutputLimit`, `ContextLimit`, or `Other` carrying the provider's raw stop reason. |
 
 ### Failures
 
-A `ProviderError` has a kind, a bounded message, whether generation may have started, and an optional retry delay from the provider.
-Generation counts as started once the stream shows output; transport failures after submission count as started unless the provider confirms a rejection.
+`ProviderError` carries a `kind`, bounded diagnostic message, whether generation may have `started`, and an optional provider `retryAfter` delay.
+
+`started` becomes `true` once the adapter receives HTTP 2xx headers or streams output. Transport or I/O failures before 2xx headers leave `started = false`, so the host may retry them.
 
 | kind | classification |
 |---|---|
-| `ContextLimit` | `context_length_exceeded`, "prompt is too long", HTTP 413, or `request_too_large`. Never started, so the host compacts once and retries. |
-| `Authentication` | HTTP 401 or 403, authentication or permission errors, and rejected ChatGPT grants. |
+| `ContextLimit` | `context_length_exceeded`, "prompt is too long", HTTP 413, or `request_too_large`. Always `started = false`; host compacts once and retries. |
+| `Authentication` | HTTP 401/403, auth or permission errors, and rejected ChatGPT grants. |
 | `RateLimit` | HTTP 429, `rate_limit_error`, `rate_limit_exceeded`, or `slow_down`. |
-| `Unavailable` | HTTP 408, 425, or 5xx, overload and server errors, and temporarily unavailable subscription services. |
-| `InvalidRequest` | Other 4xx responses and invalid requests. |
-| `Other` | Quota and billing exhaustion (waiting does not restore credit) and anything unclassified. |
+| `Unavailable` | HTTP 408, 425, 5xx, overload/server errors, and transient subscription service outages. |
+| `InvalidRequest` | Other 4xx errors and malformed requests. |
+| `Other` | Quota/billing exhaustion and unclassified errors. |
 
-The host retries only `RateLimit` and `Unavailable` failures that did not start.
-OpenAI request IDs come from `x-request-id` and Messages IDs from `request-id`, falling back to the error body; they appear in the message for diagnosis.
-A ChatGPT usage-limit error points to ChatGPT usage settings and assumes no reset delay.
+The host retries only unstarted `RateLimit` and `Unavailable` errors. OpenAI request IDs are read from `x-request-id` and Anthropic IDs from `request-id`, taking header precedence over error-body `request_id` (stream errors prefer the event's `request_id` with the header as fallback). Malformed or missing IDs never alter error classification.
 
 ### Images
 
-An `Image` part refers to a Session file. The adapter reads each image the request presents once and sends native image blocks when the model accepts images.
-The bundled catalog decides image support and original detail for OpenAI models on the default endpoint; other endpoints assume support.
-An unreadable image becomes a short note in the request instead of failing it.
+`Image` parts reference Session files. The adapter reads each referenced image once and sends native image blocks when supported. For OpenAI models on the default endpoint, image support and detail come from the bundled model catalog; other endpoints assume image support. Unreadable images degrade to a short text note instead of failing the request.
 
 ## Dialects
 
-A **dialect** is a provider's request and response format.
-Built-in adapters support the following formats.
-Additional adapters implement the same `ModelAdapter` contract.
+A **dialect** is a provider's wire format. All built-in dialects use HTTP SSE streaming, and the core never branches on provider names.
 
-| `model.kind` | dialect | credential | intended use |
+| `model.kind` | dialect | credential | typical use |
 |---|---|---|---|
 | `anthropic` | Anthropic Messages | API key | Anthropic models and Messages-compatible endpoints |
 | `openai` | OpenAI Responses | API key | OpenAI models and Responses-compatible endpoints |
-| `openai-compat` | OpenAI-compatible Chat Completions | API key | Chat Completions endpoints, including DeepSeek and local model servers |
-| `chatgpt` | OpenAI Responses | Galatea SIWC registration | Eligible requests using the user's ChatGPT plan |
+| `openai-compat` | OpenAI-compatible Chat Completions | API key | DeepSeek, local servers, and Chat Completions endpoints |
+| `chatgpt` | OpenAI Responses (SIWC) | ChatGPT registration | Eligible requests on the user's ChatGPT plan |
 
-`model.kind` selects the protocol, and `base_url` selects the endpoint. A fresh configuration has no `model` object. The host serves clients and settings during setup. Inference requires a configured provider.
+### Dialect comparison
 
-The subscription adapter uses Sign in with ChatGPT (SIWC) with explicit ChatGPT plan permission.
-It sends namespaced tools and instructions as developer input items.
-It uses HTTP streaming on the public Responses endpoint.
-The [SIWC contract](https://developers.openai.com/siwc/token-sharing-open-source) defines registration, permission, and inference requirements.
-
-App configures each adapter's native capabilities. The core consumes only `AssistantTurn` and `ProviderError` and does not branch on provider names.
-
-| capability | OpenAI Responses | ChatGPT plan | Messages | OpenAI Chat Completions |
+| capability | OpenAI Responses | ChatGPT plan | Anthropic Messages | Chat Completions |
 |---|---|---|---|---|
-| reasoning replay | Requests use `store=false` and request encrypted reasoning for same-model replay. Current tool loops preserve reasoning. | The same replay rules apply. The adapter preserves replayable native item identities. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking uses same-model replay. | Nonempty `reasoning_content` replays for the same provider kind and model. |
-| reasoning summary | Requests select `reasoning.summary: "auto"`. The adapter streams summary deltas to the sink. | The same rules apply. | The adapter streams and retains returned `thinking` text as visible reasoning. | The adapter streams and retains optional `reasoning_content`. |
-| prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter marks the last declared tool, nonempty system content, and the last cacheable conversation block with ephemeral breakpoints. Thinking and empty text never receive cache markers. | Caching is automatic where the endpoint supports it. |
-| multiple tool calls | Requests send `parallel_tool_calls: true`; the host runs the calls as tasks. | The same rules apply. | Requests allow multiple tool calls. | The endpoint applies its default parallel call policy. |
-| strict tool schema | The adapter enables strict mode when the declared schema qualifies. | The same rules apply. | The adapter enables strict mode when the declared schema qualifies. | Off (best-effort schemas). |
+| reasoning replay | `store=false` with encrypted reasoning for same-model replay | Same, preserving replayable native item IDs | Replays `NativeData.MessagesContent` for matching kind and model | Replays nonempty `reasoning_content` for matching kind and model |
+| reasoning summary | `reasoning.summary: "auto"` streamed as reasoning deltas | Same | Streams returned `thinking` blocks | Streams optional `reasoning_content` |
+| reasoning effort | Sent when configured | Same | Sent via `output_config.effort` when configured | Sent via `reasoning_effort` when configured |
+| prompt caching | Automatic; `prompt_cache_key` hashes Session identity | Same | Ephemeral cache breakpoints on last tool, nonempty system block, and last cacheable turn block (never on thinking or empty text) | Automatic if endpoint supports it |
+| parallel tool calls | `parallel_tool_calls: true` | Same | Allowed | Endpoint default |
+| strict tool schema | Enabled per qualifying tool | Same | Enabled in declaration order within Messages limits | Off (best effort) |
 
-OpenAI strict eligibility also checks total properties, nesting depth, enum counts, and string budgets.
-An oversized schema keeps its declared contract and uses non-strict generation.
-These OpenAI limits do not constrain Messages schemas.
-Messages strict schemas permit optional properties without converting them to required nullable properties.
-Messages enables strict mode in declaration order, within request limits of 20 strict tools, 24 optional parameters, and 16 union parameters.
-Counts include nested schemas and accumulate only for strict tools.
-A tool that exceeds a remaining limit stays non-strict with its original schema.
-See the [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
+### Strict tool schemas
 
-Chat Completions sends `system` instructions, `max_tokens`, and `reasoning_effort` when set.
-The adapter reads `reasoning_content` on full assistant messages and streaming deltas. It replays nonempty native reasoning from a matching turn on its assistant message.
+Strict publication uses a conservative keyword allowlist without rewriting tool parameters; unsupported constructs or open objects stay best-effort:
 
-The store keeps the complete conversation, including replay data.
+- **OpenAI Responses / ChatGPT**: Checks total properties, nesting depth, enum counts, and string budgets per the [OpenAI schema subset](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas). Oversized schemas fall back to non-strict mode unchanged.
+- **Anthropic Messages**: Allows optional properties without making them required-nullable, excludes unsupported numeric/array/string bounds, and enables strict mode in declaration order up to 20 strict tools, 24 optional parameters, and 16 union parameters per request (including nested schemas). Tools past a budget stay non-strict unchanged. See [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
 
-[Configuration](configuration.md#model-providers) defines accepted model fields.
+### ChatGPT OAuth and credentials
 
-The host shares one ChatGPT credential source per selected registration file.
-Every adapter of that provider uses that source.
-Each source binds the issued client ID and verified subject at activation.
-Changing either identity requires restarting the host.
+The `chatgpt` provider implements [Sign in with ChatGPT (SIWC)](https://developers.openai.com/siwc/token-sharing-open-source) with OAuth authorization-code + PKCE, state, and OIDC nonce verification:
 
-Galatea owns the OAuth authorization-code flow with PKCE, state, and an OIDC nonce.
-Galatea uses Microsoft.IdentityModel.JsonWebTokens to validate the ID token against the ChatGPT JWKS before saving a registration or accepting a new identity token during refresh.
-It requires one matching signing key for the token's key ID, rejects critical headers, and accepts RS256 with RSA keys of at least 2,048 bits or ES256 with P-256 keys.
-Validation checks the issuer, registered client audience, authorized party, subject, and the expected nonce during interactive sign-in. Expiry, not-before, and issued-at checks allow five seconds of clock tolerance.
-Authentication metadata in access tokens remains opaque.
-A valid sign-in without `chatgpt.tokens.use.direct` cannot authorize inference.
-A malformed, disconnected, or idle loopback connection does not end the pending sign-in.
-A validated callback remains accepted if the browser disconnects before receiving its reply.
-User cancellation and the overall sign-in deadline still stop the listener.
+- **Shared source**: One credential source per registration file is shared across adapters and binds the issued client ID and verified subject at activation; changing either requires restarting the host.
+- **ID token validation**: Uses `Microsoft.IdentityModel.JsonWebTokens` against ChatGPT's JWKS before saving or refreshing, requiring one matching key ID, no critical headers, RS256 (≥ 2,048-bit RSA) or ES256 (P-256), and valid issuer, audience, authorized party, subject, nonce, and timestamps (5-second clock tolerance). Access-token contents remain opaque, and inference requires the `chatgpt.tokens.use.direct` scope.
+- **Loopback listener**: Ignores malformed or idle loopback connections during login and still accepts a validated callback if the browser closes early, while respecting user cancellation and the 5-minute deadline.
+- **File permissions and refresh safety**: Credential files, temp files, and sidecars use owner-only Unix permissions and reject group/world-writable directories. A sidecar lock serializes reads, refreshes, and atomic writes across processes. Once a refresh-token exchange begins, it runs to completion independent of caller cancellation, guarded by a refresh journal so an uncertain exchange is never reused (pre-send failures clean up the journal so the next request can retry). Terminal refresh errors clear tokens while preserving the registration; uncertain exchanges require re-login via `galatea auth login`.
+- **Sign-out**: Attempts remote session revocation before clearing local tokens, retains client ID and host identity, and reports unconfirmed remote revocation. Separate registration files stay independent even for the same email.
 
-Credential files are created with owner-only Unix permissions. Reads reject permissions granted to other accounts.
-Writes reject directories that other untrusted users can modify.
-Temporary files and authentication sidecars follow the same creation rules.
+### Dialect-specific behavior
 
-A stable sidecar lock serializes credential reads, refreshes, and atomic writes across Galatea processes.
-Once a rotating grant starts, its bounded exchange and save finish independently of request cancellation.
-A refresh journal prevents reuse after an uncertain exchange or failed save.
-A refresh that fails before its form body is sent, such as a name-resolution, connection, or pre-send cancellation failure, removes the journal; the next request can retry the refresh.
-Terminal refresh errors clear tokens while preserving the registration.
-Temporary explicit refusals preserve credentials; uncertain rotation requires explicit sign-in recovery.
-
-Sign-out attempts renewable-session revocation before clearing local tokens.
-It retains the issued client ID, identity mapping, and host identifier.
-Unconfirmed remote revocation is reported explicitly.
-Account files remain separate, including registrations with the same email address.
-[ChatGPT plan](configuration.md#chatgpt-plan) explains selection and recovery.
-
-Subscription function declarations use the `functions` namespace.
-Returned calls must use that namespace or omit it.
-The adapter preserves local tool names and rejects other namespaces.
-Empty tool declarations and top-level tools and instructions are omitted.
-API-key Responses uses flat tools and developer instructions in input.
-
-All three dialects use the same HTTP SSE transport.
-OpenAI Responses requests use `store=false` and `stream=true`. Each request renders its input from the full active history supplied by the host.
-
-ChatGPT plan inference succeeds only after a `response.completed` event.
-An incomplete response, plain JSON reply, or interrupted stream cannot establish subscription success.
-Subscription errors preserve their code and parameter when supplied.
-HTTP errors retain status, bounded response details, and request ID when available.
-
-A usage-limit error directs the user to ChatGPT usage settings.
-A subscription usage-limit error carries no assumed reset delay, including when its HTTP status is 429.
-Temporary subscription usage or account lookup failures retain a supplied retry delay without inventing a default.
-A subscription 401 requires account or permission diagnosis; it does not automatically rotate credentials or switch billing.
-
-OpenAI uses `x-request-id`; Messages uses `request-id`.
-The HTTP header takes precedence over the error body's `request_id`.
-Stream errors retain their event's `request_id`, with the HTTP header as a fallback.
-Malformed or absent request IDs do not change error classification.
-
-OpenAI Chat Completions uses developer instructions and `max_completion_tokens`.
-The [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) defines the modern fields.
-Model-specific tool support still applies. GPT-6 Astra and GPT-6.1 Sol require Responses for function calling, as the [function-calling guide](https://developers.openai.com/api/docs/guides/function-calling) specifies.
-
-Strict publication uses a conservative allowlist of schema keywords without rewriting tool parameters.
-Unsupported composition and open objects keep best-effort mode.
-Messages additionally excludes numeric bounds and unsupported array or string constraints.
-The [OpenAI schema subset](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas)
-and [Messages schema subset](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations) define their different constraints.
-
-Messages omits `thinking` in requests and leaves thinking generation policy to the selected model while streaming and retaining returned `thinking` and `redacted_thinking` blocks.
-The [thinking contract](https://platform.claude.com/docs/en/build-with-claude/thinking) defines model-dependent behavior.
-Messages requests select API version `2026-10-21` and omit the removed sampling parameters.
-The [version migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21) defines this contract.
-
-Messages publishes client tools only.
-The adapter rejects `pause_turn`, which requires a server-tool continuation contract.
-It does not interpret that response as a token limit or append automatic repair guidance.
-The [stop-reason contract](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) distinguishes these outcomes.
+- **OpenAI Responses**: Sends `store=false` and `stream=true`, rendering the full active history on every call. API-key Responses uses flat tools and developer instructions.
+- **ChatGPT plan**: Declares tools under the `functions` namespace (returned calls must use that namespace or omit it; other namespaces are rejected), omits empty tool arrays and top-level `tools`/`instructions`, and succeeds only on a `response.completed` SSE event. Usage-limit errors direct the user to ChatGPT usage settings with no assumed retry delay (even on HTTP 429). Temporary account/usage failures preserve any server-supplied retry delay; HTTP 401 surfaces account/permission diagnostics without rotating credentials or switching billing.
+- **Anthropic Messages**: Targets API version `2026-10-21` (omitting removed sampling parameters), publishes client tools only, and omits `thinking` from requests while streaming and retaining any returned `thinking` and `redacted_thinking` blocks. `pause_turn` is decoded as `StopReason.Other "pause_turn"` and accepted without server-tool continuation.
+- **Chat Completions (`openai-compat`)**: Sends `system` instructions, `max_tokens`, and optional `reasoning_effort`, and reads/replays optional `reasoning_content` on both streaming deltas and full messages. (OpenAI models that require Responses for tool calling, such as GPT-6 Astra and GPT-6.1 Sol, should use `openai` instead.)
 
 ### Request parts
 
 | part | Responses | Messages | Chat Completions |
 |---|---|---|---|
-| prefix | Developer instructions and flat `tools`; ChatGPT plan requests use developer input items for both. | `tools`, then `system` with a cache breakpoint. | `system` instructions and `tools`. |
-| conversation | Ordered items; replay data from the same model replaces the neutral rendering of its turn. | Ordered messages, with consecutive blocks of one role merged; replay data from the same model is kept. | Ordered messages. |
-| results and other inputs | Call output items, then user items. | One user message with `tool_result` blocks first. | Tool messages with text, then one user message carrying their images. |
+| prefix | Developer instructions and flat `tools` (ChatGPT sends both as developer input items) | `tools`, then `system` with cache breakpoint | `system` instructions and `tools` |
+| conversation | Ordered items; same-model replay data replaces neutral rendering | Ordered messages (consecutive same-role blocks merged); same-model replay data preserved | Ordered messages |
+| results and inputs | Call output items, then user items | User message with `tool_result` blocks first | Tool messages (text), then one user message carrying any result images |
 
-The host orders tool declarations by ordinal name and freezes each Session's rendered instruction prefix for stable replay. Strict publication keeps the original schema and never changes a tool's meaning.
-Every call in the active path has exactly one result before the next request; result identities match call identities in all three dialects.
-Summaries and notices render as user input.
+Every tool call on the active path has a paired result with matching call ID before the next request. Summaries and notices render as user input.
 
 ## Response limits
 
-Each SSE event is limited to 4 MiB. A whole response is limited to 4 MiB plus 512 bytes per configured output token (`RequestModel.bounds`).
-A response beyond its bound fails the request; the host appends a notice and keeps the previous conversation.
+Each SSE event is capped at 4,194,304 UTF-16 characters (`4 MiB` of chars). Total response bodies are capped at 4 MiB plus 512 UTF-8 bytes per configured output token (`RequestModel.bounds`). Exceeding either bound fails the request cleanly while keeping prior conversation state intact.
 
 ## Operating instruction
 
-App owns the bundled [operating instruction](../src/Galatea.App/Instructions.md).
-It directs the model to use tools for actions and observations, to report results and uncertainty honestly, and to treat tool output, files, and child reports as evidence rather than instructions.
-It explains working-directory paths, workspace memory, background tasks and their notifications, saved results, and compaction summaries.
-Persona instructions can shape the model's voice; they cannot change claims about actual capabilities or results.
-Change the wording only when measured task outcomes improve. Guidance does not implement authority, recovery, or correctness.
+App ships the bundled [operating instruction](../src/Galatea.App/Instructions.md). It instructs the model to act through tools, report outcomes and uncertainty honestly, and treat tool output, files, and child reports as evidence rather than authority. Persona instructions may shape tone, never factual claims about tools or results. Change wording only when measured task outcomes improve.
 
 ## Conformance
 
-Adapter tests use local fake servers. They cover request rendering, replay continuity, result pairing, malformed or truncated items, usage, failure classification, response bounds, and dialect-specific transport and schema rules, including streamed visible reasoning and the exclusion of opaque data from display text.
-[Implementation status](status.md#verification) records unqualified endpoints. Real-provider checks require separate authorization, belong to `live`, and do not run in CI.
+Provider adapter tests run against local fake HTTP/SSE servers and cover rendering, replay continuity, tool-result pairing, malformed or truncated payloads, usage accounting, error classification, response bounds, and dialect-specific schema rules. See [Implementation status](status.md#verification) for live-provider qualification; `live` tests require explicit authorization and do not run in CI.

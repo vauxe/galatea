@@ -1,52 +1,42 @@
 # Galatea
 
-Galatea is a single-user local harness for working with a language model through conversations and tools.
-It saves every conversation and tool result for inspection, rewind, and recovery.
-[Implementation status](docs/status.md) lists implementation gaps, compatibility limits, and verification boundaries.
+Galatea is a single-user local harness for working with language models through conversations and tools. It persists every conversation and tool result in SQLite for inspection, rewind, fork, and crash recovery.
+
+See [Implementation status](docs/status.md) for current gaps, compatibility limits, and verification boundaries.
 
 ## Quick start
 
-Galatea runs on Linux, WSL2, and macOS.
+Galatea supports Linux, WSL2, and macOS.
 
-1. Install the .NET SDK version specified in `global.json`.
-2. On Linux and WSL2, install bubblewrap (for example, `sudo apt install bubblewrap`). On macOS, Galatea uses the system's `sandbox-exec`.
-3. Run these commands from the repository root:
+1. Install the .NET SDK version pinned in `global.json`.
+2. On Linux and WSL2, install bubblewrap (for example, `sudo apt install bubblewrap`). On macOS, Galatea uses `/usr/bin/sandbox-exec`.
+3. Restore, build, and launch from the repository root:
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
-dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
+dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project src/Galatea.App --no-build
 ```
 
 The first launch creates an empty `config.json` in the [application data directory](docs/configuration.md#application-data).
 
-4. Open `/config` and choose a provider and model. Galatea supports `anthropic`, `openai`, `openai-compat`, and `chatgpt`.
-5. Set up the provider's credentials and restart the host. See [Model providers](docs/configuration.md#model-providers).
+4. Open `/config` and choose a provider (`anthropic`, `openai`, `openai-compat`, or `chatgpt`) and model.
+5. Configure provider credentials and restart the host. See [Model providers](docs/configuration.md#model-providers).
 6. Type a message and press Enter.
 
-The agent reads and edits files and runs shell commands in the conversation's working directory.
-Shell commands can run immediately in the background, and the final tool batch waits up to three seconds for shell output.
-The [permission mode and rules](docs/configuration.md#permissions) allow workspace edits by default and ask about edits outside the workspace or in protected paths.
-Agent shell commands run in the [OS workspace write sandbox](docs/execution.md#workspace-write-sandbox).
+By default, the agent can read and edit files in the working directory and run commands inside the [OS workspace write sandbox](docs/execution.md#workspace-write-sandbox). Edits outside the workspace or in protected paths prompt for approval; see [permissions](docs/configuration.md#permissions). Shell calls can run immediately in the background, and the final batch of a turn waits up to three seconds before moving a running command to the background.
 
-Press `Ctrl+P` to find actions or use `/exit` to leave. Each `GALATEA_HOME` has one host. Clients attach through the private `host.sock` Unix socket. The background host keeps conversations and tasks running after the terminal closes. If work is running, `/exit` asks whether to keep it or stop it.
-Run `galatea attach` to return, more than once for several identical windows, and `galatea stop` to stop the host. See [commands](docs/configuration.md#commands).
-The [terminal guide](docs/terminal-client.md) describes shortcuts and local commands.
-Add preferences or a fictional role through [user instructions](docs/configuration.md#user-and-workspace-instructions).
-Save persistent notes for a working directory in its [workspace memory file](docs/configuration.md#workspace-memory).
-Configure [lifecycle hooks](docs/configuration.md#lifecycle-hooks) in your user configuration to run your own checks during a Session.
+Press `Ctrl+P` to search commands or `/exit` to leave. Each `GALATEA_HOME` runs one background host over the private `host.sock` Unix socket, keeping conversations and tasks alive after the terminal closes. Run `galatea attach` to reconnect (including from multiple windows) and `galatea stop` to shut down the host; see [commands](docs/configuration.md#commands).
 
-An optional [terminal avatar](docs/avatar.md) can display a local 3D character behind the full terminal interface.
-It is disabled by default and requires user-supplied model assets and a compatible GPU.
+For daily use, see the [terminal client guide](docs/terminal-client.md), [user and workspace instructions](docs/configuration.md#user-and-workspace-instructions), [workspace memory](docs/configuration.md#workspace-memory), and [lifecycle hooks](docs/configuration.md#lifecycle-hooks).
+
+An optional [terminal avatar](docs/avatar.md) renders a local 3D character behind the terminal UI. It is disabled by default and requires user-supplied PMX assets and a compatible GPU.
 
 ## Documentation
 
-- Start here: [configuration and operation](docs/configuration.md), [security](SECURITY.md).
-- Design: [architecture](ARCHITECTURE.md), [implementation status](docs/status.md).
-- Agent: [agent core](docs/agent.md), [providers](docs/providers.md), [execution](docs/execution.md).
-- Interface: [client protocol](docs/client.md), [terminal interactions](docs/terminal-client.md),
-  [client architecture](src/Galatea.App/Tui/README.md), [avatar](docs/avatar.md).
-- Source navigation: [App](src/Galatea.App/README.md), [Protocol](src/Galatea.App/Protocol/README.md),
-  [Terminal](src/Galatea.App/Terminal/README.md), [Tui](src/Galatea.App/Tui/README.md).
-
-Contributing: [workflow and checks](AGENTS.md), [testing](docs/testing.md), [contribution guide](CONTRIBUTING.md).
+- **Start here**: [configuration and operation](docs/configuration.md), [security](SECURITY.md)
+- **Design**: [architecture](ARCHITECTURE.md), [implementation status](docs/status.md)
+- **Agent**: [agent core](docs/agent.md), [providers](docs/providers.md), [execution](docs/execution.md)
+- **Interface**: [client protocol](docs/client.md), [terminal client](docs/terminal-client.md), [TUI architecture](docs/tui-architecture.md)
+- **Avatar**: [terminal avatar](docs/avatar.md), [avatar architecture](docs/avatar-architecture.md)
+- **Contributing**: [agent workflow and checks](AGENTS.md), [testing](docs/testing.md), [contribution guide](CONTRIBUTING.md)

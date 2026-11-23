@@ -1,88 +1,63 @@
 # Security
 
-Galatea serves one user under their operating-system account. It uses the tools selected in
-`config.json`. These tools can access files, processes, or remote services within
-their permissions. Request validation cannot remove permissions that a tool
-process or service already has.
+Galatea runs for a single user under that user's operating-system account. Built-in file and sandboxed shell tools are available by default, while `config.json` configures model providers, permission rules, MCP servers, and lifecycle hooks. Request validation cannot remove OS or remote-service permissions that an underlying process or credential already holds.
 
 ## Supported versions
 
-Until the project publishes versioned releases, security fixes target only the
-current `main` branch. The project does not support historical commits or
-unversioned snapshots.
+Until versioned releases are published, security fixes target only the current `main` branch. Historical commits and unversioned snapshots are not supported.
 
 ## Report a vulnerability
 
-Do not publish vulnerability details in a public issue.
+Do not disclose vulnerability details in a public issue.
 
-1. If GitHub permits access to private security advisories, open a
-   [draft security advisory](https://github.com/vauxe/galatea/security/advisories/new).
+1. If GitHub private security advisories are available, open a [draft security advisory](https://github.com/vauxe/galatea/security/advisories/new).
 2. Otherwise, contact a maintainer through an existing private channel.
-3. If no private channel is available, open a public issue that requests only
-   private contact.
+3. If no private channel exists, open a public issue asking only for private contact.
 
-Do not include an exploit, affected path, or secret in the public issue.
-In the private report, identify the commit and include the relevant adapter
-configuration with secrets removed. Give the minimum reproduction steps.
-Describe the expected behavior and the observed behavior.
+Do not put exploits, affected paths, or secrets in a public issue. In the private report, include the commit hash, the relevant sanitized configuration, minimal reproduction steps, expected behavior, and observed behavior.
 
 ## Threat model
 
-The host account and configured adapters define Galatea's authority.
-[Execution](docs/execution.md#boundaries) lists the resources each adapter can reach and the operating-system or remote-service control that enforces each boundary.
-File tools and host shell commands run with the backend account's permissions; [permission modes and rules](docs/agent.md#permissions) decide whether each call runs.
+The host operating-system account and configured adapters define Galatea's authority. [Execution boundaries](docs/execution.md#boundaries) list what each adapter can reach and what enforces its boundary.
 
-Treat provider responses, user input, Skill material, local files, process output, and MCP declarations and results as untrusted content.
-Type checks and byte limits restrict data shape and size. Source labels identify attribution. These controls do not establish truth or prevent prompt injection.
-In `Auto` mode, a model classifier decides undecided calls; it can make mistakes and is not an isolation boundary.
-`Bypass` mode runs every call without a prompt; use it only inside an isolated environment.
+- File tools run on the host under the backend account, gated by [permission modes and rules](docs/agent.md#permissions).
+- The agent `shell` tool always runs inside the [workspace write sandbox](docs/execution.md#workspace-write-sandbox).
+- User-configured lifecycle hooks and stdio MCP servers run unsandboxed under the backend account, and lifecycle hooks are not gated by permission rules.
 
-[User and workspace instructions](docs/configuration.md#user-and-workspace-instructions) defines workspace instruction loading and intended conflict handling.
+Treat provider responses, user input, Skill files, local files, command output, and MCP schemas and results as untrusted data. Type checks and byte limits bound shape and size, and source labels record where content came from, but none of these prevent prompt injection.
 
-A timeout or client interruption does not prove that an external action stopped. Interrupted external operations are not replayed; recovery reports them as unknown.
+In `Auto` mode, a model classifier evaluates undecided tool calls; it can make mistakes and is not a security boundary. `Bypass` mode runs every call without asking; use it only inside an isolated environment.
 
-Sessions share history and Session files within one application data directory.
-Session separation controls context and execution, not confidentiality between tasks.
-Use separate application data directories and operating-system boundaries when workloads need confidential separation.
+See [User and workspace instructions](docs/configuration.md#user-and-workspace-instructions) for workspace instruction loading and precedence.
+
+A timeout or client interruption does not prove that an external effect stopped. Interrupted effects are never replayed automatically; recovery reports them as `Unknown`.
+
+All Sessions in one application data directory share history and Session storage. Session separation isolates conversation context, not confidentiality. Use separate data directories and OS accounts or containers when workloads require confidential isolation.
 
 ## Credentials and provider data
 
-Configure credentials and endpoints through [model configuration](docs/configuration.md#model-providers).
-Trust the selected endpoint before supplying credentials or conversation data.
-Use HTTP only for a trusted loopback endpoint. Use HTTPS for other endpoints.
+Configure endpoints and credentials through [model providers](docs/configuration.md#model-providers). Trust an endpoint before sending credentials or conversation data to it. Use plain HTTP only for trusted loopback addresses; use HTTPS everywhere else.
 
-Keep credentials out of configuration and version control.
-Restrict authentication files and their directories to trusted operating-system identities.
-Use the [ChatGPT authentication commands](docs/configuration.md#chatgpt-plan) to manage Galatea registrations.
-The [provider contract](docs/providers.md) defines credential protection and refresh coordination.
+Keep secrets out of configuration files and version control, and restrict authentication files and directories to trusted OS accounts. Manage ChatGPT registrations through [ChatGPT auth commands](docs/configuration.md#chatgpt-plan); [Providers](docs/providers.md) specifies token validation and refresh safety.
 
-Provider clients disable redirects and cookies. For each model request, the
-selected provider receives instructions, conversation, selected tool definitions,
-and required content. The provider's policies determine data retention, access,
-and use for training.
+Provider HTTP clients disable redirects and cookies. Each model request sends instructions, active conversation history, offered tool definitions, and referenced content to the selected provider, whose policies govern data retention and training use.
 
 ## Stored data
 
-The [application data directory](docs/configuration.md#application-data) contains configuration, authentication files, conversation history, task output, and the shared host socket.
-The host puts `host.sock` at mode `0600` inside its `0700` data directory. Attached clients check ownership and permissions before connecting. Every accepted client has the host account’s Session access.
-Tool arguments, results, and saved output can contain sensitive information.
-Protect this directory and backups with filesystem and storage access controls.
-Use the [backup procedure](docs/configuration.md#store-and-backup) for a consistent copy.
+The [application data directory](docs/configuration.md#application-data) holds configuration, authentication files, conversation history, task output, and the shared host socket. The host creates `host.sock` at mode `0600` inside a `0700` data directory, and attached clients verify ownership and permissions before connecting. Every accepted client has the host account's full Session access.
+
+Tool arguments, results, and saved output can contain sensitive data. Protect the data directory and backups with OS access controls, and use the [backup procedure](docs/configuration.md#store-and-backup) for consistent copies.
 
 ## Deployment checklist
 
-- Apply least privilege to the host account.
-- Choose the permission mode deliberately. The default allows workspace edits and sandboxed shell commands. Deny rules apply in every mode.
-  Add deny rules for credentials and system paths, for example `read(~/.ssh/**)`.
-- The agent shell always uses the [workspace write sandbox](docs/execution.md#workspace-write-sandbox).
-  Keep backend programs and credentials outside the writable paths. Control host file-tool access with permission rules.
-- MCP calls follow the permission mode; review does not isolate MCP transports or remote services.
+- Run the host under a least-privilege OS account.
+- Pick the permission mode deliberately and add deny rules for sensitive paths such as `read(~/.ssh/**)` (deny rules apply in every mode).
+- Keep host binaries and credentials outside writable paths; the agent `shell` tool uses the [workspace write sandbox](docs/execution.md#workspace-write-sandbox), while host file tools rely on permission rules.
+- Remember that MCP approval checks do not isolate MCP transports or remote services.
 - Protect the application data directory, backups, and authentication files.
-- Pass only the credentials that the selected provider needs.
-- Select working directories, Skills, MCP servers, and child tool lists for the intended task authority.
-- Review Git configuration and hooks before running workspace commands outside the sandbox.
-- Apply host limits for CPU, memory, disk, processes, and network access.
-- Restrict host network output to the intended provider and MCP destinations.
+- Export only the credentials needed by the configured provider.
+- Scope working directories, Skills, MCP mounts, and child tool selections to the task.
+- Review repository Git configuration and hooks before running commands outside the sandbox.
+- Enforce OS limits on CPU, memory, disk, processes, and outbound network access to intended provider and MCP endpoints.
 
-Protocol limits restrict decoding and retained state. Host controls
-provide physical resource isolation.
+Protocol limits bound decoding and in-memory state; host OS controls provide physical resource isolation.
