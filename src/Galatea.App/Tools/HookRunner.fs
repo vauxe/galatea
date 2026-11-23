@@ -1,0 +1,208 @@
+namespace Galatea.App.Tools
+
+open System
+open System.ComponentModel
+open System.IO
+open System.Text
+open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
+open Galatea.Agent
+open Galatea.App.Common
+
+type HookCommand =
+    { matcher: string option
+      command: string
+      timeoutMs: int }
+
+type HooksConfiguration =
+    { preToolUse: HookCommand list
+      postToolUse: HookCommand list
+      stop: HookCommand list
+      sessionStart: HookCommand list }
+
+module HooksConfiguration =
+    let empty =
+        { preToolUse = []
+          postToolUse = []
+          stop = []
+          sessionStart = [] }
+
+module internal HookMatcher =
+    let matches (matcher: string option) toolName =
+        match matcher with
+        | None -> true
+        | Some pattern ->
+            pattern.Split '|'
+            |> Array.exists (fun segment -> Permissions.glob false (segment.Trim()) toolName)
+
+module internal HookRunner =
+    let private maximumOutputBytes = 65_536
+
+    let private outcomeFields outcome =
+        let reason kind text =
+            dict [ "kind", box kind; "text", box text ]
+
+        match outcome with
+        | Outcome.Returned parts ->
+            let content =
+                parts
+                |> List.map (function
+                    | Part.Text text -> dict [ "type", box "text"; "text", box text ]
+                    | Part.Image(FileRef path, mediaType) ->
+                        dict [ "type", box "image"; "path", box path; "media_type", box mediaType ]
+                    | Part.Saved(FileRef path, preview) ->
+                        dict [ "type", box "saved"; "path", box path; "preview", box preview ])
+
+            dict [ "kind", box "returned"; "parts", box content ]
+        | Outcome.Failed text -> reason "failed" text
+        | Outcome.Denied text -> reason "denied" text
+        | Outcome.Unknown text -> reason "unknown" text
+        | Outcome.Cancelled -> dict [ "kind", box "cancelled" ]
+
+    let payload event =
+        let tool (call: ToolCall) =
+            let input =
+                match StrictJson.parseElement "tool input" call.arguments with
+                | Ok value -> box value
+                | Error _ -> box call.arguments
+
+            [ "tool_name", box call.name; "tool_input", input ]
+
+        let name, SessionId session, workdir, fields =
+            match event with
+            | HookEvent.SessionStart(session, workdir) -> "session_start", session, workdir, []
+            | HookEvent.PreToolUse(session, workdir, call) -> "pre_tool_use", session, workdir, tool call
+            | HookEvent.PostToolUse(session, workdir, call, outcome) ->
+                "post_tool_use", session, workdir, tool call @ [ "outcome", box (outcomeFields outcome) ]
+            | HookEvent.Stop(session, workdir, text) -> "stop", session, workdir, [ "assistant_text", box text ]
+
+        [ "event", box name; "session_id", box session; "workdir", box workdir ]
+        @ fields
+        |> dict
+        |> JsonSerializer.Serialize
+
+    let decide code (output: string) =
+        let text = output.Trim()
+
+        match code with
+        | 0 -> HookOutcome.Continue(if text = "" then None else Some text)
+        | 2 -> HookOutcome.Block(if text = "" then "Blocked by hook." else text)
+        | _ -> HookOutcome.Continue None
+
+    let private capture (stream: Stream) (cancellation: CancellationToken) =
+        task {
+            let retained = Array.zeroCreate<byte> maximumOutputBytes
+            let buffer = Array.zeroCreate<byte> 8192
+            let mutable length = 0
+            let mutable reading = true
+
+            while reading do
+                let! count = stream.ReadAsync(buffer.AsMemory(), cancellation)
+                let keep = min count (retained.Length - length)
+                Array.Copy(buffer, 0, retained, length, keep)
+                length <- length + keep
+                reading <- count <> 0
+
+            return Encoding.UTF8.GetString(retained, 0, length)
+        }
+
+    let private send (input: byte array) (stream: Stream) (cancellation: CancellationToken) =
+        task {
+            use stream = stream
+
+            try
+                do! stream.WriteAsync(input.AsMemory(), cancellation)
+                do! stream.FlushAsync cancellation
+            // A hook can return before reading all of its input.
+            with :? IOException ->
+                ()
+        }
+
+    let private run workdir input hook (cancellation: CancellationToken) =
+        task {
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter hook.timeoutMs
+
+            try
+                deadline.Token.ThrowIfCancellationRequested()
+
+                let launched =
+                    ShellProcess.launch
+                        { program = "/bin/sh"
+                          arguments = [ "-c"; hook.command ]
+                          hostWorkingDirectory = workdir }
+
+                try
+                    let output = capture launched.stdout deadline.Token
+                    let writing = send input launched.stdin deadline.Token
+
+                    let exchange =
+                        Task.WhenAll [| writing :> Task; output :> Task; launched.completion :> Task |]
+
+                    exchange.ContinueWith(
+                        (fun (finished: Task) -> finished.Exception |> ignore),
+                        TaskContinuationOptions.OnlyOnFaulted
+                    )
+                    |> ignore
+
+                    do! exchange.WaitAsync deadline.Token
+                    deadline.Token.ThrowIfCancellationRequested()
+                    let! exitCode = launched.completion
+                    let! text = output
+
+                    return
+                        match exitCode with
+                        | Ok code -> decide code text
+                        | Error _ -> HookOutcome.Continue None
+                finally
+                    launched.release ()
+            with
+            | :? OperationCanceledException when deadline.IsCancellationRequested -> return HookOutcome.Continue None
+            | :? IOException
+            | :? Win32Exception
+            | :? UnauthorizedAccessException
+            | :? NotSupportedException
+            | :? TimeoutException -> return HookOutcome.Continue None
+        }
+
+    let create config event (cancellation: CancellationToken) =
+        let workdir, selected =
+            match event with
+            | HookEvent.SessionStart(_, workdir) -> workdir, config.sessionStart
+            | HookEvent.PreToolUse(_, workdir, call) ->
+                workdir,
+                config.preToolUse
+                |> List.filter (fun hook -> HookMatcher.matches hook.matcher call.name)
+            | HookEvent.PostToolUse(_, workdir, call, _) ->
+                workdir,
+                config.postToolUse
+                |> List.filter (fun hook -> HookMatcher.matches hook.matcher call.name)
+            | HookEvent.Stop(_, workdir, _) -> workdir, config.stop
+
+        let rec runHooks input feedback =
+            function
+            | _ when cancellation.IsCancellationRequested -> Task.FromResult(HookOutcome.Continue None)
+            | [] ->
+                feedback
+                |> List.rev
+                |> function
+                    | [] -> HookOutcome.Continue None
+                    | lines -> HookOutcome.Continue(Some(String.concat "\n" lines))
+                |> Task.FromResult
+            | hook :: rest ->
+                task {
+                    match! run workdir input hook cancellation with
+                    | HookOutcome.Block _ as outcome -> return outcome
+                    | HookOutcome.Continue text ->
+                        let feedback =
+                            match text with
+                            | Some line -> line :: feedback
+                            | None -> feedback
+
+                        return! runHooks input feedback rest
+                }
+
+        match selected with
+        | [] -> Task.FromResult(HookOutcome.Continue None)
+        | _ -> runHooks (Encoding.UTF8.GetBytes(payload event)) [] selected

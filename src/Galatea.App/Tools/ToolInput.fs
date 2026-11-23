@@ -66,7 +66,6 @@ module internal ToolJson =
         | Some _ -> Error $"'%s{name}' must be a boolean."
 
 /// Path resolution shared by permission targets and execution, so both see the same file.
-/// Resolution is pure; whether a Session file exists is supplied by the caller.
 module internal ToolPaths =
     /// Session storage folders the core writes: task output streams, saved results, and saved files.
     let sessionFolders = [ "tasks"; "results"; "files" ]
@@ -84,17 +83,17 @@ module internal ToolPaths =
         valid path
         |> Result.bind (fun path ->
             if Path.IsPathFullyQualified path then
-                HostFilePath.fullPath path
+                HostFilePath.resolveRealPath path
             elif Path.IsPathFullyQualified directory then
                 HostFilePath.fullPathFrom directory path
+                |> Result.bind HostFilePath.resolveRealPath
             else
                 Error "The Session working directory is not an absolute path.")
 
     /// The Session-directory reading of a relative `tasks/`, `results/`, or `files/` path, if it stays inside.
     let sessionCandidate (sessionDirectory: string) (path: string) =
         let segments =
-            path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries)
-            |> List.ofArray
+            path.Split('/', StringSplitOptions.RemoveEmptyEntries) |> List.ofArray
 
         match segments with
         | folder :: _ :: _ when
@@ -121,8 +120,14 @@ module internal ToolPaths =
                     sessionCandidate scope.sessionDirectory path |> Option.filter exists
 
             match session with
-            | Some file -> Ok file
+            | Some file -> HostFilePath.resolveRealPath file
             | None -> resolve scope.directory path)
+
+    let confirm (context: ToolContext) path =
+        match context.reviewedPath with
+        | Some reviewed when not (HostFilePath.samePath reviewed path) ->
+            Error "The resolved path changed after the permission decision."
+        | _ -> Ok path
 
     let scopeOf (context: ToolContext) : ToolScope =
         { directory = context.directory

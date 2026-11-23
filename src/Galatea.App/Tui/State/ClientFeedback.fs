@@ -42,6 +42,9 @@ type ClientOperation =
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
+        | Request.Subscribe _
+        | Request.HostStatus _
+        | Request.DeleteSession _
         | Request.QuitAgent _ -> ClientOperation.Control
 
 [<RequireQualifiedAccess>]
@@ -84,12 +87,13 @@ type ClientFeedback =
 
 module ClientFeedback =
     [<Literal>]
-    let demoEchoNotice = "Demo mode · /config"
+    let unconfiguredModelHint = "No model configured · press Ctrl+P or type /config"
 
     let defaultsSavedNotice = "Saved · restart to apply"
 
     let actionTransient (feedback: ClientFeedback) =
-        feedback.transient |> Option.filter (fun t -> t <> "" && t <> demoEchoNotice)
+        feedback.transient
+        |> Option.filter (fun t -> t <> "" && t <> unconfiguredModelHint)
 
     let empty =
         { conditions = Map.empty

@@ -82,12 +82,10 @@ module internal BoundedIO =
     // refuse a final symlink for direct-entry boundaries.
     let private openUnixFile refuseFinalLink path =
         let nonBlocking, noFollow, closeOnExec =
-            if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
+            if OperatingSystem.IsLinux() then
                 0x800, 0x20000, 0x80000
             elif OperatingSystem.IsMacOS() then
                 0x4, 0x100, 0x1000000
-            elif OperatingSystem.IsFreeBSD() then
-                0x4, 0x100, 0x100000
             else
                 raise (PlatformNotSupportedException "bounded non-blocking file input is unsupported on this OS")
 
@@ -110,11 +108,7 @@ module internal BoundedIO =
             reraise ()
 
     let private openFile refuseFinalLink (path: string) =
-        let stream =
-            if OperatingSystem.IsWindows() then
-                new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
-            else
-                openUnixFile refuseFinalLink path
+        let stream = openUnixFile refuseFinalLink path
 
         if stream.CanSeek then
             stream
@@ -123,6 +117,7 @@ module internal BoundedIO =
             raise (NotSupportedException "bounded file input must be seekable")
 
     let openBoundedFile path = openFile false path
+    let openDirectFile path = openFile true path
 
     let readOpenFileWithPrefix (maxBytes: int) label (prefix: byte array) (input: FileStream) =
         validateLimit maxBytes

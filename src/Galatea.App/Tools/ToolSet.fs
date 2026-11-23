@@ -8,34 +8,31 @@ open Galatea.Agent
 open Galatea.App.Common
 
 /// Explicit inputs for the host's tool adapters.
-type ToolSetOptions =
+type internal ToolSetOptions =
     {
-        /// `None` omits the `shell` tool.
-        shell: ShellBackend option
+        shell: Sandbox
         /// The `read` adapter with the host's image support.
-        fileRead: ToolAdapter
+        fileRead: FileTracker -> ToolAdapter
         prepareImage: byte array -> Result<string * byte array, string>
         mcp: McpMountOptions list
         /// Directories whose subdirectories hold `SKILL.md` files.
         skillDirectories: string list
-        /// The directory holding installed plugins, and the selected plugin names.
-        pluginsDirectory: string
-        plugins: string list
     }
 
 /// The host's tool adapters and the owner of their live resources (MCP connections).
-type ToolSet =
+type internal ToolSet =
     {
         tools: ToolAdapter list
-        /// Optional MCP servers that did not start, and skipped Skills or plugin components.
+        /// Optional MCP servers that did not start, and skipped Skills.
         notices: string list
+        onSessionCleared: SessionId -> unit
         close: unit -> Task
     }
 
     interface IAsyncDisposable with
         member this.DisposeAsync() = ValueTask(this.close ())
 
-module ToolSet =
+module internal ToolSet =
     let private closeAll (mounts: McpToolAdapters.Mount list) =
         fun () ->
             task {
@@ -75,13 +72,11 @@ module ToolSet =
 
         collect [] [] options
 
-    /// Builds `read`, `edit`, `write`, and optionally `shell`, `skill`, and MCP tools.
-    /// A required MCP server that fails, or an invalid plugin or Skills directory, is an `Error`.
+    /// Builds the file and shell tools, plus available Skills and MCP tools.
+    /// A required MCP server that fails, or an invalid Skills directory, is an `Error`.
     let create (options: ToolSetOptions) (cancellation: CancellationToken) : Task<Result<ToolSet, string>> =
         task {
-            let shell = options.shell |> Option.map ShellTool.create |> Option.toList
-
-            match SkillTool.create options.skillDirectories options.pluginsDirectory options.plugins with
+            match SkillTool.create options.skillDirectories with
             | Error reason -> return Error reason
             | Ok(skill, skillNotices) ->
                 let! mounted = mountAll options.prepareImage options.mcp cancellation
@@ -89,9 +84,13 @@ module ToolSet =
                 match mounted with
                 | Error reason -> return Error reason
                 | Ok(mounts, mcpNotices) ->
+                    let tracker = FileTracker()
+
                     let tools =
-                        [ options.fileRead; FileTools.edit; FileTools.write ]
-                        @ shell
+                        [ options.fileRead tracker
+                          FileTools.edit tracker
+                          FileTools.write tracker
+                          ShellTool.create options.shell ]
                         @ Option.toList skill
                         @ (mounts |> List.collect _.tools)
 
@@ -104,5 +103,6 @@ module ToolSet =
                             Ok
                                 { tools = tools
                                   notices = skillNotices @ mcpNotices
+                                  onSessionCleared = tracker.ClearSession
                                   close = closeAll mounts }
         }

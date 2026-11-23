@@ -1,8 +1,6 @@
 namespace Galatea.App.Providers
 
 open System
-open System.Buffers
-open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Agent
@@ -10,12 +8,9 @@ open Galatea.App.Common
 open ProviderJson
 open Galatea.App.Common.ResultWorkflow
 
-/// OpenAI Responses, ChatGPT plan, and DeepSeek Responses requests and streams.
+/// OpenAI and ChatGPT Responses requests and streams.
 /// Native data: the turn's replayable output items in output order.
 module internal ResponsesDialect =
-    /// A completed response identity and its accepted output digests.
-    type Continuation = string * string array
-
     let private replayable (item: JsonElement) =
         item.ValueKind = JsonValueKind.Object
         && match Json.field "id" item with
@@ -24,9 +19,6 @@ module internal ResponsesDialect =
 
     let private isSubscription (model: RequestModel) =
         ProviderKinds.isSubscription model.configuration.kind
-
-    let private isDeepSeek (model: RequestModel) =
-        model.configuration.kind = ProviderKind.DeepSeekResponses
 
     let private content (model: RequestModel) (blocks: Block list) : JsonNode =
         if Blocks.hasImage blocks then
@@ -84,7 +76,7 @@ module internal ResponsesDialect =
                       node [ "role", text "assistant"; "content", text visible ] :> JsonNode
                   yield! turn.calls |> List.map (call model) ]
 
-    /// Session identity for prompt caching, prefix item identities, and WebSocket connections.
+    /// Session identity for prompt caching and prefix item identities.
     let session (request: ModelRequest) =
         request.messages
         |> List.tryLast
@@ -93,12 +85,7 @@ module internal ResponsesDialect =
             id)
         |> Option.defaultValue ""
 
-    type Request =
-        { properties: JsonObject
-          input: JsonNode array }
-
-    let prepare (model: RequestModel) (images: Images) (request: ModelRequest) =
-        let deepSeek = isDeepSeek model
+    let render (model: RequestModel) (images: Images) (request: ModelRequest) =
         let subscription = isSubscription model
         let key = session request
 
@@ -112,7 +99,7 @@ module internal ResponsesDialect =
                       "name", text tool.name
                       "description", text tool.description
                       "parameters", schema
-                      "strict", boolean (not deepSeek && supportsStrict ProviderDialect.Responses schema) ]
+                      "strict", boolean (supportsStrict ProviderDialect.Responses schema) ]
                 :> JsonNode)
 
         let prefixId kind (value: string) =
@@ -135,7 +122,7 @@ module internal ResponsesDialect =
                         "id", prefixId "at" (declared.ToJsonString())
                         "role", text "developer"
                         "tools", declared ]
-              if not deepSeek && not (String.IsNullOrEmpty request.instructions) then
+              if not (String.IsNullOrEmpty request.instructions) then
                   node
                       [ "type", text "message"
                         "id", prefixId "msg" request.instructions
@@ -143,75 +130,29 @@ module internal ResponsesDialect =
                         "content", array [ node [ "type", text "input_text"; "text", text request.instructions ] ] ] ]
 
         let input =
-            prefix @ (request.messages |> List.collect (items model images)) |> List.toArray
+            prefix @ (request.messages |> List.collect (items model images)) |> array
 
         let reasoning =
             [ match model.effort with
               | Some effort -> "effort", text effort
               | None -> ()
-              if not deepSeek then
-                  "summary", text "auto" ]
+              "summary", text "auto" ]
 
-        { input = input
-          properties =
-            node
-                [ "model", text model.model
-                  "tool_choice", text "auto"
-                  if not deepSeek then
-                      "store", boolean false
-                      "parallel_tool_calls", boolean true
-                      // The API limits cache keys to 64 characters; a SHA-256 hex digest is exactly 64.
-                      "prompt_cache_key", text (Digest.hex key)
-                      "include", array [ text "reasoning.encrypted_content" ]
-                  if not subscription then
-                      "tools", array tools
-                      "max_output_tokens", number model.configuration.maxOutputTokens
-                  if deepSeek then
-                      "instructions", text request.instructions
-                  if not reasoning.IsEmpty then
-                      "reasoning", node reasoning ] }
-
-    let private write (request: Request) websocket continuation =
-        let buffer = ArrayBufferWriter<byte>()
-        use writer = new Utf8JsonWriter(buffer)
-        writer.WriteStartObject()
-
-        for entry in request.properties do
-            writer.WritePropertyName entry.Key
-
-            match entry.Value with
-            | null -> writer.WriteNullValue()
-            | value -> value.WriteTo writer
-
-        if websocket then
-            writer.WriteString("type", "response.create")
-        else
-            writer.WriteBoolean("stream", true)
-
-        let start =
-            match continuation with
-            | Some(id: string, first) ->
-                writer.WriteString("previous_response_id", id)
-                first
-            | None -> 0
-
-        writer.WriteStartArray("input")
-
-        for i in start .. request.input.Length - 1 do
-            request.input[i].WriteTo writer
-
-        writer.WriteEndArray()
-        writer.WriteEndObject()
-        writer.Flush()
-        buffer.WrittenMemory
-
-    let httpBody request =
-        Encoding.UTF8.GetString((write request false None).Span)
-
-    let socketBody request continuation = write request true continuation
-
-    let render model images request =
-        prepare model images request |> httpBody
+        (node
+            [ "model", text model.model
+              "stream", boolean true
+              "input", input
+              "tool_choice", text "auto"
+              "store", boolean false
+              "parallel_tool_calls", boolean true
+              // The API limits cache keys to 64 characters; a SHA-256 hex digest is exactly 64.
+              "prompt_cache_key", text (Digest.hex key)
+              "include", array [ text "reasoning.encrypted_content" ]
+              if not subscription then
+                  "tools", array tools
+                  "max_output_tokens", number model.configuration.maxOutputTokens
+              "reasoning", node reasoning ])
+            .ToJsonString()
 
     /// `input_tokens` counts all input tokens, including cached ones.
     let usage root =
@@ -265,8 +206,7 @@ module internal ResponsesDialect =
                     let! arguments = Json.text "arguments" item
                     return TurnContribution.Call(callId, name, arguments, native)
             | "reasoning" ->
-                let deepSeek = isDeepSeek model
-                let! parts = Json.optItems (if deepSeek then "content" else "summary") item
+                let! parts = Json.optItems "summary" item
 
                 let! summaries =
                     parts
@@ -276,7 +216,6 @@ module internal ResponsesDialect =
 
                             match partKind with
                             | "summary_text" -> return! Json.text "text" part |> Result.map Some
-                            | "reasoning_text" when deepSeek -> return! Json.text "text" part |> Result.map Some
                             | _ -> return None
                         })
 
@@ -295,7 +234,7 @@ module internal ResponsesDialect =
         | Some "incomplete", None -> Ok(StopReason.Other "incomplete")
         | _ -> Error(Fault.malformed "Response is not terminal.")
 
-    let private decodeOutput model streamedReasoning status continuationAllowed root (output: JsonElement list) =
+    let private decodeOutput model streamedReasoning status root (output: JsonElement list) =
         result {
             let acc =
                 output
@@ -306,46 +245,25 @@ module internal ResponsesDialect =
 
             let! stop = stopReason (Calls.toList acc.calls) status reason
 
-            let continuation =
-                match Json.peekText "id" root with
-                | Some id when
-                    continuationAllowed
-                    && status = Some "completed"
-                    && RequestModel.kind model = ProviderKind.Responses
-                    && not (String.IsNullOrWhiteSpace id)
-                    && acc.native.Length = output.Length
-                    ->
-                    Some(
-                        id,
-                        acc.native
-                        |> List.rev
-                        |> List.map (objectNode >> (fun value -> value :> JsonNode))
-                        |> List.toArray
-                        |> Digest.items
-                    )
-                | _ -> None
-
-            return
-                TurnAccumulator.toTurn model NativeData.ResponsesItems [ streamedReasoning ] (usage root) stop acc,
-                continuation
+            return TurnAccumulator.toTurn model NativeData.ResponsesItems [ streamedReasoning ] (usage root) stop acc
         }
 
-    let private decodeComplete model allowContinuation streamedReasoning root =
+    let private decodeComplete model streamedReasoning root =
         result {
             do! ProviderErrors.check root
             let! output = Json.items "output" root
-            return! decodeOutput model streamedReasoning (Json.peekText "status" root) allowContinuation root output
+            return! decodeOutput model streamedReasoning (Json.peekText "status" root) root output
         }
 
     /// Decodes a terminal response object into a turn.
     let decode model streamedReasoning root =
-        decodeComplete model false streamedReasoning root |> Result.map fst
+        decodeComplete model streamedReasoning root
 
     /// Stream state. `summary` holds reasoning deltas newest first.
     type State =
         { completed: Map<int, JsonElement>
           summary: string list
-          terminal: (AssistantTurn * Continuation option) option }
+          terminal: AssistantTurn option }
 
     let initial =
         { completed = Map.empty
@@ -393,7 +311,7 @@ module internal ResponsesDialect =
                         (not (isSubscription model))
                         "ChatGPT plan requests require a response.completed stream event."
 
-                let! terminal = decodeComplete model true "" event
+                let! terminal = decodeComplete model "" event
 
                 return { state with terminal = Some terminal }, []
             else
@@ -405,10 +323,7 @@ module internal ResponsesDialect =
                 | "response.refusal.delta" ->
                     let! delta = Json.text "delta" event
                     return state, [ { reasoning = false; text = delta } ]
-                | "response.reasoning_summary_text.delta"
-                | "response.reasoning_text.delta" when
-                    kind = "response.reasoning_summary_text.delta" || isDeepSeek model
-                    ->
+                | "response.reasoning_summary_text.delta" ->
                     let! delta = Json.text "delta" event
 
                     return
@@ -442,13 +357,7 @@ module internal ResponsesDialect =
                         | Some value -> StrictJson.text value
 
                     let! terminal =
-                        decodeOutput
-                            model
-                            (state.summary |> List.rev |> String.concat "")
-                            status
-                            completed
-                            response
-                            output
+                        decodeOutput model (state.summary |> List.rev |> String.concat "") status response output
 
                     return { state with terminal = Some terminal }, []
                 | "response.failed"
@@ -458,7 +367,5 @@ module internal ResponsesDialect =
 
     let finish state =
         state.terminal
-        |> Option.map (fst >> Ok)
+        |> Option.map Ok
         |> Option.defaultValue (Error(Fault.malformed "Stream ended without a terminal response."))
-
-    let completedContinuation state = state.terminal |> Option.bind snd

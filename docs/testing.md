@@ -10,7 +10,7 @@ These suites do not measure task quality.
 | test kind | scope |
 |---|---|
 | `unit` | fast and CI-suitable; App tests may use temporary files, environment variables, and local process state |
-| `integration` | real filesystem, process, or local HTTP behavior |
+| `integration` | real filesystem, process, Unix socket, or local HTTP behavior |
 | `e2e` | a fully wired host with a scripted or fake model adapter |
 | `live` | separately authorized real-provider checks; none belong to the ordinary suite |
 
@@ -41,11 +41,8 @@ They stream stdout and stderr into `<project>-<kind>.log`, including partial lin
 Failed runs print their captured output and log path.
 Discovery has a 30-second deadline; each suite has a 10-minute deadline.
 
-Each command runs under a dedicated process owner.
-Command exit or timeout stops owned descendants and retains the existing log.
-Linux uses the [process owner](execution.md#process-owner), including its kernel and procfs requirements.
-Windows uses a Job Object; macOS uses an isolated process group.
-On macOS, fixtures must not create another session or leave that group.
+The runner starts each command directly with captured output. On timeout or disposal it terminates the live process tree and keeps the log.
+Fixtures keep their parent running until their children finish or clean up the children themselves.
 
 Git setup fixtures use `tests/GitFixture.fs`.
 The helper isolates inherited Git environment variables and system and global configuration without changing the parent process.
@@ -56,9 +53,8 @@ Bound case counts and generated input sizes.
 Preserve shrinking and failure replay diagnostics.
 Keep specific interruption and recovery cases as example tests.
 
-Tests for Unix behavior are skipped elsewhere; shell resolution remains platform-aware.
-Full App tests bind loopback fake servers.
-If sandbox restrictions cause `TcpListener` to report `SocketException (13)`, rerun those tests with the required permissions.
+Linux shell integration tests require a working bubblewrap installation.
+Full App tests bind local Unix sockets and loopback fake provider or MCP servers. These tests require local socket binding.
 
 ## Client acceptance
 
@@ -70,7 +66,7 @@ Question tests cover keyboard choices, free text, draft preservation, reconnect,
 Permission prompt tests distinguish the decision from the execution result and preserve the literal command or path.
 Check waiting for the user, approval, denial, `Auto` classification, cancellation, and the separate execution outcome.
 Verify one command card and readable states without color at the required viewport sizes.
-Distinguish host commands from Docker Sandbox commands.
+Distinguish user `!` commands from sandboxed agent shell commands.
 Verify that redraw and inspection never execute a command or submit an answer.
 Include lost answer receipts followed by panel closure and a resolved or replaced shared question.
 Verify the Question panel at 120×40 (docked below the scrollable transcript), 80×24, and 40×12 (compact fallback), including long question text.
@@ -264,7 +260,7 @@ Quit with running Sessions offers to keep or stop that work. The background host
 Verify the distinction between Stop work, Close Session, and Stop background host. Reconnect refreshes history without resubmitting actions.
 
 Test several terminal windows and script clients submitting to one Session: ordered messages, synchronized results, local drafts, and one loop.
-Test two hosts on one data directory: a Session another host runs is read-only, names its owner, and refuses requests that need it.
+Test two hosts on one data directory and verify that the supervisor lock refuses the second host before it opens the store.
 Test a lost shutdown receipt without treating disconnection as confirmed termination.
 Verify connection checks for attached clients; direct in-process calls need no transport credential.
-Test HTTP body limits, script line limits, queue capacity, and context fit at their boundaries. A refusal identifies the boundary, keeps a local draft, and admits no partial message.
+Test socket and script line limits, queue capacity, and context fit at their boundaries. A refusal identifies the boundary, keeps a local draft, and admits no partial message.

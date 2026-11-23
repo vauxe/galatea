@@ -12,8 +12,7 @@ module internal HelperProcess =
 
         let name = Path.GetFileNameWithoutExtension assembly |> nonNull
 
-        let executable =
-            Path.Combine(directory, name + (if OperatingSystem.IsWindows() then ".exe" else ""))
+        let executable = Path.Combine(directory, name)
 
         let info =
             ProcessStartInfo(

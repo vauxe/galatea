@@ -33,7 +33,7 @@ module internal RequestFixtures =
 module internal BackendFixture =
     let run directory input output cancellation =
         AgentBackend.standalone
-            Composition.services
+            Fixtures.services
             directory
             (fun _ ->
                 InProcessTransport.create (fun connection finish token ->

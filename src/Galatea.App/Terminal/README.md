@@ -19,7 +19,7 @@ They use no agent core types and define no client-protocol or conversation polic
 | [UiFocus.fs](UiFocus.fs), [UiDefaults.fs](UiDefaults.fs) | Resolve focus within modal scopes, navigate focus targets, and bind default widget input. |
 | [UiApp.fs](UiApp.fs) | Own the run lifecycle, route input, and present frames. |
 | [TerminalCapabilities.fs](TerminalCapabilities.fs) | Probe terminal capabilities, resolve output features, and save, enter, and restore terminal modes. |
-| [TerminalDevice.fs](TerminalDevice.fs) | Provide Unix terminal and Windows console input and output devices. |
+| [TerminalDevice.fs](TerminalDevice.fs) | Provide Unix terminal input and output. |
 | [TerminalOutputCapture.fs](TerminalOutputCapture.fs) | Convert output into bounded readable text and report omitted or partial capture. |
 
 ```text
@@ -42,8 +42,7 @@ editing. The caller owns immutable editor and interaction snapshots. Frame
 preparation returns a replacement snapshot. Drawing reads that snapshot.
 Tui's [UserShell](../Tui/UserShell.fs) launches local commands through the shared
 [CommandProcess](../Common/CommandProcess.fs) and presents their output with
-`TerminalOutputCapture`. Linux commands use the shared [process owner](../Common/OwnedProcess.fs)
-for command lifetime and descendant cleanup.
+`TerminalOutputCapture`. The client uses process-tree termination to stop a running command on Linux, WSL2, and macOS.
 
 The [client rendering contract](../Tui/README.md#rendering)
 describes terminal behavior and its use in the client. [Implementation

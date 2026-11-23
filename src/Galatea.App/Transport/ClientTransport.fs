@@ -12,6 +12,7 @@ open Galatea.Protocol
 type internal ClientHandlers =
     { request: Request -> CancellationToken -> Task<Notification>
       failed: exn -> unit
+      stop: unit -> unit
       waitForCompletion: string list -> CancellationToken -> Task<Result<unit, string>>
       snapshots: unit -> Notification list }
 
@@ -52,6 +53,14 @@ type internal ClientTransport =
     abstract Run: ClientHandlers * CancellationToken -> Task<Result<unit, string>>
     abstract Complete: unit -> Task<unit>
 
+module internal NotificationRouting =
+    let detailSession =
+        function
+        | Notification.Delta(session, _, _, _) -> Some session
+        | Notification.Message message -> Some message.session
+        | Notification.Task task -> Some task.session
+        | _ -> None
+
 module internal NotificationLine =
     /// Encodes a notification once for every receiver. An object over the client
     /// line limit becomes a problem that keeps its request correlation.
@@ -61,15 +70,7 @@ module internal NotificationLine =
         if Encoding.UTF8.GetByteCount text <= ClientLimits.maxObjectUtf8Bytes then
             text
         else
-            let id =
-                match notification with
-                | Notification.Settings(id, _)
-                | Notification.History(id, _)
-                | Notification.Sessions(id, _)
-                | Notification.Capabilities(id, _)
-                | Notification.Renamed(id, _)
-                | Notification.Accepted(id, _, _, _) -> Some id
-                | _ -> None
+            let id = Response.key notification |> Option.map fst
 
             Protocol.encode (
                 Notification.Problem
@@ -138,7 +139,7 @@ type internal ClientOutput
             with
             | :? OperationCanceledException -> ()
             | :? IOException
-            | :? System.Net.HttpListenerException
+            | :? System.Net.Sockets.SocketException
             | :? ObjectDisposedException
             | :? TimeoutException -> disconnect ()
         }
@@ -148,7 +149,6 @@ type internal ClientOutput
     /// Queues one line from `NotificationLine.encode`.
     member _.Send(line: string) = enqueue line
 
-    member _.Heartbeat() = enqueue ""
 
     member _.Disconnect() = disconnect ()
 

@@ -4,9 +4,10 @@ open System
 open System.Collections.Generic
 open System.Net.Http
 open System.Security.Cryptography
-open System.Text
 open System.Text.Json
 open Galatea.App.Common
+open Microsoft.IdentityModel.JsonWebTokens
+open Microsoft.IdentityModel.Tokens
 
 /// SIWC wire contracts. Tokens are opaque except for the verified OIDC identity.
 module internal ChatGptOAuth =
@@ -81,23 +82,6 @@ module internal ChatGptOAuth =
 
     let random () =
         RandomNumberGenerator.GetBytes 32 |> base64
-
-    let private decode64 (value: string) =
-        let padded = value.Replace('-', '+').Replace('_', '/')
-        let padded = padded.PadRight((padded.Length + 3) / 4 * 4, '=')
-        let output = Array.zeroCreate<byte> (padded.Length / 4 * 3)
-
-        match Convert.TryFromBase64String(padded, output.AsSpan()) with
-        | true, count -> Ok(Array.truncate count output)
-        | _ -> Error "Invalid base64 in ChatGPT signing data."
-
-    let private tokenObject value =
-        decode64 value
-        |> Result.bind (fun bytes ->
-            try
-                Utf8.decode bytes |> objectOf
-            with :? DecoderFallbackException ->
-                Error "Invalid UTF-8 in ChatGPT ID token.")
 
     type Identity =
         { subject: string
@@ -209,114 +193,115 @@ module internal ChatGptOAuth =
             return client, code
         }
 
-    let private verifySignature algorithm key (data: byte array) (signature: byte array) =
-        let parameter name =
-            required name key |> Result.bind decode64
+    let private tokenJson (encoded: string) =
+        // IdentityModel accepts repeated members and coerces some claim types.
+        use document =
+            JsonDocument.Parse(
+                ReadOnlyMemory(Base64UrlEncoder.DecodeBytes encoded),
+                JsonDocumentOptions(AllowDuplicateProperties = false)
+            )
 
-        result {
-            let! keyType = required "kty" key
+        document.RootElement.Clone()
 
-            // The BCL verifies the signature and rejects keys with invalid parameters.
-            try
-                match algorithm, keyType with
-                | "RS256", "RSA" ->
-                    let! modulus = parameter "n"
-                    let! exponent = parameter "e"
-                    use rsa = RSA.Create()
-                    rsa.ImportParameters(RSAParameters(Modulus = modulus, Exponent = exponent))
+    let verifyIdentity (keys: JsonElement) client nonce (now: DateTimeOffset) (token: string) =
+        task {
+            let handler = JsonWebTokenHandler(MaximumTokenSizeInBytes = 131_072)
 
-                    return
-                        rsa.KeySize >= 2048
-                        && rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
-                | "ES256", "EC" ->
-                    let! curve = required "crv" key
-                    do! check (curve = "P-256") "Invalid ChatGPT signing key curve."
-                    let! x = parameter "x"
-                    let! y = parameter "y"
+            let parsed =
+                try
+                    result {
+                        do! check (token.Length <= 131_072 && handler.CanReadToken token) "Invalid ChatGPT ID token."
+                        let jwt = handler.ReadJsonWebToken token
+                        do! check (not jwt.IsEncrypted) "Invalid ChatGPT ID token."
+                        let header = tokenJson jwt.EncodedHeader
+                        do! check (not (fst (header.TryGetProperty "crit"))) "Unsupported critical ID-token header."
+                        do! check (not (String.IsNullOrWhiteSpace jwt.Kid)) "Missing ChatGPT signing key ID."
 
-                    use ec =
-                        ECDsa.Create(ECParameters(Curve = ECCurve.NamedCurves.nistP256, Q = ECPoint(X = x, Y = y)))
+                        do! check (keys.ValueKind = JsonValueKind.Object) "Invalid ChatGPT signing keys."
+                        let jwks = JsonWebKeySet(keys.GetRawText())
 
-                    return
-                        ec.VerifyData(
-                            data,
-                            signature,
-                            HashAlgorithmName.SHA256,
-                            DSASignatureFormat.IeeeP1363FixedFieldConcatenation
-                        )
-                | _ -> return false
-            with
-            | :? CryptographicException
-            | :? ArgumentException -> return! Error "Invalid ChatGPT signing key or signature."
-        }
+                        let! key =
+                            match jwks.Keys |> Seq.filter (fun key -> key.Kid = jwt.Kid) |> Seq.toList with
+                            | [ key ] -> Ok key
+                            | _ -> Error "ChatGPT signing key was not found or was ambiguous."
 
-    let verifyIdentity keys client nonce (now: DateTimeOffset) (token: string) =
-        result {
-            let parts = token.Split '.'
-            do! check (parts.Length = 3 && token.Length <= 131072) "Invalid ChatGPT ID token."
-            let! header = tokenObject parts[0]
-            let! claims = tokenObject parts[1]
-            let! algorithm = required "alg" header
-            do! check (not (fst (header.TryGetProperty "crit"))) "Unsupported critical ID-token header."
-            let! kid = required "kid" header
-            let! keys = arrayField "keys" keys
+                        do! check (isNull key.Use || key.Use = "sig") "Invalid ID-token signing key use."
+                        do! check (isNull key.Alg || key.Alg = jwt.Alg) "ID-token signing algorithm mismatch."
 
-            let! matches =
-                keys
-                |> traverse (fun key -> optional "kid" key |> Result.map (fun id -> id, key))
-                |> Result.map (List.choose (fun (id, key) -> if id = Some kid then Some key else None))
+                        do!
+                            check
+                                (match jwt.Alg, key.Kty with
+                                 | "RS256", "RSA" -> key.KeySize >= 2048
+                                 | "ES256", "EC" -> key.Crv = "P-256"
+                                 | _ -> false)
+                                "Unsupported ChatGPT signing algorithm or key."
 
-            let! key =
-                match matches with
-                | [ key ] -> Ok key
-                | _ -> Error "ChatGPT signing key was not found or was ambiguous."
+                        let claims = tokenJson jwt.EncodedPayload
+                        let! expires = int64Field "exp" claims
+                        let! notBefore = ProviderJson.field "nbf" claims |> traverseOption (integer "nbf")
+                        let! issued = int64Field "iat" claims
+                        let! audience = field "aud" claims
 
-            let! keyUse = optional "use" key
-            do! check (Option.forall ((=) "sig") keyUse) "Invalid ID-token signing key use."
-            let! keyAlgorithm = optional "alg" key
-            do! check (Option.forall ((=) algorithm) keyAlgorithm) "ID-token signing algorithm mismatch."
-            let data = Utf8.encode (parts[0] + "." + parts[1])
-            let! signature = decode64 parts[2]
-            let! valid = verifySignature algorithm key data signature
-            do! check valid "ChatGPT ID-token signature was rejected."
-            let! tokenIssuer = required "iss" claims
-            do! check (tokenIssuer = issuer) "ChatGPT ID-token issuer did not match."
+                        let! audiences =
+                            match StrictJson.text audience with
+                            | Some value -> Ok [ value ]
+                            | None -> array "aud" audience |> Result.bind (strings "aud")
 
-            let! audience = field "aud" claims
+                        do!
+                            check
+                                (match ProviderJson.field "azp" claims with
+                                 | Some party -> StrictJson.text party = Some client
+                                 | None -> audiences.Length <= 1)
+                                "ChatGPT ID-token authorized party did not match."
 
-            let! audiences =
-                match StrictJson.text audience with
-                | Some value -> Ok [ value ]
-                | None -> array "aud" audience |> Result.bind (strings "aud")
+                        match nonce with
+                        | Some expected ->
+                            let! actual = optional "nonce" claims
+                            do! check (actual = Some expected) "ChatGPT ID-token nonce did not match."
+                        | None -> ()
 
-            do! check (List.contains client audiences) "ChatGPT ID-token audience did not match."
-            let! party = optional "azp" claims
+                        let! subject = required "sub" claims
+                        let! email = optional "email" claims
+                        let seconds = now.ToUnixTimeSeconds()
 
-            do!
-                check
-                    (party |> Option.map ((=) client) |> Option.defaultValue (audiences.Length <= 1))
-                    "ChatGPT ID-token authorized party did not match."
+                        let parameters =
+                            TokenValidationParameters(
+                                ValidateIssuer = true,
+                                ValidIssuer = issuer,
+                                ValidateAudience = true,
+                                ValidAudience = client,
+                                IgnoreTrailingSlashWhenValidatingAudience = false,
+                                ValidateIssuerSigningKey = true,
+                                IssuerSigningKey = key,
+                                TryAllIssuerSigningKeys = false,
+                                RequireSignedTokens = true,
+                                RequireExpirationTime = true,
+                                ValidateLifetime = true,
+                                LifetimeValidator =
+                                    LifetimeValidator(fun _ _ _ _ ->
+                                        expires > seconds - 5L
+                                        && (notBefore |> Option.forall (fun value -> value <= seconds + 5L))
+                                        && issued <= seconds + 5L)
+                            )
 
-            let seconds = now.ToUnixTimeSeconds()
-            let! expires = int64Field "exp" claims
-            let! issued = int64Field "iat" claims
-            do! check (expires > seconds - 5L && issued <= seconds + 5L) "ChatGPT ID token is expired or not yet valid."
-            let! notBefore = ProviderJson.field "nbf" claims |> traverseOption (integer "nbf")
+                        return jwt, parameters, { subject = subject; email = email }
+                    }
+                with
+                | :? ArgumentException
+                | :? FormatException
+                | :? JsonException
+                | :? SecurityTokenException -> Error "Invalid ChatGPT ID token or signing keys."
 
-            do!
-                check
-                    (Option.forall (fun value -> value <= seconds + 5L) notBefore)
-                    "ChatGPT ID token is not yet valid."
+            match parsed with
+            | Error reason -> return Error reason
+            | Ok(jwt, parameters, identity) ->
+                let! validated = handler.ValidateTokenAsync(jwt, parameters)
 
-            match nonce with
-            | Some expected ->
-                let! actual = optional "nonce" claims
-                do! check (actual = Some expected) "ChatGPT ID-token nonce did not match."
-            | None -> ()
-
-            let! subject = required "sub" claims
-            let! email = optional "email" claims
-            return { subject = subject; email = email }
+                return
+                    if validated.IsValid then
+                        Ok identity
+                    else
+                        Error "ChatGPT ID-token signature or claims were rejected."
         }
 
     let tokens (now: DateTimeOffset) (previous: Tokens option) root =

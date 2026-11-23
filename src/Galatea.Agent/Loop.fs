@@ -42,7 +42,73 @@ module internal ToolArguments =
 /// Pure decisions of the Session loop. The host performs the effects they describe.
 module Loop =
     let compactionInstructions =
-        "Summarize the conversation so far for your own continuation: the user's requests, decisions, current state of the work, files involved, and next steps. Keep exact identifiers and short code where they matter."
+        """Write a concise continuation summary with these sections:
+
+## Goal
+The user's request and acceptance criteria.
+
+## Decisions and constraints
+Agreed choices, rules, and dead ends to avoid repeating.
+
+## Progress
+Completed work, key errors, and the current state.
+
+## Next steps
+Remaining tasks in order.
+
+Keep exact file paths, identifiers, commands, and short code snippets where they matter."""
+
+    let private transcriptPart =
+        function
+        | Part.Text text -> text
+        | Part.Saved(FileRef path, preview) -> $"[saved: %s{path}]\n%s{preview}"
+        | Part.Image(FileRef path, mediaType) -> $"[image: %s{path} (%s{mediaType})]"
+
+    let private transcriptParts parts =
+        parts |> List.map transcriptPart |> List.filter (String.IsNullOrEmpty >> not)
+
+    let private transcriptOutcome =
+        function
+        | Outcome.Returned parts -> transcriptParts parts
+        | Outcome.Failed text -> [ "[failed]"; text ]
+        | Outcome.Denied text -> [ "[denied]"; text ]
+        | Outcome.Cancelled -> [ "[cancelled]" ]
+        | Outcome.Unknown text -> [ "[unknown]"; text ]
+
+    let private transcriptSource =
+        function
+        | Source.User -> "user"
+        | Source.Agent(SessionId id) -> "agent:" + id
+        | Source.Task(TaskId id) -> "task:" + id
+        | Source.Harness name -> "harness:" + name
+
+    let formatTranscript (messages: Message list) : string =
+        messages
+        |> List.mapi (fun index message ->
+            let role, lines =
+                match message.body with
+                | MessageBody.Input(source, parts) -> transcriptSource source, transcriptParts parts
+                | MessageBody.Assistant turn ->
+                    let calls =
+                        turn.calls
+                        |> List.map (fun call -> $"[tool_call %s{call.id}: %s{call.name} %s{call.arguments}]")
+
+                    "assistant", transcriptParts turn.parts @ calls
+                | MessageBody.Result(callId, reply) ->
+                    let output =
+                        match reply with
+                        | TaskReply.Finished outcome -> transcriptOutcome outcome
+                        | TaskReply.Started(TaskId id, FileRef path) -> [ $"[started %s{id}: %s{path}]" ]
+
+                    "tool", $"[tool_result %s{callId}]" :: output
+                | MessageBody.Summary text -> "summary", [ "[summary]"; text ]
+                | MessageBody.Notice text -> "notice", [ "[notice]"; text ]
+
+            let (MessageId id) = message.id
+            let timestamp = message.at.ToString("O")
+            let header = $"### [%d{index + 1}] %s{role} (%s{id}, %s{timestamp})"
+            String.concat "\n" (header :: lines))
+        |> String.concat "\n\n"
 
     let textOf parts =
         parts
@@ -51,9 +117,30 @@ module Loop =
             | _ -> None)
         |> String.concat ""
 
+    let recentTouchedFiles limit (path: Message list) =
+        path
+        |> List.rev
+        |> Seq.collect (fun message ->
+            match message.body with
+            | MessageBody.Assistant turn -> List.rev turn.calls
+            | _ -> [])
+        |> Seq.choose (fun call ->
+            match call.name with
+            | "read"
+            | "edit"
+            | "write" ->
+                ToolArguments.parse call.name (fun root -> Ok(ToolArguments.text root "path")) call.arguments
+                |> Result.toOption
+                |> Option.flatten
+                |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            | _ -> None)
+        |> Seq.distinct
+        |> Seq.truncate limit
+        |> Seq.toList
+
     /// A step is needed when the path ends with input or a tool result the model has not seen.
-    let needsStep (path: Message list) =
-        match path |> List.tryLast |> Option.map _.body with
+    let needsStep =
+        function
         | Some(MessageBody.Input _)
         | Some(MessageBody.Result _) -> true
         | Some(MessageBody.Assistant _)
@@ -64,6 +151,24 @@ module Loop =
     let budgetSpent (session: Session) =
         session.budget
         |> Option.exists (fun budget -> Usage.spent session.spent >= budget)
+
+    let isConcurrencySafe (kind: ToolKind) : bool =
+        match kind with
+        | ToolKind.Read
+        | ToolKind.Agent
+        | ToolKind.Harness -> true
+        | ToolKind.Edit
+        | ToolKind.Execute
+        | ToolKind.Sandboxed
+        | ToolKind.External -> false
+
+    let toolBatches (isSafe: 'a -> bool) (calls: 'a list) : ('a list * bool) list =
+        let add call batches =
+            match isSafe call, batches with
+            | true, (run, true) :: rest -> (call :: run, true) :: rest
+            | safe, _ -> ([ call ], safe) :: batches
+
+        List.foldBack add calls []
 
     /// Input after the last assistant turn: the request a compaction must keep verbatim.
     let trailingInputs (path: Message list) =
@@ -168,6 +273,7 @@ module Loop =
         adapters @ builtins
         |> List.filter (fun spec -> settings.tools.Contains spec.name)
         |> List.filter (fun spec -> spec.name <> "agent" || depth < maxDepth)
+        |> List.sortWith (fun a b -> StringComparer.Ordinal.Compare(a.name, b.name))
 
     /// The display state of a Session: closed, waiting while a permission prompt is open,
     /// running while its loop or any task is active, otherwise idle.

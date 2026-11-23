@@ -162,6 +162,22 @@ let tests =
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
 
+          testCase "settings expose only supported provider defaults"
+          <| fun () ->
+              use document = JsonDocument.Parse(generate ())
+              let definitions = document.RootElement.GetProperty "$defs"
+
+              let containsField (schema: string) (field: string) =
+                  definitions.GetProperty(schema).GetProperty("properties").TryGetProperty(field)
+                  |> fst
+
+              Expect.isFalse
+                  (containsField "SettingsSnapshot" "local")
+                  "settings snapshots omit the local settings object"
+
+              Expect.isFalse (containsField "SettingsWire.Values" "local.root") "settings edits omit local.root"
+              Expect.isFalse (definitions.TryGetProperty("LocalSettings") |> fst) "the local type is absent"
+
           testCase "notification variants and problem codes are closed"
           <| fun () ->
               use document = JsonDocument.Parse(generate ())

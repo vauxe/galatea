@@ -3697,8 +3697,7 @@ let tests =
                                         (fun () -> FontAtlas.loadBytes defaultAtlas (Some "relative.ttf") |> ignore)
                                         "relative font path rejected"
 
-                                    let candidateDirs =
-                                        [ "/usr/share/fonts"; "/System/Library/Fonts"; "C:\\Windows\\Fonts" ]
+                                    let candidateDirs = [ "/usr/share/fonts"; "/System/Library/Fonts" ]
 
                                     let hostTtf =
                                         candidateDirs

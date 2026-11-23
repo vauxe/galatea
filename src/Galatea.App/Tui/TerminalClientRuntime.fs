@@ -678,6 +678,21 @@ module internal TerminalClientRuntime =
                 | Some HostMode.Standalone -> requestQuitAgent true
                 | _ -> requestExit ()
 
+        let mutable lastSubscribed = None
+
+        let syncSubscription reconnected =
+            if not state.connected then
+                lastSubscribed <- None
+            else
+                let desired = ClientState.desiredSubscription state
+
+                if reconnected || desired <> lastSubscribed then
+                    let request = Request.Subscribe(Guid.NewGuid().ToString("N"), desired)
+
+                    match sender with
+                    | Some writer when writer.TrySend request -> lastSubscribed <- desired
+                    | _ -> disconnected connection "Could not subscribe to Session updates."
+
         let handle event =
             for id, reply in Option.toList shutdownReply do
                 match event with
@@ -699,8 +714,10 @@ module internal TerminalClientRuntime =
                 | None -> ()
             | _ -> ()
 
-            for effect in apply event do
-                execute effect
+            let connected = state.connected
+            let effects = apply event
+            syncSubscription (not connected && state.connected)
+            List.iter execute effects
 
         let loadConfiguration () = post ClientEvent.LoadConfiguration
 
@@ -723,7 +740,7 @@ module internal TerminalClientRuntime =
                     invalidate ())
 
             sender <- Some(createSender connection)
-
+            syncSubscription true
 
         member _.LoadPreferences() =
             preferencesPath
@@ -736,6 +753,8 @@ module internal TerminalClientRuntime =
                         Error error.Message
 
                 post (ClientEvent.PreferencesLoaded loaded))
+
+        member _.LoadInitialSession() = post ClientEvent.LoadInitialSession
 
         member _.LoadConfiguration() = loadConfiguration ()
 

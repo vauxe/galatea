@@ -6,7 +6,6 @@ open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open System.Threading.Channels
 open Expecto
 open Microsoft.FSharp.Reflection
 open Galatea.App.Common
@@ -22,8 +21,7 @@ let private ok =
 
 let private temporary action =
     task {
-        let root =
-            Path.Combine(Path.GetTempPath(), "galatea-clients-" + Guid.NewGuid().ToString("N"))
+        let root = TestPaths.temporaryPath "galatea-clients-"
 
         Directory.CreateDirectory root |> ignore
 
@@ -41,98 +39,8 @@ let private kind (item: JsonElement) =
 
 let private requestId = ClientJson.notificationId
 
-// Preserve the server contract scenarios while using the production HTTP client.
-type private ClientStream(connection: IClientConnection) =
-    inherit Stream()
-    let lifetime = new CancellationTokenSource()
-    let packets = Channel.CreateUnbounded<byte array>()
-    let mutable remaining = ReadOnlyMemory<byte>.Empty
-
-    let reader =
-        task {
-            try
-                let mutable reading = true
-
-                while reading do
-                    let! packet = connection.Read lifetime.Token
-
-                    match packet with
-                    | None -> reading <- false
-                    | Some result ->
-                        let notification = result |> ok
-
-                        do!
-                            packets.Writer.WriteAsync(
-                                Encoding.UTF8.GetBytes(Protocol.encode notification + "\n"),
-                                lifetime.Token
-                            )
-
-                packets.Writer.TryComplete() |> ignore
-            with error ->
-                packets.Writer.TryComplete error |> ignore
-        }
-
-    override _.CanRead = true
-    override _.CanWrite = true
-    override _.CanSeek = false
-    override _.Length = raise (NotSupportedException())
-
-    override _.Position
-        with get () = raise (NotSupportedException())
-        and set _ = raise (NotSupportedException())
-
-    override _.Seek(_, _) = raise (NotSupportedException())
-    override _.SetLength _ = raise (NotSupportedException())
-    override _.Flush() = ()
-    override _.Read(_, _, _) = raise (NotSupportedException())
-
-    override _.ReadAsync(buffer: Memory<byte>, cancellation) =
-        ValueTask<int>(
-            task {
-                if remaining.IsEmpty then
-                    let! next = packets.Reader.ReadAsync cancellation
-                    remaining <- ReadOnlyMemory next
-
-                let count = min remaining.Length buffer.Length
-                remaining.Slice(0, count).CopyTo buffer
-                remaining <- remaining.Slice count
-                return count
-            }
-        )
-
-    override _.Write(_, _, _) = raise (NotSupportedException())
-
-    override _.WriteAsync(bytes: ReadOnlyMemory<byte>, cancellation) =
-        ValueTask(
-            task {
-                let request =
-                    Encoding.UTF8.GetString(bytes.Span).Trim() |> Protocol.decode 1_048_576 |> ok
-
-                let! result = connection.Send(request, cancellation)
-                return result |> ok
-            }
-            :> Task
-        )
-
-    override _.DisposeAsync() =
-        ValueTask(
-            task {
-                lifetime.Cancel()
-                do! connection.Close()
-                do! reader
-                lifetime.Dispose()
-            }
-            :> Task
-        )
-
-let private connectTo path instance =
-    task {
-        let! connection = HttpClientConnection.Attach(path, instance, CancellationToken.None)
-        let connection = connection |> Result.defaultWith failtest
-        return new ClientStream(connection)
-    }
-
-let private connect path = connectTo path None
+let private connect directory =
+    Fixtures.connectSocket (Fixtures.sharedSocketPath directory) CancellationToken.None
 
 let private send (stream: Stream) text =
     task {
@@ -615,6 +523,111 @@ let tests =
                           """{"kind":"host","host":{"instance":"a","mode":{"kind":"shared"},"extra":true}}""" ] do
                         Expect.isError (ClientProtocol.decode 4096 raw) "rejects invalid host metadata"
 
+                testCase "subscription, status, and deletion use strict correlated wire objects"
+                <| fun () ->
+                    let maximum = ClientLimits.maxObjectUtf8Bytes
+                    let decode line = Protocol.decode maximum line
+                    let notification line = ClientProtocol.decode maximum line
+
+                    let requests =
+                        [ Request.Subscribe("s", Some "new-root")
+                          Request.Subscribe("u", None)
+                          Request.HostStatus "h"
+                          Request.DeleteSession("d", "root", false)
+                          Request.DeleteSession("f", "root", true) ]
+
+                    for request in requests do
+                        Expect.equal (decode (ClientProtocol.encode request)) (Ok request) "request round trip"
+
+                    for line in
+                        [ """{"kind":"subscribe","id":"u"}"""
+                          """{"kind":"subscribe","id":"u","session_id":null}""" ] do
+                        Expect.equal (decode line) (Ok(Request.Subscribe("u", None))) "absent or null unsubscribes"
+
+                    Expect.equal
+                        (decode """{"kind":"delete_session","id":"d","session_id":"root"}""")
+                        (Ok(Request.DeleteSession("d", "root", false)))
+                        "force defaults to false"
+
+                    for invalid in
+                        [ """{"kind":"subscribe","id":"bad","session_id":" "}"""
+                          """{"kind":"subscribe","id":"bad","session_id":1}"""
+                          """{"kind":"subscribe","id":"bad","session_id":null,"session_id":"root"}"""
+                          """{"kind":"host_status","id":"bad","unknown":false}"""
+                          """{"kind":"delete_session","id":"bad","force":true}"""
+                          """{"kind":"delete_session","id":"bad","session_id":"root","force":null}"""
+                          """{"kind":"delete_session","id":"bad","session_id":"root","force":"true"}""" ] do
+                        match decode invalid with
+                        | Error problem ->
+                            Expect.equal problem.id (Some "bad") "invalid requests retain their ID"
+                            Expect.equal problem.code ProblemCode.InvalidRequest "strict failure"
+                        | Ok request -> failtestf "Unexpected valid request: %A" request
+
+                    let status =
+                        { instance = "instance"
+                          pid = 321
+                          uptime_ms = 1000L
+                          connected_clients = 2
+                          db_bytes = 500L
+                          wal_bytes = 300L
+                          sessions_dir_bytes = 10L
+                          leaf_tasks_running = 1
+                          leaf_tasks_pending = 2
+                          leaf_tasks_limit = 3
+                          sessions =
+                            [ { session = "child"
+                                selector = "child"
+                                parent = Some "root"
+                                title = None
+                                workdir = "/work"
+                                model = "model"
+                                state = SessionRunState.Running
+                                stepping = true
+                                turn_steps = 3
+                                consecutive_tool_failures = 2
+                                tokens_charged = 50L
+                                budget_limit = Some 100L
+                                last_activity = 42L
+                                tasks =
+                                  [ { task_id = "task"
+                                      name = "probe"
+                                      state = "running"
+                                      elapsed_ms = Some 50L } ] } ] }
+
+                    let replies =
+                        [ Notification.Subscribed("s", Some "canonical")
+                          Notification.Subscribed("u", None)
+                          Notification.HostStatus("h", status)
+                          Notification.Deleted("d", "canonical", 2)
+                          Notification.Deleted("f", "canonical", 3) ]
+
+                    for request, reply in List.zip requests replies do
+                        Expect.equal (notification (Protocol.encode reply)) (Ok reply) "response round trip"
+                        Expect.isTrue (Response.matches request reply) "correlated response"
+
+                    use subscribed = JsonDocument.Parse(Protocol.encode replies.Head)
+
+                    Expect.equal
+                        (subscribed.RootElement.GetProperty("session_id").GetString())
+                        "canonical"
+                        "canonical wire ID"
+
+                    Expect.isFalse
+                        (Response.matches requests[0] replies[1])
+                        "another subscription acknowledgement cannot settle this request"
+
+                    for invalid in
+                        [ """{"kind":"subscribed","id":"bad","session_id":null}"""
+                          """{"kind":"subscribed","id":"bad","session":"root"}"""
+                          """{"kind":"host_status","id":"bad","status":{"pid":321}}"""
+                          """{"kind":"deleted","id":"bad","session_id":"root","deleted_count":"2"}"""
+                          """{"kind":"deleted","id":"bad","session_id":"root","deleted_count":2,"extra":0}""" ] do
+                        match notification invalid with
+                        | Ok(Notification.Problem problem) ->
+                            Expect.equal problem.id (Some "bad") "invalid responses retain their ID"
+                            Expect.equal problem.code ProblemCode.InvalidRequest "strict failure"
+                        | other -> failtestf "Expected invalid response, got %A" other
+
                 testCase "quit agent is a strict host request with a correlated shutdown receipt"
                 <| fun () ->
                     let request = Request.QuitAgent "stop-host"
@@ -801,7 +814,7 @@ let tests =
                                     use stop = new CancellationTokenSource()
 
                                     let server =
-                                        AgentBackend.start Composition.services directory None ignore stop.Token
+                                        AgentBackend.start Fixtures.services directory None ignore ignore stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -956,131 +969,6 @@ let tests =
                                 })
 
                     }
-                testCaseTask "a second host shows who runs a Session and refuses to run it"
-                <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let directory = Path.Combine(root, "data")
-                                    use stop = new CancellationTokenSource()
-
-                                    let first =
-                                        AgentBackend.start Composition.services directory None ignore stop.Token
-
-                                    let mutable second = None
-
-                                    do!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    do! waitBackend first directory
-                                                    let owner = (Fixtures.sharedEndpoint directory).Value.instance
-
-                                                    do!
-                                                        task {
-                                                            let! stream = connect directory
-                                                            use stream = stream
-                                                            let reader = BoundedLineReader(stream, 16_777_216)
-
-                                                            do!
-                                                                send
-                                                                    stream
-                                                                    ("{\"kind\":\"message\",\"id\":\"m1\",\"session\":\"main\",\"text\":\"hello\",\"workdir\":"
-                                                                     + JsonSerializer.Serialize(root)
-                                                                     + "}")
-
-                                                            let! _ = receive reader (saw "reply")
-                                                            ()
-                                                        }
-
-                                                    second <-
-                                                        Some(
-                                                            AgentBackend.start
-                                                                Composition.services
-                                                                directory
-                                                                None
-                                                                ignore
-                                                                stop.Token
-                                                        )
-
-                                                    let until = DateTime.UtcNow.AddSeconds 5.
-                                                    let mutable other = None
-
-                                                    while other.IsNone && DateTime.UtcNow < until do
-                                                        other <-
-                                                            BackendDiscovery.list directory
-                                                            |> ok
-                                                            |> List.tryPick (function
-                                                                | HostRecord.Shared endpoint when
-                                                                    endpoint.instance <> owner
-                                                                    ->
-                                                                    Some endpoint.instance
-                                                                | _ -> None)
-
-                                                        do! System.Threading.Tasks.Task.Delay(10)
-
-                                                    let other =
-                                                        other
-                                                        |> Option.defaultWith (fun () ->
-                                                            failtest "second host listens")
-
-                                                    let! stream = connectTo directory (Some other)
-                                                    use stream = stream
-                                                    let reader = BoundedLineReader(stream, 16_777_216)
-
-                                                    let! snapshots =
-                                                        receive
-                                                            reader
-                                                            (List.exists (fun item -> kind item = "session"))
-
-                                                    let snapshot =
-                                                        snapshots
-                                                        |> List.find (fun item -> kind item = "session")
-                                                        |> fun item -> item.GetProperty "snapshot"
-
-                                                    Expect.equal
-                                                        (snapshot.GetProperty("owner_host").GetString())
-                                                        owner
-                                                        "the snapshot names the host that runs the Session"
-
-                                                    do!
-                                                        send
-                                                            stream
-                                                            ("{\"kind\":\"message\",\"id\":\"m2\",\"session\":\"main\",\"text\":\"again\",\"workdir\":"
-                                                             + JsonSerializer.Serialize(root)
-                                                             + "}")
-
-                                                    let! answers = receive reader (saw "problem")
-
-                                                    let problem =
-                                                        answers |> List.find (fun item -> kind item = "problem")
-
-                                                    let text =
-                                                        problem.GetProperty("problem").GetProperty("text").GetString()
-                                                        |> nonNull
-
-                                                    Expect.stringContains text owner "the refusal names the owner"
-
-                                                    Expect.stringContains
-                                                        text
-                                                        "read-only"
-                                                        "the refusal explains the limit"
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    stop.Cancel()
-                                                    let! awaited = first.WaitAsync(TimeSpan.FromSeconds 5.)
-                                                    awaited |> ok
-
-                                                    match second with
-                                                    | Some server ->
-                                                        let! awaited = server.WaitAsync(TimeSpan.FromSeconds 5.)
-                                                        awaited |> ok
-                                                    | None -> ()
-                                                }))
-                                })
-                    }
                 testCaseTask "serve shares local Sessions but routes receipts and queries to their own connection"
                 <| fun () ->
                     task {
@@ -1092,7 +980,7 @@ let tests =
                                     use stop = new CancellationTokenSource()
 
                                     let server =
-                                        AgentBackend.start Composition.services directory None ignore stop.Token
+                                        AgentBackend.start Fixtures.services directory None ignore ignore stop.Token
 
                                     do!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -1100,11 +988,10 @@ let tests =
                                                 task {
                                                     do! waitBackend server path
 
-                                                    if not (OperatingSystem.IsWindows()) then
-                                                        Expect.equal
-                                                            (File.GetUnixFileMode(Fixtures.sharedRecordPath path))
-                                                            (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                                                            "discovery is owner-only"
+                                                    Expect.equal
+                                                        (File.GetUnixFileMode(Fixtures.sharedSocketPath path))
+                                                        (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                                        "the host socket is owner-only"
 
                                                     let message =
                                                         "{\"kind\":\"message\",\"id\":\"message-one\",\"session\":\"main\",\"text\":\"hello from A\",\"workdir\":"
@@ -1119,6 +1006,24 @@ let tests =
                                                             use second = awaited39
                                                             let readerA = BoundedLineReader(first, 16_777_216)
                                                             let readerB = BoundedLineReader(second, 16_777_216)
+
+                                                            do!
+                                                                send
+                                                                    first
+                                                                    """{"kind":"subscribe","id":"a-sub","session_id":"main"}"""
+
+                                                            do!
+                                                                send
+                                                                    second
+                                                                    """{"kind":"subscribe","id":"b-sub","session_id":"main"}"""
+
+                                                            let! _ =
+                                                                receive readerB (fun items ->
+                                                                    items
+                                                                    |> List.exists (fun item ->
+                                                                        kind item = "subscribed"
+                                                                        && requestId item = Some "b-sub"))
+
                                                             do! send first message
 
                                                             let! receivedA =
@@ -1193,33 +1098,11 @@ let tests =
                                                                      requestId item = Some "query-b"))
                                                                 "B's query response is private to B"
 
-                                                            // Several hosts may open one store; execution ownership stays per root.
-                                                            use shared =
-                                                                Galatea.Agent.Store.Open(
-                                                                    Path.Combine(directory, "agent")
-                                                                )
-
-                                                            let roots =
-                                                                shared.Sessions() |> List.map _.root |> List.distinct
-
-                                                            Expect.isNonEmpty
-                                                                roots
-                                                                "serve shares its store with other hosts"
-
-                                                            for root in roots do
-                                                                match
-                                                                    Galatea.Agent.Ownership.TryClaim(shared, root)
-                                                                with
-                                                                | Some taken ->
-                                                                    (taken :> IDisposable).Dispose()
-
-                                                                    failtest
-                                                                        "serve keeps execution ownership of its Sessions"
-                                                                | None -> ()
-
-                                                            Expect.isTrue
-                                                                (Fixtures.hasSharedHost path)
-                                                                "failed second ownership does not disturb the listener"
+                                                            Expect.equal
+                                                                (BackendDiscovery.claimSupervisor directory
+                                                                 |> Result.map ignore)
+                                                                (Error BackendDiscovery.supervisorBusy)
+                                                                "the shared host holds the application lock"
 
                                                             return accepted
                                                         }
@@ -1290,7 +1173,7 @@ let tests =
                                     use stop = new CancellationTokenSource()
 
                                     let server =
-                                        AgentBackend.start Composition.services directory None ignore stop.Token
+                                        AgentBackend.start Fixtures.services directory None ignore ignore stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -1300,6 +1183,11 @@ let tests =
                                                     let! awaited54 = connect path
                                                     use client = awaited54
                                                     let reader = BoundedLineReader(client, 16_777_216)
+
+                                                    do!
+                                                        send
+                                                            client
+                                                            """{"kind":"subscribe","id":"sub","session_id":"one"}"""
 
                                                     do!
                                                         send
@@ -1439,7 +1327,7 @@ let tests =
                                     use stop = new CancellationTokenSource()
 
                                     let server =
-                                        AgentBackend.start Composition.services directory None ignore stop.Token
+                                        AgentBackend.start Fixtures.services directory None ignore ignore stop.Token
 
                                     return!
                                         (Galatea.TestSupport.withAsyncCleanup
@@ -1668,71 +1556,36 @@ let tests =
                                 })
 
                     }
-                testCaseTask "a new store owner replaces stale discovery and removes its own record"
+                testCaseTask "a shared host replaces a stale socket and unlinks it on shutdown"
                 <| fun () ->
-                    task {
-                        do!
-                            temporary (fun root ->
-                                task {
-                                    let directory = Path.Combine(root, "data")
-                                    AgentDirectory.initialize directory
+                    temporary (fun root ->
+                        task {
+                            let directory = Path.Combine(root, "data")
+                            AgentDirectory.initialize directory
+                            let path = Fixtures.leaveStaleSocket directory
+                            Expect.isFalse (Fixtures.hasSharedHost directory) "the stale socket is not listening"
+                            Expect.isTrue (File.Exists path) "discovery leaves cleanup to the supervisor"
+                            use stop = new CancellationTokenSource()
 
-                                    let stale =
-                                        { instance = Guid.NewGuid().ToString("N")
-                                          endpoint = "http://127.0.0.1:1/"
-                                          accessKey = String.replicate 64 "a" }
+                            let server =
+                                AgentBackend.start Fixtures.services directory None ignore ignore stop.Token
 
-                                    // A crashed host leaves its record but releases its lock.
-                                    let record = Path.Combine(directory, "hosts", stale.instance + ".json")
+                            do!
+                                Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do! waitBackend server directory
+                                            use! stream = connect directory
+                                            let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
+                                            let! _ = receive reader (saw "host")
+                                            return ()
+                                        })
+                                    (fun () ->
+                                        task {
+                                            stop.Cancel()
+                                            let! outcome = server.WaitAsync(TimeSpan.FromSeconds 5.)
+                                            return outcome |> ok
+                                        })
 
-                                    let publication =
-                                        BackendDiscovery.publish directory (HostRecord.Shared stale) |> ok
-
-                                    let bytes = File.ReadAllBytes record
-                                    (publication :> IDisposable).Dispose()
-                                    File.WriteAllBytes(record, bytes)
-
-                                    use stop = new CancellationTokenSource()
-
-                                    let server =
-                                        AgentBackend.start Composition.services directory None ignore stop.Token
-
-                                    do!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    let until = DateTime.UtcNow.AddSeconds 5.
-
-                                                    while (Fixtures.sharedEndpoint directory
-                                                           |> Option.forall (fun endpoint ->
-                                                               endpoint.instance = stale.instance))
-                                                          && DateTime.UtcNow < until do
-                                                        do! System.Threading.Tasks.Task.Delay(5)
-
-                                                    let current = (Fixtures.sharedEndpoint directory) |> Option.get
-
-                                                    Expect.notEqual
-                                                        current.instance
-                                                        stale.instance
-                                                        "readers drop the stopped host's record"
-
-                                                    return
-                                                        Expect.notEqual
-                                                            current.accessKey
-                                                            stale.accessKey
-                                                            "a new instance generates a new key"
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    stop.Cancel()
-                                                    let! awaited107 = server.WaitAsync(TimeSpan.FromSeconds 5.)
-                                                    return awaited107 |> ok
-                                                }))
-
-                                    return
-                                        Expect.isNone
-                                            (Fixtures.sharedEndpoint directory)
-                                            "shutdown removes owned discovery"
-                                })
-
-                    } ] ]
+                            Expect.isFalse (File.Exists path) "shutdown removes the bound socket"
+                        }) ] ]

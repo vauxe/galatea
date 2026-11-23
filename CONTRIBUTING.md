@@ -9,7 +9,7 @@ Do not report vulnerability details in a public issue.
 
 ## Local development credentials
 
-The default echo model and ordinary test suites need no provider credentials.
+Ordinary test suites use fake providers and need no provider credentials.
 For ChatGPT access, follow [the login procedure](docs/configuration.md#chatgpt-plan).
 For local API-key development:
 

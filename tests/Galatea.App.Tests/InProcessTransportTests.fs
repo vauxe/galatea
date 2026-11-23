@@ -14,6 +14,7 @@ let private handlers snapshots failed =
     { request = fun request _ -> Task.FromResult(Notification.Accepted(Request.id request, "session", "input", 1L))
       failed = failed
       snapshots = fun () -> snapshots
+      stop = ignore
       waitForCompletion = fun _ _ -> Task.FromResult(Ok()) }
 
 /// The problem code the host fault policy gives one handler outcome.
@@ -39,6 +40,71 @@ let tests =
                   Expect.equal refused (Some ProblemCode.Refused) "an expected refusal"
                   Expect.equal faulted (Some ProblemCode.Internal) "an unexpected fault"
               }
+          testCaseTask "standalone delivers only the selected Session details and always delivers host markers"
+          <| fun () ->
+              task {
+                  let first = Notification.Delta("first", None, false, "first")
+                  let second = Notification.Delta("second", None, false, "second")
+                  let marker = Notification.StartupNotice("instance", 0, "marker")
+
+                  let current =
+                      { handlers [] raise with
+                          request =
+                              fun request _ ->
+                                  match request with
+                                  | Request.Subscribe(id, target) ->
+                                      Task.FromResult(Notification.Subscribed(id, target))
+                                  | _ -> failtestf "Unexpected request %A" request }
+
+                  let connection =
+                      TaskCompletionSource<IClientConnection>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let finished =
+                      TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  use transport =
+                      InProcessTransport.create (fun client _ _ ->
+                          connection.SetResult client
+                          finished.Task)
+
+                  use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                  let running = transport.Run(current, timeout.Token)
+
+                  try
+                      let! client = connection.Task |> wait
+
+                      let expect notification =
+                          task {
+                              let! next = client.Read timeout.Token
+                              Expect.equal next (Some(Ok notification)) "next routed notification"
+                          }
+
+                      transport.Publish first
+                      transport.Publish marker
+                      do! expect marker
+
+                      let! result = client.Send(Request.Subscribe("subscribe", Some "first"), timeout.Token)
+                      Expect.isOk result "subscription sent"
+                      transport.Publish second
+                      transport.Publish first
+                      transport.Publish marker
+                      do! expect (Notification.Subscribed("subscribe", Some "first"))
+                      do! expect first
+                      do! expect marker
+
+                      let! result = client.Send(Request.Subscribe("unsubscribe", None), timeout.Token)
+                      Expect.isOk result "unsubscribe sent"
+                      transport.Publish first
+                      transport.Publish marker
+                      do! expect (Notification.Subscribed("unsubscribe", None))
+                      do! expect marker
+                  finally
+                      finished.SetResult(Ok())
+
+                  let! result = running |> wait
+                  Expect.isOk result "client finished"
+              }
+
           testCaseTask "standalone reconnect is an expected refusal"
           <| fun () ->
               task {

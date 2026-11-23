@@ -192,16 +192,20 @@ module internal ChatGptLogin =
                 | Ok credentials ->
                     let! keys = services.signingKeys deadline.Token
 
-                    return
-                        keys
-                        |> Result.bind (fun keys ->
+                    match keys with
+                    | Error error -> return Error error
+                    | Ok keys ->
+                        let! verified =
                             verifyIdentity keys clientId (Some attempt.nonce) DateTimeOffset.UtcNow credentials.idToken
-                            |> Result.mapError localError)
-                        |> Result.map (fun identity ->
-                            { clientId = clientId
-                              subject = identity.subject
-                              email = identity.email
-                              tokens = Some credentials })
+
+                        return
+                            verified
+                            |> Result.mapError localError
+                            |> Result.map (fun identity ->
+                                { clientId = clientId
+                                  subject = identity.subject
+                                  email = identity.email
+                                  tokens = Some credentials })
         }
 
     let private signIn services host path consent cancellation =

@@ -32,7 +32,7 @@ type internal ProjectionContext =
         subject: string -> string -> string option
         /// The allow rules for a call in the reviewed Session and working directory.
         suggest: SessionId * string -> string -> string -> string list option
-        estimateContext: Session -> Message list -> int64 option
+        estimateContext: Session -> Message list -> int64
         contextWindow: int64
     }
 
@@ -272,18 +272,18 @@ module internal BackendProjection =
           summary = summary context task.name task.arguments outcome }
 
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
-    let questionId (_: SessionView) (task: TaskRecord) =
+    let questionId (task: TaskRecord) =
         task.turn
         |> Option.map (fun turn -> callKey turn task.callId)
         |> Option.defaultValue ("task/" + taskText task.id)
 
-    let private question context (view: SessionView) (task: TaskRecord) : QuestionSnapshot option =
+    let private question context (task: TaskRecord) : QuestionSnapshot option =
         match task.state with
         | TaskState.WaitingForAnswer ->
             Loop.askUser task.arguments
             |> Result.toOption
             |> Option.map (fun (text, options) ->
-                { id = questionId view task
+                { id = questionId task
                   text = text
                   options = options })
         | TaskState.WaitingForPermission directory ->
@@ -303,7 +303,7 @@ module internal BackendProjection =
                    | None -> "")
 
             Some
-                { id = questionId view task
+                { id = questionId task
                   text = fst (capped (int64 ClientLimits.maxQuestionUtf8Bytes) text)
                   options = [ denyAnswer; approveAnswer ] @ (if rules.IsSome then [ alwaysAnswer ] else []) }
         | _ -> None
@@ -315,33 +315,10 @@ module internal BackendProjection =
         | SessionState.WaitingForUser _ -> SessionRunState.Waiting
         | SessionState.Closed -> SessionRunState.Closed
 
-    let private preview (view: SessionView) =
-        view.chain
-        |> List.tryPick (fun stored ->
-            match stored.message.body with
-            | MessageBody.Input(Source.User, parts) -> Some(textOf parts)
-            | _ -> None)
-        |> Option.map (fun text -> fst (capped 256L (text.ReplaceLineEndings " ")))
+    let private preview firstUserParts =
+        firstUserParts
+        |> Option.map (fun parts -> fst (capped 256L ((textOf parts).ReplaceLineEndings " ")))
         |> Option.defaultValue ""
-
-    /// The context the next request would carry, estimated from the active path.
-    let private estimate (context: ProjectionContext) (view: SessionView) =
-        let path =
-            view.chain
-            |> List.map _.message
-            |> List.rev
-            |> List.fold
-                (fun (acc, stopped) message ->
-                    if stopped then
-                        acc, true
-                    else
-                        match message.body with
-                        | MessageBody.Summary _ -> message :: acc, true
-                        | _ -> message :: acc, false)
-                ([], false)
-            |> fst
-
-        context.estimateContext view.session path
 
     let binding (settings: Settings) : BindingSnapshot =
         { model = settings.model
@@ -350,41 +327,41 @@ module internal BackendProjection =
           tools = Set.toList settings.tools
           permission_mode = PermissionModes.ofCore settings.mode }
 
-    let snapshot
-        context
-        (selector: string option)
-        (state: SessionState)
-        stepping
-        (owner: string option)
-        (view: SessionView)
-        : SessionSnapshot =
-        let session = view.session
+    let snapshotSummary context (state: SessionState) stepping (summary: SessionSummaryRecord) : SessionSnapshot =
+        let session = summary.session
 
         { instance = context.instance
           session = sessionText session.id
-          selector = selector |> Option.defaultValue (sessionText session.id)
+          selector = session.selector |> Option.defaultValue (sessionText session.id)
           title = session.title
-          preview = preview view
+          preview = preview summary.firstUserParts
           parent = session.parent |> Option.map sessionText
           root = sessionText session.root
           head = session.head |> Option.map messageText
           state = runState state
           stepping = stepping
-          question = view.tasks |> List.tryPick (question context view)
+          question = summary.unfinishedTasks |> List.tryPick (question context)
           binding = binding session.settings
           budget_limit = session.budget
           tokens_charged = Usage.spent session.spent
-          owner_host = owner
           context =
-            { estimated_tokens = estimate context view
+            { estimated_tokens = None
               window_tokens = context.contextWindow } }
 
+    let snapshot context state stepping summary activePath =
+        let row = snapshotSummary context state stepping summary
+
+        { row with
+            context =
+                { row.context with
+                    estimated_tokens = Some(context.estimateContext summary.session activePath) } }
+
     /// How a listing presents a Session: its activity text and priority (0 needs attention, 1 runs, 2 rests).
-    let activity (state: SessionState) (view: SessionView) =
+    let activity (state: SessionState) (tasks: TaskRecord list) =
         match state with
         | SessionState.WaitingForUser _ ->
             let names =
-                view.tasks
+                tasks
                 |> List.filter (fun task -> TaskState.isWaiting task.state)
                 |> List.map _.name
                 |> List.distinct
@@ -394,12 +371,6 @@ module internal BackendProjection =
         | SessionState.Running -> "running", 1L
         | SessionState.Idle -> "idle", 2L
         | SessionState.Closed -> "closed", 2L
-
-    let lastActivity (view: SessionView) =
-        view.chain
-        |> List.tryLast
-        |> Option.map _.message.at.ToUnixTimeMilliseconds()
-        |> Option.defaultValue 0L
 
     type private PageCursor = { snapshot: int64; before: int }
 

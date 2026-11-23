@@ -17,9 +17,7 @@ module NativeLibraries =
     let private gpu =
         lazy
             let dependency, bridge =
-                if OperatingSystem.IsWindows() then
-                    "wgpu_native.dll", "galatea-avatar-gpu.dll"
-                elif OperatingSystem.IsMacOS() then
+                if OperatingSystem.IsMacOS() then
                     "libwgpu_native.dylib", "libgalatea-avatar-gpu.dylib"
                 else
                     "libwgpu_native.so", "libgalatea-avatar-gpu.so"

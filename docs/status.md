@@ -7,25 +7,77 @@ Update this page when a gap or qualification boundary changes.
 
 ## Compatibility
 
-The store schema uses SQLite `user_version` 2. Use a fresh application data directory for incompatible development formats.
+The store schema uses SQLite `user_version` 3. Use a fresh application data directory for incompatible development formats.
 The unpublished client protocol carries no version number.
 
 ## Agent core
 
-- Sessions are never deleted automatically, and clients have no delete request yet; `Store.Delete` exists for an explicit delete.
-- A snapshot of a Session that another host runs is current when read; this host does not stream the other host's changes, and the client does not switch hosts itself.
+- Sessions are never deleted automatically; use `galatea delete <session> [--force]` (or the `delete_session` client request) to remove a Session subtree explicitly.
 - The background host keeps the environment, including provider credentials, of the command that started it; `galatea stop` and a new launch apply changes.
 - Spend is post-hoc: one model step can exceed a budget. Usage that a provider does not report is not charged.
 - Compaction quality and cost depend on the model's summary; real-model handoff quality is unqualified.
 - Interrupted external effects are reported as unknown; there is no automatic inspection of what they did.
 
+### Wave E compaction acceptance
+
+This table records historical Wave E acceptance. Wave F supersedes the archive exports and links in E1–E4.
+
+| ID | Acceptance criteria | Implementation | Acceptance evidence |
+|---|---|---|---|
+| E1 | Use a structured continuation prompt and export all message bodies, input sources, and visible parts as plain text. | `Loop.compactionInstructions`, `Loop.formatTranscript`, and `Loop.formatResultForArchive`. | `ContextTests` checks literal text, identifiers, timestamps, file references, sources, and tool outcomes. |
+| E2 | Save cleared tool results once per result message ID. Keep the original SQLite result and repeat the same archive reference across requests. | `Context.applyMicrocompactWith`, `Context.oversizedResultsUpTo`, and Host request preparation. | `HostTests` checks archive content, write time, unchanged request prefixes, and original SQLite records. |
+| E3 | Archive the complete stored context through the compaction boundary. Link the archive from the summary, preserve earlier archive links, and keep trailing inputs. | `Host.compact` and the bundled instructions. | `HostTests` checks automatic and explicit compaction, the archived tool output, chained links, and trailing input retention. `AgentBackendTests` checks the visible archive link and its inclusion in the context estimate. |
+| E4 | Retry unstarted summary context-limit failures at most twice. Trim without orphaning results, and preserve the complete archive. | `Context.trimForCompaction` and `Host.compact`. | `ContextTests` covers back-to-back results and minimal paths. `HostTests` covers successful recovery, the retry cap, and started failures. |
+
+The Wave E working-tree changes were reviewed against their pre-change state at base `36a6cba`. Full host `dotnet run --project tools/Build -- --target check` on WSL2 Linux passed all 1,126 tests (758 unit, 368 integration/e2e, 0 skipped, 0 warnings, clean audit), including Agent 54 unit, 19 integration, and 40 fake-provider e2e tests. Real-provider summary quality and prompt-cache behavior remain unqualified.
+
+### Wave F session history acceptance
+
+| ID | Acceptance criteria | Implementation | Acceptance evidence |
+|---|---|---|---|
+| F1 | Remove archive exports. Preserve original SQLite records, stable microcompaction placeholders with message IDs, and structured summaries with recent files, trailing input, history guidance, and at most two context-limit retries. | `Context.applyMicrocompact` and `Host.compact`. | `ContextTests` and `HostTests` cover stable request prefixes, original records, the absence of archive directories, fallback retries, and summary contents. `AgentBackendTests` covers the visible hint and context estimate. |
+| F2 | Offer one read-only `Harness` tool with strict action-specific arguments, defaults and caps, default Plan access, and ask/deny rules. | `SessionHistory.parse` and `Host.builtins`. | `ContextTests`, `PermissionsTests`, and `HostTests` cover decoding, rules, and failures at the tool boundary. |
+| F3 | List Sessions from one store snapshot with derived state, activity order, and directory, text, and closed-state filters. | `Store.ObserveSummaries` and `SessionHistory.formatList`. | `HostTests` covers current, child, closed, and empty Sessions, sorting, filtering, and limits. |
+| F4 | Inspect current or named Sessions with spend, active context, message counts, direct children, and prioritized tasks with output paths. | `Store.Observe`, `Host`, and `SessionHistory.formatInspect`. | `HostTests` checks SQLite-derived snapshot contents. `ContextTests` checks task order and the 50-task cap. |
+| F5 | Read original SQLite messages by exact ID or search, with numbered lines and continuation offsets. | `SessionHistory.formatRead` and `Loop.formatTranscript`. | `ContextTests` and `HostTests` cover literal text, queued input exclusion, cross-Session reads, compaction and microcompaction, search, and pagination. Oversized reads stay inline and create no saved result files. |
+| F6 | Validate schema 2, formatting, source boundaries, build, analyzers, audit, unit suites, integration and end-to-end suites, and local Markdown links. | `Store` reads the existing `created_at` column. | Schema remains at 2. Full host `dotnet run --project tools/Build -- --target check` on WSL2 Linux passed all 1,143 tests (767 unit, 376 integration/e2e, 0 skipped, 0 warnings, clean audit), and local links and anchors passed across 21 Markdown files. |
+| F7 | Search original attached messages across Sessions in reverse arrival order with workspace and closed-state filters. Return exact-read IDs, bound every history response with `HostConfig.inlineChars` (default 30,000 characters), and preserve line continuation. | `Store.SearchMessages`, `SessionHistory`, and Host tool dispatch. | `ContextTests` covers strict arguments, literal matching, surrogate-safe excerpts, and tiny formatter budgets. `HostTests` covers SQLite early stop, filtered and limited search, compaction, exact reads, and bounded hook feedback. A 1,500-character override bounds all four actions, preserves read offsets, and creates no saved result files. |
+
+The Wave F working tree (F1–F7) was reviewed against its pre-change state at base `36a6cba` on WSL2 Linux with .NET SDK 10.0.404. Full host `dotnet run --project tools/Build -- --target check` passed: 196 source files checked, zero build warnings or errors, zero vulnerable NuGet packages across all 7 projects, 767 unit tests (63 Agent, 594 App, 22 Build, 88 Terminal), 315 integration tests (20 Agent, 230 App, 5 Build, 60 Terminal), and 61 end-to-end tests (47 Agent, 14 App), with zero skipped. The Markdown check found no broken targets in 375 local links, including 120 anchor references. Real-provider summary quality, macOS Seatbelt execution, desktop terminal visual/IME checks, and physical GPU avatar rendering remain unqualified.
+
+### Wave G storage and recovery acceptance
+
+| ID | Acceptance criteria | Implementation | Acceptance evidence |
+|---|---|---|---|
+| G1 | Create schema 3 directly and refuse incompatible databases. Persist selectors, task settlement flags, activity timestamps, and recovery flags with their corresponding writes. | `Store` schema, message and task writes, and Session creation. | Schema and lifecycle checks in `StoreTests`. |
+| G2 | Recover only flagged Sessions, reading one active branch and its queued reports at a time. Clear a flag atomically with repairs or after verifying an idle Session is clean. | `Store.RecoveryCandidates`, `Store.Recover`, `Store.TryMarkClean`, and `Host` loop and close boundaries. | `StoreTests` covers candidate selection, rollback, rewind, and idempotence. `HostTests` covers clean loop completion. The indexed candidate query used 35 SQLite VM steps for two flagged Sessions before and after adding 10,000 clean Sessions. |
+| G3 | Query exact subtrees, keep list reads free of context bodies, preserve preview and activity behavior, filter closed snapshots before reading context, and bound idle instruction snapshots. | `Store` subtree and summary queries, `Host`, and `AgentService`. | Store metadata and observation tests, Session history journeys, client snapshot equivalence tests, and a cache-eviction test across 257 Sessions. |
+| G4 | Persist selectors across restart without sidecar files. Recover interrupted child tasks as unknown with inspection guidance, and let a parent inspect, read, and resume its child. | `AgentRequests`, `Recovery`, and bundled instructions. | Selector round-trip in `StoreTests`, backend projection tests, and a process-kill journey in `HostTests`. |
+| G5 | Flush and atomically replace edit, write, and saved-result files. Preserve mode bits on existing workspace files and clean up temporary files. | `FileTools.writeAtomic` and `Host.writeSaved`. | Executable mode and temporary-file tests in `ToolAdapterTests` and saved-result tests in `HostTests`. |
+| G6 | Run formatting, source boundaries, locked restore, dependency audit, the graph build, F# analyzers, all unit, integration, and e2e suites, and local Markdown and whitespace checks. | The Wave G working tree based on `36a6cba`, reviewed against the pre-Wave-G working tree. | Full host `dotnet run --project tools/Build -- --target check` on WSL2 Linux passed all 1,149 tests (768 unit, 381 integration/e2e, 0 skipped, 0 warnings, clean audit across all 7 projects). All 374 local Markdown targets, including 121 anchors, resolve. `git diff --check` passes. |
+
+Full host verification on WSL2 Linux with .NET SDK 10.0.404 passed `dotnet run --project tools/Build -- --target check`: 196 source files checked, zero build warnings or errors, zero vulnerable NuGet packages across all 7 projects, 768 unit tests (63 Agent, 595 App, 22 Build, 88 Terminal), 318 integration tests (23 Agent, 230 App, 5 Build, 60 Terminal), and 63 end-to-end tests (49 Agent, 14 App), with zero skipped. Real-provider summary quality, macOS Seatbelt execution, desktop terminal visual/IME checks, and physical GPU avatar rendering remain unqualified.
+
+### Wave H acceptance
+
+| ID | Acceptance criteria | Implementation | Acceptance evidence |
+|---|---|---|---|
+| H1 | Gate only leaf tool adapters with `slots` so parallel and nested subagents cannot deadlock. Track host leaf counts and per-Session turn steps and consecutive failures. | `Host` (`usesLeafSlot`, `RuntimeMetrics`, `SessionMetrics`) and `HostState`. | `HostTests` runs four parallel child agents through two leaf slots to completion and checks leaf counts and counter resets. |
+| H2 | Split SQLite WAL read and write connections cleanly inside `Store` while keeping schema 3. | `Store` (`writeConnection`/`writeGate`, read-only `readConnection`/`readGate`). | `StoreTests` holds a read snapshot open while a write transaction commits and confirms subsequent reads see the new row without lock errors. |
+| H3 | Unify summary queries into one lightweight metadata query without loading `activePath`. Handshakes send open Sessions only, while opened Sessions still report exact context estimates. | `Store.ObserveSummaries`, `BackendProjection`, and `AgentBackend`. | `AgentBackendTests` verifies handshake, list, open, and live token estimates. |
+| H4 | Track per-Session file content fingerprints (SHA-256) on read/edit/write, serialize writes per canonical path, refuse edits or writes when a previously observed file changed or was deleted on disk, and clear observations on close, rewind, or delete. | `FileTracker`, `FileTools`, and `HostConfig.onSessionCleared`. | `ToolAdapterTests` covers stale, deleted, unobserved, refreshed, cross-Session, and same-path concurrent writes. `HostTests` covers cleanup on close, rewind, and delete. |
+| H5 | Route Session detail streams (`Delta`, `Message`, `Task`) only to connections that explicitly `Subscribe`, including subscribing by root selector before first-turn creation. Wire TUI and plain script mode cleanly. | `Protocol`, `SocketInput`, `InProcessTransport`, `AgentBackend`, `TerminalClientRuntime`, and `ScriptClient`. | `ClientTransportTests`, `SocketInputTests`, `InProcessTransportTests`, `HostProcessTests`, `ScriptClientTests`, and `TerminalPtyTests` verify real Unix-socket multi-client isolation, zero first-turn race, and PTY journeys. |
+| H6 | Expose fact-based live host telemetry (`HostStatus`) via `galatea status [--watch] [--json]` and explicit subtree removal (`DeleteSession`) via `galatea delete <session> [--force]`. | `Protocol`, `Host.Delete`, `Store.Delete`, `AgentBackend`, and `Program`. | `HostTests`, `AgentBackendTests`, and `HostProcessTests` verify live JSON/text status telemetry, refusal on active Sessions without `--force`, forced cancellation and subtree cleanup, and CLI argument handling. |
+
+The Wave H working tree (H1–H6) was reviewed against its pre-change state at base `36a6cba` on WSL2 Linux with .NET SDK 10.0.404. Full host `dotnet run --project tools/Build -- --target check` passed: 197 source files checked, zero build warnings or errors, zero vulnerable NuGet packages across all 7 projects, 778 unit tests (63 Agent, 605 App, 22 Build, 88 Terminal), 322 integration tests (24 Agent, 233 App, 5 Build, 60 Terminal), and 67 end-to-end tests (51 Agent, 16 App), for **1,167 passing tests and zero skipped**. All 378 local Markdown links, including 123 anchors, resolved and `git diff --check` passed. Real-provider summary quality, macOS Seatbelt execution, desktop terminal visual/IME checks, and physical GPU avatar rendering remain unqualified.
+
 ## Tools and providers
 
-- File tools act on the host even when a Docker Sandbox runs commands; rules, not the sandbox, bound them.
-- Real Docker deployment and command termination are unqualified. macOS and Windows shell execution terminates the process tree without descendant containment and is unqualified.
+- File tools act on the host under permission rules. Their permission targets resolve links.
+- Linux sandbox mounts and process termination are tested with bubblewrap. macOS Seatbelt execution still requires host acceptance.
 - Background commands end with the host. A restart reports them as unknown; their output files remain readable.
-- DeepSeek kinds share the existing codecs; live behavior, beta strict mode, and server tools are not covered.
-- Messages server-tool continuation (`pause_turn`) is unsupported and fails explicitly. Optional server tools and Responses multiplexing are unimplemented.
+- Compatibility of individual third-party Chat Completions endpoints is unqualified.
+- Messages server-tool continuation (`pause_turn`) is unsupported and fails explicitly. Optional server tools are unimplemented.
 - Image capabilities come from a bundled catalog; there is no remote refresh or configuration override.
 - Live-provider acceptance is unqualified, including ChatGPT browser login, account eligibility, and subscription inference. Real SSH forwarding is unqualified.
 - ChatGPT account selection, consent, model discovery, and sign-out are CLI commands; the terminal client has no account controls.
@@ -191,14 +243,14 @@ The exporter reproduced `glyphs.bin` byte for byte. All 94 renderer checks, 12 s
 
 - Workspace configuration supplies only Session model defaults and cannot activate providers or tools. Parent-directory discovery, project trust registries, and hooks are unavailable.
 - Child agents share the parent's working directory; the parent coordinates concurrent edits.
-- Commands can write `.git` when the workspace allows it. See the [deployment checklist](../SECURITY.md#deployment-checklist).
-- User `!` commands require the Linux [process owner](execution.md#process-owner). The Windows detached-process path compiles but lacks execution acceptance; macOS is unsupported for this path.
+- The shell sandbox protects existing `.git/hooks` on Linux. Other Git metadata is writable within the workspace. See the [deployment checklist](../SECURITY.md#deployment-checklist).
+- User `!` commands use direct [process-tree termination](execution.md#subprocess-lifetime). macOS execution still requires a platform run.
 
 ## Verification
 
 [AGENTS.md](../AGENTS.md#build-test-and-run) defines automated checks.
 They cover execution, persistence, recovery, tools, provider protocols, client state, and terminal behavior using fixtures and local processes.
-Core fixtures use a fake model and fake tools for the loop, background tasks, permission prompts, `Auto` classification, compaction, retry, delegation, budgets, recovery, and takeover by a separate process; FsCheck properties cover permission rules and host state transitions.
+Core fixtures use a fake model and fake tools for the loop, background tasks, permission prompts, `Auto` classification, compaction, retry, delegation, budgets, and startup recovery; FsCheck properties cover permission rules and host state transitions.
 Client fixtures cover history synchronization, search, and details, including requests sent through the general submission path.
 Linux PTY checks exercise the real client with fixtures; they do not establish human visual acceptance.
 `global.json` pins SDK 10.0.404 without roll-forward.
@@ -208,14 +260,14 @@ The Linux check uses an Ubuntu 24.04 container with a 1 GiB .NET GC heap limit a
 
 | boundary | current qualification |
 |---|---|
-| Process and full-suite checks | Current macOS arm64 and Linux arm64 container fixtures pass with SDK 10.0.404. Windows requires execution on its own platform. |
-| Test process ownership | Linux covers timeout, parent exit, detached descendants, and adopted exit reaping. macOS fixtures cover cleanup of process groups on command exit and timeout. Windows Job cleanup requires platform execution. |
-| SIWC credential permissions | Unix exercised. Windows ACL creation and rejection tests require Windows execution. |
-| Host registry permissions | Unix permission, link, and stale-record fixtures exercised on Linux. Windows ACL paths require platform execution. |
-| Terminal output cancellation | Unix exercised; Windows synchronous I/O cancellation remains unqualified. |
-| Native avatar | Local discrete GPU through WSL/D3D12. Windows and macOS execution remain unqualified. |
+| Process and full-suite checks | Prior macOS arm64 and Linux arm64 container fixtures passed with SDK 10.0.404. See the Wave B1 verification below for the changed paths. |
+| Test process lifetime | Timeout fixtures check log retention and termination of the live process tree. |
+| SIWC credential permissions | Unix permissions exercised. |
+| Shared socket permissions | See the Wave D1 acceptance ledger. |
+| Terminal output cancellation | Unix cancellation exercised. |
+| Native avatar | Local discrete GPU through WSL/D3D12. macOS execution remains unqualified. |
 | GPU checks | Fitting oracle, synthetic scenes, fixed-sequence output comparison, and native-thread cleanup on that local environment. |
-| Shell | Host and Docker paths use local process fixtures and a test Docker CLI. Real Docker deployment and termination remain unqualified. macOS and Windows execution paths are not qualified on their own platforms. |
+| Shell | Bubblewrap mount isolation was exercised on Linux. See Wave D1 for PID namespace acceptance. macOS needs a Seatbelt run. |
 | Providers | Fake servers and protocol fixtures. Earlier live runs predate the current code. |
 
 These checks do not establish real-model recovery quality, task-quality gains, provider reliability, or physical terminal refresh rates.
@@ -256,10 +308,65 @@ Prioritize the selected operating system, terminal, provider, and enabled execut
 Use the [required terminal journeys](testing.md#real-terminal-acceptance) for local acceptance.
 
 - Qualify live-provider compatibility, reliability, cost, and latency. Paid runs require separate authorization and a concrete budget.
-- Qualify real Docker deployment and command termination.
+- Qualify sandboxed shell execution and termination through the real adapter on Linux, WSL2, and macOS.
 - Run platform checks for each claimed operating system and GPU environment.
 - Check startup, recovery, selection, copying, scrolling, resize during streaming, IME, clipboard, colors, focus, and readability in the selected terminal.
   Screen-reader support requires qualification for each claimed combination.
+
+## Wave B1–C host verification
+
+The combined working tree based on `36a6cba` (Waves A, B1, B2, and C) passed the full host `dotnet run --project tools/Build -- --target check` on WSL2 Linux (kernel `6.18.58.1-microsoft-standard-WSL2`, SDK 10.0.404): locked `restore`, `tools`, `source-check` (202 files, 99 catch-all handlers: 72 boundary, 27 rethrow), `analyze`, `audit` (zero vulnerable packages across all seven projects), `format-check`, `build` (0 warnings, 0 errors), `unit` (760 passed, 0 skipped), and `full` (385 passed, 0 skipped) — 1,145 automated tests passing in total.
+The Wave B1–C build created a store with SQLite `user_version` 2.
+All 372 local links and 111 anchors across 21 Markdown documents were verified valid.
+
+| Test project | Unit passed | Integration passed | End-to-end passed |
+|---|---:|---:|---:|
+| `Galatea.Agent.Tests` | 50 | 19 | 38 |
+| `Galatea.App.Tests` | 600 | 246 | 14 |
+| `Galatea.Build.Tests` | 22 | 7 | — |
+| `Galatea.Terminal.Tests` | 88 | 61 | — |
+
+| ID | Requirement | Implementation | Acceptance |
+|---|---|---|---|
+| B1.1 | Linux, WSL2, and macOS only (no Windows, FreeBSD, or Android). | Unix paths, Linux `OwnedProcess` and macOS POSIX `CommandProcess` / `ShellProcess`, WSL2 terminal and clipboard retained. | Passed on WSL2 Linux host `check`. Native macOS execution remains open. |
+| B1.2 | Stateless HTTP SSE for all providers; keep ChatGPT subscription OAuth. | `ProviderScope` uses `ProviderHttpStream`; Responses WebSocket removed. | Provider unit and real local HTTP SSE fixtures pass on host. Live OAuth login remains open. |
+| B1.3 | Keep Skills and MCP; remove `AgentPlugins`. | `Config`, `SkillTool`, and `ToolSet` load installed Skills and configured MCP mounts. | Unit and optional-MCP host process integration tests pass. |
+| B1.4 | Automatic Git-root `AGENTS.md` discovery; remove `tools.local.root`. | `AgentInstructions` walks upward to `.git`; local-root fields removed from settings and protocol schema. | Discovery, TUI, and protocol schema tests pass. |
+| B1.5 | Mandatory OS workspace write sandbox and symlink-safe default workspace edits. | `Sandbox` (`bwrap` on Linux/WSL2, `sandbox-exec` on macOS) and `Permissions` on resolved real targets. | Real `bwrap` integration test passes on WSL2 Linux host (workspace/temp writes succeed; host, data, and `.git/hooks` return EROFS; Git worktree `.git` file works). Native macOS `sandbox-exec` runtime remains open. |
+| B2.1 | Single host per data directory with storage/compute separation, detached shared host, and startup recovery. | `supervisor.lock` guards both shared and standalone hosts; `Host` recovers every Session on startup; `Ownership` and `owner_host` removed. | Host recovery, single-host lock refusal, detached shared-host, and schema tests pass. |
+| B2.2 | Four protocol providers (`anthropic`, `openai`, `openai-compat`, `chatgpt`), optional model config (`{}`), no `stub` or `deepseek-*`. | `ProviderKind`, `Config`, `ClientSettings`, dialects, and `MockProviderServer` fixtures. | Unit, headless `{}` launch, local Responses SSE, and PTY provider workflow tests pass on host. |
+| B2.3 | `shell` optional `background: true`, three-second final-batch inline wait, and interrupt-without-killing-tasks. | `ShellTool` and `Host` batching and background notification transitions. | Unit, batch, interrupt, and real Linux shell integration tests pass on host. |
+| C1 | Ordinal tool declarations, frozen Session instruction prefix, and Anthropic last-tool cache breakpoint. | `Loop.offered`, `Host` instruction snapshots, `AgentService`, and `MessagesDialect`. | Unit and adapter tests pass. Live provider cache hit rate remains unqualified. |
+| C2A | Pinned-cutoff zero-LLM-cost microcompaction keeping six recent messages and preserving SQLite. | `Context.microcompact`, `HostState`, and `Host` (<80% gate with fallback to full `Summary`). | FsCheck and SQLite host tests pass. |
+| C2B | Retain up to ten unique recently referenced file paths in full `Summary`. | `Loop.recentTouchedFiles` and `Host.compact`. | Extraction and summary fixtures pass. |
+| C2C | Deterministic per-workspace `MEMORY.md` with bounded reads and permission-gated edits. | `AgentInstructions`, `Permissions`, and `AgentService`. | Path canonicalization, truncation, symlink skip, and permission tests pass. |
+| C3 | Four user-only lifecycle hooks (`pre_tool_use`, `post_tool_use`, `stop` capped at 3 blocks, `session_start`). | `HookEvent`, `Host`, `HostState`, `Config`, and `HookRunner`. | Unit tests and all four real POSIX process hook integration tests pass on host. A restart can repeat a `session_start` hook if it left no saved feedback and the Session has no assistant turn. |
+
+Remaining open acceptance items: native macOS `sandbox-exec` and POSIX process runtime checks, live paid-provider and live ChatGPT OAuth runs, real desktop terminal visual/IME acceptance, and physical-GPU avatar checks.
+
+
+### Wave D1–D2 host verification
+
+The combined working tree based on `36a6cba` (Waves A through D2) passed the full host `dotnet run --project tools/Build -- --target check` on WSL2 Linux (kernel `6.18.58.1-microsoft-standard-WSL2`, SDK 10.0.404): locked `restore`, `tools`, `source-check` (195 files, 79 catch-all handlers: 57 boundary, 22 rethrow), `analyze`, `audit` (zero vulnerable packages across all seven projects including `ModelContextProtocol.Core` 2.4.0 and `Microsoft.IdentityModel.JsonWebTokens` 8.23.0), `format-check`, `build` (0 warnings, 0 errors), `unit` (754 passed, 0 skipped), and `full` (366 passed, 0 skipped) — 1,120 automated tests passing in total (`full` runtime 29.8s).
+The Wave D1–D2 build used SQLite `user_version` 2.
+
+| Test project | Unit passed | Integration passed | End-to-end passed |
+|---|---:|---:|---:|
+| `Galatea.Agent.Tests` | 50 | 19 | 38 |
+| `Galatea.App.Tests` | 594 | 230 | 14 |
+| `Galatea.Build.Tests` | 22 | 5 | — |
+| `Galatea.Terminal.Tests` | 88 | 60 | — |
+
+| ID | Requirement | Implementation | Acceptance |
+|---|---|---|---|
+| WD1.1 | Remove ICC container handling, use standard sRGB decoding and direct encoding, and retain image format, resize, pixel limit, EXIF, and invalid-input checks. | Deleted `ImageColorProfile.fs`; updated `Media/ImagePreparation.fs` and `ImagePreparationTests`. | App unit tests pass on host. |
+| WD1.2 | Replace Linux subreaper (`OwnedProcess` / `LinuxChildProcesses`) with `bwrap --unshare-pid` and direct POSIX process-tree cleanup. | `Tools/Sandbox.fs`, `ShellProcess`, `CommandProcess` (Linux `setsid` process group cleanup), `WorkerProcess`, `TestProcess`, and `ShellTool` timeout fix. | Real WSL2 `bwrap` isolation and cancellation, shell timeout, all 6 client-shell tests, all 5 Build integration tests, and all 60 Terminal integration tests pass on host. Native macOS runtime remains open. |
+| WD1.3 | Replace local HTTP+SSE and `hosts/` discovery with one private `0600` Unix Domain Socket (`host.sock`) for NDJSON clients. Keep headless in-process transport. | `BackendDiscovery`, `SocketInput`, `SocketClientConnection`, `Supervisor`, and updated CLI/tests. | Live Unix socket NDJSON, supervisor lock, host process, and real-host PTY Responses SSE tests all pass on host. |
+| WD2.2 | Replace hand-written MCP stack with official `ModelContextProtocol.Core` 2.4.0 (stdio + Streamable HTTP/SSE) keeping 4 MiB bounds and optional/required mount policy. | Deleted 4 hand-written MCP protocol files; `McpContracts` and `McpToolAdapters` wrap `StreamClientTransport` (bounded pipes) and `HttpClientTransport` (bounded handler). | Unit, real stdio MCP, real loopback Streamable HTTP/SSE MCP, optional MCP startup, and shared-host shutdown tests all pass on host. |
+| WD2.3 | Replace hand-written JWT/JWKS verification in `ChatGptOAuth.fs` with `Microsoft.IdentityModel.JsonWebTokens` 8.23.0 while preserving strict OIDC and claim checks. | `ChatGptOAuth.verifyIdentity`, `ChatGptLogin`, and `ChatGptAuth`. | All `ChatGptAuthTests` (RS256, ES256, malformed JWKS, duplicate claims, `kid`/`crit`/`iss`/`aud`/`azp`/`nonce`/lifetime) pass on host. |
+| WD2.4 | Update owning documentation, check local links and anchors, keep SQLite schema 2, and pass aggregate `check`. | [Execution](execution.md#mcp), [Providers](providers.md#dialects), [Configuration](configuration.md#mcp-mounts), [Architecture](../ARCHITECTURE.md#responsibilities-and-dependencies), and [App source map](../src/Galatea.App/README.md). | Full host `check` passes (1,120 tests, 0 skipped, `audit` clean) and all 371 local Markdown links resolve. |
+
+Remaining open acceptance items: native macOS `sandbox-exec` and POSIX process runtime checks, live paid-provider and live ChatGPT OAuth runs, real desktop terminal visual/IME acceptance, and physical-GPU avatar checks.
 
 ## Simplification acceptance
 
@@ -336,7 +443,9 @@ Items B1–B16, R1, R6, and P3 name files of the old Runtime and App as they wer
 | T3 | Focus return uses one mechanism with typed keys and consistent identifiers. | implemented in `FocusReturn`, `ClientPanels`, `ClientNavigation`, and `PanelControlKey`. The covered panel stack stores focus with each panel, including when `@` completion covers a docked gate. Originating surfaces, the omni palette, and search bookmarks keep their own return information. Buttons and editors use semantic identities. List and key-value rows carry explicit tones. Tests cover nested focus return, row labels with internal spacing, keyboard and pointer navigation, and PTY interaction. Real-window acceptance remains open. |
 | T4 | Preference persistence is proportionate to its single field; runtime mutable state does not duplicate snapshot state. | implemented in `ClientPreferences`, `ClientTransition.update`, and `TerminalClientRuntime`. The client loads avatar preferences from `tui.json` at startup and saves and applies edits from the Avatar group in Config live. Stage, composer, diagnostics, render mode, pause, and camera controls live in the snapshot. Coverage includes pure transitions and fake-renderer keyboard, pointer, and graphics journeys, including live edits and renderer failure recovery. Drag tests use the drawable canvas height with and without the footer. Real-window acceptance remains open. |
 
-### Concurrent hosts
+### Concurrent hosts (historical)
+
+Wave B2 supersedes the multi-host requirements below. S4 still describes the storage boundary.
 
 Decision 2026-11-20: replace store-wide host exclusivity with per-root-Session execution ownership, following the per-session process model of comparable local agents.
 

@@ -5,10 +5,14 @@ module Galatea.App.Fixtures
 open System
 open System.Diagnostics
 open System.IO
+open System.Net.Sockets
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.App.Common
 open Galatea.App.Transport
+open Galatea.App.Backend
+open Galatea.Agent
 open Expecto
 
 let ok =
@@ -58,25 +62,95 @@ let eventually (seconds: float) label predicate =
             do! Task.Delay 20
     }
 
-/// The endpoint `galatea attach` would choose: the only live shared host, or None when there is none.
-let internal sharedEndpoint directory =
-    match
-        BackendDiscovery.list directory
-        |> Result.defaultWith failtest
-        |> BackendDiscovery.select None
-    with
-    | Ok endpoint -> Some endpoint
-    | Error None -> None
-    | Error(Some listing) -> failtestf "several shared hosts are running:\n%s" listing
+let internal sharedSocketPath directory =
+    BackendDiscovery.socketPath directory |> Result.defaultWith failtest
 
-/// Whether a shared host of `directory` is live and listening.
 let internal hasSharedHost directory =
-    sharedEndpoint directory |> Option.isSome
+    BackendDiscovery.running directory
+    |> Result.defaultWith failtest
+    |> Option.isSome
 
-/// The registry record of the only live shared host.
-let internal sharedRecordPath directory =
-    let endpoint =
-        sharedEndpoint directory
-        |> Option.defaultWith (fun () -> failtest "no shared host is running")
+let internal connectSocket (path: string) (cancellation: CancellationToken) =
+    task {
+        let socket =
+            new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
-    Path.Combine(directory, "hosts", endpoint.instance + ".json")
+        try
+            do! socket.ConnectAsync(UnixDomainSocketEndPoint path, cancellation)
+            return new NetworkStream(socket, ownsSocket = true)
+        with error ->
+            socket.Dispose()
+            return raise error
+    }
+
+let internal leaveStaleSocket directory =
+    let path = sharedSocketPath directory
+    let previous = Path.ChangeExtension(path, ".old") |> nonNull
+
+    use socket =
+        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+    socket.Bind(UnixDomainSocketEndPoint previous)
+    File.SetUnixFileMode(previous, UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+    File.Move(previous, path)
+    path
+
+let internal lockReleased path =
+    try
+        use held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+        held.CanWrite
+    with :? IOException ->
+        false
+
+/// In-process backends exercise real tools while model requests use a deterministic local fixture.
+let internal services: ServiceFactory =
+    fun directory config cancellation ->
+        task {
+            let! services = Composition.services directory config cancellation
+
+            return
+                services
+                |> Result.map (fun services ->
+                    { services with
+                        model =
+                            fun settings ->
+                                { stream =
+                                    fun request onDelta _ ->
+                                        let parts =
+                                            match request.messages |> List.tryLast with
+                                            | Some { body = MessageBody.Input(Source.User, parts) } ->
+                                                parts
+                                                |> List.choose (function
+                                                    | Part.Text value -> Some value
+                                                    | _ -> None)
+                                            | _ -> []
+
+                                        let text = String.concat "" parts
+
+                                        if text <> "" then
+                                            onDelta false text
+
+                                        Task.FromResult(
+                                            Ok
+                                                { model = settings.model
+                                                  parts = if text = "" then [] else [ Part.Text text ]
+                                                  calls = []
+                                                  reasoning = None
+                                                  native = None
+                                                  usage = Usage.zero
+                                                  stop = StopReason.Natural }
+                                        ) } })
+        }
+
+let internal startApp dataDirectory work arguments =
+    let info =
+        ProcessStartInfo("dotnet", WorkingDirectory = work, UseShellExecute = false)
+
+    info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
+    arguments |> List.iter info.ArgumentList.Add
+    info.Environment["GALATEA_HOME"] <- dataDirectory
+    info.Environment["GALATEA_FIXTURE_KEY"] <- "local-fixture"
+    info.RedirectStandardInput <- true
+    info.RedirectStandardOutput <- true
+    info.RedirectStandardError <- true
+    Process.Start info |> Option.ofObj |> Option.get

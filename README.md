@@ -6,8 +6,11 @@ It saves every conversation and tool result for inspection, rewind, and recovery
 
 ## Quick start
 
+Galatea runs on Linux, WSL2, and macOS.
+
 1. Install the .NET SDK version specified in `global.json`.
-2. Run these commands from the repository root:
+2. On Linux and WSL2, install bubblewrap (for example, `sudo apt install bubblewrap`). On macOS, Galatea uses the system's `sandbox-exec`.
+3. Run these commands from the repository root:
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -15,23 +18,23 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild -m:1
 dotnet run --project src/Galatea.App --no-build
 ```
 
-The first launch creates configuration in the [application data directory](docs/configuration.md#application-data).
-The default echo model needs no credentials.
+The first launch creates an empty `config.json` in the [application data directory](docs/configuration.md#application-data).
 
-3. Type `Hello`.
-4. Press Enter.
+4. Open `/config` and choose a provider and model. Galatea supports `anthropic`, `openai`, `openai-compat`, and `chatgpt`.
+5. Set up the provider's credentials and restart the host. See [Model providers](docs/configuration.md#model-providers).
+6. Type a message and press Enter.
 
-The model replies with the same text, which checks that the client and backend communicate. The echo model does not use tools.
-[Model providers](docs/configuration.md#model-providers) explains how to configure a real model.
+The agent reads and edits files and runs shell commands in the conversation's working directory.
+Shell commands can run immediately in the background, and the final tool batch waits up to three seconds for shell output.
+The [permission mode and rules](docs/configuration.md#permissions) allow workspace edits by default and ask about edits outside the workspace or in protected paths.
+Agent shell commands run in the [OS workspace write sandbox](docs/execution.md#workspace-write-sandbox).
 
-With a real model, the agent reads and edits files and runs shell commands in the conversation's working directory.
-Each action follows the [permission mode and rules](docs/configuration.md#permissions): by default the client asks before edits and commands.
-Commands run on the host unless a [Docker Sandbox](docs/execution.md#docker-sandbox) is configured.
-
-Press `Ctrl+P` to find actions or use `/exit` to leave. Conversations run in a background host. If work is running, `/exit` asks whether to keep it or stop it.
+Press `Ctrl+P` to find actions or use `/exit` to leave. Each `GALATEA_HOME` has one host. Clients attach through the private `host.sock` Unix socket. The background host keeps conversations and tasks running after the terminal closes. If work is running, `/exit` asks whether to keep it or stop it.
 Run `galatea attach` to return, more than once for several identical windows, and `galatea stop` to stop the host. See [commands](docs/configuration.md#commands).
 The [terminal guide](docs/terminal-client.md) describes shortcuts and local commands.
 Add preferences or a fictional role through [user instructions](docs/configuration.md#user-and-workspace-instructions).
+Save persistent notes for a working directory in its [workspace memory file](docs/configuration.md#workspace-memory).
+Configure [lifecycle hooks](docs/configuration.md#lifecycle-hooks) in your user configuration to run your own checks during a Session.
 
 An optional [terminal avatar](docs/avatar.md) can display a local 3D character behind the full terminal interface.
 It is disabled by default and requires user-supplied model assets and a compatible GPU.

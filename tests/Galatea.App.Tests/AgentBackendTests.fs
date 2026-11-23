@@ -13,6 +13,7 @@ open Galatea.Tui
 open Galatea.Agent
 open Galatea.TestSupport
 open Galatea.App.Backend
+open Galatea.App.Tools
 open Galatea.App.Transport
 
 let private within = TimeSpan.FromSeconds 10.
@@ -36,17 +37,19 @@ let private session =
       parent = None
       root = SessionId "s1"
       title = None
+      selector = None
       head = None
       settings = settings
       spent = Usage.zero
       budget = None
-      closed = false }
+      closed = false
+      createdAt = at }
 
 let private context: ProjectionContext =
     { instance = "instance"
       subject = fun _ arguments -> Some arguments
       suggest = fun _ _ _ -> None
-      estimateContext = fun session path -> Some(Context.estimate (Context.build session.settings "" [] path))
+      estimateContext = fun session path -> Context.estimate (Context.build session.settings "" [] path)
       contextWindow = 1000L }
 
 let private turn text calls =
@@ -79,6 +82,30 @@ let private linear (bodies: MessageBody list) =
 
     let head = log |> List.tryLast |> Option.map _.message.id
     BackendProjection.ofLog { session with head = head } log []
+
+let private activePath (view: SessionView) =
+    let messages =
+        view.chain
+        |> List.map (fun stored -> stored.message.id, stored.message)
+        |> Map.ofList
+
+    Context.path messages view.session.head
+    @ (view.chain |> List.filter _.queued |> List.map _.message)
+
+let private observe state (view: SessionView) =
+    { summary =
+        { session = view.session
+          firstUserParts =
+            view.chain
+            |> List.tryPick (fun stored ->
+                match stored.message.body with
+                | MessageBody.Input(Source.User, parts) -> Some parts
+                | _ -> None)
+          lastActivityAt = view.session.createdAt
+          unfinishedTasks = view.tasks }
+      activePath = activePath view
+      state = state
+      stepping = false }
 
 let private user text =
     MessageBody.Input(Source.User, [ Part.Text text ])
@@ -196,7 +223,7 @@ let private projectionTests =
               Expect.equal call.state CallRunState.Settled "a done task settles its Call"
 
               Expect.equal
-                  (BackendProjection.questionId view view.tasks.Head)
+                  (BackendProjection.questionId view.tasks.Head)
                   call.call
                   "permission prompts name the same key"
 
@@ -398,7 +425,7 @@ let private projectionTests =
                       suggest = fun (_, directory) _ _ -> Some [ "run(" + directory + " " + arguments + ")" ] }
 
               let snapshot =
-                  BackendProjection.snapshot projection None (SessionState.WaitingForUser [ task.id ]) false None view
+                  (observe (SessionState.WaitingForUser [ task.id ]) view).Snapshot projection
 
               let question = snapshot.question.Value
 
@@ -484,15 +511,11 @@ let private projectionTests =
 
               let view = linear [ user "hi" ]
 
-              let snapshot =
-                  BackendProjection.snapshot
-                      context
-                      None
-                      SessionState.Idle
-                      false
-                      None
-                      { view with
-                          session = { view.session with settings = changed } }
+              let bound =
+                  { view with
+                      session = { view.session with settings = changed } }
+
+              let snapshot = (observe SessionState.Idle bound).Snapshot context
 
               Expect.equal snapshot.binding.permission_mode SessionPermissionMode.Plan "snapshot mode"
 
@@ -538,12 +561,7 @@ let private projectionTests =
           <| fun () ->
               let view = linear [ user "hi" ]
 
-              let observed =
-                  Some
-                      { view = view
-                        state = SessionState.Running
-                        stepping = false
-                        owner = None }
+              let observed = Some(observe SessionState.Running view)
 
               let first, state =
                   Presentation.event
@@ -598,11 +616,7 @@ let private projectionTests =
 
           testCase "unchanged snapshots are not published twice"
           <| fun () ->
-              let observed =
-                  { view = linear [ user "hi" ]
-                    state = SessionState.Idle
-                    stepping = false
-                    owner = None }
+              let observed = linear [ user "hi" ] |> observe SessionState.Idle
 
               let first, state = Presentation.session context observed Presentation.empty
               let second, _ = Presentation.session context observed state
@@ -677,7 +691,7 @@ let private tool name kind (target: string -> Target) =
           schema = "{}" }
       source = "Test adapter"
       kind = kind
-      inlineWait = TimeSpan.FromSeconds 5.
+      inlineWait = fun _ -> TimeSpan.FromSeconds 5.
       target = fun _ arguments -> Ok(target arguments)
       run = fun _ arguments _ -> Task.FromResult(Outcome.Returned [ Part.Text(name + " " + arguments) ]) }
 
@@ -719,6 +733,15 @@ type private Client(connection: IClientConnection) =
             let! sent = connection.Send(request, CancellationToken.None)
             Expect.isOk sent "request sent"
             return! this.WaitFor((fun n -> if Response.matches request n then Some n else None), "response", after)
+        }
+
+    member this.Subscribe(target) =
+        task {
+            let! reply = this.Ask(Request.Subscribe(Guid.NewGuid().ToString("N"), target))
+
+            match reply with
+            | Notification.Subscribed(_, session) -> return session
+            | _ -> return failtestf "expected subscription acknowledgement, got %A" reply
         }
 
     /// Waits for an idle snapshot of a Session after it stored a message at `position` or later.
@@ -788,11 +811,12 @@ let private backendWith configure directory (model: FakeModel) (body: Client -> 
               tool "run" ToolKind.Execute Target.Command ]
 
         let factory: ServiceFactory =
-            fun _ _ _ ->
+            fun _ config _ ->
                 { model = fun _ -> model.Adapter
                   tools = tools
+                  hooks = HookRunner.create config.hooks
+                  onSessionCleared = ignore
                   notices = []
-                  forgetSession = ignore
                   close = fun () -> Task.CompletedTask }
                 |> configure
                 |> Ok
@@ -828,6 +852,7 @@ let private e2eTests =
 
               withBackend model (fun client workdir ->
                   task {
+                      let! _ = client.Subscribe(Some "main")
                       let! response = client.Ask(message "m1" "main" workdir "hello")
                       let session, input, sequence = acceptedOf response
                       let! idle = client.Idle(session, sequence + 1L)
@@ -866,6 +891,56 @@ let private e2eTests =
                       Expect.equal entries[0].id ("input:" + input) "the accepted input and its record share an item"
                   })
 
+          testCaseTask "plain script input receives the first stored message and streamed delta"
+          <| fun () ->
+              Fixtures.withDirectory "plain-script" (fun directory ->
+                  task {
+                      use input =
+                          new MemoryStream(
+                              System.Text.Encoding.UTF8.GetBytes("first plain line" + Environment.NewLine)
+                          )
+
+                      use output = new StringWriter()
+                      use deadline = new CancellationTokenSource(within)
+
+                      let! result = BackendFixture.run directory input output deadline.Token
+                      Expect.isOk result "the headless script drains its accepted work"
+
+                      let received =
+                          output.ToString().Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+                          |> Array.map (
+                              ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
+                              >> Result.defaultWith failtest
+                          )
+                          |> Array.toList
+
+                      let session, input =
+                          received
+                          |> List.pick (function
+                              | Notification.Accepted(_, session, input, _) -> Some(session, input)
+                              | _ -> None)
+
+                      Expect.contains
+                          (received
+                           |> List.choose (function
+                               | Notification.Subscribed(_, target) -> target
+                               | _ -> None))
+                          session
+                          "plain input subscribes to the canonical Session"
+
+                      Expect.isTrue
+                          (received
+                           |> List.exists (function
+                               | Notification.Message message -> message.id = input
+                               | _ -> false))
+                          "the first committed input is emitted"
+
+                      Expect.contains
+                          received
+                          (Notification.Delta(session, Some input, false, "first plain line"))
+                          "the first streamed delta follows that input"
+                  })
+
           testCaseTask "redelivering a message with the same request ID stores it once"
           <| fun () ->
               let model = FakeModel()
@@ -873,6 +948,7 @@ let private e2eTests =
 
               withBackend model (fun client workdir ->
                   task {
+                      let! _ = client.Subscribe(Some "main")
                       let request = message "same" "main" workdir "hello"
                       let! first = client.Ask request
                       let session, _, sequence = acceptedOf first
@@ -991,6 +1067,7 @@ let private e2eTests =
 
               withBackend model (fun client workdir ->
                   task {
+                      let! _ = client.Subscribe(Some "main")
                       let! response = client.Ask(message "m1" "main" workdir "build")
                       let session, _, _ = acceptedOf response
 
@@ -1113,6 +1190,7 @@ let private e2eTests =
               Fixtures.withDirectory "agent-backend-always" (fun directory ->
                   backend directory model (fun client workdir ->
                       task {
+                          let! _ = client.Subscribe(Some "main")
                           let! response = client.Ask(message "m1" "main" workdir "build")
                           let session, _, _ = acceptedOf response
 
@@ -1191,6 +1269,7 @@ let private e2eTests =
                               let alternate =
                                   Directory.CreateDirectory(Path.Combine(directory, "alternate")).FullName
 
+                              let! _ = client.Subscribe(Some "main")
                               let! response = client.Ask(message "m1" "main" workdir "build")
                               let session, _, _ = acceptedOf response
 
@@ -1240,6 +1319,7 @@ let private e2eTests =
 
               withBackend model (fun client workdir ->
                   task {
+                      let! _ = client.Subscribe(Some "main")
                       let! response = client.Ask(message "m1" "main" workdir "think long")
                       let session, _, _ = acceptedOf response
 
@@ -1338,7 +1418,7 @@ let private e2eTests =
                                   |> List.map (fun tool ->
                                       if tool.spec.name = "probe" then
                                           { tool with
-                                              inlineWait = TimeSpan.Zero
+                                              inlineWait = fun _ -> TimeSpan.Zero
                                               run =
                                                   fun _ _ cancellation ->
                                                       task {
@@ -1356,6 +1436,7 @@ let private e2eTests =
                           Fixtures.withDirectory "agent-backend-rewind-tasks" (fun directory ->
                               backendWith configure directory model (fun client workdir ->
                                   task {
+                                      let! _ = client.Subscribe(Some "main")
                                       let! response = client.Ask(message "m1" "main" workdir "begin")
                                       let session, input, _ = acceptedOf response
 
@@ -1482,21 +1563,20 @@ let private e2eTests =
                                   }))
               }
 
-          testCaseTask "startup notices reach the attached client and closing a Session releases provider state"
+          testCaseTask "startup notices reach the attached client"
           <| fun () ->
               let model = FakeModel()
               model.Reply("done", [])
-              let forgotten = TaskCompletionSource<SessionId>()
+
 
               Fixtures.withDirectory "agent-backend-startup" (fun directory ->
                   backendWith
                       (fun services ->
                           { services with
-                              notices = [ ""; "Optional MCP tool did not start."; "A plugin did not load." ]
-                              forgetSession = forgotten.SetResult })
+                              notices = [ ""; "Optional MCP tool did not start."; "A Skill did not load." ] })
                       directory
                       model
-                      (fun client workdir ->
+                      (fun client _ ->
                           task {
                               let notice index =
                                   client.WaitFor(
@@ -1507,8 +1587,10 @@ let private e2eTests =
                                       "startup notice"
                                   )
 
-                              let! instance, first = notice 1
-                              let! other, second = notice 2
+                              let! _, setup = notice 0
+                              let! instance, first = notice 2
+                              let! other, second = notice 3
+                              Expect.stringContains setup "/config" "first-launch setup is announced"
 
                               match client.Received.Head with
                               | Notification.Host host ->
@@ -1517,19 +1599,7 @@ let private e2eTests =
 
                               Expect.equal other instance "both notices come from the same host"
                               Expect.equal first "Optional MCP tool did not start." "first notice"
-                              Expect.equal second "A plugin did not load." "second notice"
-
-                              let! reply = client.Ask(message "m1" "main" workdir "hello")
-                              let session, _, position = acceptedOf reply
-                              let! _ = client.Idle(session, position + 1L)
-                              let! closed = client.Ask(Request.Control("close", ControlRequest.Close session))
-                              acceptedOf closed |> ignore
-                              let! released = forgotten.Task.WaitAsync within
-
-                              Expect.equal
-                                  released
-                                  (SessionId session)
-                                  "provider state released for the closed Session"
+                              Expect.equal second "A Skill did not load." "second notice"
                           }))
 
           testCaseTask "fresh and compacted context estimates include Session instructions and offered tools"
@@ -1540,47 +1610,86 @@ let private e2eTests =
 
               withBackend model (fun client workdir ->
                   task {
+                      let! _ = client.Subscribe(Some "main")
                       let! reply = client.Ask(message "m1" "main" workdir "hello")
-                      let session, _, position = acceptedOf reply
+                      let session, input, position = acceptedOf reply
                       do! waitUntil within (fun () -> Task.FromResult(not model.Requests.IsEmpty)) "the request starts"
                       let request = model.Requests.Head
-                      Expect.isNonEmpty request.tools "the Session offers tools"
+
+                      Expect.isTrue
+                          (request.tools |> List.exists (fun spec -> spec.name = "session_history"))
+                          "the Session offers session history"
+
                       Expect.stringContains request.instructions workdir "Session-specific instructions"
 
                       let! fresh =
                           client.WaitFor(
                               (function
-                              | Notification.Session snapshot when snapshot.session = session -> Some snapshot
+                              | Notification.Session snapshot when
+                                  snapshot.session = session && snapshot.head = Some input
+                                  ->
+                                  Some snapshot
                               | _ -> None),
-                              "initial snapshot"
+                              "snapshot with the first input attached"
                           )
 
                       Expect.equal fresh.context.estimated_tokens (Some(Context.estimate request)) "fresh estimate"
-                      let! _ = client.Idle(session, position + 1L)
+                      let! idle = client.Idle(session, position + 1L)
+
+                      let querySession id query =
+                          task {
+                              match! client.Ask(Request.Sessions(id, query)) with
+                              | Notification.Sessions(_, page) -> return (List.exactlyOne page.entries).snapshot
+                              | other -> return failtestf "Expected a Session page, received %A" other
+                          }
+
+                      let! listed = querySession "list" SessionsQuery.empty
+                      Expect.isNone listed.context.estimated_tokens "listing omits token estimates"
+
+                      let! opened =
+                          querySession
+                              "open"
+                              { SessionsQuery.empty with
+                                  session_id = Some session }
+
+                      Expect.isSome opened.context.estimated_tokens "opening a Session estimates context"
+                      Expect.equal opened.context idle.context "opened and live estimates use the same active context"
 
                       let! compacted = client.Ask(Request.Control("compact", ControlRequest.Compact session))
                       acceptedOf compacted |> ignore
 
-                      let! summary =
+                      let! sequence, summary =
                           client.WaitFor(
                               (function
-                              | Notification.Message({ body = MessageContent.Summary _ } as record) -> Some record
+                              | Notification.Message { body = MessageContent.Summary summary
+                                                       sequence = sequence } -> Some(sequence, summary)
                               | _ -> None),
                               "summary"
                           )
 
-                      let! after = client.Idle(session, summary.sequence)
+                      Expect.isTrue summary.complete "the client received the complete summary"
+                      Expect.stringStarts summary.text "short summary\n\n" "the continuation text is preserved"
+
+                      Expect.stringContains
+                          summary.text
+                          "Use session_history to search or read earlier messages from before this summary."
+                          "the history hint is visible"
+
+                      let! after = client.Idle(session, sequence)
 
                       let summaryMessage =
                           { request.messages.Head with
-                              body = MessageBody.Summary "short summary" }
+                              body = MessageBody.Summary summary.text }
 
                       let expected =
                           Context.estimate
                               { request with
                                   messages = [ summaryMessage ] }
 
-                      Expect.equal after.context.estimated_tokens (Some expected) "summary uses the same prefix"
+                      Expect.equal
+                          after.context.estimated_tokens
+                          (Some expected)
+                          "the estimate includes the history hint and the same prefix"
                   })
 
           testCaseTask "rewinding before an input abandons it and moves the head back"
@@ -1591,6 +1700,7 @@ let private e2eTests =
 
               withBackend model (fun client workdir ->
                   task {
+                      let! _ = client.Subscribe(Some "main")
                       let! first = client.Ask(message "m1" "main" workdir "one")
                       let session, _, sequence = acceptedOf first
                       let! _ = client.Idle(session, sequence + 1L)
@@ -1622,54 +1732,217 @@ let private e2eTests =
                           "the rewound input left the active path"
                   })
 
-          testCaseTask "a second backend on the same data directory cannot drive a root the first owns"
+          testCaseTask "a second backend is refused before opening the store or composing services"
           <| fun () ->
               Fixtures.withDirectory "agent-backend-shared" (fun directory ->
-                  task {
-                      let model = FakeModel()
-                      model.Reply("mine", [])
+                  backend directory (FakeModel()) (fun _ _ ->
+                      task {
+                          let! refused =
+                              AgentBackend.standalone
+                                  (fun _ _ _ -> failtest "the second host must not compose services")
+                                  directory
+                                  (fun _ -> failtest "the second host must not create a transport")
+                                  CancellationToken.None
 
-                      let created =
-                          TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+                          Expect.equal refused (Error BackendDiscovery.supervisorBusy) "the directory is in use"
+                      })) ]
 
-                      let finished =
-                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+let private summaryTests =
+    testList
+        "session summaries/unit"
+        [ testCase "listings and handshake omit context estimates across stored histories and states"
+          <| fun () ->
+              Fixtures.withDirectorySync "session-summaries" (fun directory ->
+                  let config = Config.parse """{}""" |> Result.defaultWith failtest
 
-                      let first =
-                          backend directory model (fun client workdir ->
-                              task {
-                                  let! response = client.Ask(message "m1" "main" workdir "hello")
-                                  let session, _, sequence = acceptedOf response
-                                  let! _ = client.Idle(session, sequence + 1L)
-                                  created.SetResult session
-                                  do! finished.Task.WaitAsync within
-                              })
+                  use store = Store.Open(Config.storeDirectory directory)
 
-                      let second =
-                          backend directory (FakeModel()) (fun client _ ->
-                              task {
-                                  try
-                                      let! session = created.Task.WaitAsync within
-                                      let! refused = client.Ask(toSession "m2" session "intrude")
+                  let settings =
+                      { settings with
+                          directory = directory
+                          tools = settings.tools.Add "ask_user" }
 
-                                      let problem = problemOf refused
+                  let create name parent =
+                      store.CreateSession(settings, parent, Some name, at)
+                      |> Result.defaultWith failtest
 
-                                      Expect.stringContains
-                                          problem
-                                          "runs this Session"
-                                          "ownership refuses the second backend"
+                  let append (session: Session) seconds body =
+                      store.Append(session.id, body, at.AddSeconds seconds).message.id
 
-                                      Expect.stringContains problem "read-only" "the refusal explains the limit"
+                  let queue (session: Session) seconds text =
+                      store.Queue(session.id, user text, at.AddSeconds seconds)
+                      |> Result.defaultWith failtest
+                      |> ignore
 
-                                      let! entries = historyOf client "h1" session
-                                      Expect.hasLength entries 2 "the second backend still reads shared storage"
-                                  finally
-                                      finished.TrySetResult() |> ignore
-                              })
+                  let empty = create "Empty" None
+                  let selector = "saved-selector"
 
-                      let! _ = Task.WhenAll [| first; second |]
-                      ()
-                  }) ]
+                  let multi =
+                      store.CreateSession(settings, None, Some "Multi-turn", at, selector = selector)
+                      |> Result.defaultWith failtest
+
+                  append multi 1. (user "first turn") |> ignore
+                  append multi 2. (turn "first reply" []) |> ignore
+                  append multi 3. (user "second turn") |> ignore
+                  append multi 4. (turn "second reply" []) |> ignore
+
+                  let compacted = create "Compacted" None
+                  let compactedPreview = "first line second 🙂" + String.replicate 117 "é"
+
+                  append
+                      compacted
+                      1.
+                      (MessageBody.Input(
+                          Source.User,
+                          [ Part.Text "first line\r\n"
+                            Part.Image(FileRef "files/image.png", "image/png")
+                            Part.Saved(FileRef "files/full.txt", "second 🙂" + String.replicate 200 "é") ]
+                      ))
+                  |> ignore
+
+                  append compacted 2. (turn (String.replicate 1000 "old answer ") []) |> ignore
+                  append compacted 3. (MessageBody.Summary "older summary") |> ignore
+                  append compacted 4. (user "recent turn") |> ignore
+                  append compacted 5. (turn "recent reply" []) |> ignore
+                  append compacted 6. (MessageBody.Summary "latest summary") |> ignore
+                  queue compacted 7. "arrived while the step runs"
+                  append compacted 8. (turn "reply written after input arrived" []) |> ignore
+                  queue compacted 5. "arrived second"
+
+                  let rewound = create "Rewound" None
+                  append rewound 1. (user "kept input") |> ignore
+                  let kept = append rewound 2. (turn "kept reply" [])
+                  append rewound 3. (MessageBody.Summary "discarded summary") |> ignore
+                  append rewound 4. (user "discarded branch") |> ignore
+                  store.MoveHead(rewound.id, Some kept)
+                  append rewound 5. (user "new branch") |> ignore
+
+                  let queuedOnly = create "Queued-only" None
+                  queue queuedOnly 4. "queued preview without a head"
+
+                  let permission = create "Permission" None
+                  let ask = create "Ask user" (Some permission.id)
+                  let closed = create "Closed" None
+                  let running = create "Running" None
+
+                  let addTask (session: Session) name arguments state =
+                      let call =
+                          { id = name
+                            name = name
+                            arguments = arguments }
+
+                      let issuing = append session 3. (turn "issued a call" [ call ])
+                      let task = store.CreateTask(session.id, call, state, turn = issuing)
+
+                      let reply =
+                          match state with
+                          | TaskState.Done outcome -> TaskReply.Finished outcome
+                          | _ -> TaskReply.Started(task.id, task.output)
+
+                      append session 4. (MessageBody.Result(call.id, reply)) |> ignore
+
+                  use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+
+                  let services: Services =
+                      { model = fun _ -> FakeModel().Adapter
+                        tools = [ tool "run" ToolKind.Execute Target.Command ]
+                        hooks = HookRunner.create config.hooks
+                        onSessionCleared = ignore
+                        notices = []
+                        close = fun () -> Task.CompletedTask }
+
+                  use service = new AgentService(directory, config, store, transport, services)
+
+                  let askArguments = """{"question":"Which colour?","options":["Blue","Green"]}"""
+                  addTask permission "probe" "file" (TaskState.Done(Outcome.Returned []))
+                  addTask permission "run" "make" (TaskState.WaitingForPermission directory)
+                  addTask permission "ask_user" askArguments TaskState.WaitingForAnswer
+                  addTask ask "ask_user" askArguments TaskState.WaitingForAnswer
+                  addTask running "probe" "file" TaskState.Running
+
+                  service.Host.Close closed.id
+
+                  let rows = service.Snapshots()
+
+                  Expect.hasLength rows 9 "every stored Session has a row"
+
+                  let handshake =
+                      AgentRequests.snapshots service transport.Mode ()
+                      |> List.choose (function
+                          | Notification.Session snapshot -> Some snapshot
+                          | _ -> None)
+
+                  let openRows =
+                      rows
+                      |> List.map _.snapshot
+                      |> List.filter (fun s -> s.state <> SessionRunState.Closed)
+
+                  Expect.sequenceEqual handshake openRows "handshake uses open Session metadata"
+
+                  for row in rows do
+                      let id = SessionId row.snapshot.session
+                      let session, log, tasks = store.Observe id |> Option.get
+                      let view = BackendProjection.ofLog session log tasks
+                      let opened = service.ObserveSession id |> Option.get
+                      let estimate = Some(service.Context.estimateContext session (activePath view))
+                      Expect.equal opened.snapshot.context.estimated_tokens estimate "opening loads the active path"
+                      Expect.isNone row.snapshot.context.estimated_tokens "metadata contains no context estimate"
+
+                      let metadata =
+                          { opened.snapshot with
+                              context = row.snapshot.context }
+
+                      Expect.equal row { opened with snapshot = metadata } "the rest of the Session metadata matches"
+
+                  let row (session: Session) =
+                      rows
+                      |> List.find (fun row -> row.snapshot.session = BackendProjection.sessionText session.id)
+
+                  Expect.equal (row multi).snapshot.selector selector "the snapshot uses the stored selector"
+
+                  Expect.isFalse
+                      (File.Exists(Path.Combine(store.SessionDirectory multi.id, "selector")))
+                      "creating the Session did not create a selector file"
+
+                  Expect.equal
+                      (service.Snapshots(includeClosed = false) |> List.map _.closed)
+                      (List.replicate 8 false)
+                      "filtered snapshots omit closed Sessions"
+
+                  Expect.equal
+                      (row empty).lastActivity
+                      (at.ToUnixTimeMilliseconds())
+                      "empty Sessions use creation time"
+
+                  Expect.equal
+                      (row compacted).snapshot.preview
+                      compactedPreview
+                      "compaction preserves the first user's capped preview"
+
+                  Expect.equal
+                      (row compacted).lastActivity
+                      (at.AddSeconds(5.).ToUnixTimeMilliseconds())
+                      "the last queued input takes precedence"
+
+                  Expect.equal
+                      (row queuedOnly).snapshot.preview
+                      "queued preview without a head"
+                      "queued input can supply the preview"
+
+                  Expect.equal
+                      (row permission).activity
+                      "waiting for approval: run, ask_user"
+                      "waiting tools keep their insertion order"
+
+                  Expect.equal (row permission).priority 0L "permission prompts need attention"
+
+                  Expect.equal
+                      (row ask).snapshot.question.Value.options
+                      [ "Blue"; "Green" ]
+                      "ask_user choices survive projection"
+
+                  Expect.equal (row running).priority 1L "running work follows prompts"
+                  Expect.isTrue (row closed).closed "closed Sessions remain listed") ]
 
 let private configTests =
     testList
@@ -1679,7 +1952,7 @@ let private configTests =
               Fixtures.withDirectory "agent-backend-stale-approval" (fun directory ->
                   task {
                       let configPath = Path.Combine(directory, "config.json")
-                      let original = """{"model":{"kind":"stub"}}"""
+                      let original = """{}"""
                       File.WriteAllText(configPath, original)
                       let config = Config.parse original |> Result.defaultWith failtest
                       use store = Store.Open(Config.storeDirectory directory)
@@ -1701,12 +1974,12 @@ let private configTests =
                       let services: Services =
                           { model = fun _ -> FakeModel().Adapter
                             tools = [ run ]
+                            hooks = HookRunner.create config.hooks
+                            onSessionCleared = ignore
                             notices = []
-                            forgetSession = ignore
                             close = fun () -> Task.CompletedTask }
 
-                      use service =
-                          new AgentService(directory, config, store, transport, services, ignore)
+                      use service = new AgentService(directory, config, store, transport, services)
 
                       let current = service.Host.CreateSession settings |> Result.defaultWith failtest
                       let (SessionId id) = current.id
@@ -1726,10 +1999,7 @@ let private configTests =
                               turn = issuing
                           )
 
-                      let view =
-                          BackendProjection.ofLog (store.Session current.id).Value (store.Log current.id) [ waiting ]
-
-                      let question = BackendProjection.questionId view waiting
+                      let question = BackendProjection.questionId waiting
 
                       let answer requestId reply =
                           AgentRequests.handle
@@ -1759,8 +2029,7 @@ let private configTests =
           testCase "the permissions section selects a mode and parses rules"
           <| fun () ->
               match
-                  Config.parse
-                      """{"model":{"kind":"stub"},"permissions":{"mode":"auto","allow":["shell(npm *)"],"deny":["edit(//etc/**)"]}}"""
+                  Config.parse """{"permissions":{"mode":"auto","allow":["shell(npm *)"],"deny":["edit(//etc/**)"]}}"""
               with
               | Error reason -> failtest reason
               | Ok config ->
@@ -1778,7 +2047,7 @@ let private configTests =
           <| fun () ->
               Fixtures.withDirectorySync "agent-backend-settings" (fun directory ->
                   let config model effort =
-                      $$"""{ "model": { "kind":"openai-responses","model":"{{model}}","key_env":"OPENAI_API_KEY","reasoning_effort":"{{effort}}" } }"""
+                      $$"""{ "model": { "kind":"openai","model":"{{model}}","key_env":"OPENAI_API_KEY","reasoning_effort":"{{effort}}" } }"""
 
                   let effective =
                       Config.parse (config "effective-model" "high") |> Result.defaultWith failtest
@@ -1837,16 +2106,680 @@ let private configTests =
 
           testCase "permissions default to the default mode without rules"
           <| fun () ->
-              match Config.parse """{"model":{"kind":"stub"}}""" with
+              match Config.parse """{}""" with
               | Error reason -> failtest reason
               | Ok config -> Expect.equal config.permissions PermissionPolicy.defaults "defaults"
 
           testCase "an unknown mode or malformed rule is refused"
           <| fun () ->
-              Expect.isError (Config.parse """{"model":{"kind":"stub"},"permissions":{"mode":"yolo"}}""") "unknown mode"
+              Expect.isError (Config.parse """{"permissions":{"mode":"yolo"}}""") "unknown mode"
 
-              Expect.isError
-                  (Config.parse """{"model":{"kind":"stub"},"permissions":{"ask":["shell(npm"]}}""")
-                  "malformed rule" ]
+              Expect.isError (Config.parse """{"permissions":{"ask":["shell(npm"]}}""") "malformed rule" ]
 
-let tests = testList "agent backend" [ projectionTests; configTests; e2eTests ]
+let private instructionTests =
+    testList
+        "workspace instructions/unit"
+        [ testCase "loads worktree instructions from the nearest Git root in order"
+          <| fun () ->
+              Fixtures.withDirectorySync "workspace-instructions-" (fun root ->
+                  let outer = Directory.CreateDirectory(Path.Combine(root, "outer")).FullName
+                  let repo = Directory.CreateDirectory(Path.Combine(outer, "repo")).FullName
+                  let parent = Directory.CreateDirectory(Path.Combine(repo, "src")).FullName
+                  let working = Directory.CreateDirectory(Path.Combine(parent, "component")).FullName
+
+                  let standalone =
+                      (root, [ 1..128 ])
+                      ||> List.fold (fun parent _ ->
+                          Directory.CreateDirectory(Path.Combine(parent, "nested")).FullName)
+
+                  let data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName
+                  Directory.CreateDirectory(Path.Combine(outer, ".git")) |> ignore
+                  File.WriteAllText(Path.Combine(repo, ".git"), "gitdir: /example/worktree")
+                  File.WriteAllText(Path.Combine(outer, "AGENTS.md"), "excluded-outer-file")
+                  File.WriteAllText(Path.Combine(repo, "AGENTS.md"), "included-git-root")
+                  File.WriteAllText(Path.Combine(parent, "AGENTS.md"), "included-parent")
+                  File.WriteAllText(Path.Combine(working, "AGENTS.md"), "included-workdir")
+                  File.WriteAllText(Path.Combine(standalone, "AGENTS.md"), "included-standalone")
+                  File.WriteAllText(Path.Combine(root, "AGENTS.md"), "excluded-non-repository-parent")
+                  File.WriteAllText(Path.Combine(data, "AGENTS.md"), "included-user-file")
+
+                  let instructions = AgentInstructions.build data working
+
+                  let expected =
+                      [ "included-user-file"
+                        "included-git-root"
+                        "included-parent"
+                        "included-workdir" ]
+
+                  let positions =
+                      expected
+                      |> List.map (fun text -> instructions.IndexOf(text, StringComparison.Ordinal))
+
+                  Expect.all positions (fun position -> position >= 0) "every applicable file is loaded"
+                  Expect.equal positions (List.sort positions) "workspace instructions follow root-to-working order"
+                  Expect.isFalse (instructions.Contains "excluded-outer-file") "the nearest Git root wins"
+
+                  let instructions = AgentInstructions.build data standalone
+                  Expect.stringContains instructions "included-standalone" "the working directory always applies"
+
+                  Expect.isFalse
+                      (instructions.Contains "excluded-non-repository-parent")
+                      "without a Git marker within 128 levels only the working directory applies")
+
+          testCase "workspace memory paths use a bounded slug and canonical workspace identity"
+          <| fun () ->
+              Fixtures.withDirectorySync "galatea-memory-path-" (fun root ->
+                  let workdir =
+                      Directory.CreateDirectory(Path.Combine(root, "--A space!" + String.replicate 35 "b")).FullName
+
+                  let alias = Path.Combine(root, "alias")
+                  Directory.CreateSymbolicLink(alias, workdir) |> ignore
+                  let data = Path.Combine(root, "data")
+                  let path = AgentInstructions.memoryPath data workdir
+
+                  Expect.equal
+                      (AgentInstructions.memoryPath data (alias + "/"))
+                      path
+                      "an alias shares persistent notes"
+
+                  Expect.equal (Path.GetFileName path) "MEMORY.md" "memory file name"
+                  let folder = Path.GetFileName(Path.GetDirectoryName path |> nonNull) |> nonNull
+                  Expect.isMatch folder "^A-space-[b]{24}-[0-9a-f]{12}$" "slug and hash"
+
+                  let other = Path.Combine(root, "other", Path.GetFileName workdir |> nonNull)
+
+                  Expect.notEqual
+                      (AgentInstructions.memoryPath data other)
+                      path
+                      "same names in different paths are isolated"
+
+                  Expect.stringContains
+                      (AgentInstructions.build data workdir)
+                      ("Project memory file (optional persistent notes across sessions): " + path)
+                      "the path is visible before creation")
+
+          testCase "workspace memory is limited to 200 lines and 16 KiB of whole UTF-8 characters"
+          <| fun () ->
+              Fixtures.withDirectorySync "galatea-memory-bounds-" (fun root ->
+                  let directory = AgentInstructions.memoryDirectory root root
+                  Directory.CreateDirectory directory |> ignore
+                  let path = AgentInstructions.memoryPath root root
+                  let note = "[Project memory truncated at 200 lines / 16 KiB.]"
+                  let prefix = "Project memory (" + path + "):\n"
+
+                  let read () =
+                      let instructions = AgentInstructions.build root root
+                      Expect.stringContains instructions prefix "memory is loaded"
+                      instructions.Substring(instructions.IndexOf(prefix, StringComparison.Ordinal) + prefix.Length)
+
+                  File.WriteAllText(path, String.concat "\r\n" [ for n in 1..201 -> sprintf "record %d" n ])
+                  let lines = read ()
+                  Expect.stringContains lines "record 200\r\n" "last retained line"
+                  Expect.isFalse (lines.Contains "record 201") "extra line omitted"
+                  Expect.stringEnds lines note "line truncation reported"
+
+                  let retained = String('a', 16_383)
+                  File.WriteAllText(path, retained + "éafter")
+                  Expect.equal (read ()) (retained + "\n" + note) "a partial UTF-8 character is discarded"
+                  File.WriteAllText(path, String('x', 16_384))
+                  Expect.equal (read ()) (String('x', 16_384)) "the exact byte limit fits")
+
+          testCase "memory links and directories are skipped and directory links grant no read scope"
+          <| fun () ->
+              Fixtures.withDirectorySync "galatea-memory-links-" (fun root ->
+                  let data = Directory.CreateDirectory(Path.Combine(root, "data")).FullName
+                  let outside = Directory.CreateDirectory(Path.Combine(root, "outside")).FullName
+                  let target = Path.Combine(outside, "MEMORY.md")
+                  File.WriteAllText(target, "external contents")
+
+                  let directory = AgentInstructions.memoryDirectory data root
+                  Directory.CreateDirectory directory |> ignore
+                  let path = AgentInstructions.memoryPath data root
+                  File.CreateSymbolicLink(path, target) |> ignore
+
+                  let skipped () =
+                      let instructions = AgentInstructions.build data root
+                      Expect.stringContains instructions ("Project memory (" + path + ") was skipped") "skip note"
+                      Expect.isFalse (instructions.Contains "external contents") "does not read through the link"
+
+                  skipped ()
+                  File.Delete path
+                  Directory.CreateDirectory path |> ignore
+                  skipped ()
+                  Directory.Delete(directory, true)
+                  Directory.CreateSymbolicLink(directory, outside) |> ignore
+                  skipped ()
+
+                  Expect.isError
+                      (AgentInstructions.resolveMemoryDirectory data root)
+                      "a link cannot extend the read scope")
+
+          testCase "default permissions allow reading project memory and ask before editing it"
+          <| fun () ->
+              Fixtures.withDirectorySync "galatea-memory-permission-" (fun root ->
+                  let data = Path.Combine(root, "user-data")
+
+                  let memory =
+                      AgentInstructions.resolveMemoryDirectory data root
+                      |> Result.defaultWith failtest
+
+                  let scope =
+                      { directory = root
+                        sessionDirectory = Path.Combine(data, "session")
+                        readablePaths = [ memory ]
+                        protectedPaths = [ data ]
+                        home = root }
+
+                  let path = AgentInstructions.memoryPath data root
+
+                  let decide scope tool kind =
+                      Permissions.decide
+                          PermissionMode.Default
+                          Permissions.empty
+                          scope
+                          { tool = tool
+                            kind = kind
+                            target = Target.Path path }
+
+                  Expect.equal
+                      (decide scope "edit" ToolKind.Edit)
+                      Decision.Ask
+                      "protected even under the working directory"
+
+                  let outside =
+                      { scope with
+                          directory = Path.Combine(root, "workspace") }
+
+                  Expect.equal
+                      (decide outside "read" ToolKind.Read)
+                      Decision.Allow
+                      "explicit workspace memory read scope"
+
+                  Expect.equal (decide outside "write" ToolKind.Edit) Decision.Ask "the read scope cannot grant writes") ]
+
+let private hostStatusTests =
+    testList
+        "host status and deletion/e2e"
+        [ testCaseTask "status reports live facts and deletion cleans up closed and running subtrees"
+          <| fun () ->
+              Fixtures.withDirectory "host-status" (fun directory ->
+                  task {
+                      Galatea.App.Common.AgentDirectory.initialize directory
+                      let storeDirectory = Config.storeDirectory directory
+                      let tracker = FileTracker()
+                      let workspaceFile = Path.Combine(directory, "observed")
+                      File.WriteAllText(workspaceFile, "old")
+
+                      let closedRoot, closedChild =
+                          use store = Store.Open storeDirectory
+
+                          let create parent selector =
+                              store.CreateSession(settings, parent, None, at, ?selector = selector)
+                              |> Result.defaultWith failtest
+
+                          let root =
+                              store.CreateSession(
+                                  settings,
+                                  None,
+                                  Some "Archive",
+                                  at,
+                                  id = Selectors.session "archive",
+                                  selector = "archive"
+                              )
+                              |> Result.defaultWith failtest
+
+                          let child = create (Some root.id) None
+
+                          for session, content in [ root, "abc"; child, "abcd" ] do
+                              store.UpdateSession(session.id, fun session -> { session with closed = true })
+                              |> ignore
+
+                              let files = store.SessionDirectory session.id
+                              Directory.CreateDirectory files |> ignore
+                              File.WriteAllText(Path.Combine(files, "saved"), content)
+                              tracker.Record(session.id, workspaceFile, File.ReadAllBytes workspaceFile)
+
+                          root.id, child.id
+
+                      File.WriteAllText(workspaceFile, "changed")
+
+                      let entered =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let stopped =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let probe arguments =
+                          { id = arguments
+                            name = "probe"
+                            arguments = arguments }
+
+                      let model =
+                          { stream =
+                              fun request _ cancellation ->
+                                  let reply calls =
+                                      Task.FromResult(
+                                          Ok
+                                              { model = "fake"
+                                                parts = [ Part.Text "reply" ]
+                                                calls = calls
+                                                reasoning = None
+                                                native = None
+                                                usage =
+                                                  { Usage.zero with
+                                                      input = 10L
+                                                      output = 5L }
+                                                stop = StopReason.ToolUse }
+                                      )
+
+                                  match request.messages.Head.body with
+                                  | MessageBody.Input(Source.Agent _, _) -> reply [ probe "hold" ]
+                                  | _ ->
+                                      match List.last request.messages with
+                                      | { body = MessageBody.Input(Source.User, _) } -> reply [ probe "fail" ]
+                                      | { body = MessageBody.Result("fail", _) } ->
+                                          reply
+                                              [ { id = "agent"
+                                                  name = "agent"
+                                                  arguments = """{"prompt":"hold"}""" } ]
+                                      | _ ->
+                                          task {
+                                              do! Task.Delay(Timeout.Infinite, cancellation)
+                                              return failtest "expected cancellation"
+                                          } }
+
+                      let configure (services: Services) =
+                          let probe = services.tools |> List.find (fun tool -> tool.spec.name = "probe")
+
+                          { services with
+                              model = fun _ -> model
+                              onSessionCleared = tracker.ClearSession
+                              tools =
+                                  [ { probe with
+                                        run =
+                                            fun context arguments cancellation ->
+                                                task {
+                                                    if arguments = "fail" then
+                                                        return Outcome.Failed "probe failed"
+                                                    else
+                                                        try
+                                                            context.write "payload"
+                                                            entered.SetResult()
+                                                            do! Task.Delay(Timeout.Infinite, cancellation)
+                                                            return Outcome.Cancelled
+                                                        finally
+                                                            stopped.SetResult()
+                                                } } ] }
+
+                      do!
+                          backendWith configure directory (FakeModel()) (fun client workdir ->
+                              task {
+                                  let! reply = client.Ask(message "message" "live" workdir "start")
+                                  let root, _, _ = acceptedOf reply
+                                  do! entered.Task.WaitAsync within
+
+                                  let! budget =
+                                      client.Ask(Request.Control("budget", ControlRequest.Budget(root, 500L)))
+
+                                  acceptedOf budget |> ignore
+
+                                  let readStatus id =
+                                      task {
+                                          match! client.Ask(Request.HostStatus id) with
+                                          | Notification.HostStatus(_, status) -> return status
+                                          | reply -> return failtestf "Expected status, got %A" reply
+                                      }
+
+                                  let! status = readStatus "before"
+
+                                  let rootStatus =
+                                      status.sessions |> List.find (fun session -> session.session = root)
+
+                                  let child = status.sessions |> List.find (fun session -> session.parent = Some root)
+                                  let task = child.tasks |> List.exactlyOne
+
+                                  Expect.equal status.pid Environment.ProcessId "host PID"
+                                  Expect.isGreaterThanOrEqual status.uptime_ms 0L "elapsed host time"
+                                  Expect.equal status.connected_clients 1 "connected client"
+                                  Expect.equal status.leaf_tasks_running 1 "the live leaf occupies a slot"
+                                  Expect.equal status.leaf_tasks_pending 0 "no leaf waits on a slot"
+                                  Expect.equal status.leaf_tasks_limit 16 "leaf capacity"
+
+                                  Expect.equal
+                                      status.db_bytes
+                                      (FileInfo(Path.Combine(storeDirectory, "agent.sqlite")).Length)
+                                      "database bytes"
+
+                                  Expect.equal
+                                      status.wal_bytes
+                                      (FileInfo(Path.Combine(storeDirectory, "agent.sqlite-wal")).Length)
+                                      "WAL bytes"
+
+                                  Expect.equal status.sessions_dir_bytes 14L "archive and live output bytes"
+                                  Expect.hasLength status.sessions 2 "the closed archive is omitted"
+                                  Expect.equal rootStatus.selector "live" "root selector"
+                                  Expect.isNone rootStatus.parent "root has no parent"
+                                  Expect.equal rootStatus.workdir workdir "root working directory"
+                                  Expect.equal rootStatus.consecutive_tool_failures 1 "the failed call is counted"
+                                  Expect.equal rootStatus.budget_limit (Some 500L) "configured budget"
+                                  Expect.equal rootStatus.tokens_charged 45L "root and child charges"
+                                  Expect.isTrue child.stepping "child is taking a model step"
+                                  Expect.equal child.turn_steps 1 "child turn steps"
+                                  Expect.equal child.state SessionRunState.Running "the child is active"
+                                  Expect.equal task.name "probe" "running task name"
+                                  Expect.isNonEmpty task.task_id "running task ID"
+                                  Expect.equal task.state "running" "unfinished task state"
+
+                                  Expect.isTrue
+                                      (task.elapsed_ms |> Option.exists (fun elapsed -> elapsed >= 0L))
+                                      "running task age"
+
+                                  let! refusal = client.Ask(Request.DeleteSession("refuse", "live", false))
+
+                                  Expect.stringContains
+                                      (problemOf refusal)
+                                      "still open or active"
+                                      "open subtree refusal"
+
+                                  Expect.isFalse stopped.Task.IsCompleted "refusal preserves the running task"
+
+                                  Expect.isError
+                                      (tracker.VerifyUnchanged(closedChild, workspaceFile))
+                                      "archive observation exists"
+
+                                  let! archived = client.Ask(Request.DeleteSession("archive", "archive", false))
+
+                                  Expect.equal
+                                      archived
+                                      (Notification.Deleted("archive", BackendProjection.sessionText closedRoot, 2))
+                                      "closed subtree deletion"
+
+                                  for closed in [ closedRoot; closedChild ] do
+                                      Expect.isOk
+                                          (tracker.VerifyUnchanged(closed, workspaceFile))
+                                          "FileTracker cleared"
+
+                                      let files =
+                                          Path.Combine(
+                                              storeDirectory,
+                                              "sessions",
+                                              BackendProjection.sessionText closed
+                                          )
+
+                                      Expect.isFalse (Directory.Exists files) "closed Session files removed"
+
+                                  let! forced = client.Ask(Request.DeleteSession("force", root, true))
+
+                                  Expect.equal
+                                      forced
+                                      (Notification.Deleted("force", root, 2))
+                                      "the active subtree is deleted"
+
+                                  Expect.isTrue
+                                      stopped.Task.IsCompletedSuccessfully
+                                      "the leaf stops before deletion returns"
+
+                                  let! status = readStatus "after"
+                                  Expect.isEmpty status.sessions "only deleted Sessions were present"
+                                  Expect.equal status.leaf_tasks_running 0 "leaf released"
+                                  Expect.equal status.sessions_dir_bytes 0L "all Session files removed"
+                              })
+                  }) ]
+
+let private subscriptionTests =
+    testList
+        "session subscriptions/integration"
+        [ testCaseTask "an open-only handshake and explicit subscriptions isolate first-turn details"
+          <| fun () ->
+              Fixtures.withDirectory "subscriptions" (fun root ->
+                  task {
+                      let directory = Path.Combine(root, "data")
+                      let storeDirectory = Config.storeDirectory directory
+                      Galatea.App.Common.AgentDirectory.initialize directory
+
+                      let model = FakeModel()
+
+                      model.Reply(
+                          "starting",
+                          [ { id = "probe"
+                              name = "probe"
+                              arguments = "file" } ]
+                      )
+
+                      model.Reply("finished", [])
+
+                      let retired, other =
+                          use store = Store.Open storeDirectory
+
+                          let create selector =
+                              store.CreateSession(
+                                  { settings with directory = root },
+                                  None,
+                                  None,
+                                  at,
+                                  id = Selectors.session selector,
+                                  selector = selector
+                              )
+                              |> Result.defaultWith failtest
+
+                          let retired = create "retired"
+
+                          store.UpdateSession(retired.id, fun session -> { session with closed = true })
+                          |> ignore
+
+                          retired, create "other"
+
+                      let factory: ServiceFactory =
+                          fun _ config _ ->
+                              Ok
+                                  { model = fun _ -> model.Adapter
+                                    tools =
+                                      [ tool "probe" ToolKind.Read (fun _ -> Target.Path(Path.Combine(root, "file"))) ]
+                                    hooks = HookRunner.create config.hooks
+                                    onSessionCleared = ignore
+                                    notices = []
+                                    close = fun () -> Task.CompletedTask }
+                              |> Task.FromResult
+
+                      use stop = new CancellationTokenSource()
+
+                      let ready =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let server =
+                          AgentBackend.start factory directory None ignore (fun () -> ready.SetResult()) stop.Token
+
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let! first = Task.WhenAny(ready.Task, server).WaitAsync within
+
+                                      if obj.ReferenceEquals(first, server) then
+                                          let! result = server
+                                          result |> Result.defaultWith failtest
+
+                                      let connect () =
+                                          task {
+                                              let! result =
+                                                  SocketClientConnection.AttachRunning(directory, stop.Token)
+
+                                              return result |> Result.defaultWith failtest
+                                          }
+
+                                      let! first = connect ()
+                                      let! second = connect ()
+
+                                      do!
+                                          withAsyncCleanup
+                                              (fun () ->
+                                                  task {
+                                                      let a, b = Client first, Client second
+                                                      let! selectedA = a.Subscribe(Some "first-root")
+
+                                                      let! selectedB =
+                                                          b.Subscribe(Some(BackendProjection.sessionText other.id))
+
+                                                      Expect.equal
+                                                          selectedB
+                                                          (Some(BackendProjection.sessionText other.id))
+                                                          "canonical ID retained"
+
+                                                      let sessionIds (client: Client) =
+                                                          client.Received
+                                                          |> List.choose (function
+                                                              | Notification.Session s -> Some s.session
+                                                              | _ -> None)
+
+                                                      Expect.equal
+                                                          (sessionIds a)
+                                                          [ BackendProjection.sessionText other.id ]
+                                                          "A receives only open Sessions"
+
+                                                      Expect.equal
+                                                          (sessionIds b)
+                                                          (sessionIds a)
+                                                          "B receives the same open metadata"
+
+                                                      let! receipt =
+                                                          a.Ask(message "m1" "first-root" root "first user input")
+
+                                                      let session, input, sequence = acceptedOf receipt
+
+                                                      Expect.equal
+                                                          selectedA
+                                                          (Some session)
+                                                          "the selector resolves before creation"
+
+                                                      let! _ = a.Idle(session, sequence + 1L)
+                                                      let! _ = b.Ask(Request.HostStatus "barrier")
+
+                                                      let details client =
+                                                          (client: Client).Received
+                                                          |> List.filter (fun notification ->
+                                                              NotificationRouting.detailSession notification = Some
+                                                                  session)
+
+                                                      let detail = details a
+
+                                                      Expect.isTrue
+                                                          (detail
+                                                           |> List.exists (function
+                                                               | Notification.Message m -> m.id = input
+                                                               | _ -> false))
+                                                          "the first stored input reaches A"
+
+                                                      Expect.isTrue
+                                                          (detail
+                                                           |> List.exists (function
+                                                               | Notification.Delta(_, Some after, _, _) ->
+                                                                   after = input
+                                                               | _ -> false))
+                                                          "the first streamed delta reaches A"
+
+                                                      Expect.isTrue
+                                                          (detail
+                                                           |> List.exists (function
+                                                               | Notification.Task t -> t.name = "probe"
+                                                               | _ -> false))
+                                                          "the task stream reaches A"
+
+                                                      Expect.isEmpty (details b) "B receives none of A's details"
+
+                                                      Expect.contains
+                                                          (sessionIds b)
+                                                          session
+                                                          "B receives metadata for A's Session"
+
+                                                      let! listing =
+                                                          b.Ask(
+                                                              Request.Sessions(
+                                                                  "archived",
+                                                                  { SessionsQuery.empty with
+                                                                      include_ended = true }
+                                                              )
+                                                          )
+
+                                                      match listing with
+                                                      | Notification.Sessions(_, page) ->
+                                                          Expect.contains
+                                                              (page.entries |> List.map _.snapshot.session)
+                                                              (BackendProjection.sessionText retired.id)
+                                                              "explicit listing includes the archived Session"
+                                                      | _ -> failtestf "Expected Sessions, got %A" listing
+
+                                                      let! cleared = a.Subscribe None
+                                                      Expect.isNone cleared "unsubscribe clears the current target"
+                                                      let before = (details a).Length
+                                                      let observed = a.Received.Length
+                                                      model.Reply("more", [])
+                                                      let! next = b.Ask(toSession "m2" session "next")
+                                                      let _, _, nextSequence = acceptedOf next
+
+                                                      let! _ =
+                                                          a.WaitFor(
+                                                              (function
+                                                              | Notification.Session s when
+                                                                  s.session = session
+                                                                  && s.state = SessionRunState.Idle
+                                                                  && s.head <> Some input
+                                                                  ->
+                                                                  Some()
+                                                              | _ -> None),
+                                                              "idle snapshot after unsubscribe",
+                                                              observed
+                                                          )
+
+                                                      let! _ = a.Ask(Request.HostStatus "unsubscribed-barrier")
+
+                                                      Expect.isGreaterThan
+                                                          nextSequence
+                                                          sequence
+                                                          "the second input was accepted"
+
+                                                      Expect.hasLength
+                                                          (details a)
+                                                          before
+                                                          "unsubscribe keeps details private"
+
+                                                      let! stopped = a.Ask(Request.QuitAgent "quit")
+
+                                                      Expect.equal
+                                                          stopped
+                                                          (Notification.Quitting "quit")
+                                                          "A confirms shutdown"
+
+                                                      let! _ =
+                                                          b.WaitFor(
+                                                              (function
+                                                              | Notification.Quitting "quit" -> Some()
+                                                              | _ -> None),
+                                                              "B receives the global shutdown notification"
+                                                          )
+
+                                                      return ()
+                                                  })
+                                              (fun () ->
+                                                  task {
+                                                      do! first.Close()
+                                                      do! second.Close()
+                                                  })
+                                  })
+                              (fun () ->
+                                  task {
+                                      stop.Cancel()
+                                      let! result = server.WaitAsync within
+                                      Expect.isOk result "the socket host stops cleanly"
+                                  })
+                  }) ]
+
+let tests =
+    testList
+        "agent backend"
+        [ projectionTests
+          summaryTests
+          configTests
+          instructionTests
+          e2eTests
+          subscriptionTests
+          hostStatusTests ]

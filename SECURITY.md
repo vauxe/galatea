@@ -29,7 +29,7 @@ Describe the expected behavior and the observed behavior.
 ## Threat model
 
 The host account and configured adapters define Galatea's authority.
-[Execution](docs/execution.md#boundaries) lists the resources each adapter can reach and the operating-system, Docker, or remote-service control that enforces each boundary.
+[Execution](docs/execution.md#boundaries) lists the resources each adapter can reach and the operating-system or remote-service control that enforces each boundary.
 File tools and host shell commands run with the backend account's permissions; [permission modes and rules](docs/agent.md#permissions) decide whether each call runs.
 
 Treat provider responses, user input, Skill material, local files, process output, and MCP declarations and results as untrusted content.
@@ -63,7 +63,8 @@ and use for training.
 
 ## Stored data
 
-The [application data directory](docs/configuration.md#application-data) contains configuration, authentication files, conversation history, task output, and the private host registry.
+The [application data directory](docs/configuration.md#application-data) contains configuration, authentication files, conversation history, task output, and the shared host socket.
+The host puts `host.sock` at mode `0600` inside its `0700` data directory. Attached clients check ownership and permissions before connecting. Every accepted client has the host account’s Session access.
 Tool arguments, results, and saved output can contain sensitive information.
 Protect this directory and backups with filesystem and storage access controls.
 Use the [backup procedure](docs/configuration.md#store-and-backup) for a consistent copy.
@@ -71,19 +72,17 @@ Use the [backup procedure](docs/configuration.md#store-and-backup) for a consist
 ## Deployment checklist
 
 - Apply least privilege to the host account.
-- Choose the permission mode deliberately. `default` asks before edits and host commands; deny rules apply in every mode.
+- Choose the permission mode deliberately. The default allows workspace edits and sandboxed shell commands. Deny rules apply in every mode.
   Add deny rules for credentials and system paths, for example `read(~/.ssh/**)`.
-- For untrusted workloads, configure a Docker Sandbox so commands run inside its mounts and network policy.
-  Keep backend programs, application data, and credentials outside writable sandbox mounts.
-  File tools still act on the host; restrict them with rules.
+- The agent shell always uses the [workspace write sandbox](docs/execution.md#workspace-write-sandbox).
+  Keep backend programs and credentials outside the writable paths. Control host file-tool access with permission rules.
 - MCP calls follow the permission mode; review does not isolate MCP transports or remote services.
 - Protect the application data directory, backups, and authentication files.
 - Pass only the credentials that the selected provider needs.
-- Select local roots, exclusions, packages, MCP servers, and child tool lists for the intended task authority.
-- Commands can write the whole workspace, including `.git`. Git hooks and configuration written there run on the host.
-  Review them, or mount `.git` read-only in the sandbox if the model does not need to commit.
+- Select working directories, Skills, MCP servers, and child tool lists for the intended task authority.
+- Review Git configuration and hooks before running workspace commands outside the sandbox.
 - Apply host limits for CPU, memory, disk, processes, and network access.
 - Restrict host network output to the intended provider and MCP destinations.
 
-Protocol limits restrict decoding and retained state. Host and Docker controls
+Protocol limits restrict decoding and retained state. Host controls
 provide physical resource isolation.

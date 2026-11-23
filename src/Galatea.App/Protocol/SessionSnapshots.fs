@@ -44,8 +44,6 @@ type SessionSnapshot =
         binding: BindingSnapshot
         budget_limit: int64 option
         tokens_charged: int64
-        /// Another live host that runs this Session; this host can only read it.
-        owner_host: string option
         context: ContextSnapshot
     }
 

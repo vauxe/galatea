@@ -41,7 +41,7 @@ module internal ToolsPanel =
         let canToggle =
             state.connected
             && (session
-                |> Option.exists (fun session -> session.state <> SessionRunState.Closed && session.owner_host.IsNone))
+                |> Option.exists (fun session -> session.state <> SessionRunState.Closed))
             && (capabilities
                 |> Option.exists (fun view ->
                     view.status = CapabilityStatus.Ready || view.status = CapabilityStatus.Loading))

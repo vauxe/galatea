@@ -2,6 +2,8 @@ module Galatea.Agent.ContextTests
 
 open System
 open Expecto
+open FsCheck
+open FsCheck.FSharp
 open Galatea.Agent
 
 let private session = SessionId "s"
@@ -36,11 +38,42 @@ let private settings =
       tools = Set.empty
       mode = PermissionMode.Default }
 
+let private historySession =
+    { id = session
+      parent = None
+      root = session
+      title = None
+      selector = None
+      head = None
+      settings = settings
+      spent = Usage.zero
+      budget = None
+      closed = false
+      createdAt = DateTimeOffset.UnixEpoch }
+
+let private readOptions: SessionHistory.ReadOptions =
+    { target = session
+      message = None
+      query = None
+      offset = 1L
+      limit = 200 }
+
+let private stored message =
+    { sequence = 1L
+      queued = false
+      message = message }
+
 let private tree messages =
     messages |> List.map (fun (m: Message) -> m.id, m) |> Map.ofList
 
 let private ids path =
     path |> List.map (fun (m: Message) -> let (MessageId id) = m.id in id)
+
+let private propertyConfig =
+    Config.QuickThrowOnFailure.WithMaxTest(200).WithEndSize(40).WithQuietOnSuccess(true)
+
+let private result id body =
+    MessageBody.Result(id, TaskReply.Finished(Outcome.Returned [ Part.Text body ]))
 
 let tests =
     testList
@@ -100,4 +133,606 @@ let tests =
                 testCase "compaction triggers when input and reserved output reach the window"
                 <| fun () ->
                     Expect.isFalse (Context.needsCompaction 1_000L 100L 899L) "below"
-                    Expect.isTrue (Context.needsCompaction 1_000L 100L 900L) "at the limit" ] ]
+                    Expect.isTrue (Context.needsCompaction 1_000L 100L 900L) "at the limit"
+
+                testCase "microcompaction only rewrites oversized results through the cutoff"
+                <| fun () ->
+                    Check.One(
+                        propertyConfig,
+                        fun (oversized: bool list) ->
+                            let path =
+                                oversized
+                                |> List.mapi (fun i large ->
+                                    let id = string i
+                                    let size = if large then 1001 else 1000
+
+                                    message
+                                        id
+                                        (if i = 0 then None else Some(string (i - 1)))
+                                        (result id (String('x', size))))
+
+                            let selected = Context.selectMicrocompactCutoff path
+
+                            let expectedIndex =
+                                oversized
+                                |> List.truncate (max 0 (oversized.Length - 6))
+                                |> List.tryFindIndexBack id
+
+                            let expected =
+                                List.map3
+                                    (fun i large entry ->
+                                        if large && (expectedIndex |> Option.exists (fun last -> i <= last)) then
+                                            let tombstone =
+                                                $"[Previous tool result cleared to save context (message %d{i}). Use session_history to read it if needed.]"
+
+                                            { entry with
+                                                body = result (string i) tombstone }
+                                        else
+                                            entry)
+                                    [ 0 .. path.Length - 1 ]
+                                    oversized
+                                    path
+
+                            selected = (expectedIndex |> Option.map (string >> MessageId))
+                            && Context.applyMicrocompact selected path = expected
+                    )
+
+                testCase "missing cutoff and started calls leave their original messages intact"
+                <| fun () ->
+                    let started =
+                        MessageBody.Result("pending", TaskReply.Started(TaskId "t", FileRef "output"))
+
+                    let path =
+                        [ message "a" None started
+                          message "b" (Some "a") (result "other" (String('x', 1_001))) ]
+
+                    Expect.equal (Context.applyMicrocompact (Some(MessageId "missing")) path) path "unknown cutoff"
+                    Expect.equal (Context.applyMicrocompact None path) path "no cutoff"
+
+                    Expect.equal
+                        (Context.applyMicrocompact (Some(MessageId "b")) path |> List.head)
+                        (List.head path)
+                        "started result keeps the task handle"
+
+                testCase "the compaction fallback drops half and skips leading tool results"
+                <| fun () ->
+                    let plain = [ for i in 1..7 -> message (string i) None (user "input") ]
+
+                    Expect.equal
+                        (Context.trimForCompaction plain |> Option.map ids)
+                        (Some [ "4"; "5"; "6"; "7" ])
+                        "drop the oldest half, rounded down"
+
+                    let paired =
+                        List.take 2 plain
+                        @ [ message "turn" None (assistant 0L "calling tools")
+                            message "first" None (result "call1" "one")
+                            message "second" None (result "call2" "two")
+                            message "later" None (assistant 0L "done") ]
+
+                    Expect.equal
+                        (Context.trimForCompaction paired |> Option.map ids)
+                        (Some [ "later" ])
+                        "advance to the first message that can start the suffix"
+
+                testCase "the compaction fallback stops when there is no valid shorter suffix"
+                <| fun () ->
+                    let turn = message "turn" None (assistant 0L "calling a tool")
+                    let reply = message "reply" (Some "turn") (result "call" "output")
+
+                    Expect.isNone (Context.trimForCompaction []) "empty path"
+                    Expect.isNone (Context.trimForCompaction [ turn ]) "one message"
+                    Expect.isNone (Context.trimForCompaction [ turn; reply ]) "only an orphaned result would remain"
+
+                testCase "the transcript records all message bodies, input sources, and parts in plain text"
+                <| fun () ->
+                    let text = "雪\nlet path = \"C:\\work\\a.fs\"\t"
+                    let preview = "preview\nsecond line"
+                    let saved = Part.Saved(FileRef "results/more.txt", preview)
+                    let image = Part.Image(FileRef "files/test.png", "image/png")
+                    let earlier = "Earlier decisions and progress"
+                    let arguments = "{\n  \"path\": \"a.fs\"\n}"
+
+                    let spoken =
+                        match assistant 0L text with
+                        | MessageBody.Assistant turn ->
+                            MessageBody.Assistant
+                                { turn with
+                                    calls =
+                                        [ { id = "c"
+                                            name = "read"
+                                            arguments = arguments } ] }
+                        | _ -> failtest "expected an assistant turn"
+
+                    let result reply = MessageBody.Result("c", reply)
+
+                    let messages =
+                        [ message "m1" None (MessageBody.Input(Source.User, [ Part.Text text; saved; image ]))
+                          message "m2" None spoken
+                          message "m3" None (result (TaskReply.Finished(Outcome.Returned [ Part.Text text; saved ])))
+                          message "m4" None (result (TaskReply.Started(TaskId "job", FileRef "tasks/job.out")))
+                          message "m5" None (MessageBody.Input(Source.Agent(SessionId "child"), [ Part.Text "report" ]))
+                          message "m6" None (MessageBody.Input(Source.Task(TaskId "job"), [ Part.Text "finished" ]))
+                          message "m7" None (MessageBody.Input(Source.Harness "hook", [ Part.Text "feedback" ]))
+                          message "m8" None (MessageBody.Summary earlier)
+                          message "m9" None (MessageBody.Notice "Interrupted.") ]
+
+                    let header number role =
+                        $"### [%d{number}] %s{role} (m%d{number}, 1970-01-01T00:00:00.0000000+00:00)\n"
+
+                    let expected =
+                        [ header 1 "user"
+                          + text
+                          + "\n[saved: results/more.txt]\n"
+                          + preview
+                          + "\n[image: files/test.png (image/png)]"
+                          header 2 "assistant" + text + "\n[tool_call c: read " + arguments + "]"
+                          header 3 "tool"
+                          + "[tool_result c]\n"
+                          + text
+                          + "\n[saved: results/more.txt]\n"
+                          + preview
+                          header 4 "tool" + "[tool_result c]\n[started job: tasks/job.out]"
+                          header 5 "agent:child" + "report"
+                          header 6 "task:job" + "finished"
+                          header 7 "harness:hook" + "feedback"
+                          header 8 "summary" + "[summary]\n" + earlier
+                          header 9 "notice" + "[notice]\nInterrupted." ]
+                        |> String.concat "\n\n"
+
+                    Expect.equal
+                        (Loop.formatTranscript messages)
+                        expected
+                        "message text, arguments, and paths are literal"
+
+                testCase "the transcript records outcomes and omits empty returned text"
+                <| fun () ->
+                    let returned text = Outcome.Returned [ Part.Text text ]
+
+                    for outcome, expected in
+                        [ returned "long\n\"output\"", Some "long\n\"output\""
+                          Outcome.Failed "bad\nstack", Some "[failed]\nbad\nstack"
+                          Outcome.Denied "blocked", Some "[denied]\nblocked"
+                          Outcome.Cancelled, Some "[cancelled]"
+                          Outcome.Unknown "lost", Some "[unknown]\nlost"
+                          Outcome.Returned [], None
+                          returned "", None ] do
+                        let reply = TaskReply.Finished outcome
+
+                        let transcript =
+                            Loop.formatTranscript [ message "r" None (MessageBody.Result("c", reply)) ]
+
+                        let suffix =
+                            expected |> Option.map (fun text -> "\n" + text) |> Option.defaultValue ""
+
+                        Expect.stringEnds
+                            transcript
+                            ("\n[tool_result c]" + suffix)
+                            "the transcript uses the same outcome text"
+
+                testCase "session history decodes action-specific defaults and caps"
+                <| fun () ->
+                    let parse = SessionHistory.parse historySession
+
+                    let listOptions: SessionHistory.ListOptions =
+                        { query = None
+                          workdir = None
+                          includeClosed = true
+                          limit = 20 }
+
+                    Expect.equal
+                        (parse """{"action":"list"}""")
+                        (Ok(SessionHistory.Request.List listOptions))
+                        "list defaults"
+
+                    Expect.equal
+                        (parse """{"action":"list","limit":110,"workdir":"src","query":"  "}""")
+                        (Ok(
+                            SessionHistory.Request.List
+                                { listOptions with
+                                    limit = 100
+                                    workdir = Some "/work/src" }
+                        ))
+                        "list caps and resolves the workdir against the Session"
+
+                    Expect.equal
+                        (parse """{"action":"inspect"}""")
+                        (Ok(SessionHistory.Request.Inspect session))
+                        "current"
+
+                    Expect.equal
+                        (parse """{"action":"read"}""")
+                        (Ok(SessionHistory.Request.Read readOptions))
+                        "read defaults"
+
+                    Expect.equal
+                        (parse """{"action":"read","session_id":"other","limit":501}""")
+                        (Ok(
+                            SessionHistory.Request.Read
+                                { readOptions with
+                                    target = SessionId "other"
+                                    limit = 500 }
+                        ))
+                        "read caps at 500"
+
+                testCase "cross-Session search validates its query and action-specific filters"
+                <| fun () ->
+                    let parse = SessionHistory.parse historySession
+
+                    let options: SessionHistory.SearchOptions =
+                        { query = "SocketException (13)"
+                          workdir = None
+                          includeClosed = true
+                          limit = 20 }
+
+                    Expect.equal
+                        (parse """{"action":"search","query":"SocketException (13)"}""")
+                        (Ok(SessionHistory.Request.Search options))
+                        "required query and defaults"
+
+                    Expect.equal
+                        (parse
+                            """{"action":"search","query":"SocketException (13)","limit":100,"workdir":"src","include_closed":false}""")
+                        (Ok(
+                            SessionHistory.Request.Search
+                                { options with
+                                    workdir = Some "/work/src"
+                                    includeClosed = false
+                                    limit = 50 }
+                        ))
+                        "cap and relative workdir"
+
+                    for arguments, field in
+                        [ """{"action":"search"}""", "query"
+                          """{"action":"search","query":" \t"}""", "query"
+                          """{"action":"search","query":true}""", "query"
+                          """{"action":"search","query":"text","session_id":"other"}""", "session_id"
+                          """{"action":"search","query":"text","message_id":"other"}""", "message_id"
+                          """{"action":"search","query":"text","offset":1}""", "offset"
+                          """{"action":"search","query":"text","workdir":" "}""", "workdir"
+                          """{"action":"search","query":"text","include_closed":"false"}""", "include_closed"
+                          """{"action":"search","query":"text","limit":0}""", "limit" ] do
+                        match parse arguments with
+                        | Ok request -> failtestf "Expected a failure for %s, got %A." arguments request
+                        | Error reason -> Expect.stringContains reason ("'" + field + "'") arguments
+
+                    Expect.equal
+                        (parse """{"action":"unknown"}""")
+                        (Error "session_history requires 'action' to be 'list', 'search', 'inspect', or 'read'.")
+                        "invalid actions list every valid action"
+
+                testCase "history read pages resume at the first line outside the character budget"
+                <| fun () ->
+                    let maxChars = 30_000
+
+                    let body =
+                        [ for index in 1..6 -> $"needle %d{index} " + String('x', 7_100) ]
+                        |> String.concat "\n"
+
+                    let source = message "paged" None (user body)
+                    let lines = (Loop.formatTranscript [ source ]).Split '\n'
+                    let header = "Showing 1 matching messages of 1:"
+
+                    let rec read offset =
+                        let page =
+                            SessionHistory.formatRead
+                                maxChars
+                                { readOptions with
+                                    query = Some "needle"
+                                    offset = offset }
+                                [ stored source ]
+                            |> Result.defaultWith failtest
+
+                        Expect.isLessThanOrEqual page.Length maxChars "page including header and footer"
+
+                        let lines = page.Split '\n'
+                        Expect.equal lines[0] header "query header is repeated"
+                        let last = Array.last lines
+                        let prefix = "(More lines follow. Continue with offset "
+
+                        if last.StartsWith(prefix, StringComparison.Ordinal) then
+                            let next =
+                                Int64.Parse(last.Substring(prefix.Length, last.Length - prefix.Length - 2))
+
+                            let numbered = lines[1 .. lines.Length - 2] |> Array.toList
+                            Expect.equal next (offset + int64 numbered.Length) "offset advances through emitted lines"
+                            Expect.isGreaterThan next offset "each page advances"
+                            numbered @ read next
+                        else
+                            lines[1..] |> Array.toList
+
+                    Expect.equal
+                        (read 1L)
+                        (lines
+                         |> Array.mapi (fun index line -> $"%d{index + 1}\t%s{line}")
+                         |> Array.toList)
+                        "every original line appears once, in order"
+
+                testCase "history read truncates a gigantic first line at a surrogate boundary and advances"
+                <| fun () ->
+                    let maxChars = 200
+                    let marker = "… [line truncated to character limit]"
+                    let footer = "\n(More lines follow. Continue with offset 3.)"
+
+                    let beforePair = maxChars - 2 - marker.Length - footer.Length - 1
+
+                    let prefix = String('x', beforePair)
+
+                    let source =
+                        message "giant" None (user (prefix + "😀" + String('x', 500_000) + "\nlast line"))
+
+                    let read offset =
+                        SessionHistory.formatRead maxChars { readOptions with offset = offset } [ stored source ]
+                        |> Result.defaultWith failtest
+
+                    let text = read 2L
+                    Expect.isLessThanOrEqual text.Length maxChars "oversized line is bounded"
+                    Expect.equal text ("2\t" + prefix + marker + footer) "surrogate pair is excluded in full"
+                    Expect.equal (read 3L) "3\tlast line" "continues after the truncated line"
+
+                testCase "list, inspect, and search bound the output at complete entries or lines"
+                <| fun () ->
+                    let maxChars = 30_000
+
+                    let sessions =
+                        [ for index in 1..50 ->
+                              { historySession with
+                                  id = SessionId(string index)
+                                  settings =
+                                      { settings with
+                                          directory = "/work/" + String('d', 2_000) }
+                                  title = Some(String('t', 200)) } ]
+
+                    let summaries =
+                        sessions
+                        |> List.map (fun session ->
+                            { session = session
+                              firstUserParts = Some [ Part.Text "example input" ]
+                              lastActivityAt = session.createdAt
+                              unfinishedTasks = [] })
+
+                    let listed =
+                        SessionHistory.formatList
+                            maxChars
+                            session
+                            Set.empty
+                            { query = None
+                              workdir = None
+                              includeClosed = true
+                              limit = 100 }
+                            summaries
+
+                    let inspected =
+                        SessionHistory.formatInspect
+                            maxChars
+                            historySession
+                            SessionState.Idle
+                            (0L, 0L)
+                            0L
+                            100_000L
+                            (sessions
+                             |> List.replicate 4
+                             |> List.concat
+                             |> List.map (fun child -> child, SessionState.Idle))
+                            []
+
+                    let source = message "matching" None (user "example input")
+                    let hits = sessions |> List.map (fun session -> session, source, "example input")
+                    let searched = SessionHistory.formatSearch maxChars session hits false
+
+                    for text, footer in
+                        [ listed, "(Session list truncated to character limit.)"
+                          inspected, "(Session inspection truncated to character limit.)"
+                          searched, "(More matches exist." ] do
+                        Expect.isLessThanOrEqual text.Length maxChars "bounded output with note"
+                        Expect.stringStarts (text.Split '\n' |> Array.last) footer "truncation note is a complete line"
+
+                    let listLines = listed.Split '\n'
+                    Expect.equal ((listLines.Length - 1) % 4) 0 "list preserves complete entries"
+                    Expect.equal listLines[listLines.Length - 2] "  preview=example input" "last entry has its preview"
+
+                    Expect.stringEnds
+                        (inspected.Split '\n' |> Array.item (inspected.Split('\n').Length - 2))
+                        "…"
+                        "last child line ends with its complete clipped title"
+
+                    let searchLines = searched.Split '\n'
+                    Expect.equal ((searchLines.Length - 1) % 3) 0 "search preserves complete hits"
+                    Expect.equal searchLines[searchLines.Length - 2] "  match=example input" "last hit has its snippet"
+
+                    let hugeSession =
+                        { historySession with
+                            settings =
+                                { settings with
+                                    directory = String('x', 500_000) } }
+
+                    let first =
+                        SessionHistory.formatSearch maxChars session [ hugeSession, source, "example input" ] true
+
+                    Expect.isLessThanOrEqual first.Length maxChars "an oversized first hit is bounded"
+
+                    Expect.stringStarts
+                        first
+                        "session_id=s (current) message_id=matching at="
+                        "the first hit keeps its IDs"
+
+                    Expect.stringContains
+                        first
+                        "\n  match=example input\n(More matches exist."
+                        "the first hit and footer remain complete"
+
+                    Expect.equal
+                        (SessionHistory.formatSearch maxChars session [] false)
+                        "No matching messages found."
+                        "empty search"
+
+                testCase "history formatters bound headers, footers, and empty responses on small budgets"
+                <| fun () ->
+                    let body = "needle " + String('x', 500) + "\nlast line"
+                    let source = message "small-budget" None (user body)
+                    let log = [ stored source ]
+
+                    let summary =
+                        { session = historySession
+                          firstUserParts = Some [ Part.Text body ]
+                          lastActivityAt = historySession.createdAt
+                          unfinishedTasks = [] }
+
+                    let listOptions: SessionHistory.ListOptions =
+                        { query = None
+                          workdir = None
+                          includeClosed = true
+                          limit = 20 }
+
+                    let read maxChars options log =
+                        SessionHistory.formatRead maxChars options log |> Result.defaultWith failtest
+
+                    let matching =
+                        { readOptions with
+                            query = Some "needle" }
+
+                    for maxChars in [ Int32.MinValue; 0; 1; 40; 60; 200; 1_000 ] do
+                        for text, description in
+                            [ SessionHistory.formatList maxChars session Set.empty listOptions [ summary ], "list"
+                              SessionHistory.formatList maxChars session Set.empty listOptions [], "empty list"
+                              SessionHistory.formatSearch maxChars session [ historySession, source, body ] true,
+                              "search"
+                              SessionHistory.formatSearch maxChars session [] false, "empty search"
+                              SessionHistory.formatInspect
+                                  maxChars
+                                  historySession
+                                  SessionState.Idle
+                                  (1L, 0L)
+                                  0L
+                                  100L
+                                  []
+                                  [],
+                              "inspect"
+                              read maxChars matching log, "query read with continuation"
+                              read maxChars { matching with offset = 100L } log, "read past the last line"
+                              read maxChars matching [], "empty read" ] do
+                            Expect.isLessThanOrEqual text.Length (max 0 maxChars) $"%s{description} at %d{maxChars}"
+
+                    Expect.equal
+                        (SessionHistory.boundOutcome 1 (Outcome.Failed "😀x"))
+                        (Outcome.Failed "")
+                        "a one-character budget does not split a surrogate pair"
+
+                testCase "history search matches rendered punctuation, failures, and CJK with safe snippets"
+                <| fun () ->
+                    let filler = String.replicate 200 "😀"
+
+                    let reason =
+                        filler
+                        + "\tSocketException (13)\n例外：原因"
+                        + filler
+                        + " SocketException (13) second"
+
+                    let source =
+                        message "failed" None (MessageBody.Result("call", TaskReply.Finished(Outcome.Failed reason)))
+
+                    let snippet =
+                        SessionHistory.tryMatchMessage "socketexception (13)" source
+                        |> Option.defaultWith (fun () -> failtest "Expected punctuation and case-insensitive match.")
+
+                    Expect.stringStarts snippet "…" "omitted prefix"
+                    Expect.stringEnds snippet "…" "omitted suffix"
+                    Expect.isLessThanOrEqual snippet.Length 240 "snippet limit includes ellipses"
+
+                    Expect.stringContains
+                        snippet
+                        " SocketException (13) 例外：原因"
+                        "first hit preserves visible text on one line"
+
+                    System.Text.UTF8Encoding(false, true).GetByteCount snippet |> ignore
+                    Expect.isSome (SessionHistory.tryMatchMessage "例外：原因" source) "CJK and exact punctuation"
+                    Expect.isSome (SessionHistory.tryMatchMessage "[failed]" source) "rendered outcome label"
+
+                    let serialized = Json.write source.body
+
+                    for query in [ "\"Failed\""; "\\u4F8B"; "\\tSocketException" ] do
+                        Expect.stringContains serialized query "the raw JSON contains the query"
+                        Expect.isNone (SessionHistory.tryMatchMessage query source) query
+
+                    Expect.isNone (SessionHistory.tryMatchMessage "SocketException (14)" source) "literal punctuation"
+
+                testCase "session history returns at most 50 tasks and prioritizes unfinished tasks"
+                <| fun () ->
+                    let taskRecord index state time =
+                        { id = TaskId(string index)
+                          session = session
+                          turn = None
+                          callId = string index
+                          name = "test"
+                          arguments = "{}"
+                          state = state
+                          output = FileRef "output"
+                          startedAt = None
+                          finishedAt = time }
+
+                    let finished =
+                        [ for index in 1..60 ->
+                              taskRecord
+                                  index
+                                  (TaskState.Done Outcome.Cancelled)
+                                  (Some(DateTimeOffset.UnixEpoch.AddSeconds(float index))) ]
+
+                    let undated = taskRecord 0 (TaskState.Done(Outcome.Denied "blocked")) None
+                    let pending = taskRecord 61 TaskState.Pending None
+                    let selected = SessionHistory.recentTasks (undated :: finished @ [ pending ])
+
+                    Expect.equal
+                        (selected |> List.map _.id)
+                        ([ 61..-1..12 ] |> List.map (string >> TaskId))
+                        "unfinished first, then the latest 49 finished tasks"
+
+                testCase "offered tools are sorted by ordinal name after selection and depth checks"
+                <| fun () ->
+                    let spec name : ToolSpec =
+                        { name = name
+                          description = ""
+                          schema = "{}" }
+
+                    let chosen =
+                        { settings with
+                            tools = Set.ofList [ "agent"; "A"; "a"; "z"; "é" ] }
+
+                    let builtins = [ spec "agent"; spec "z" ]
+                    let adapters = [ spec "é"; spec "a"; spec "omitted"; spec "A" ]
+
+                    let names builtins adapters =
+                        Loop.offered 2 2 builtins adapters chosen |> List.map _.name
+
+                    Expect.equal (names builtins adapters) [ "A"; "a"; "z"; "é" ] "ordinal order"
+
+                    Expect.equal
+                        (names (List.rev builtins) (List.rev adapters))
+                        (names builtins adapters)
+                        "input order independent"
+
+                testCase "recent files use valid path strings and the last mention of each path"
+                <| fun () ->
+                    let call name arguments : ToolCall =
+                        { id = name
+                          name = name
+                          arguments = arguments }
+
+                    let turn id calls =
+                        match assistant 0L "" with
+                        | MessageBody.Assistant assistant ->
+                            message id None (MessageBody.Assistant { assistant with calls = calls })
+                        | _ -> failtest "expected an assistant turn"
+
+                    let path =
+                        [ turn "a" [ call "read" """{"path":"one"}"""; call "write" """{"path":"two"}""" ]
+                          turn
+                              "b"
+                              [ call "edit" """{"path":"one"}"""
+                                call "read" """{"path":"three"}"""
+                                call "write" """{"path":" "}"""
+                                call "edit" """{"path":3}"""
+                                call "read" "{"
+                                call "shell" """{"path":"ignore"}""" ] ]
+
+                    Expect.equal (Loop.recentTouchedFiles 10 path) [ "three"; "one"; "two" ] "last valid mention wins"
+                    Expect.equal (Loop.recentTouchedFiles 2 path) [ "three"; "one" ] "limit after deduplication" ] ]

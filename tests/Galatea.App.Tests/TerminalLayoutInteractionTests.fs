@@ -41,7 +41,7 @@ let private respond (writer: ClientConnectionFixture) kind id (value: string) ca
 
 let private settings =
     SettingsFixtures.json
-        """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{}}"""
+        """{"version":"v1","effective":{"kind":"openai","model":"echo"},"saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
 
 let private next
     (reader: ClientConnectionFixture)

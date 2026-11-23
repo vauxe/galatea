@@ -64,7 +64,7 @@ Its stdin reaches EOF immediately, and `cd` affects only that invocation. Backen
 Agent Stop does not stop a local command; Esc interrupts it, and client exit cleans up the command and its descendants.
 Use **Share output** to choose whether the agent can see the result. Galatea uses the setting when you launch the command. Shared output becomes part of the chat without starting a reply.
 With sharing off, output stays in this window. The command still affects the local system.
-[Process requirements](execution.md#process-owner) define the supported environment.
+[Process lifetime](execution.md#subprocess-lifetime) define the supported environment.
 
 ## Keys and commands
 

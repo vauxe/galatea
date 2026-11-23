@@ -91,7 +91,46 @@ let tests =
         "transitions"
         [ testList
               "properties/unit"
-              [ testCase "a task finishing in any order relative to its wait reports exactly once"
+              [ testCase "only read, agent, and harness tools can share a batch"
+                <| fun () ->
+                    let calls =
+                        [ ToolKind.Read
+                          ToolKind.Agent
+                          ToolKind.Harness
+                          ToolKind.Edit
+                          ToolKind.Execute
+                          ToolKind.Sandboxed
+                          ToolKind.External
+                          ToolKind.Read ]
+
+                    Expect.equal
+                        (Loop.toolBatches Loop.isConcurrencySafe calls)
+                        [ [ ToolKind.Read; ToolKind.Agent; ToolKind.Harness ], true
+                          [ ToolKind.Edit ], false
+                          [ ToolKind.Execute ], false
+                          [ ToolKind.Sandboxed ], false
+                          [ ToolKind.External ], false
+                          [ ToolKind.Read ], true ]
+                        "safe runs and serial singletons follow the order of the turn"
+
+                testCase "tool batches preserve order and form maximal runs of safe calls"
+                <| fun () ->
+                    Check.One(
+                        config,
+                        fun (flags: bool list) ->
+                            let original = List.indexed flags
+                            let batches = Loop.toolBatches snd original
+
+                            List.collect fst batches = original
+                            && (batches
+                                |> List.forall (function
+                                    | [ (_, false) ], false -> true
+                                    | (_ :: _ as run), true -> List.forall snd run
+                                    | _ -> false))
+                            && (batches |> List.pairwise |> List.forall (fun ((_, a), (_, b)) -> not (a && b)))
+                    )
+
+                testCase "a task finishing in any order relative to its wait reports exactly once"
                 <| fun () ->
                     let events =
                         Gen.elements [ [ Finish; WaitEnds ]; [ WaitEnds; Finish ] ] |> Arb.fromGen

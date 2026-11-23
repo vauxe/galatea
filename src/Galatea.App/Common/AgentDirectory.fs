@@ -25,14 +25,8 @@ module AgentDirectory =
             (Environment.GetEnvironmentVariable "GALATEA_HOME" |> Option.ofObj)
 
     let internal installDefaults path =
-        if OperatingSystem.IsWindows() then
-            Directory.CreateDirectory path |> ignore
-        else
-            Directory.CreateDirectory(
-                path,
-                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-            )
-            |> ignore
+        Directory.CreateDirectory(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
+        |> ignore
 
         let target = Path.Combine(path, "config.json")
 

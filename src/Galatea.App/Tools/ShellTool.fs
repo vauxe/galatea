@@ -3,31 +3,12 @@ namespace Galatea.App.Tools
 open System
 open System.IO
 open System.Text
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
-
-/// Where `shell` commands run. Permissions are decided by the core before a command starts.
-[<RequireQualifiedAccess>]
-type ShellBackend =
-    /// `bash -c` on the host (`/bin/sh` without bash); Windows uses the platform command shell.
-    | Host
-    /// `docker exec` in an activated Docker Sandbox.
-    | DockerSandbox of DockerSandboxBinding
-
-/// A started command whose process tree the owner can stop.
-type internal ShellProcessHandle =
-    {
-        stdout: Stream
-        stderr: Stream
-        stop: unit -> unit
-        completion: Task<Result<int, string>>
-        release: unit -> unit
-        /// Whether stopping the local process ends the command. A sandbox command may outlive its client.
-        conclusive: bool
-    }
 
 /// Combined command output, written through as it arrives and retained with a bounded head and tail.
 type internal ShellCapture(limit: int, write: string -> unit) =
@@ -63,10 +44,9 @@ type internal ShellCapture(limit: int, write: string -> unit) =
 [<RequireQualifiedAccess>]
 type ShellEnd =
     | Exited of code: int
-    /// The timeout stopped it. `conclusive` is false when only a local sandbox client was stopped.
-    | TimedOut of timeoutMs: int * conclusive: bool
-    /// The process owner failed; whether the command's effects completed is unknown.
-    | OwnerFailed of reason: string
+    | TimedOut of timeoutMs: int
+    /// The process failed; whether the command's effects completed is unknown.
+    | ProcessFailed of reason: string
 
 /// Whether every byte of output reached the capture.
 [<RequireQualifiedAccess>]
@@ -80,27 +60,37 @@ module ShellTool =
     [<Literal>]
     let private capturedCharacters = 1_000_000
 
-    let private linux = OperatingSystem.IsLinux() || OperatingSystem.IsAndroid()
+    let private linux = OperatingSystem.IsLinux()
 
     /// A command and its optional hard time bound; without one it runs until it ends or is stopped.
     type internal Request =
         { command: string
-          timeoutMs: int option }
+          timeoutMs: int option
+          background: bool }
 
     // ---- pure core ----
 
     let internal parse arguments =
         result {
-            let! root = ToolJson.parseObject [ "command"; "timeout_ms"; "description" ] arguments
+            let! root = ToolJson.parseObject [ "command"; "timeout_ms"; "description"; "background" ] arguments
             let! command = ToolJson.requiredString root "command"
             let! _ = ToolJson.optionalString root "description"
+
+            let! background =
+                match root.TryGetProperty "background" with
+                | false, _ -> Ok false
+                | true, value when value.ValueKind = JsonValueKind.True -> Ok true
+                | true, value when value.ValueKind = JsonValueKind.False -> Ok false
+                | _ -> Error "'background' must be a boolean."
+
             let! timeout = ToolJson.optionalInt root "timeout_ms" 1 Int32.MaxValue
             do! check (not (String.IsNullOrWhiteSpace command)) "'command' must not be blank."
             do! check (not (command.Contains '\000')) "'command' must not contain NUL characters."
 
             return
                 { command = command
-                  timeoutMs = timeout }
+                  timeoutMs = timeout
+                  background = background }
         }
 
     let internal target arguments =
@@ -124,25 +114,11 @@ module ShellTool =
                 else output + "\n"
 
             Outcome.Returned [ Part.Text $"%s{body}Exit code: %d{code}" ]
-        | ShellEnd.TimedOut(timeoutMs, conclusive) ->
-            let remaining =
-                if conclusive then
-                    "its process tree was terminated."
-                else
-                    "the local sandbox client was stopped; the sandbox process may still be running."
-
-            Outcome.Failed $"%s{output}\nCommand timed out after %d{timeoutMs} ms; %s{remaining}"
-        | ShellEnd.OwnerFailed reason -> Outcome.Unknown $"%s{output}\nThe command's process owner failed: %s{reason}"
+        | ShellEnd.TimedOut timeoutMs ->
+            Outcome.Failed $"%s{output}\nCommand timed out after %d{timeoutMs} ms; its process tree was terminated."
+        | ShellEnd.ProcessFailed reason -> Outcome.Unknown $"%s{output}\nThe command's process failed: %s{reason}"
 
     // ---- process shell ----
-
-    let private hostShell () =
-        [ "/bin/bash"
-          "/usr/bin/bash"
-          "/usr/local/bin/bash"
-          "/opt/homebrew/bin/bash" ]
-        |> List.tryFind File.Exists
-        |> Option.defaultValue "/bin/sh"
 
     let private fromPlan plan =
         let launched = ShellProcess.launch plan
@@ -154,44 +130,10 @@ module ShellTool =
             launched.release ()
             reraise ()
 
-        { stdout = launched.stdout
-          stderr = launched.stderr
-          stop = launched.stop
-          completion = launched.completion
-          release = launched.release
-          conclusive = plan.terminationIsConclusive }
+        launched
 
-    let private windowsHost (directory: string) command =
-        let child = CommandProcess.Start(command, directory)
-
-        let completion =
-            task {
-                try
-                    let! code = child.WaitForExitAsync CancellationToken.None
-                    return Ok code
-                // boundary: The completion task carries any process wait failure as its error value.
-                with failure ->
-                    return Error failure.Message
-            }
-
-        { stdout = child.StandardOutput
-          stderr = child.StandardError
-          stop = child.Stop
-          completion = completion
-          release = child.Dispose
-          conclusive = true }
-
-    let internal start backend (directory: string) command =
-        match backend with
-        | ShellBackend.Host when not (Path.IsPathFullyQualified directory && Directory.Exists directory) ->
-            Error $"The working directory does not exist: %s{directory}"
-        | ShellBackend.Host when OperatingSystem.IsWindows() -> Ok(windowsHost directory command)
-        | ShellBackend.Host ->
-            ExecutionEnvironment.plan directory command (ExecutionEnvironment.createHost (hostShell ()) [ "-c" ])
-            |> Result.map fromPlan
-        | ShellBackend.DockerSandbox binding ->
-            ExecutionEnvironment.plan directory command (ExecutionEnvironment.createDocker binding)
-            |> Result.map fromPlan
+    let internal start sandbox directory command =
+        ExecutionEnvironment.plan sandbox directory command |> Result.map fromPlan
 
     /// Decodes one pipe as UTF-8 and passes each chunk on as it arrives. The loop state is local to this task.
     let private pump (stream: Stream) (sink: string -> unit) =
@@ -212,7 +154,7 @@ module ShellTool =
                 reading <- not flush
         }
 
-    /// Waits for both pipes to drain. The Linux process owner ends every descendant, so pipes reach end of
+    /// Waits for both pipes to drain. The Linux PID namespace ends every descendant, so pipes reach end of
     /// file; elsewhere a background process can hold them open after the command exits.
     let private drain (pumps: Task) =
         task {
@@ -252,15 +194,9 @@ module ShellTool =
                 try
                     let capture = ShellCapture(capturedCharacters, context.write)
 
-                    let stdout = pump child.stdout capture.Add :> Task
+                    let output = pump child.stdout capture.Add :> Task
 
-                    let pumps =
-                        if obj.ReferenceEquals(child.stderr, Stream.Null) then
-                            stdout
-                        else
-                            Task.WhenAll(stdout, pump child.stderr capture.Add)
-
-                    pumps.ContinueWith(
+                    output.ContinueWith(
                         (fun (finished: Task) -> finished.Exception |> ignore),
                         TaskContinuationOptions.OnlyOnFaulted
                     )
@@ -277,8 +213,8 @@ module ShellTool =
 
                     use stopRegistration =
                         stopping.Token.Register(fun () ->
-                            child.stop ()
-                            stopped.TrySetResult() |> ignore)
+                            stopped.TrySetResult() |> ignore
+                            child.stop ())
 
                     let! _ = Task.WhenAny(child.completion :> Task, stopped.Task)
                     let stoppedFirst = not child.completion.IsCompleted
@@ -293,23 +229,28 @@ module ShellTool =
                                         child.completion
 
                                 match! completion with
-                                | Error reason -> return ShellEnd.OwnerFailed reason
-                                | Ok _ when stoppedFirst && timeout.IsCancellationRequested ->
-                                    return ShellEnd.TimedOut(request.timeoutMs.Value, child.conclusive)
+                                | Error reason -> return ShellEnd.ProcessFailed reason
                                 | Ok code -> return ShellEnd.Exited code
                             with :? TimeoutException as failure ->
-                                return ShellEnd.OwnerFailed failure.Message
+                                return ShellEnd.ProcessFailed failure.Message
                         }
 
+                    timeout.CancelAfter Timeout.Infinite
                     cancellation.ThrowIfCancellationRequested()
-                    let! captured = drain pumps
+                    let! captured = drain output
                     stopRegistration.Dispose()
 
                     let ending =
+                        if timeout.IsCancellationRequested && not cancellation.IsCancellationRequested then
+                            ShellEnd.TimedOut request.timeoutMs.Value
+                        else
+                            ending
+
+                    let ending =
                         match ending, release.Value with
-                        | ShellEnd.OwnerFailed _, _
+                        | ShellEnd.ProcessFailed _, _
                         | _, None -> ending
-                        | _, Some reason -> ShellEnd.OwnerFailed reason
+                        | _, Some reason -> ShellEnd.ProcessFailed reason
 
                     cancellation.ThrowIfCancellationRequested()
                     return outcome capture.Text captured ending
@@ -317,35 +258,27 @@ module ShellTool =
                     release.Value |> ignore
         }
 
-    let create (backend: ShellBackend) : ToolAdapter =
-        let where =
-            match backend with
-            | ShellBackend.Host when OperatingSystem.IsWindows() -> "with the platform command shell on the host"
-            | ShellBackend.Host -> "with bash on the host"
-            | ShellBackend.DockerSandbox _ -> "in the Docker Sandbox"
-
+    let create sandbox : ToolAdapter =
         { spec =
             { name = "shell"
               description =
-                $"Run a shell command %s{where}, in the working directory. stdout and stderr are combined. "
-                + "Input is closed. A command still running after 10 seconds continues as a background task; "
-                + "read its output file with `read` and stop it with `task_stop`. "
+                "Run a shell command in the workspace write sandbox. stdout and stderr are combined. "
+                + "Input is closed. Use background: true to return a task handle immediately. In the final tool batch, commands still running after 3 seconds continue in the background. "
+                + "Read the task output file with `read` and stop it with `task_stop`. "
                 + "Without `timeout_ms` the command runs until it ends or is stopped; "
                 + "with it, the process tree is terminated at the timeout."
               schema =
-                """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."}},"required":["command"],"additionalProperties":false}""" }
-          source =
-            match backend with
-            | ShellBackend.Host -> "Galatea"
-            | ShellBackend.DockerSandbox _ -> "Docker Sandbox"
-          kind =
-            match backend with
-            | ShellBackend.DockerSandbox _ -> ToolKind.Sandboxed
-            | ShellBackend.Host -> ToolKind.Execute
-          inlineWait = TimeSpan.FromSeconds 10.
+                """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."},"background":{"type":"boolean","description":"Run in the background immediately and report completion as a notification."}},"required":["command"],"additionalProperties":false}""" }
+          source = "Galatea"
+          kind = ToolKind.Sandboxed
+          inlineWait =
+            fun arguments ->
+                match parse arguments with
+                | Ok request when request.background -> TimeSpan.Zero
+                | _ -> TimeSpan.FromSeconds 3.
           target = fun _ arguments -> target arguments
           run =
             fun context arguments cancellation ->
                 match parse arguments with
                 | Error reason -> Task.FromResult(Outcome.Failed reason)
-                | Ok request -> execute backend context request cancellation }
+                | Ok request -> execute sandbox context request cancellation }

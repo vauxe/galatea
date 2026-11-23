@@ -143,11 +143,13 @@ type Session =
       parent: SessionId option
       root: SessionId
       title: string option
+      selector: string option
       head: MessageId option
       settings: Settings
       spent: Usage
       budget: int64 option
-      closed: bool }
+      closed: bool
+      createdAt: DateTimeOffset }
 
 /// Display state derived from the Session, its tasks, and its loop. It is never stored.
 [<RequireQualifiedAccess>]

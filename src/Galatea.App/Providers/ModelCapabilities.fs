@@ -26,9 +26,9 @@ module internal ModelCapabilities =
 
     let private usesCatalog =
         function
-        | ProviderKind.Responses
+        | ProviderKind.OpenAi
         | ProviderKind.ChatGpt
-        | ProviderKind.Chat -> true
+        | ProviderKind.OpenAiCompat -> true
         | _ -> false
 
     let modelChoices kind =
@@ -45,9 +45,9 @@ module internal ModelCapabilities =
             then
                 Map.tryFind model catalog.Value |> Option.defaultValue (true, false)
             else
-                configuration.kind <> ProviderKind.Stub, false
+                true, false
 
         acceptsImages,
         acceptsImages
-        && ProviderKinds.dialect configuration.kind = Some ProviderDialect.Responses
+        && ProviderKinds.dialect configuration.kind = ProviderDialect.Responses
         && supportsOriginal

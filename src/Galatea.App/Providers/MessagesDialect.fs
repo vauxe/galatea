@@ -179,6 +179,10 @@ module internal MessagesDialect =
 
         let declared = tools request
 
+        declared
+        |> List.tryLast
+        |> Option.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
+
         (node
             [ if not declared.IsEmpty then
                   "tools", array declared

@@ -15,7 +15,7 @@ This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defin
 | CLI, directories, configuration, limits, permissions settings, backup | [Configuration and operation](docs/configuration.md) |
 | Sessions, store, ownership, context and compaction, loop, tasks, permission rules, delegation, recovery | [Agent core](docs/agent.md) |
 | model adapters, dialects, operating instruction | [Providers](docs/providers.md) |
-| tools, shell, Docker Sandbox, MCP, Skills, process and network authority | [Execution](docs/execution.md) |
+| tools, shell, OS sandbox, MCP, Skills, process and network authority | [Execution](docs/execution.md) |
 | client wire messages and transports | [Client protocol](docs/client.md) |
 | client state, effects, and rendering | [Client architecture](src/Galatea.App/Tui/README.md) |
 | terminal interaction | [Terminal client](docs/terminal-client.md) |

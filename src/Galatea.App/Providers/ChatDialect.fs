@@ -7,12 +7,9 @@ open Galatea.Agent
 open ProviderJson
 open Galatea.App.Common.ResultWorkflow
 
-/// OpenAI-compatible Chat Completions and DeepSeek Chat requests and streams.
-/// Native data (DeepSeek only): the plaintext `reasoning_content`, replayed on its assistant message.
+/// OpenAI-compatible Chat Completions requests and streams.
+/// Native data: the plaintext `reasoning_content`, replayed on its assistant message.
 module internal ChatDialect =
-    let private isDeepSeek (model: RequestModel) =
-        model.configuration.kind = ProviderKind.DeepSeekChat
-
     let private chatBlock (block: Block) : JsonNode =
         match block with
         | Block.Text value -> node [ "type", text "text"; "text", text value ]
@@ -44,12 +41,9 @@ module internal ChatDialect =
                             "function", node [ "name", text call.name; "arguments", text call.arguments ] ]
                       :> JsonNode)
                   |> array
-              if isDeepSeek model then
-                  match Native.matching model turn.native with
-                  | Some(NativeData.ChatReasoning reasoning) -> "reasoning_content", text reasoning
-                  | _ when model.effort <> Some "none" && not turn.calls.IsEmpty ->
-                      "reasoning_content", text (Option.defaultValue "" turn.reasoning)
-                  | _ -> () ]
+              match Native.matching model turn.native with
+              | Some(NativeData.ChatReasoning reasoning) when reasoning <> "" -> "reasoning_content", text reasoning
+              | _ -> () ]
 
     /// Rendered messages and the tool-result images waiting for the next non-result message (newest first).
     type private Rendering =
@@ -100,12 +94,8 @@ module internal ChatDialect =
                 messages = assistant model turn :: flushed.messages }
 
     let render (model: RequestModel) (images: Images) (request: ModelRequest) =
-        let deepSeek = isDeepSeek model
-
         let instructions =
-            node
-                [ "role", text (if deepSeek then "system" else "developer")
-                  "content", text request.instructions ]
+            node [ "role", text "system"; "content", text request.instructions ]
 
         let rendered =
             request.messages
@@ -127,17 +117,12 @@ module internal ChatDialect =
         (node
             [ "model", text model.model
               "messages", array ((instructions :> JsonNode) :: List.rev rendered.messages)
-              (if deepSeek then "max_tokens" else "max_completion_tokens"), number model.configuration.maxOutputTokens
+              "max_tokens", number model.configuration.maxOutputTokens
               "stream", boolean true
               "stream_options", node [ "include_usage", boolean true ]
               if not tools.IsEmpty then
                   "tools", array tools
-
-                  if not deepSeek then
-                      "parallel_tool_calls", boolean false
               match model.effort with
-              | Some "none" when deepSeek -> "thinking", node [ "type", text "disabled" ]
-              | Some _ when deepSeek -> "thinking", node [ "type", text "enabled" ]
               | Some effort -> "reasoning_effort", text effort
               | None -> () ])
             .ToJsonString()
@@ -207,11 +192,7 @@ module internal ChatDialect =
             let! toolCalls = Json.optItems "tool_calls" message
             let! finish = Json.text "finish_reason" choice
 
-            let! reasoning =
-                if isDeepSeek model then
-                    Json.optText "reasoning_content" message
-                else
-                    Ok None
+            let! reasoning = Json.optText "reasoning_content" message
 
             let parts =
                 (visible |> Option.filter ((<>) "") |> Option.toList) @ Option.toList refusal
@@ -318,7 +299,7 @@ module internal ChatDialect =
                 )
         }
 
-    let private choiceDelta (model: RequestModel) (state: State) (choice: JsonElement) =
+    let private choiceDelta (state: State) (choice: JsonElement) =
         result {
             let! index = Json.int32 "index" choice
 
@@ -335,11 +316,7 @@ module internal ChatDialect =
                     let! visible = Json.optText "content" delta
                     let! refusal = Json.optText "refusal" delta
 
-                    let! reasoning =
-                        if isDeepSeek model then
-                            Json.optText "reasoning_content" delta
-                        else
-                            Ok None
+                    let! reasoning = Json.optText "reasoning_content" delta
 
                     let! fragments = Json.optItems "tool_calls" delta
 
@@ -399,7 +376,7 @@ module internal ChatDialect =
                         (fun acc choice ->
                             acc
                             |> Result.bind (fun (current, deltas) ->
-                                choiceDelta model current choice
+                                choiceDelta current choice
                                 |> Result.map (fun (next, more) -> next, deltas @ more)))
                         (Ok({ state with usage = observed }, []))
         }
@@ -434,9 +411,8 @@ module internal ChatDialect =
                     TurnAccumulator.empty
 
             let reasoning =
-                if isDeepSeek model then
-                    Some(joined state.turn.summaries)
-                else
-                    None
+                state.turn.summaries
+                |> List.tryHead
+                |> Option.map (fun _ -> joined state.turn.summaries)
 
             Ok(turn model parts reasoning reason state.usage acc)

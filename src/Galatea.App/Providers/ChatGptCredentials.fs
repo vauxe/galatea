@@ -2,8 +2,6 @@ namespace Galatea.App.Providers
 
 open System
 open System.IO
-open System.Security.AccessControl
-open System.Security.Principal
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -30,104 +28,26 @@ module internal ChatGptCredentials =
             (File.GetAttributes path &&& FileAttributes.ReparsePoint = enum 0)
             "ChatGPT credential paths must not be symbolic links."
 
-    let private protectWindows (security: FileSystemSecurity) inheritance =
-        use identity = WindowsIdentity.GetCurrent()
-        let owner = identity.User |> nonNull
-        security.SetOwner owner
-        security.SetAccessRuleProtection(true, false)
-
-        security.AddAccessRule(
-            FileSystemAccessRule(
-                owner,
-                FileSystemRights.FullControl,
-                inheritance,
-                PropagationFlags.None,
-                AccessControlType.Allow
-            )
-        )
-
-    let private checkWindows (security: FileSystemSecurity) forbidden =
-        use identity = WindowsIdentity.GetCurrent()
-        let owner = identity.User |> nonNull
-
-        let trusted (sid: IdentityReference) =
-            sid = owner
-            || sid = SecurityIdentifier(WellKnownSidType.LocalSystemSid, null)
-            || sid = SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null)
-
-        let descriptor =
-            RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0)
-
-        let exposed =
-            security.GetAccessRules(true, true, typeof<SecurityIdentifier>)
-            |> Seq.cast<FileSystemAccessRule>
-            |> Seq.exists (fun rule ->
-                rule.AccessControlType = AccessControlType.Allow
-                && rule.PropagationFlags &&& PropagationFlags.InheritOnly = enum 0
-                && rule.FileSystemRights &&& forbidden <> enum 0
-                && not (trusted rule.IdentityReference))
-
-        ensure
-            (not (isNull descriptor.DiscretionaryAcl)
-             && trusted (security.GetOwner typeof<SecurityIdentifier> |> nonNull)
-             && not exposed)
-            "ChatGPT credential permissions allow another user access. Use a private authentication directory and file."
-
     let private directory (path: string) =
         let parent = Path.GetDirectoryName(Path.GetFullPath path) |> nonNull
 
-        if OperatingSystem.IsWindows() then
-            let security = DirectorySecurity()
-            protectWindows security (InheritanceFlags.ContainerInherit ||| InheritanceFlags.ObjectInherit)
-            security.CreateDirectory parent |> ignore
+        Directory.CreateDirectory(parent, mode ||| UnixFileMode.UserExecute) |> ignore
 
-            checkWindows
-                (DirectoryInfo(parent).GetAccessControl())
-                (FileSystemRights.Write
-                 ||| FileSystemRights.Delete
-                 ||| FileSystemRights.DeleteSubdirectoriesAndFiles
-                 ||| FileSystemRights.ChangePermissions
-                 ||| FileSystemRights.TakeOwnership)
-        else
-            Directory.CreateDirectory(parent, mode ||| UnixFileMode.UserExecute) |> ignore
-
-            ensure
-                (File.GetUnixFileMode parent
-                 &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite) = enum 0)
-                "Store ChatGPT credentials in a directory writable only by its owner."
+        ensure
+            (File.GetUnixFileMode parent
+             &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite) = enum 0)
+            "Store ChatGPT credentials in a directory writable only by its owner."
 
     let private openFile path fileMode share =
-        if OperatingSystem.IsWindows() then
-            let security = FileSecurity()
-            protectWindows security InheritanceFlags.None
-
-            let stream =
-                FileInfo(path)
-                    .Create(
-                        fileMode,
-                        FileSystemRights.Read ||| FileSystemRights.Write,
-                        share,
-                        4096,
-                        FileOptions.None,
-                        security
-                    )
-
-            try
-                checkWindows (stream.GetAccessControl()) FileSystemRights.FullControl
-                stream
-            with _ ->
-                stream.Dispose()
-                reraise ()
-        else
-            new FileStream(
-                path,
-                FileStreamOptions(
-                    Mode = fileMode,
-                    Access = FileAccess.ReadWrite,
-                    Share = share,
-                    UnixCreateMode = Nullable mode
-                )
+        new FileStream(
+            path,
+            FileStreamOptions(
+                Mode = fileMode,
+                Access = FileAccess.ReadWrite,
+                Share = share,
+                UnixCreateMode = Nullable mode
             )
+        )
 
     let readText path =
         plainFile path
@@ -140,12 +60,9 @@ module internal ChatGptCredentials =
             ||| UnixFileMode.OtherWrite
             ||| UnixFileMode.OtherExecute
 
-        if OperatingSystem.IsWindows() then
-            checkWindows (FileInfo(path).GetAccessControl()) FileSystemRights.FullControl
-        else
-            ensure
-                (File.GetUnixFileMode path &&& otherAccess = enum 0)
-                "ChatGPT credential file must be private (chmod 600)."
+        ensure
+            (File.GetUnixFileMode path &&& otherAccess = enum 0)
+            "ChatGPT credential file must be private (chmod 600)."
 
         ensure (FileInfo(path).Length <= int64 limit) "ChatGPT credential file exceeds its size limit."
         File.ReadAllText path

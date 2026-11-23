@@ -98,7 +98,8 @@ let tests =
                                       let! sent = peer.Connection.Send(request, token)
 
                                       match request with
-                                      | Request.QuitAgent _ -> return sent
+                                      | Request.QuitAgent _
+                                      | Request.Subscribe _ -> return sent
                                       | _ when blockSend ->
                                           try
                                               do! Task.Delay(Timeout.Infinite, token)
@@ -292,7 +293,7 @@ let tests =
           testCaseTask "relay creates one plain input Session and preserves structured message payloads"
           <| fun () ->
               task {
-                  use peer = new ClientConnectionFixture()
+                  use peer = new ClientConnectionFixture(exposeSubscriptions = true)
 
                   use source =
                       input
@@ -304,6 +305,14 @@ let tests =
                   let running =
                       ScriptClient.relay "/selected" peer.Connection source output stop.Token
 
+                  let! subscribe = peer.ReadRequest stop.Token |> wait
+
+                  let id, subscribedSelector =
+                      match subscribe with
+                      | Request.Subscribe(id, Some selector) -> id, selector
+                      | request -> failtestf "Expected subscription before the first message, got %A" request
+
+                  do! peer.Notify(Notification.Subscribed(id, Some "canonical"), stop.Token)
                   let plainRequests = ResizeArray<Request>()
 
                   for _ in 1..2 do
@@ -334,6 +343,11 @@ let tests =
                           (Message.workdir second)
                           None
                           "later plain input does not rebind the existing Session"
+
+                      Expect.equal
+                          (Message.selector first)
+                          (Some subscribedSelector)
+                          "subscription names the first root"
 
                       Expect.equal
                           (Message.selector first)
@@ -370,8 +384,8 @@ let tests =
 
                   Expect.equal
                       (output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Length)
-                      5
-                      "all receipts reach stdout"
+                      6
+                      "subscription and message receipts reach stdout"
               }
           testCaseTask "plain input keeps its creation directory after a refused first message"
           <| fun () ->
@@ -449,7 +463,13 @@ let tests =
               task {
                   for failOnFlush in [ false; true ] do
                       use peer = new ClientConnectionFixture()
-                      use source = input "work\n"
+
+                      use source =
+                          input (
+                              """{"kind":"message","id":"work","session":"main","workdir":"/selected","text":"work"}"""
+                              + Environment.NewLine
+                          )
+
                       use stop = new CancellationTokenSource()
                       let failure = IOException "Script output closed."
 

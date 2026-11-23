@@ -31,7 +31,6 @@ type SettingEdit =
     | ContextWindow of int64 option
     | MaxTokens of int64 option
     | ReasoningEffort of string option
-    | LocalRoot of string option
 
 type CapabilityQuery =
     { session_id: string
@@ -78,8 +77,7 @@ module SettingsWire =
           auth_file: JsonElement
           context_window: JsonElement
           max_tokens: JsonElement
-          reasoning_effort: JsonElement
-          ``local.root``: JsonElement }
+          reasoning_effort: JsonElement }
 
 module SettingEdit =
     let private node name value = name, HostJson.serializeToNode value
@@ -94,7 +92,6 @@ module SettingEdit =
         | SettingEdit.ContextWindow value -> node "context_window" value
         | SettingEdit.MaxTokens value -> node "max_tokens" value
         | SettingEdit.ReasoningEffort value -> node "reasoning_effort" value
-        | SettingEdit.LocalRoot value -> node "local.root" value
 
     let private edit (item: JsonProperty) =
         let path = "$.values." + item.Name
@@ -137,7 +134,6 @@ module SettingEdit =
         | "context_window" -> nullable number |> Result.map SettingEdit.ContextWindow
         | "max_tokens" -> nullable number |> Result.map SettingEdit.MaxTokens
         | "reasoning_effort" -> nullable text |> Result.map SettingEdit.ReasoningEffort
-        | "local.root" -> nullable text |> Result.map SettingEdit.LocalRoot
         | _ -> Error(path + " is not a known field")
 
     /// Decodes the `values` object. Edits keep the order in which the document wrote them.
@@ -254,16 +250,15 @@ type ProjectSettings =
       model: string
       reasoning_effort: string option }
 
-type LocalSettings =
-    { saved_root: string option
-      effective_root: string option }
-
 type SettingsSnapshot =
     { version: string
-      saved: ProviderSettings
-      effective: ProviderSettings
+      saved: ProviderSettings option
+      effective: ProviderSettings option
       project: ProjectSettings option
       model_choices: string list
       reasoning_choices: string list
-      local: LocalSettings
       restart_required: bool }
+
+module internal SettingsSnapshot =
+    let noModelNotice =
+        "No model is configured. Open /config to choose a provider and model."

@@ -495,21 +495,9 @@ module internal SettingFields =
             | _ -> ""
 
     let savedField name settings =
-        match name with
-        | SettingField.LocalRoot ->
-            settings
-            |> Option.bind (fun value -> value.local.saved_root)
-            |> Option.defaultValue ""
-        | _ -> field name (settings |> Option.map _.saved)
+        field name (settings |> Option.bind _.saved)
 
-    let providerPresets =
-        [ "stub"
-          "openai-responses"
-          "openai-chat"
-          "openai-chatgpt"
-          "anthropic"
-          "deepseek-chat"
-          "deepseek-responses" ]
+    let providerPresets = [ "anthropic"; "openai"; "openai-compat"; "chatgpt" ]
 
     let modelChoices settings =
         settings |> Option.map _.model_choices |> Option.defaultValue []
@@ -556,7 +544,6 @@ module internal SettingFields =
         | SettingField.KeyEnvironment -> Ok(SettingEdit.KeyEnvironment value)
         | SettingField.AuthFile -> Ok(SettingEdit.AuthFile value)
         | SettingField.ReasoningEffort -> Ok(SettingEdit.ReasoningEffort value)
-        | SettingField.LocalRoot -> Ok(SettingEdit.LocalRoot value)
         | SettingField.ContextWindow -> integer SettingEdit.ContextWindow
         | SettingField.MaxTokens -> integer SettingEdit.MaxTokens
         | _ -> Error "This setting only applies to the current chat."
@@ -1138,6 +1125,7 @@ type ClientSnapshot =
 type ClientEvent =
     | Act of ClientAction
     | LoadConfiguration
+    | LoadInitialSession
     | Received of Notification
     | Disconnected of string
     | Reconnected

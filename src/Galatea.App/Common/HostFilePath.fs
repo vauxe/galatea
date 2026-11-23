@@ -18,13 +18,8 @@ module internal HostFilePath =
     let fullPath (path: string) =
         fullPathFrom (Directory.GetCurrentDirectory()) path
 
-    let internal comparison =
-        if OperatingSystem.IsWindows() then
-            StringComparison.OrdinalIgnoreCase
-        else
-            StringComparison.Ordinal
-
-    let internal samePath left right = String.Equals(left, right, comparison)
+    let internal samePath left right =
+        String.Equals(left, right, StringComparison.Ordinal)
 
     /// Whether the full path `candidate` is `parent` or lies beneath it.
     let internal within parent candidate =
@@ -37,7 +32,7 @@ module internal HostFilePath =
                 else
                     parent + Path.DirectorySeparatorChar.ToString()
 
-            candidate.StartsWith(prefix, comparison)
+            candidate.StartsWith(prefix, StringComparison.Ordinal)
 
     let internal isLink (path: string) =
         try
@@ -53,3 +48,24 @@ module internal HostFilePath =
             | null
             | "" -> false
             | parent -> containsLink parent)
+
+    /// Resolves links in every existing component and keeps the unresolved suffix of a new path.
+    let resolveRealPath path =
+        let rec resolve remaining (path: string) =
+            match Path.GetDirectoryName path with
+            | null -> Ok path
+            | parent ->
+                resolve remaining parent
+                |> Result.bind (fun parent ->
+                    let candidate = Path.Combine(parent, Path.GetFileName path |> nonNull)
+
+                    match FileInfo(candidate).LinkTarget with
+                    | null -> Ok candidate
+                    | target when remaining > 0 -> fullPathFrom parent target |> Result.bind (resolve (remaining - 1))
+                    | _ -> Error $"Too many symbolic links while resolving %s{path}.")
+
+        try
+            fullPath path |> Result.bind (Path.TrimEndingDirectorySeparator >> resolve 40)
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException as failure -> Error failure.Message

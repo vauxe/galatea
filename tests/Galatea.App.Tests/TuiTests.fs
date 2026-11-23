@@ -83,7 +83,6 @@ let private session =
       budget_limit = Some 100L
       instance = "fixture"
       tokens_charged = 3L
-      owner_host = None
       context =
         { estimated_tokens = Some 20L
           window_tokens = 1000L } }
@@ -131,7 +130,7 @@ let private projectDefaults workdir model effort =
     JsonFixture.objectValue
         [ "effective",
           JsonFixture.objectValue
-              [ "kind", JsonFixture.value "openai-responses"
+              [ "kind", JsonFixture.value "openai"
                 "model", JsonFixture.value "global"
                 "reasoning_effort", JsonFixture.value "low" ]
           "saved", JsonFixture.objectValue [ "model", JsonFixture.value "saved-global" ]
@@ -801,7 +800,7 @@ let tests =
 
                     use response =
                         JsonDocument.Parse
-                            "{\"effective\":{\"kind\":\"openai-responses\",\"model\":\"default\",\"reasoning_effort\":\"high\"},\"saved\":{\"model\":\"later\"}}"
+                            "{\"effective\":{\"kind\":\"openai\",\"model\":\"default\",\"reasoning_effort\":\"high\"},\"saved\":{\"model\":\"later\"}}"
 
                     let learned, _ =
                         (ClientTransition.update)
@@ -850,7 +849,7 @@ let tests =
                     Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
 
                     Expect.equal
-                        loaded.conversationDefaults.Value.effective.model
+                        loaded.conversationDefaults.Value.effective.Value.model
                         "global"
                         "effective remains the backend configuration"
 
@@ -1106,7 +1105,7 @@ let tests =
 
                     use response =
                         JsonDocument.Parse
-                            """{"effective":{"kind":"openai-responses","model":"global"},"saved":{"model":"saved-global"},"project":null}"""
+                            """{"effective":{"kind":"openai","model":"global"},"saved":{"model":"saved-global"},"project":null}"""
 
                     let loaded, _ =
                         (ClientTransition.update)
@@ -1118,7 +1117,7 @@ let tests =
                     Expect.isSome loaded.conversationDefaults "global response is retained"
                     let configuration = loaded.conversationDefaults.Value
 
-                    Expect.equal configuration.effective.model "global" "global model is available"
+                    Expect.equal configuration.effective.Value.model "global" "global model is available"
 
                     Expect.equal
                         (ClientState.conversation loaded).model
@@ -1563,8 +1562,7 @@ let tests =
                 <| fun () ->
                     task {
                         if OperatingSystem.IsLinux() then
-                            let root =
-                                Path.Combine(Path.GetTempPath(), "galatea-tui-open-" + Guid.NewGuid().ToString("N"))
+                            let root = TestPaths.temporaryPath "galatea-tui-open-"
 
                             Directory.CreateDirectory root |> ignore
                             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
@@ -1577,9 +1575,10 @@ let tests =
 
                                 let host =
                                     AgentBackend.start
-                                        Composition.services
+                                        Fixtures.services
                                         directory
                                         None
+                                        ignore
                                         (fun () -> ready.SetResult())
                                         hostStop.Token
 
@@ -1604,11 +1603,11 @@ let tests =
 
                                 let firstConnection =
                                     Task.Run<Result<IClientConnection, string>>(fun () ->
-                                        HttpClientConnection.Attach(directory, None, timeout.Token))
+                                        SocketClientConnection.AttachRunning(directory, timeout.Token))
 
                                 let secondConnection =
                                     Task.Run<Result<IClientConnection, string>>(fun () ->
-                                        HttpClientConnection.Attach(directory, None, timeout.Token))
+                                        SocketClientConnection.AttachRunning(directory, timeout.Token))
 
                                 let! connections = Task.WhenAll(firstConnection, secondConnection)
 
@@ -1730,7 +1729,7 @@ let tests =
 
                                 do! otherClient.Close().WaitAsync(timeout.Token)
                                 Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
-                                let! observer = HttpClientConnection.Attach(directory, None, timeout.Token)
+                                let! observer = SocketClientConnection.AttachRunning(directory, timeout.Token)
                                 let observer = observer |> Result.defaultWith failtest
 
                                 do!
@@ -1765,15 +1764,14 @@ let tests =
 
                                 Expect.isFalse
                                     (Fixtures.hasSharedHost path)
-                                    "stopped host removed discovery before releasing ownership"
+                                    "stopped host removed discovery before releasing the supervisor lock"
 
                                 let saved = store.Sessions() |> List.exactlyOne
                                 let (Galatea.Agent.SessionId savedId) = saved.id
                                 Expect.equal savedId admittedSession "admitted Session survives client exit"
 
-                                match Galatea.Agent.Ownership.TryClaim(store, saved.root) with
-                                | Some owned -> (owned :> IDisposable).Dispose()
-                                | None -> failtest "stopped host did not release its Session"
+                                use _claim =
+                                    BackendDiscovery.claimSupervisor directory |> Result.defaultWith failtest
 
                                 File.Delete(Path.Combine(root, "attachment.txt"))
 
@@ -1799,8 +1797,7 @@ let tests =
                 testCaseTask "shared HTTP clients refuse oversized input and remain usable"
                 <| fun () ->
                     task {
-                        let root =
-                            Path.Combine(Path.GetTempPath(), "galatea-client-" + Guid.NewGuid().ToString("N"))
+                        let root = TestPaths.temporaryPath "galatea-client-"
 
                         let directory = Path.Combine(root, "data")
                         Directory.CreateDirectory root |> ignore
@@ -1808,7 +1805,7 @@ let tests =
                         use hostStop = new CancellationTokenSource()
 
                         let host =
-                            AgentBackend.start Composition.services directory None ignore hostStop.Token
+                            AgentBackend.start Fixtures.services directory None ignore ignore hostStop.Token
 
                         let ready = DateTime.UtcNow.AddSeconds 5.
 
@@ -1819,7 +1816,7 @@ let tests =
                             (Galatea.TestSupport.withAsyncCleanup
                                 (fun () ->
                                     task {
-                                        let! client = HttpClientConnection.Attach(directory, None, timeout.Token)
+                                        let! client = SocketClientConnection.AttachRunning(directory, timeout.Token)
                                         let client = client |> Result.defaultWith failtest
 
                                         return!

@@ -35,14 +35,9 @@ let private download url expected archive =
 
 let build repo =
     let platform, extension =
-        if OperatingSystem.IsWindows() then
-            "windows", ".dll"
-        elif OperatingSystem.IsLinux() then
-            "linux", ".so"
-        elif OperatingSystem.IsMacOS() then
-            "macos", ".dylib"
-        else
-            invalidOp "Supported native build hosts: Windows, Linux, macOS."
+        if OperatingSystem.IsLinux() then "linux", ".so"
+        elif OperatingSystem.IsMacOS() then "macos", ".dylib"
+        else invalidOp "Supported native build hosts: Linux, macOS."
 
     let architecture =
         match RuntimeInformation.OSArchitecture with
@@ -50,8 +45,7 @@ let build repo =
         | Architecture.Arm64 -> "aarch64"
         | _ -> invalidOp "Supported native build architectures: x64 and ARM64."
 
-    let suffix = if platform = "windows" then "-msvc" else ""
-    let name = $"wgpu-{platform}-{architecture}{suffix}-release.zip"
+    let name = $"wgpu-{platform}-{architecture}-release.zip"
 
     let url =
         $"https://github.com/gfx-rs/wgpu-native/releases/download/{version}/{name}"

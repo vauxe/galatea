@@ -31,7 +31,6 @@ let private session id title =
       budget_limit = None
       instance = "fixture"
       tokens_charged = 4L
-      owner_host = None
       context =
         { estimated_tokens = None
           window_tokens = 1000L } }
@@ -635,32 +634,6 @@ let tests =
                         let footer = ClientBottomPane.supporting 120 (withMode mode)
                         Expect.stringContains footer.text label "permission mode has a footer label"
 
-                testCase "a Session another host runs is marked read-only with its owner"
-                <| fun _ ->
-                    let palette = TerminalTheme.createForBackground None
-                    let initial = state ()
-
-                    let elsewhere =
-                        { initial with
-                            sessions =
-                                initial.sessions.Add(
-                                    "abcd-one",
-                                    { initial.sessions["abcd-one"] with
-                                        state = SessionRunState.Idle
-                                        owner_host = Some "0123abcd" }
-                                ) }
-
-                    Expect.stringContains
-                        (ClientChrome.horizonSpans palette 100 0 false elsewhere |> spanText)
-                        "Read-only"
-                        "the horizon marks the Session"
-
-                    Expect.stringContains
-                        (ClientChrome.horizonSpans palette 50 0 false elsewhere |> spanText)
-                        "Read-only"
-                        "compact horizons keep a short mark"
-
-                    Expect.stringContains (statusText elsewhere) "Owner: host 0123abcd" "details name the owner"
                 testCase "long title and path keep session identity and fit within 80 columns"
                 <| fun _ ->
                     let original = state ()

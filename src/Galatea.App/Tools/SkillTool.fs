@@ -96,7 +96,7 @@ module SkillTool =
                 """{"type":"object","properties":{"name":{"type":"string","description":"The Skill to load. Omit to list installed Skills."}},"additionalProperties":false}""" }
           source = "Galatea"
           kind = ToolKind.Harness
-          inlineWait = TimeSpan.FromSeconds 30.
+          inlineWait = fun _ -> TimeSpan.FromSeconds 30.
           target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)
           run =
             fun _ arguments cancellation ->
@@ -113,16 +113,7 @@ module SkillTool =
                             | Error reason -> Outcome.Failed reason
                 } }
 
-    /// The `skill` tool for Skills under `directories` and activated plugin Skills, with discovery notices.
-    /// No tool is created when nothing is installed.
-    let create (directories: string list) (pluginsDirectory: string) (plugins: string list) =
-        AgentPlugins.activate pluginsDirectory plugins
-        |> Result.mapError _.Message
-        |> Result.bind (fun activation ->
-            let pluginNotices =
-                activation.notices
-                |> List.map (fun notice -> $"%s{notice.selection}/%s{notice.subject}: %s{notice.reason}")
-
-            discover (directories @ (activation.plugins |> List.choose _.skillsDirectory))
-            |> Result.map (fun (skills, notices) ->
-                (if skills.IsEmpty then None else Some(adapter skills)), pluginNotices @ notices))
+    /// Discovers installed Skills and returns a tool when at least one is available.
+    let create directories =
+        discover directories
+        |> Result.map (fun (skills, notices) -> (if skills.IsEmpty then None else Some(adapter skills)), notices)

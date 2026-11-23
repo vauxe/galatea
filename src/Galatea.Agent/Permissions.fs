@@ -46,6 +46,8 @@ type Rules =
 type Scope =
     { directory: string
       sessionDirectory: string
+      readablePaths: string list
+      protectedPaths: string list
       home: string }
 
 [<RequireQualifiedAccess>]
@@ -113,7 +115,7 @@ module Permissions =
 
             reachable[text.Length]
 
-    let private normalize (path: string) = path.Replace('\\', '/').TrimEnd('/')
+    let private normalize (path: string) = path.TrimEnd('/')
 
     let private resolvePattern (scope: Scope) (pattern: string) =
         if pattern.StartsWith("//", StringComparison.Ordinal) then
@@ -402,15 +404,19 @@ module Permissions =
             | Target.Command _
             | Target.Nothing -> false
 
-        // Reads cover the working directory and the Session's own files; edits only the working directory.
-        let readable = under scope.directory || under scope.sessionDirectory
-        let editable = under scope.directory
+        let readable =
+            under scope.directory
+            || under scope.sessionDirectory
+            || List.exists under scope.readablePaths
+
+        let editable = under scope.directory && not (List.exists under scope.protectedPaths)
 
         match mode, subject.kind with
         | _, ToolKind.Harness
         | _, ToolKind.Agent -> Decision.Allow
         | _, ToolKind.Read when readable -> Decision.Allow
-        | PermissionMode.AcceptEdits, ToolKind.Edit when editable -> Decision.Allow
+        | (PermissionMode.Default | PermissionMode.AcceptEdits | PermissionMode.Auto), ToolKind.Edit when editable ->
+            Decision.Allow
         // The sandbox enforces the boundary, so confined commands run without a prompt (deny and ask rules still apply).
         | (PermissionMode.Default | PermissionMode.AcceptEdits | PermissionMode.Auto), ToolKind.Sandboxed ->
             Decision.Allow

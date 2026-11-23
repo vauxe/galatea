@@ -313,6 +313,45 @@
       ],
       "additionalProperties": false
     },
+    "RequestWire.DeleteSession": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "session_id"
+      ],
+      "additionalProperties": false
+    },
+    "RequestWire.HostStatus": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id"
+      ],
+      "additionalProperties": false
+    },
     "RequestWire.Quit": {
       "type": "object",
       "properties": {
@@ -394,6 +433,23 @@
         "kind",
         "id",
         "text"
+      ],
+      "additionalProperties": false
+    },
+    "RequestWire.Subscribe": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "session_id": true
+      },
+      "required": [
+        "kind",
+        "id"
       ],
       "additionalProperties": false
     },
@@ -528,8 +584,7 @@
         "auth_file": true,
         "context_window": true,
         "max_tokens": true,
-        "reasoning_effort": true,
-        "local.root": true
+        "reasoning_effort": true
       },
       "required": [],
       "additionalProperties": false
@@ -822,6 +877,72 @@
             "kind",
             "id",
             "session"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "subscribed"
+            },
+            "id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "host_status"
+            },
+            "id": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/HostStatusSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "status"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "deleted"
+            },
+            "id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "deleted_count": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "session_id",
+            "deleted_count"
           ],
           "additionalProperties": false
         }
@@ -1525,20 +1646,14 @@
             "type": "string"
           }
         },
-        "local": {
-          "$ref": "#/$defs/LocalSettings"
-        },
         "restart_required": {
           "type": "boolean"
         }
       },
       "required": [
         "version",
-        "saved",
-        "effective",
         "model_choices",
         "reasoning_choices",
-        "local",
         "restart_required"
       ],
       "additionalProperties": false
@@ -1549,13 +1664,10 @@
         "kind": {
           "type": "string",
           "enum": [
-            "stub",
-            "openai-responses",
-            "openai-chat",
             "anthropic",
-            "openai-chatgpt",
-            "deepseek-chat",
-            "deepseek-responses"
+            "openai",
+            "openai-compat",
+            "chatgpt"
           ]
         },
         "model": {
@@ -1606,19 +1718,6 @@
         "workdir",
         "model"
       ],
-      "additionalProperties": false
-    },
-    "LocalSettings": {
-      "type": "object",
-      "properties": {
-        "saved_root": {
-          "type": "string"
-        },
-        "effective_root": {
-          "type": "string"
-        }
-      },
-      "required": [],
       "additionalProperties": false
     },
     "HostSnapshot": {
@@ -1717,9 +1816,6 @@
         },
         "tokens_charged": {
           "type": "integer"
-        },
-        "owner_host": {
-          "type": "string"
         },
         "context": {
           "$ref": "#/$defs/ContextSnapshot"
@@ -1928,6 +2024,154 @@
         "description",
         "source",
         "selected"
+      ],
+      "additionalProperties": false
+    },
+    "HostStatusSnapshot": {
+      "type": "object",
+      "properties": {
+        "instance": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "uptime_ms": {
+          "type": "integer"
+        },
+        "connected_clients": {
+          "type": "integer"
+        },
+        "db_bytes": {
+          "type": "integer"
+        },
+        "wal_bytes": {
+          "type": "integer"
+        },
+        "sessions_dir_bytes": {
+          "type": "integer"
+        },
+        "leaf_tasks_running": {
+          "type": "integer"
+        },
+        "leaf_tasks_pending": {
+          "type": "integer"
+        },
+        "leaf_tasks_limit": {
+          "type": "integer"
+        },
+        "sessions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HostSessionStatus"
+          }
+        }
+      },
+      "required": [
+        "instance",
+        "pid",
+        "uptime_ms",
+        "connected_clients",
+        "db_bytes",
+        "wal_bytes",
+        "sessions_dir_bytes",
+        "leaf_tasks_running",
+        "leaf_tasks_pending",
+        "leaf_tasks_limit",
+        "sessions"
+      ],
+      "additionalProperties": false
+    },
+    "HostSessionStatus": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "workdir": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "running",
+            "waiting",
+            "closed"
+          ]
+        },
+        "stepping": {
+          "type": "boolean"
+        },
+        "turn_steps": {
+          "type": "integer"
+        },
+        "consecutive_tool_failures": {
+          "type": "integer"
+        },
+        "tokens_charged": {
+          "type": "integer"
+        },
+        "budget_limit": {
+          "type": "integer"
+        },
+        "last_activity": {
+          "type": "integer"
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HostTaskStatus"
+          }
+        }
+      },
+      "required": [
+        "session",
+        "selector",
+        "workdir",
+        "model",
+        "state",
+        "stepping",
+        "turn_steps",
+        "consecutive_tool_failures",
+        "tokens_charged",
+        "last_activity",
+        "tasks"
+      ],
+      "additionalProperties": false
+    },
+    "HostTaskStatus": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "elapsed_ms": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "name",
+        "state"
       ],
       "additionalProperties": false
     }

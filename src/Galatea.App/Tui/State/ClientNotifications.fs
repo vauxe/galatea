@@ -645,11 +645,11 @@ module internal ClientNotifications =
                     { next with
                         feedback =
                             if
-                                (settings.effective.kind = ProviderKind.Stub)
+                                settings.effective.IsNone
                                 && pending.target = next.selected
                                 && next.feedback.transient.IsNone
                             then
-                                ClientFeedback.progress ClientFeedback.demoEchoNotice next.feedback
+                                ClientFeedback.progress ClientFeedback.unconfiguredModelHint next.feedback
                             else
                                 next.feedback },
                     []
@@ -927,12 +927,16 @@ module internal ClientNotifications =
                     let currentSession =
                         state.conversations.TryFind pending.target |> Option.bind _.session
 
-                    if currentSession <> Some requestedSession then
+                    if defaultArg currentSession pending.target <> requestedSession then
                         next, []
                     else
                         let snapshot =
                             match data.entries with
-                            | [ entry ] when entry.snapshot.session = requestedSession -> Some entry.snapshot
+                            | [ entry ] when
+                                entry.snapshot.session = requestedSession
+                                || (currentSession.IsNone && entry.snapshot.selector = requestedSession)
+                                ->
+                                Some entry.snapshot
                             | _ -> None
 
                         match snapshot with
@@ -1142,6 +1146,9 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
+        | Notification.Subscribed _
+        | Notification.HostStatus _
+        | Notification.Deleted _ -> state, []
         | Notification.Quitting _ ->
             { state with
                 feedback = ClientFeedback.progress "Shutting down…" state.feedback },
@@ -1170,9 +1177,20 @@ module internal ClientNotifications =
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
         | Notification.Problem problem -> receivedProblem problem state
         | Notification.StartupNotice(instance, index, text) ->
+            let display =
+                if text = SettingsSnapshot.noModelNotice then
+                    ClientFeedback.unconfiguredModelHint
+                else
+                    text
+
             { state with
                 feedback =
-                    ClientFeedback.report (FeedbackOwner.StartupNotice(instance, index)) text None text state.feedback },
+                    ClientFeedback.report
+                        (FeedbackOwner.StartupNotice(instance, index))
+                        text
+                        None
+                        display
+                        state.feedback },
             []
         | Notification.Settings(id, settings) -> receivedSettings id settings state
         | Notification.History(id, reply) -> receivedHistory id reply state

@@ -4,11 +4,10 @@ open System
 open System.Collections
 open System.Collections.Concurrent
 open System.IO
-open System.Net
-open System.Net.Sockets
 open System.Runtime.InteropServices
 open System.Text
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.App
@@ -278,114 +277,61 @@ let private requireText (item: JsonElement) (key: string) =
     |> Option.ofObj
     |> Option.defaultWith (fun () -> failtestf "Expected a string in %s" key)
 
-/// Keep real HTTP requests pending until the PTY scenario supplies their responses.
+/// Keep socket requests pending until the PTY scenario supplies their responses.
 type private PtyBackend(directory: string) =
-    let listener = new HttpListener()
+    let claim =
+        BackendDiscovery.claimSupervisor directory |> Result.defaultWith failtest
+
+    let transport = SocketInput.create directory 4 ignore
     let requests = ConcurrentQueue<JsonElement>()
+    let subscriptions = ConcurrentQueue<string option>()
     let errors = ConcurrentQueue<string>()
-    let pending = ConcurrentDictionary<string, HttpListenerResponse>()
+    let pending = ConcurrentDictionary<string, TaskCompletionSource<Notification>>()
 
-    let events =
-        TaskCompletionSource<HttpListenerResponse>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let handlers =
+        { request =
+            fun request cancellation ->
+                match request with
+                | Request.Subscribe(id, target) ->
+                    subscriptions.Enqueue target
+                    Task.FromResult(Notification.Subscribed(id, target))
+                | _ ->
+                    let reply =
+                        TaskCompletionSource<Notification>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-    let endpoint =
-        use reservation = new TcpListener(IPAddress.Loopback, 0)
-        reservation.Start()
-        let port = (reservation.LocalEndpoint :?> IPEndPoint).Port
-        $"http://127.0.0.1:{port}/"
+                    let id = Request.id request
+                    Expect.isTrue (pending.TryAdd(id, reply)) "request IDs are unique"
+                    use document = JsonDocument.Parse(ClientProtocol.encode request)
+                    requests.Enqueue(document.RootElement.Clone())
+                    reply.Task.WaitAsync cancellation
+          failed = fun error -> errors.Enqueue(error.ToString())
+          stop = ignore
+          waitForCompletion = fun _ _ -> Task.FromResult(Ok())
+          snapshots =
+            fun () ->
+                [ Notification.Host
+                      { instance = "00112233445566778899aabbccddeeff"
+                        mode = HostMode.Shared } ] }
 
-    let respond (response: HttpListenerResponse) (packet: string) =
-        let bytes = Encoding.UTF8.GetBytes packet
-        response.ContentType <- "application/json"
-        response.ContentLength64 <- int64 bytes.Length
-        response.OutputStream.Write bytes
-        response.Close()
-
-    let handle (context: HttpListenerContext) =
-        task {
-            try
-                let path =
-                    context.Request.Url
-                    |> Option.ofObj
-                    |> Option.map _.AbsolutePath
-                    |> Option.defaultValue ""
-
-                if context.Request.Headers["Authorization"] <> "Bearer " + String.replicate 64 "a" then
-                    context.Response.StatusCode <- 401
-                    context.Response.Close()
-                elif context.Request.HttpMethod = "GET" && path = "/events" then
-                    context.Response.ContentType <- "application/x-ndjson"
-                    context.Response.SendChunked <- true
-
-                    let host =
-                        Protocol.encode (
-                            Notification.Host
-                                { instance = "00112233445566778899aabbccddeeff"
-                                  mode = HostMode.Shared }
-                        )
-
-                    context.Response.OutputStream.Write(Encoding.UTF8.GetBytes(host + "\n"))
-                    context.Response.OutputStream.Flush()
-                    events.TrySetResult context.Response |> ignore
-                elif context.Request.HttpMethod = "POST" && path = "/request" then
-                    use reader = new StreamReader(context.Request.InputStream)
-                    let! packet = reader.ReadToEndAsync()
-                    use document = JsonDocument.Parse packet
-                    let request = document.RootElement.Clone()
-                    let id = requireText request "id"
-
-                    Expect.isTrue (pending.TryAdd(id, context.Response)) "request IDs are unique"
-                    requests.Enqueue request
-                else
-                    context.Response.StatusCode <- 404
-                    context.Response.Close()
-            with error ->
-                errors.Enqueue(error.ToString())
-                context.Response.Abort()
-        }
-
-    do
-        listener.Prefixes.Add endpoint
-        listener.Start()
-
-    let publication =
-        BackendDiscovery.publish
-            directory
-            (HostRecord.Shared
-                { instance = "00112233445566778899aabbccddeeff"
-                  endpoint = endpoint
-                  accessKey = (String.replicate 64 "a") })
-        |> Result.defaultWith failtest
-
-    let accepting =
-        task {
-            try
-                while listener.IsListening do
-                    let! context = listener.GetContextAsync()
-                    handle context |> ignore
-            with error ->
-                if listener.IsListening then
-                    errors.Enqueue(error.ToString())
-        }
+    let running = transport.Run(handlers, CancellationToken.None)
 
     member _.Requests = requests
+    member _.Subscriptions = subscriptions
     member _.Errors = errors
 
     member _.Emit(packet: string) =
-        task {
-            use document = JsonDocument.Parse packet
+        let notification =
+            ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes packet
+            |> Result.defaultWith failtest
 
-            match Galatea.Tui.ClientJson.notificationId document.RootElement with
-            | Some id ->
-                match pending.TryRemove id with
-                | true, response -> return respond response packet
-                | _ -> return failtestf "No HTTP request awaits response: %s" packet
-            | _ ->
-                let! response = events.Task.WaitAsync(TimeSpan.FromSeconds 10.)
-                let bytes = Encoding.UTF8.GetBytes(packet + "\n")
-                response.OutputStream.Write bytes
-                return response.OutputStream.Flush()
-        }
+        match Response.key notification with
+        | Some(id, _) ->
+            match pending.TryRemove id with
+            | true, reply -> reply.SetResult notification
+            | _ -> failtestf "No socket request awaits response: %s" packet
+        | None -> transport.Publish notification
+
+        Task.CompletedTask
 
     member this.FinishHistoryReads() =
         task {
@@ -410,9 +356,13 @@ type private PtyBackend(directory: string) =
         member _.DisposeAsync() =
             ValueTask(
                 task {
-                    listener.Close()
-                    do! accepting
-                    return (publication :> IDisposable).Dispose()
+                    try
+                        do! transport.Complete()
+                        let! result = running
+                        result |> Result.defaultWith failtest
+                    finally
+                        transport.Dispose()
+                        claim.Dispose()
                 }
                 :> Task
             )
@@ -421,8 +371,7 @@ let private run () =
     task {
         let repository = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
-        let data =
-            Path.Combine(Path.GetTempPath(), "galatea-tui-pty-" + Guid.NewGuid().ToString("N"))
+        let data = TestPaths.temporaryPath "galatea-tui-pty-"
 
         let agent = Path.Combine(data, "galatea")
         Directory.CreateDirectory agent |> ignore
@@ -511,12 +460,12 @@ let private run () =
                 until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) "request"
 
                 match readerErrors.TryDequeue() with
-                | true, error -> failtestf "HTTP backend failed: %s" error
+                | true, error -> failtestf "socket backend failed: %s" error
                 | _ -> ()
 
                 match requests.TryDequeue() with
                 | true, request -> request
-                | _ -> failtest "HTTP backend ended without request"
+                | _ -> failtest "socket backend ended without request"
 
             let emit packet = task { return! backend.Emit packet }
 
@@ -530,16 +479,7 @@ let private run () =
                             do!
                                 emit (
                                     Protocol.encode (
-                                        Notification.Settings(
-                                            requireText request "id",
-                                            { SettingsFixtures.defaults with
-                                                saved =
-                                                    { SettingsFixtures.defaults.saved with
-                                                        model = "fake" }
-                                                effective =
-                                                    { SettingsFixtures.defaults.effective with
-                                                        model = "fake" } }
-                                        )
+                                        Notification.Settings(requireText request "id", SettingsFixtures.unconfigured)
                                     )
                                 )
 
@@ -614,6 +554,7 @@ let private run () =
             Expect.equal (requireText first "kind") "message" "first submission"
             Expect.equal (requireText first "text") "hello" "first message text"
             let selected = requireText first "session"
+            Expect.contains backend.Subscriptions (Some selected) "the draft subscribes before first submission"
 
             do!
                 emit (
@@ -633,18 +574,27 @@ let private run () =
                                 selector = selected
                                 title = Some "Fix login"
                                 state = SessionRunState.Running
+                                head = Some "i"
                                 stepping = true
                                 binding =
                                     { snapshot.binding with
                                         model = "fake"
                                         workdir = repository }
-                                owner_host = None
                                 context =
                                     { estimated_tokens = Some 10L
                                       window_tokens = 1000L } }
                     )
                 )
 
+
+            let initialHistory = nextRequest ()
+            Expect.equal (requireText initialHistory "kind") "history" "the Session head starts a history read"
+            Expect.contains backend.Subscriptions (Some "s") "the admitted Session subscribes before its history read"
+
+            do!
+                Notification.History(requireText initialHistory "id", HistoryResponseFixtures.page [] [] None)
+                |> Protocol.encode
+                |> emit
 
             let draft = "中文草稿\nsecond line"
             write ("\u001b[200~" + draft + "\u001b[201~")
@@ -670,11 +620,20 @@ let private run () =
             Expect.stringContains activeHorizon "Fix login" "the actual Session title appears in the horizon"
             Expect.stringContains activeHorizon "fake" "wide horizon keeps the configured model"
             Expect.isFalse (activeHorizon.Contains "working") "routine work state stays out of horizon"
-            Expect.stringContains activeRows[22] "Demo mode · /config" "the notice takes priority over key hints"
+
+            Expect.stringContains
+                activeRows[22]
+                "No model configured · press Ctrl+P or type /config"
+                "the notice takes priority over key hints"
+
             clickTextButton "Details"
             until (fun () -> screen.Contains "Hide notice") "notice details"
             clickTextButton "Hide notice"
-            until (fun () -> not (screen.Rows[22].Contains "Demo mode · /config")) "notice hidden"
+
+            until
+                (fun () -> not (screen.Rows[22].Contains "No model configured · press Ctrl+P or type /config"))
+                "notice hidden"
+
             clickTextButton "Back"
             until (fun () -> screen.Rows[22].Contains "Interrupt") "active execution controls"
             Expect.stringContains screen.Rows[22] "Interrupt" "active execution has contextual controls"
@@ -927,8 +886,7 @@ let private run () =
 let private runKeyboardWorkflow () =
     task {
 
-        let data =
-            Path.Combine(Path.GetTempPath(), "galatea-pty-workflow-" + Guid.NewGuid().ToString("N"))
+        let data = TestPaths.temporaryPath "galatea-pty-workflow-"
 
         let agent = Path.Combine(data, "galatea")
         let workspace = Path.Combine(data, "workspace")
@@ -1071,12 +1029,12 @@ let private runKeyboardWorkflow () =
                 until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) (description + " protocol request")
 
                 match readerErrors.TryDequeue() with
-                | true, error -> failtestf "HTTP backend failed: %s" error
+                | true, error -> failtestf "socket backend failed: %s" error
                 | _ -> ()
 
                 match requests.TryDequeue() with
                 | true, request -> request
-                | _ -> failtest "HTTP backend ended without request"
+                | _ -> failtest "socket backend ended without request"
 
             let emit packet = task { return! backend.Emit packet }
 
@@ -1097,7 +1055,7 @@ let private runKeyboardWorkflow () =
 
             let settings =
                 SettingsFixtures.json
-                    """{"version":"v1","effective":{"kind":"stub","model":"fake"},"saved":{"kind":"stub","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[],"local":{}}"""
+                    """{"version":"v1","effective":{"kind":"openai","model":"fake"},"saved":{"kind":"openai","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[]}"""
 
             let mutable sessionsResponse = ""
 
@@ -1223,12 +1181,26 @@ let private runKeyboardWorkflow () =
                   budget_limit = None
                   instance = "00112233445566778899aabbccddeeff"
                   tokens_charged = 0L
-                  owner_host = None
                   context =
                     { estimated_tokens = None
                       window_tokens = 10000L } }
 
-            do! send (Notification.Session snapshot)
+            do!
+                send (
+                    Notification.Session
+                        { snapshot with
+                            head = Some "first-input" }
+                )
+
+            let! initialHistory =
+                expectRequest "initial conversation history" (fun request -> text "kind" request = "history")
+
+            Expect.contains
+                backend.Subscriptions
+                (Some "workflow-session")
+                "the admitted Session subscribes before history"
+
+            do! respond "history" (text "id" initialHistory) """{"messages":[],"tasks":[]}"""
 
             do! send (HistoryResponseFixtures.reply "workflow-session" "reply-call" 2L "reply selection marker")
 
@@ -1356,6 +1328,7 @@ let private runKeyboardWorkflow () =
                 expectRequest "child history" (fun request ->
                     text "kind" request = "history" && text "session_id" request = "child-id")
 
+            Expect.contains backend.Subscriptions (Some "child-id") "selection subscribes before reading child history"
             do! respond "history" (text "id" childHistory) """{"messages":[],"tasks":[]}"""
             settle ()
 
@@ -1492,6 +1465,112 @@ let private runKeyboardWorkflow () =
                 Directory.Delete(data, true)
     }
 
+let private runProviderWorkflow () =
+    Fixtures.withDirectory "galatea-pty-provider-" (fun root ->
+        task {
+            use provider = new MockProviderServer()
+            let data = Path.Combine(root, "data")
+            provider.Configure data
+            use host = Fixtures.startApp data root [ "host" ]
+            host.StandardInput.Close()
+            let errors = host.StandardError.ReadToEndAsync()
+
+            return!
+                Galatea.TestSupport.withAsyncCleanup
+                    (fun () ->
+                        task {
+                            do!
+                                Fixtures.eventually 10. "shared host ready" (fun () ->
+                                    host.HasExited || Fixtures.hasSharedHost data)
+
+                            if host.HasExited then
+                                let! detail = errors
+                                failtest detail
+
+                            let pid, master = startClient root data Map.empty
+                            use screen = new PtyScreen()
+                            let buffer = Array.zeroCreate<byte> 65_536
+                            let mutable exited = false
+
+                            let write (text: string) =
+                                let bytes = Encoding.UTF8.GetBytes text
+
+                                Expect.equal
+                                    (Linux.write (master, bytes, nativeint bytes.Length))
+                                    (nativeint bytes.Length)
+                                    "PTY input"
+
+                            let readScreen () =
+                                let mutable descriptor = PollDescriptor(master)
+                                let ready = Linux.poll (&descriptor, 1n, 20)
+
+                                if ready > 0 && descriptor.returned &&& 1s <> 0s then
+                                    let count = int (Linux.read (master, buffer, nativeint buffer.Length))
+
+                                    if count > 0 then
+                                        let raw = Encoding.UTF8.GetString(buffer, 0, count)
+
+                                        if raw.Contains "\u001b[6n" then
+                                            write "\u001b[1;1R"
+
+                                        if raw.Contains "\u001b]11;?" then
+                                            write "\u001b]11;rgb:0000/0000/0000\u0007"
+
+                                        screen.Write(buffer, count)
+
+                            let screenShows text =
+                                readScreen ()
+                                screen.Contains text
+
+                            try
+                                do!
+                                    Fixtures.eventually 8. "provider client ready" (fun () ->
+                                        screenShows "Message Galatea")
+
+                                write "PTY provider smoke\r"
+
+                                do!
+                                    Fixtures.eventually 8. "SSE model reply and idle Session" (fun () ->
+                                        screenShows "Mock reply: PTY provider smoke" && screen.Contains "20 tok")
+
+                                Expect.equal
+                                    provider.RequestCount
+                                    1
+                                    "one request reaches the local Responses provider"
+
+                                write "\u0004"
+
+                                do!
+                                    Fixtures.eventually 8. "the attached client exits" (fun () ->
+                                        readScreen ()
+                                        let mutable status = 0
+                                        exited <- Linux.waitpid (pid, &status, 1) = pid
+
+                                        if exited then
+                                            Expect.equal status 0 "the terminal exits cleanly"
+
+                                        exited)
+                            finally
+                                if not exited then
+                                    Linux.kill (pid, 9) |> ignore
+                                    let mutable status = 0
+                                    Linux.waitpid (pid, &status, 0) |> ignore
+
+                                Linux.close master |> ignore
+                        })
+                    (fun () ->
+                        task {
+                            if not host.HasExited then
+                                Linux.kill (host.Id, 15) |> ignore
+
+                                try
+                                    do! host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.)
+                                with :? TimeoutException ->
+                                    host.Kill true
+                                    do! host.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.)
+                        })
+        })
+
 let tests =
     testList
         "terminal PTY"
@@ -1512,4 +1591,12 @@ let tests =
                             skiptest "Linux PTY required"
 
                         do! runKeyboardWorkflow ()
+                    }
+                testCaseTask "the terminal receives a reply through a real host and local Responses SSE"
+                <| fun () ->
+                    task {
+                        if not (OperatingSystem.IsLinux()) then
+                            skiptest "Linux PTY required"
+
+                        do! runProviderWorkflow ()
                     } ] ]

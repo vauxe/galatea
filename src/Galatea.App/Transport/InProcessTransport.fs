@@ -30,6 +30,7 @@ module internal InProcessTransport =
         let admitted = HashSet<string>()
         let mutable queued = 0
         let mutable closed = false
+        let mutable subscribed: string option = None
 
         let complete () =
             lock gate (fun () ->
@@ -91,12 +92,18 @@ module internal InProcessTransport =
                             try
                                 let! result = current.request request linked.Token
 
+                                lock gate (fun () ->
+                                    match result with
+                                    | Notification.Accepted(_, session, _, _) -> admitted.Add session |> ignore
+                                    | Notification.Subscribed(_, target) -> subscribed <- target
+                                    | _ -> ()
+
+                                    publish result)
+
                                 match result with
-                                | Notification.Accepted(_, session, _, _) ->
-                                    lock gate (fun () -> admitted.Add session |> ignore)
+                                | Notification.Quitting _ -> current.stop ()
                                 | _ -> ()
 
-                                publish result
                                 return Ok()
                             with
                             | :? OperationCanceledException as failure when linked.IsCancellationRequested ->
@@ -123,7 +130,13 @@ module internal InProcessTransport =
             member _.Mode = HostMode.Standalone
             member _.Clients = 1
             member _.PublicationGate = gate
-            member _.Publish notification = publish notification
+
+            member _.Publish notification =
+                let session = NotificationRouting.detailSession notification
+
+                lock gate (fun () ->
+                    if session.IsNone || subscribed = session then
+                        publish notification)
 
             member _.Run(current, cancellation) =
                 task {

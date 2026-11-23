@@ -57,15 +57,8 @@ module Backup =
         let withinEither left right =
             Permissions.within left right || Permissions.within right left
 
-        let resolved path =
-            let full = resolvedDirectory (DirectoryInfo path)
-
-            if OperatingSystem.IsWindows() then
-                full.ToUpperInvariant()
-            else
-                full
-
-        withinEither left right || withinEither (resolved left) (resolved right)
+        withinEither left right
+        || withinEither (resolvedDirectory (DirectoryInfo left)) (resolvedDirectory (DirectoryInfo right))
 
     let private copyDatabase (source: string) (target: string) =
         use from =

@@ -10,22 +10,17 @@
     <Compile Include="Common/WireValue.fs" />
     <Compile Include="Common/ProviderKind.fs" />
     <Compile Include="Common/Text.fs" />
-    <Compile Include="Common/LinuxChildProcesses.fs" />
     <Compile Include="Common/HelperProcess.fs" />
     <Compile Include="Common/ResourceCleanup.fs" />
-    <Compile Include="Common/OwnedProcess.fs" />
-    <Compile Include="Common/WindowsProcessJob.fs" />
     <Compile Include="Common/ResultWorkflow.fs" />
     <Compile Include="Common/UnicodeText.fs" />
     <Compile Include="Common/BoundedIO.fs" />
-    <Compile Include="Common/WindowsCommandProcess.fs" />
     <Compile Include="Common/CommandProcess.fs" />
     <Compile Include="Common/HostFilePath.fs" />
     <Compile Include="Common/AgentDirectory.fs" />
     <Compile Include="Common/HttpBody.fs" />
 
     <Compile Include="Media/ContentMedia.fs" />
-    <Compile Include="Media/ImageColorProfile.fs" />
     <Compile Include="Media/ImagePreparation.fs" />
 
     <Compile Include="Protocol/ClientValues.fs" />
@@ -173,16 +168,13 @@
     <Compile Include="Providers/ProviderScope.fs" />
 
     <Compile Include="Tools/McpContracts.fs" />
-    <Compile Include="Tools/McpStdioTransport.fs" />
-    <Compile Include="Tools/McpJsonRpcClient.fs" />
-    <Compile Include="Tools/McpDiscovery.fs" />
-    <Compile Include="Tools/McpHttpClient.fs" />
-    <Compile Include="Tools/DockerSandbox.fs" />
+    <Compile Include="Tools/Sandbox.fs" />
     <Compile Include="Tools/ExecutionEnvironment.fs" />
     <Compile Include="Tools/ShellProcess.fs" />
-    <Compile Include="Tools/AgentPlugins.fs" />
+    <Compile Include="Tools/HookRunner.fs" />
     <Compile Include="Tools/Skills.fs" />
     <Compile Include="Tools/ToolInput.fs" />
+    <Compile Include="Tools/FileTracker.fs" />
     <Compile Include="Tools/FileTools.fs" />
     <Compile Include="Tools/ShellTool.fs" />
     <Compile Include="Tools/McpToolAdapters.fs" />
@@ -192,8 +184,7 @@
     <Compile Include="Transport/BackendDiscovery.fs" />
     <Compile Include="Transport/ClientTransport.fs" />
     <Compile Include="Transport/InProcessTransport.fs" />
-    <Compile Include="Transport/HttpInput.fs" />
-    <Compile Include="Transport/HttpClientConnection.fs" />
+    <Compile Include="Transport/SocketInput.fs" />
 
     <Compile Include="Config.fs" />
     <Compile Include="ClientSettings.fs" />
@@ -209,6 +200,7 @@
     <Compile Include="Backend/AgentBackend.fs" />
 
     <Compile Include="Supervisor.fs" />
+    <Compile Include="Transport/SocketClientConnection.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
@@ -233,6 +225,8 @@
     <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" />
     <PackageReference Include="StbImageSharp" />
     <PackageReference Include="Wcwidth" />
+    <PackageReference Include="ModelContextProtocol.Core" />
+    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" />
   </ItemGroup>
 
   <ItemGroup>

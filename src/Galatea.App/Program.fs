@@ -24,36 +24,24 @@ let private runClient directory selector connection finishInput cancellation =
             | Some finish -> return! ScriptClient.relayAndDrain finish workdir connection input Console.Out cancellation
             | None -> return! ScriptClient.relay workdir connection input Console.Out cancellation
         else
-            return!
-                TerminalClient.run
-                    (Path.Combine(directory, "tui.json"))
-                    workdir
-                    (selector
-                     |> Option.defaultWith (fun () -> "session-" + Guid.NewGuid().ToString("N")))
-                    connection
-                    cancellation
+            return! TerminalClient.run (Path.Combine(directory, "tui.json")) workdir selector connection cancellation
     }
 
 /// Runs `work` with an attached connection to the background host, starting the host when `start` is set.
-let private withHost start (work: IClientConnection -> Task<Result<unit, string>>) =
+let private withHost start cancellation (work: IClientConnection -> Task<Result<unit, string>>) =
     task {
         let directory = AgentDirectory.defaultPath ()
 
-        let! endpoint =
+        let! socketPath =
             if start then
-                Supervisor.ensure directory CancellationToken.None
+                Supervisor.ensure directory cancellation
             else
-                Task.FromResult(
-                    Supervisor.running directory
-                    |> Result.bind (function
-                        | Some endpoint -> Ok endpoint
-                        | None -> Error "No background host is running.")
-                )
+                Task.FromResult(Supervisor.running directory)
 
-        match endpoint with
+        match socketPath with
         | Error detail -> return Error detail
-        | Ok endpoint ->
-            match! HttpClientConnection.AttachEndpoint(directory, endpoint, CancellationToken.None) with
+        | Ok path ->
+            match! SocketClientConnection.Attach(directory, path, cancellation) with
             | Error detail -> return Error detail
             | Ok connection ->
                 let! outcome =
@@ -70,13 +58,14 @@ let private withHost start (work: IClientConnection -> Task<Result<unit, string>
     }
 
 let private attach selector =
-    withHost true (fun connection ->
+    withHost true CancellationToken.None (fun connection ->
         runClient (AgentDirectory.defaultPath ()) selector connection None CancellationToken.None)
 
 /// Sends one request and waits for its correlated reply.
-let private request (connection: IClientConnection) (request: Request) =
+let private request (connection: IClientConnection) cancellation (request: Request) =
     task {
-        use stop = new CancellationTokenSource()
+        use stop =
+            CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
 
         let receiving =
             task {
@@ -98,7 +87,7 @@ let private request (connection: IClientConnection) (request: Request) =
                     return Error "The request was cancelled."
             }
 
-        // The POST reply shares the event queue with initial Session snapshots.
+        // Read while sending so initial snapshots cannot block the connection.
         try
             match! connection.Send(request, stop.Token) with
             | Error problem -> return Error problem.text
@@ -108,7 +97,7 @@ let private request (connection: IClientConnection) (request: Request) =
     }
 
 let private listSessions () =
-    withHost true (fun connection ->
+    withHost true CancellationToken.None (fun connection ->
         task {
             let mutable cursor = None
             let mutable outcome = None
@@ -122,7 +111,7 @@ let private listSessions () =
                             cursor = cursor }
                     )
 
-                match! request connection query with
+                match! request connection CancellationToken.None query with
                 | Error detail -> outcome <- Some(Error detail)
                 | Ok(Notification.Sessions(_, page)) ->
                     for entry in page.entries do
@@ -145,11 +134,11 @@ let private listSessions () =
         })
 
 let private stop selector =
-    withHost false (fun connection ->
+    withHost false CancellationToken.None (fun connection ->
         task {
             match selector with
             | None ->
-                match! request connection (Request.QuitAgent(Guid.NewGuid().ToString("N"))) with
+                match! request connection CancellationToken.None (Request.QuitAgent(Guid.NewGuid().ToString("N"))) with
                 | Error detail -> return Error detail
                 | Ok _ ->
                     printfn "The background host is stopping; its running work is cancelled."
@@ -158,7 +147,7 @@ let private stop selector =
                 let control =
                     Request.Control(Guid.NewGuid().ToString("N"), ControlRequest.Cancel selector)
 
-                match! request connection control with
+                match! request connection CancellationToken.None control with
                 | Error detail -> return Error detail
                 | Ok _ ->
                     printfn "Stopped the work of %s." selector
@@ -177,17 +166,14 @@ let private withShutdown (work: CancellationToken -> int) =
     Console.CancelKeyPress.AddHandler cancel
 
     let signals =
-        if OperatingSystem.IsWindows() then
-            []
-        else
-            [ PosixSignal.SIGTERM; PosixSignal.SIGHUP ]
-            |> List.map (fun signal ->
-                PosixSignalRegistration.Create(
-                    signal,
-                    fun context ->
-                        context.Cancel <- true
-                        shutdown.Cancel()
-                ))
+        [ PosixSignal.SIGTERM; PosixSignal.SIGHUP ]
+        |> List.map (fun signal ->
+            PosixSignalRegistration.Create(
+                signal,
+                fun context ->
+                    context.Cancel <- true
+                    shutdown.Cancel()
+            ))
 
     try
         work shutdown.Token
@@ -202,27 +188,149 @@ let private finish (execution: Task<Result<unit, string>>) =
         eprintfn "galatea: %s" detail
         2
 
+let private printHostStatus (status: HostStatusSnapshot) =
+    let uptime = TimeSpan.FromMilliseconds(float status.uptime_ms).ToString("c")
+
+    printfn
+        "Host PID %d | uptime %s | clients %d | leaf slots %d/%d (%d pending) | storage db %d B, wal %d B, sessions %d B"
+        status.pid
+        uptime
+        status.connected_clients
+        status.leaf_tasks_running
+        status.leaf_tasks_limit
+        status.leaf_tasks_pending
+        status.db_bytes
+        status.wal_bytes
+        status.sessions_dir_bytes
+
+    let ids = status.sessions |> List.map _.session |> Set.ofList
+
+    let byParent =
+        status.sessions
+        |> List.groupBy (fun session -> session.parent |> Option.filter ids.Contains)
+        |> Map.ofList
+
+    let rec print indent (session: HostSessionStatus) =
+        let identity =
+            if session.selector = session.session then
+                session.session
+            else
+                $"%s{session.selector} (%s{session.session})"
+
+        let failures =
+            if session.consecutive_tool_failures > 0 then
+                $" | failures %d{session.consecutive_tool_failures}"
+            else
+                ""
+
+        let budget =
+            session.budget_limit
+            |> Option.map (fun value -> $"/%d{value}")
+            |> Option.defaultValue ""
+
+        printfn
+            "%s%s | %s | %s | steps %d%s | tokens %d%s | %s"
+            indent
+            identity
+            session.state.key
+            session.model
+            session.turn_steps
+            failures
+            session.tokens_charged
+            budget
+            session.workdir
+
+        let childIndent = indent + "  "
+
+        for task in session.tasks do
+            let elapsed =
+                task.elapsed_ms
+                |> Option.map (fun value -> $" | %d{value} ms")
+                |> Option.defaultValue ""
+
+            printfn "%s%s | %s | %s%s" childIndent task.task_id task.name task.state elapsed
+
+        for child in Map.tryFind (Some session.session) byParent |> Option.defaultValue [] do
+            print childIndent child
+
+    for root in Map.tryFind None byParent |> Option.defaultValue [] do
+        print "" root
+
+let private status watch json =
+    withShutdown (fun cancellation ->
+        try
+            withHost false cancellation (fun connection ->
+                task {
+                    try
+                        let mutable outcome = Ok()
+                        let mutable running = true
+
+                        while running && not cancellation.IsCancellationRequested do
+                            let query = Request.HostStatus(Guid.NewGuid().ToString("N"))
+
+                            match! request connection cancellation query with
+                            | Ok(Notification.HostStatus(_, snapshot)) ->
+                                if json then
+                                    printfn "%s" (Protocol.encodeStatus snapshot)
+                                else
+                                    if watch && not Console.IsOutputRedirected then
+                                        Console.Write("\u001b[2J\u001b[H")
+
+                                    printHostStatus snapshot
+
+                                if watch then
+                                    do! Task.Delay(TimeSpan.FromSeconds 1., cancellation)
+                                else
+                                    running <- false
+                            | Ok reply ->
+                                outcome <- Error $"Unexpected reply: %A{reply}"
+                                running <- false
+                            | Error detail ->
+                                outcome <- Error detail
+                                running <- false
+
+                        return
+                            if cancellation.IsCancellationRequested then
+                                Ok()
+                            else
+                                outcome
+                    with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                        return Ok()
+                })
+            |> finish
+
+        with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+            0)
+
+let private deleteSession selector force =
+    withHost true CancellationToken.None (fun connection ->
+        task {
+            let command = Request.DeleteSession(Guid.NewGuid().ToString("N"), selector, force)
+
+            match! request connection CancellationToken.None command with
+            | Ok(Notification.Deleted(_, _, count)) ->
+                printfn "Deleted %s (%d Session(s) removed)." selector count
+                return Ok()
+            | Ok reply -> return Error $"Unexpected reply: %A{reply}"
+            | Error detail -> return Error detail
+        })
+    |> finish
+
 let private host background =
     let directory = AgentDirectory.defaultPath ()
 
     withShutdown (fun shutdown ->
-        match BackendDiscovery.claimSupervisor directory with
-        | Error detail ->
-            eprintfn "galatea: %s" detail
-            2
-        | Ok claim ->
-            use _claim = claim
-
+        let beforeStart () =
             if background then
                 Supervisor.detach directory
 
-            let ready () =
-                if not background then
-                    eprintfn "Host ready. Application data: %s" directory
-                    eprintfn "Run galatea in another terminal to attach. Ctrl+C stops the host and its running work."
+        let ready () =
+            if not background then
+                eprintfn "Host ready. Application data: %s" directory
+                eprintfn "Run galatea in another terminal to attach. Ctrl+C stops the host and its running work."
 
-            let idleExit = if background then Some Supervisor.idleExit else None
-            finish (AgentBackend.start Composition.services directory idleExit ready shutdown))
+        let idleExit = if background then Some Supervisor.idleExit else None
+        finish (AgentBackend.start Composition.services directory idleExit beforeStart ready shutdown))
 
 /// Redirected streams run a headless host in this process; exiting waits for accepted work.
 let private headless () =
@@ -233,11 +341,9 @@ let private headless () =
             Composition.services
             directory
             (fun config ->
-                if config.model.kind = ProviderKind.Stub then
-                    eprintfn "Demo echo is active; it repeats input and does not choose tools."
-
+                if config.model.IsNone then
                     eprintfn
-                        "Configure a real model in %s, then restart Galatea."
+                        "No model is configured. Choose a provider and model in %s."
                         (Path.Combine(directory, "config.json"))
 
                 InProcessTransport.create (fun connection finish token ->
@@ -247,7 +353,7 @@ let private headless () =
 
 let private usage (output: TextWriter) =
     output.WriteLine
-        "Usage: galatea [attach [session] | list | stop [session] | host | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
+        "Usage: galatea [attach [session] | list | status [--watch] [--json] | delete <session> [--force] | stop [session] | host | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
 
     output.WriteLine ""
     output.WriteLine "  galatea                 Start a new conversation in the background host, starting it if needed."
@@ -257,6 +363,10 @@ let private usage (output: TextWriter) =
         "  galatea attach [session]  Open the terminal client on an existing Session (a selector from list)."
 
     output.WriteLine "  galatea list            List Sessions: selector, state, title, and working directory."
+    output.WriteLine "  galatea status [--watch] [--json]  Inspect the running host and its open Sessions."
+
+    output.WriteLine
+        "  galatea delete <session> [--force]  Delete a Session and its descendants. --force closes active work first."
 
     output.WriteLine
         "  galatea stop [session]  Stop a Session's running work, or stop the background host and all its work."
@@ -278,7 +388,7 @@ let private usage (output: TextWriter) =
     output.WriteLine ""
     output.WriteLine "Configuration: ~/.galatea/config.json; set GALATEA_HOME to an absolute directory to change it."
 
-    output.WriteLine "The default model only echoes input. In the terminal UI, type /settings for a real model."
+    output.WriteLine "In the terminal UI, type /config to choose a provider and model."
 
     output.WriteLine
         "Set API-key environment variables before starting the backend; .env files are not loaded automatically."
@@ -326,8 +436,7 @@ let private run arguments =
         | Ok() ->
             printfn "Backup restored to %s." directory
 
-            printfn
-                "Interrupted work is settled when a host first runs each Session; external operations are not replayed."
+            printfn "Host startup settles interrupted work without replaying external operations."
 
             printfn "Configure providers and tools in %s before resuming work." (Path.Combine(directory, "config.json"))
             printfn "Restore workspace files, credentials, packages, and user AGENTS.md separately as needed."
@@ -336,6 +445,18 @@ let private run arguments =
     | [||] -> attach None |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "attach" |] -> attach None |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "attach"; selector |] -> attach (Some selector) |> fun work -> work.GetAwaiter().GetResult() |> complete
+    | [| "status" |] -> status false false
+    | [| "status"; "--watch" |] -> status true false
+    | [| "status"; "--json" |] -> status false true
+    | [| "status"; "--json"; "--watch" |]
+    | [| "status"; "--watch"; "--json" |] -> status true true
+    | args when args[0] = "status" -> complete (Error "Usage: galatea status [--watch] [--json]")
+    | [| "delete"; session |] when not (session.StartsWith("-", StringComparison.Ordinal)) ->
+        deleteSession session false
+    | [| "delete"; "--force"; session |]
+    | [| "delete"; session; "--force" |] when not (session.StartsWith("-", StringComparison.Ordinal)) ->
+        deleteSession session true
+    | args when args[0] = "delete" -> complete (Error "Usage: galatea delete <session> [--force]")
     | [| "list" |] -> listSessions () |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "stop" |] -> stop None |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "stop"; selector |] -> stop (Some selector) |> fun work -> work.GetAwaiter().GetResult() |> complete
@@ -348,12 +469,9 @@ let private run arguments =
 [<EntryPoint>]
 let main arguments =
     try
-        match OwnedProcess.tryRun arguments with
+        match Galatea.Avatar.WorkerProcess.tryRun arguments with
         | Some result -> result
-        | None ->
-            match Galatea.Avatar.WorkerProcess.tryRun arguments with
-            | Some result -> result
-            | None -> run arguments
+        | None -> run arguments
     // boundary: Process entry point reports fatal or unhandled exceptions and exits with code 2.
     with error ->
         eprintfn "galatea: %s" (ProviderErrors.describeException error)

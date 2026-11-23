@@ -262,26 +262,27 @@ module internal SettingsPanel =
                                       )) } ]
 
         let globalRows =
-            let kind = settings |> Option.map (fun snapshot -> snapshot.saved.kind)
+            let saved = settings |> Option.bind _.saved
 
             let fields =
                 [ SettingField.Kind
                   SettingField.Model
                   SettingField.ReasoningEffort
-                  match kind with
+                  match saved |> Option.map _.kind with
                   | Some ProviderKind.ChatGpt -> SettingField.AuthFile
-                  | Some kind when kind <> ProviderKind.Stub -> SettingField.KeyEnvironment
-                  | _ -> ()
-                  if kind |> Option.exists ((<>) ProviderKind.Stub) then
-                      SettingField.BaseUrl ]
+                  | _ -> SettingField.KeyEnvironment
+                  SettingField.BaseUrl ]
 
             [ for field in fields do
                   let raw = SettingFields.savedField field settings
 
                   let display =
-                      if raw <> "" then raw.Replace("\n", ", ")
-                      elif field = SettingField.ReasoningEffort then "default"
-                      else "not set"
+                      if raw <> "" then
+                          raw.Replace("\n", ", ")
+                      elif saved.IsSome && field = SettingField.ReasoningEffort then
+                          "default"
+                      else
+                          "not set"
 
                   let key = PanelField.Default field
                   yield row key field.label raw display (not (SettingFields.choices settings key).IsEmpty) ]

@@ -17,29 +17,22 @@ type internal Presentation =
         steps: Map<SessionId, MessageId option>
         /// The last snapshot published for each Session, so unchanged snapshots are skipped.
         presented: Map<SessionId, SessionSnapshot>
-        /// Selectors of root Sessions created through this host.
-        selectors: Map<SessionId, string>
     }
 
 /// What the shell read about one Session after a change.
 type internal Observed =
-    {
-        view: SessionView
-        state: SessionState
-        stepping: bool
-        /// Another live host that runs the Session, when this host does not.
-        owner: string option
-    }
+    { summary: SessionSummaryRecord
+      activePath: Message list
+      state: SessionState
+      stepping: bool }
+
+    member this.Snapshot(context) =
+        BackendProjection.snapshot context this.state this.stepping this.summary this.activePath
 
 module internal Presentation =
     let empty =
         { steps = Map.empty
-          presented = Map.empty
-          selectors = Map.empty }
-
-    let remember id selector presentation =
-        { presentation with
-            selectors = presentation.selectors.Add(id, selector) }
+          presented = Map.empty }
 
     /// The Session an event concerns.
     let sessionOf =
@@ -61,22 +54,11 @@ module internal Presentation =
         | Event.PermissionRequested _
         | Event.SessionChanged _ -> true
 
-    /// The current snapshot of an observed Session.
-    let stamp context (observed: Observed) presentation =
-        let id = observed.view.session.id
-
-        BackendProjection.snapshot
-            context
-            (presentation.selectors.TryFind id)
-            observed.state
-            observed.stepping
-            observed.owner
-            observed.view
-
     /// A snapshot notification when the Session changed since the last one published.
     let session context (observed: Observed) presentation =
-        let snapshot = stamp context observed presentation
-        let id = observed.view.session.id
+        let snapshot = observed.Snapshot context
+
+        let id = observed.summary.session.id
 
         match presentation.presented.TryFind id with
         | Some prior when prior = snapshot -> [], presentation
@@ -94,6 +76,12 @@ module internal Presentation =
         { presentation with
             steps = presentation.steps.Remove id }
 
+    let removeSessions ids presentation =
+        (presentation, ids)
+        ||> List.fold (fun current id ->
+            { presented = current.presented.Remove id
+              steps = current.steps.Remove id })
+
     /// The notifications for one core event, given the Session facts the shell observed after it.
     let event context fileLength (event: Event) (observed: Observed option) presentation =
         match event with
@@ -102,7 +90,7 @@ module internal Presentation =
                 match presentation.steps.TryFind id with
                 | Some after -> after, presentation
                 | None ->
-                    let after = observed |> Option.bind _.view.session.head
+                    let after = observed |> Option.bind _.summary.session.head
 
                     after,
                     { presentation with
@@ -264,8 +252,7 @@ module internal Answers =
             let! task =
                 view.tasks
                 |> List.tryFind (fun task ->
-                    TaskState.isWaiting task.state
-                    && BackendProjection.questionId view task = question)
+                    TaskState.isWaiting task.state && BackendProjection.questionId task = question)
                 |> ofOption "This question is no longer awaiting an answer."
 
             let reply = reply.Trim()
@@ -297,14 +284,14 @@ type internal SessionRow =
       closed: bool }
 
 module internal Listing =
-    let row (snapshot: SessionSnapshot) (observed: Observed) =
-        let activity, priority = BackendProjection.activity observed.state observed.view
+    let row (snapshot: SessionSnapshot) state (summary: SessionSummaryRecord) =
+        let activity, priority = BackendProjection.activity state summary.unfinishedTasks
 
         { snapshot = snapshot
           activity = activity
           priority = priority
-          lastActivity = BackendProjection.lastActivity observed.view
-          closed = observed.view.session.closed }
+          lastActivity = summary.lastActivityAt.ToUnixTimeMilliseconds()
+          closed = summary.session.closed }
 
     let private matches (query: SessionsQuery) (row: SessionRow) =
         let snapshot = row.snapshot

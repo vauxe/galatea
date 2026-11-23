@@ -33,7 +33,6 @@ let private session id parent =
       budget_limit = Some 1000L
       instance = "fixture"
       tokens_charged = 600L
-      owner_host = None
       context =
         { estimated_tokens = Some 123L
           window_tokens = 4096L } }
@@ -328,7 +327,7 @@ let tests =
                         |> ClientPanels.update (ClientPanel.acceptSettings settings)
                         |> ClientPanelUpdate.update
                             PanelOwner.Active
-                            (PanelAction.EditSetting(PanelField.Default SettingField.Model, settings.saved.model))
+                            (PanelAction.EditSetting(PanelField.Default SettingField.Model, settings.saved.Value.model))
 
                     inspectSized 110 50 state (fun presentation token act _ snapshot ->
                         task {
@@ -350,7 +349,11 @@ let tests =
                                 state.panel.Value.settingField
                                 "cursor movement leaves the selected field's draft unchanged"
 
-                            Expect.equal (editor ()).Text settings.saved.model "cursor movement leaves the saved text"
+                            Expect.equal
+                                (editor ()).Text
+                                settings.saved.Value.model
+                                "cursor movement leaves the saved text"
+
                             Expect.isEmpty (snapshot () |> snd) "cursor movement emits no save or other effect"
 
                             presentation.Push "next-"
@@ -674,10 +677,11 @@ let tests =
                     let defaults =
                         { settings with
                             effective =
-                                { settings.effective with
-                                    kind = Galatea.App.Common.ProviderKind.Responses
-                                    key_env = Some "TEST_KEY_ENV"
-                                    base_url = "https://example.test/v1" } }
+                                Some
+                                    { settings.effective.Value with
+                                        kind = Galatea.App.Common.ProviderKind.OpenAi
+                                        key_env = Some "TEST_KEY_ENV"
+                                        base_url = "https://example.test/v1" } }
 
                     let state =
                         { state with
@@ -699,7 +703,7 @@ let tests =
                                   "Connection", "connected"
                                   "Model", "fixture"
                                   "Reasoning effort", "high"
-                                  "Provider", "openai-responses"
+                                  "Provider", "openai"
                                   "API key env", "TEST_KEY_ENV"
                                   "Base URL", "https://example.test/v1" ] do
                                 Expect.isTrue

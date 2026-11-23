@@ -8,7 +8,7 @@ The core depends on no other Galatea assembly. App supplies model and tool adapt
 
 | type | meaning |
 |---|---|
-| `Session` | ID, parent and root, title, head message, `Settings`, recorded spend, optional budget, and whether it is closed. |
+| `Session` | ID, parent and root, title, selector, head message, `Settings`, recorded spend, optional budget, and whether it is closed. |
 | `Settings` | Model, reasoning effort, working directory, selected tool names, and `PermissionMode`. |
 | `Message` | ID, Session, parent message, time, and a `MessageBody`. |
 | `MessageBody` | `Input` (source and parts), `Assistant` (one model turn), `Result` (the reply to one tool call), `Summary` (compaction boundary), or `Notice` (harness notice). |
@@ -23,52 +23,64 @@ Session display state is derived, never stored (`Loop.sessionState`): `Closed`, 
 
 ## Store
 
-`Store` opens `<data>/agent/agent.sqlite` in WAL mode with a 10-second busy timeout, full synchronous writes, and foreign keys.
-Reads use deferred transactions, so they can run while another host writes. Writes use immediate transactions.
+`Store` opens separate, unpooled read-only and read/write connections to `<data>/agent/agent.sqlite` in WAL mode. Both connections use a 10-second busy timeout and serialize their own transactions.
+Reads use deferred transactions and hold a committed snapshot while writes proceed. The writer uses immediate transactions, full synchronous writes, and foreign keys.
 Every open holds a shared lock on `store.lock`; backup and restore take it exclusively.
-The schema version is SQLite `user_version` 2. The host refuses incompatible stores before changing the database.
+The schema version is SQLite `user_version` 3. The host refuses incompatible stores before changing the database.
 
 ```sql
-sessions(id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at)
-messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, body, created_at)   -- UNIQUE(session_id, client_id)
-tasks(id, session_id, turn_id, call_id, name, arguments, state, output, started_at, finished_at)
+sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at)
+messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, body, created_at)   -- UNIQUE(session_id, client_id)
+tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
 ```
 
 - `Append` adds a message as the new head. `Queue` stores input with `queued = 1` and no parent while a model step runs; `AttachQueued` links queued input under the head at the step's end.
 - A client request carries an ID and a digest of its payload. Redelivery with the same ID and digest returns the stored message; the same ID with another digest is refused.
 - `Path` walks from the head through parents. `Log` returns every message of a Session in sequence order.
 - `Observe` reads a Session, its log, and its tasks in one deferred transaction.
-- `MoveHead` implements rewind. Fork copies the kept path into a new Session.
+- `ObserveSummaries` returns Session metadata in indexed activity order for client listings, the handshake, and `session_history`. The handshake and host status request open Sessions only. Listings choose whether to include closed Sessions. Each row reads indexed unfinished tasks and a single preview from the first user input on the current branch or the first queued user input. Creation time supplies activity for an empty Session.
+- `ObserveActive` reads the same metadata and one Session's active path from the latest Summary onward, including queued input. Opening a Session and publishing its live snapshot use this path for the context estimate.
+- `HasUnfinishedTasks` checks the partial index of unfinished tasks for work in open Sessions when no model step is active.
+- `DirectChildren` and `Descendants` use the parent index. Rewind updates the activity time to the new head or the Session's creation time. Fork copies the kept path into a new Session.
 - A child agent input records its initiating turn in `origin_id`. Compaction preserves it when copying trailing inputs.
-- A task records its issuing assistant message in `turn_id`.
-- Each Session has a directory `<data>/agent/sessions/<id>/`. Task output streams to `tasks/<task>.out` there; saved results and attachments live beside it.
-- Nothing is deleted automatically. `Delete` removes a Session's rows and directory.
+- A task records its issuing assistant message in `turn_id`. Its `done` flag tracks settlement.
+- A root selector lives in the Session's SQLite row. Message classification lets the store select previews, summaries, and observations without decoding entire transcripts.
+- Session files live in `<data>/agent/sessions/<id>/`. Task output streams to `tasks/<task>.out` there; saved results and attachments live beside it.
+- Nothing is deleted automatically. `Store.Delete` removes a Session tree's rows and directories, and returns all removed Session IDs.
 
-## Ownership and recovery
+## Host startup and recovery
 
-`Ownership.TryClaim` takes `<data>/agent/owners/<root>.lock` exclusively and records the claiming host's name in `<root>.holder`.
-The lock is the authority; the holder file is a hint that other hosts use to name the owner.
-A host appends to a Session only while it owns the Session's root. Children run in their root's host.
+The application holds `supervisor.lock` before opening the Store and keeps it through shutdown. That host executes all Sessions in the Store, including children.
+See [Background host](configuration.md#background-host) for the host and client lifetimes.
 
-Claiming a root runs recovery for the root and its descendants (`Recovery.plan`, a pure function, then `Recovery.apply`):
+At startup, `Host` uses the partial index on `needs_recovery` to find Sessions with work to verify. Creating unfinished tasks or appending a turn with tool calls or a background task handle sets the flag in the same transaction. Rewind also flags a Session when the new branch can expose unfinished work.
 
-- `Running` tasks become `Unknown "The host stopped before this task finished."`.
+- `Running` tasks become `Unknown`. Interrupted child-agent tasks also tell the parent to inspect or read the child Session with [`session_history`](#session-history) before using `agent_send` or starting another child.
 - `Pending`, `WaitingForPermission`, and `WaitingForAnswer` tasks become `Cancelled`.
 - Unanswered calls of the latest assistant turn receive their results from tasks issued by that turn. A call without a task receives a cancelled result.
 - A task whose call was answered with a handle produces a notification if the active branch has no report for it. A report already queued for delivery is kept.
 
-Recovery reads and updates each Session in one write transaction. Nothing is replayed.
+Recovery reads one candidate's active branch, queued task notifications, and tasks at a time. It clears the flag in the same transaction as its repairs. When a loop goes idle, the host clears the flag only if the Session has no unfinished tasks and the recovery plan finds no missing results or notifications. The host waits for explicit input before running any more work.
 
 ## Context
 
 `Context.build` composes a `ModelRequest` from the instruction prefix, the offered tool specs, and the active path: the walk from the head back to the latest `Summary`.
-The prefix is supplied on every request, so compaction never loses instructions.
-`Context.estimate` approximates input tokens from characters, anchored on the provider's last reported input usage.
+The host freezes the rendered prefix on the Session's first request and orders offered tools by ordinal name.
+Estimates use the same frozen prefix as requests. A working directory change, successful full Summary, rewind, or close invalidates the snapshot. When the host adds an entry with at least 256 snapshots already cached, it evicts snapshots for Sessions without a running step.
 
-A step compacts first when the estimate plus the reserved output tokens reaches the model's context window (`Context.needsCompaction`).
-Compaction sends the path with fixed summary instructions. It inserts a `Summary` after the message preceding the trailing inputs, then copies those inputs after the summary in order. The new parent chain contains each trailing input once.
-A provider `ContextLimit` failure compacts once and retries. A failed compaction appends a notice and stops the step.
-A client can request compaction at any time (`Host.Compact`).
+When estimated input plus reserved output reaches the model's context window, the host first tries microcompaction without a model call.
+It leaves the last six messages alone and finds the most recent finished tool result larger than 1,000 characters before them.
+The host pins that message ID. Model requests replace each oversized finished result through the cutoff with a fixed placeholder that gives its message ID and points to [`session_history`](#session-history). Each message ID, parent, and tool call ID stays the same.
+Subsequent steps reuse the cutoff and placeholders until the context reaches the window again. A Summary, rewind, or close clears the cutoff. SQLite preserves the original results.
+The host estimates a microcompacted request from its own contents because reported usage can still include the cleared results.
+A new cutoff must leave estimated input plus reserved output strictly below 80% of the context window to avoid full compaction.
+
+Full compaction asks for a continuation summary with **Goal**, **Decisions and constraints**, **Progress**, and **Next steps** sections. The prompt asks the model to keep exact file paths, identifiers, commands, and short code snippets where they matter.
+The host adds up to ten unique paths from recent `read`, `edit`, and `write` calls in the full path to the summary, followed by a hint to use `session_history`. It inserts the `Summary` before the trailing inputs and copies those inputs after it in order. The new parent chain contains each trailing input once.
+Both compaction paths use SQLite as the source for earlier conversation and results.
+
+An ordinary request that hits `ContextLimit` before generation starts can request a full summary and then retry once. A summary request that hits the same error can retry up to twice. It first uses microcompaction if it can clear older results and has not already done so. Otherwise it drops the oldest half of the request path, advancing past any leading tool results. A retry requires a nonempty, shorter suffix when trimming. A failed compaction appends a notice and stops the step.
+A client can request a full Summary at any time (`Host.Compact`).
 
 ## Loop
 
@@ -80,18 +92,32 @@ One Session has at most one model step in flight. The pure decisions live in `Lo
 4. The host compacts if needed, then streams the model turn and publishes text deltas.
 5. Provider failures of kind `RateLimit` or `Unavailable` that did not start retry after 1, 2, 4, 8, and 16 seconds, honoring `retryAfter`; each retry publishes `Event.Retry`. Other failures append a notice and stop.
 6. The host appends the assistant turn and charges its usage to the Session and, for a child, to its root.
-7. Each call uses the Session settings in effect when streaming ends. The host decides permission (see [Permissions](#permissions)), records the task, and starts it when allowed. At most 16 tasks run per host. Further tasks wait as `Pending`.
-8. The host waits for each task up to its adapter's inline window, then appends one `Result` per call: `Finished` with the outcome, or `Started` with the task and its output file.
-9. A turn with calls starts another step; a turn without calls ends the loop.
+7. Each call uses the Session settings in effect when streaming ends. The host decides permission (see [Permissions](#permissions)), records the task, and starts it when allowed. Leaf adapters such as file, shell, Skill, and MCP tools share `maxTasks` slots per host. Further leaf tasks wait as `Pending`. The built-in coordination and history tools run independently of those slots, so a waiting parent leaves them available for its children.
+8. Consecutive `Read`, `Agent`, and `Harness` calls share a parallel batch. Each other call gets its own batch. The host waits for inline adapters in the current batch before starting the next. An adapter with a zero wait starts in the background and returns its handle immediately. The final batch uses each adapter's inline window. Child agents and prompts for user input also return handles immediately. The host appends one `Result` per call in the assistant's original order. An interrupt ends the wait and records cancelled results for calls that were skipped.
+9. A turn with calls starts another step. A turn without calls ends the loop when the Stop hook allows it or the revision cap is reached.
 
 Text results longer than 30,000 characters are saved to a Session file; the result keeps a 2,000-character preview (`Loop.saveLarge`).
 When a task that replied `Started` finishes, the host appends `Input(Task id, …)` naming the task, its outcome, and its output file, and wakes the Session.
 
 Interrupt cancels the current model step and appends `Notice "Interrupted."`. Background tasks continue.
-`StopTask` cancels one task. `StopAll` cancels every task of a Session. Close marks the Session and its descendants closed before cancelling their loops and tasks. Closed Sessions refuse input and suppress late notifications and wakes.
+`StopTask` cancels one task. `StopAll` cancels every task of a Session. Close marks the Session and its descendants closed before cancelling their loops and tasks. Closed Sessions refuse input and suppress late wakes.
 Rewind moves the head to an earlier message and detaches queued input. Later messages remain available in the log.
 Rewind cancels unfinished tasks from abandoned turns. It also closes and stops children spawned or woken by those turns and their descendants.
-When a pending task acquires a slot, the host checks that its issuing turn is still on the active branch before starting it.
+Before starting a task, the host checks that its issuing turn is still on the active branch. When a Session closes or rewinds, the host calls `onSessionCleared`.
+
+`Host.RuntimeMetrics()` returns the host start time, running and pending leaf counts, and slot capacity. The host counts model steps until a Session's loop goes idle. It counts consecutive failed or unknown tool outcomes until a tool returns successfully. `Host.SessionMetrics(id)` reads both Session counters under the host gate. Closing, rewinding, and deleting a Session clear both counters.
+
+`Host.Delete` checks the target and all descendants. An open Session, a model step, or an unfinished task requires force. Forced deletion closes the subtree and requests cancellation before it removes saved files. The host waits up to five seconds for work in the subtree to exit. If work is still stopping, the Session remains closed and the user can retry. Deletion clears live host state and calls `onSessionCleared` for every removed ID.
+
+### Lifecycle hooks
+
+`SessionStart` runs before the first model step of a new Session. Nonempty successful output becomes a harness input with source `hook:session_start`.
+The host records execution in memory before invoking the hook. On startup it checks saved assistant turns and prior SessionStart feedback before running it.
+`PreToolUse` runs before permission evaluation. A block records a denied result for that call.
+`PostToolUse` runs after tool execution. Nonempty output adds feedback to a returned or failed result before the host saves it.
+`Stop` runs after an assistant turn without calls. A block adds a `hook:stop` harness input and requests another turn, up to three consecutive blocks.
+New user input, a tool call, or an interrupt resets that count.
+[Execution](execution.md#lifecycle-hooks) defines how user commands supply these outcomes.
 
 ## Permissions
 
@@ -101,11 +127,12 @@ Each tool adapter declares a `ToolKind` and extracts a `Target` (a path, a comma
 |---|---|
 | `Read` | `read` |
 | `Edit` | `edit`, `write` |
-| `Execute` | `shell` on the host |
-| `Sandboxed` | `shell` in a Docker Sandbox |
+| `Sandboxed` | `shell` in the [workspace write sandbox](execution.md#workspace-write-sandbox) |
 | `Agent` | `agent`, `agent_send` |
-| `Harness` | `task_stop`, `ask_user`, `skill` |
+| `Harness` | `task_stop`, `ask_user`, [`session_history`](#session-history), `skill` |
 | `External` | MCP tools |
+
+The file tools resolve symbolic links before extracting their permission targets.
 
 A rule is `Tool` or `Tool(pattern)`. Path patterns use `*` within a segment and `**` across segments; `//` starts an absolute path, `~/` the home directory, and other patterns are relative to the working directory.
 Command patterns use `*` for any text. Outside quotes, `&&`, `||`, `&`, `;`, `|`, and newlines separate command parts. Redirections stay with their command.
@@ -122,8 +149,8 @@ Deny and ask rules can match any part, including its command word after quote an
 
 | mode | default |
 |---|---|
-| `Default` | Allow `Agent`, `Harness`, `Read` inside the working directory or the Session directory, and `Sandboxed`. Ask otherwise. |
-| `AcceptEdits` | As `Default`, and allow `Edit` inside the working directory. |
+| `Default` | Allow `Agent`, `Harness`, and `Sandboxed`. Allow reads in the working directory, the Session directory, and the workspace memory directory. Allow edits in the working directory outside application data and `.git/hooks`. Ask otherwise. |
+| `AcceptEdits` | Same decisions as `Default`. |
 | `Plan` | Allow `Agent`, `Harness`, and reads in scope. Ask otherwise. |
 | `Auto` | As `Default` for allowed kinds; classify everything else. |
 | `Bypass` | Allow. |
@@ -145,8 +172,24 @@ Rules come from user and host configuration. Project files cannot supply them.
 `agent` starts a child Session with the prompt as its first input. Its `tools` argument narrows the parent's selection; a child cannot add tools.
 The child inherits the parent's other settings and the host's rules. Children are offered `agent` only below depth 3.
 The child runs in the background. When its loop ends, its final assistant text becomes the task outcome, and the parent receives it as `Input(Agent child, …)`.
-`agent_send` sends a follow-up message to a child Session and wakes it. `task_stop` can stop a task in the calling Session or any descendant, provided this host owns the root.
+`agent_send` sends a follow-up message to a child Session and wakes it. `task_stop` can stop a task in the calling Session or any descendant.
 A child's spend also charges its root, so the root's budget covers the whole tree.
+
+## Session history
+
+`session_history` is a read-only built-in that can inspect any Session in the host's SQLite store. It can run in parallel with other `Harness` calls. Every mode allows it by default, and user configuration can deny it or require approval.
+
+| `action` | arguments and result |
+|---|---|
+| `list` | Lists one snapshot of Sessions in descending activity order, using creation time for empty Sessions. Optional `workdir` matches that directory and its descendants. A relative path resolves from the calling Session. Optional `query` matches ID, title, directory, or first-user preview. `include_closed` defaults to `true` and `limit` defaults to 20 with a cap of 100. |
+| `search` | Searches attached messages across Sessions in newest-first arrival order. Required `query` is a nonblank, case-insensitive substring of the formatted transcript. Optional `workdir` and `include_closed` behave as in `list`. `limit` defaults to 20 with a cap of 50. Each hit gives the Session and message IDs, timestamp, title, working directory, and a snippet. Use both IDs with `read` to retrieve the original message. |
+| `inspect` | Shows state, binding, spend and budget, estimated context, stored-message and summary counts, and direct children. Shows up to 50 tasks with unfinished tasks first, then the most recently finished. Tasks include state, arguments, timestamps where available, and an absolute output path when the file exists. |
+| `read` | Reads attached messages in storage order, including messages from before compaction or from a rewound branch. Optional `message_id` selects one exact message from the target. Otherwise, `query` filters whole formatted messages. The result numbers lines from 1. `offset` starts at 1 and `limit` defaults to 200 with a cap of 500. The last line gives the next offset when more lines follow. |
+
+`inspect` and `read` take an optional `session_id` that defaults to the calling Session. The optional `list` and `read` queries match case-insensitive substrings and treat blank queries as absent. Invalid arguments and missing Session or message IDs produce tool failures.
+Search and read include messages from before compaction and original stored tool results cleared from model context. Saved outputs and images appear as file references with their stored previews where available.
+
+Every response uses `HostConfig.inlineChars` (default 30,000 characters) and stays inline without creating saved result files. `list` and `inspect` report truncation when the limit omits entries or lines. `search` reports when more matches exist. `read` reserves space for the next offset and can stop before its requested line limit. If the first line on a page is too long to fit, `read` truncates it and advances to the following line. A small configured limit can also shorten the truncation notice or continuation text.
 
 ## Questions
 
@@ -165,17 +208,18 @@ Events describe committed facts or live progress; storage remains the source of 
 | field | default | meaning |
 |---|---|---|
 | `model` | — | Adapter for a Session's settings. |
-| `tools` | — | Tool adapters; the core adds `agent`, `agent_send`, and `task_stop`. |
+| `tools` | — | Tool adapters. The core adds `agent`, `agent_send`, `task_stop`, `ask_user`, and `session_history`. |
 | `instructions` | empty | Instruction prefix for a Session. |
+| `hooks` | continue without feedback | Runs a lifecycle hook event. |
 | `rules` | none | Permission rules, read on each decision. |
 | `classifier` | none | `Auto` classifier. Without one, `Auto` asks. |
 | `contextWindow`, `reservedOutput` | 200,000; 32,000 | Compaction threshold inputs. |
-| `maxTasks` | 16 | Running tasks per host. |
+| `maxTasks` | 16 | Concurrent leaf tool tasks per host. |
 | `maxDepth` | 3 | Child agent depth. |
-| `inlineChars` | 30,000 | Inline result size. |
+| `inlineChars` | 30,000 | Inline tool result size in characters, including [Session history](#session-history) responses. |
 | `retryDelays` | 1, 2, 4, 8, 16 s | Provider retry schedule. |
 | `classifierTimeout` | 30 s | `Auto` classifier deadline. |
-| `holder` | none | Name recorded beside each claimed root. |
+| `onSessionCleared` | no action | Releases adapter state when a Session closes, rewinds, or is deleted. |
 
 ## Backup
 

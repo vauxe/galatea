@@ -37,7 +37,7 @@ let private query writer kind id (json: string) cancellation =
 
 let private settings =
     SettingsFixtures.json
-        """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"}}"""
+        """{"version":"v1","effective":{"kind":"openai","model":"echo"},"saved":{"kind":"openai","model":"echo"}}"""
 
 let private readMessage reader writer cancellation =
     let rec next () =
@@ -212,7 +212,6 @@ let tests =
                                       budget_limit = None
                                       instance = "fixture"
                                       tokens_charged = 0L
-                                      owner_host = None
                                       context =
                                         { estimated_tokens = None
                                           window_tokens = 10000L } }

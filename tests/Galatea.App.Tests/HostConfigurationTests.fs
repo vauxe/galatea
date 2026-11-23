@@ -1,6 +1,8 @@
 module Galatea.App.HostConfigurationTests
 
 open Expecto
+open System.IO
+open Galatea.App.Tools
 
 let private ok =
     function
@@ -14,8 +16,69 @@ let tests =
               "unit"
               [ testCase "fixed host limits use their constants"
                 <| fun () ->
-                    let config = Config.parse """{"model":{"kind":"stub"}}""" |> ok
+                    let config = Config.parse """{}""" |> ok
                     Expect.equal config.maxClients HostLimits.maxClients "client bound"
+                testCase "user hook lists default to empty and accept only the lifecycle fields"
+                <| fun () ->
+                    Expect.equal (Config.parse "{}" |> ok).hooks HooksConfiguration.empty "default hooks"
+
+                    let parsed =
+                        Config.parse
+                            """{"hooks":{"pre_tool_use":[{"matcher":"edit | write","command":"true","timeout_ms":1}],"post_tool_use":[{"command":"true"}],"stop":[{"command":"test","timeout_ms":300000}],"session_start":[{"command":"echo start"}]}}"""
+                        |> ok
+                        |> _.hooks
+
+                    Expect.equal
+                        parsed.preToolUse
+                        [ { matcher = Some "edit | write"
+                            command = "true"
+                            timeoutMs = 1 } ]
+                        "tool matcher and minimum timeout"
+
+                    Expect.equal parsed.postToolUse.Head.timeoutMs 15_000 "omitted timeout"
+                    Expect.equal parsed.stop.Head.timeoutMs 300_000 "maximum timeout"
+                    Expect.equal parsed.sessionStart.Head.command "echo start" "session start command"
+
+                testCase "invalid hook values fail strictly with the JSON path"
+                <| fun () ->
+                    for event, hook, field in
+                        [ "pre_tool_use", """{"command":" "}""", "command"
+                          "pre_tool_use", """{"command":"script\u0000"}""", "command"
+                          "post_tool_use", """{"command":"true","matcher":" "}""", "matcher"
+                          "post_tool_use", """{"command":"true","timeout_ms":0}""", "timeout_ms"
+                          "post_tool_use", """{"command":"true","timeout_ms":300001}""", "timeout_ms"
+                          "post_tool_use", """{"command":"true","timeout_ms":1.5}""", "timeout_ms"
+                          "stop", """{"command":"true","matcher":"*"}""", "matcher"
+                          "session_start", """{"command":"true","matcher":"*"}""", "matcher"
+                          "pre_tool_use", """{"command":"true","shell":"/bin/bash"}""", "shell" ] do
+                        let raw = $"""{{"hooks":{{"%s{event}":[%s{hook}]}}}}"""
+
+                        match Config.parse raw with
+                        | Error reason -> Expect.stringStarts reason $"$.hooks.%s{event}[0].%s{field}" raw
+                        | Ok _ -> failtestf "Accepted invalid hook %s." raw
+
+                    Expect.equal
+                        (Config.parse """{"hooks":{"before":[]}}""" |> Result.map ignore)
+                        (Error "$.hooks.before is not a known field")
+                        "unknown lifecycle name"
+
+                testCase "project configuration cannot declare hooks"
+                <| fun () ->
+                    Fixtures.withDirectorySync "galatea-project-hooks-" (fun root ->
+                        let project = Directory.CreateDirectory(Path.Combine(root, ".galatea")).FullName
+
+                        File.WriteAllText(
+                            Path.Combine(project, "config.json"),
+                            """{"hooks":{"stop":[{"command":"true"}]}}"""
+                        )
+
+                        let data = Path.Combine(root, "data")
+
+                        match Config.projectModel data root None with
+                        | Error reason ->
+                            Expect.stringContains reason "$.hooks is not a known field" "user config owns hooks"
+                        | Ok _ -> failtest "project hooks were accepted")
+
                 testCase "configuration rejects removed fields as unknown"
                 <| fun () ->
                     for section, field in
@@ -34,24 +97,24 @@ let tests =
                           "model", "capabilities" ] do
                         let model =
                             if section = "model" then
-                                "{\"kind\":\"stub\","
+                                "{\"kind\":\"openai\","
                             else
-                                "{\"kind\":\"stub\"},\"" + section + "\":{"
+                                "{\"kind\":\"openai\"},\"" + section + "\":{"
 
                         match Config.parse ("{\"model\":" + model + "\"" + field + "\":1}}") with
                         | Error reason ->
                             // The whole `limits` section was removed, so it is unknown before its members are read.
                             let expected =
-                                if section = "limits" then
-                                    "$.limits is not a known field"
+                                if section = "limits" || section = "tools" then
+                                    sprintf "$.%s is not a known field" section
                                 else
                                     sprintf "$.%s.%s is not a known field" section field
 
                             Expect.stringContains reason expected "removed fields are unknown"
                         | Ok _ -> failtestf "Removed field %s.%s was accepted." section field
 
-                    for field in [ "inputs"; "compaction" ] do
-                        match Config.parse ("{\"model\":{\"kind\":\"stub\"},\"" + field + "\":{}}") with
+                    for field in [ "inputs"; "compaction"; "sandbox"; "plugins"; "tools" ] do
+                        match Config.parse ("{\"model\":{\"kind\":\"openai\"},\"" + field + "\":{}}") with
                         | Error reason ->
                             Expect.stringContains
                                 reason
@@ -63,26 +126,15 @@ let tests =
                     let failsWith expected raw =
                         Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
 
-                    failsWith "$.model is required" "{}"
+                    Expect.isNone (Config.parse "{}" |> ok).model "a missing model is valid"
                     failsWith "$.model.kind is required" """{"model":{}}"""
 
                     failsWith
                         "$.model.max_tokens has the wrong value type"
-                        """{"model":{"kind":"stub","max_tokens":"8"}}"""
+                        """{"model":{"kind":"openai","max_tokens":"8"}}"""
 
-                    failsWith
-                        "$.tools.local.root has the wrong value type"
-                        """{"model":{"kind":"stub"},"tools":{"local":{"root":true}}}"""
+                    failsWith "$.mcp[1].prefix is required" """{"mcp":[{"prefix":"a","command":"c"},{}]}"""
 
-                    failsWith
-                        "$.tools.local.enabled is not a known field"
-                        """{"model":{"kind":"stub"},"tools":{"local":{"enabled":false}}}"""
-
-                    failsWith
-                        "$.mcp[1].prefix is required"
-                        """{"model":{"kind":"stub"},"mcp":[{"prefix":"a","command":"c"},{}]}"""
-
-                    failsWith "$.plugins[0] has the wrong value type" """{"model":{"kind":"stub"},"plugins":[1]}"""
                 testCase "semantic failures name the JSON path and the requirement"
                 <| fun () ->
                     let failsWith expected raw =
@@ -90,25 +142,14 @@ let tests =
 
                     failsWith
                         "$.model.key_env must name an environment variable."
-                        """{"model":{"kind":"openai-chat","model":"m","key_env":"A-B"}}"""
+                        """{"model":{"kind":"openai-compat","model":"m","key_env":"A-B"}}"""
 
                     failsWith
                         "$.mcp[1].prefix must use 1 to 32 ASCII letters, digits, or underscores."
-                        """{"model":{"kind":"stub"},"mcp":[{"prefix":"a","command":"c"},{"prefix":"bad-name","command":"c"}]}"""
+                        """{"mcp":[{"prefix":"a","command":"c"},{"prefix":"bad-name","command":"c"}]}"""
 
                     failsWith
                         "$.model.max_tokens must leave room for input within context_window."
-                        """{"model":{"kind":"stub","max_tokens":10,"context_window":10}}"""
+                        """{"model":{"kind":"openai","model":"fixture","key_env":"FIXTURE_KEY","max_tokens":10,"context_window":10}}"""
 
-                    failsWith
-                        "$.tools.authorization is not a known field"
-                        """{"model":{"kind":"stub"},"tools":{"authorization":{"shell":"call"}}}"""
-
-
-                    failsWith
-                        "$.presets is not a known field"
-                        """{"model":{"kind":"stub"},"presets":{"review":{"model":"stub"}}}"""
-
-                    failsWith
-                        "$.tools.local.notes is not a known field"
-                        """{"model":{"kind":"stub"},"tools":{"local":{"notes":"/notes"}}}""" ] ]
+                    failsWith "$.presets is not a known field" """{"presets":{"review":{"model":"fixture"}}}""" ] ]

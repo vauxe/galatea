@@ -43,7 +43,7 @@ Clients -> App operations -> host
 host events -> subscriptions -> each client's view state
 ```
 
-Connected views receive every stored message and task change, and available stream deltas.
+Each connection receives live Session snapshots and subscribes to stored messages, task changes, and deltas for the selected conversation. The subscription follows selection and reconnects. For a new draft, the client subscribes by root selector before the first message.
 The client keeps the messages and tasks it has read for each Session (`SessionRecords`) and derives display items and Calls from them with `RecordProjection`; live records add rows in arrival order, and history pages merge by record position. Each stored message revision derives the path, abandoned branches, and display order together. Tool items and Call details use the same task records, and the current model Call comes from the streaming step.
 History queries repair missing records after reconnect: a Session head the client has not read starts a read after the newest record it holds, and every missing page completes before its history boundary advances.
 Live updates merge during these reads, while drafts and older-history navigation remain local.

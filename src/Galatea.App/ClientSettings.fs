@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Collections.Generic
 open System.IO
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -47,26 +46,25 @@ module internal ClientSettings =
         version
         (project: (string * ProviderConfiguration) option)
         : SettingsSnapshot =
+        let configured = [ saved.model; effective.model ] |> List.choose id
+
         let choices =
-            [ saved.model.model
-              effective.model.model
+            [ yield! configured |> List.map _.model
               yield! project |> Option.map (snd >> _.model) |> Option.toList
-              yield! ModelCapabilities.modelChoices saved.model.kind
-              yield! ModelCapabilities.modelChoices effective.model.kind ]
+              yield! configured |> List.collect (_.kind >> ModelCapabilities.modelChoices) ]
             |> List.distinct
 
         let reasoningChoices =
             [ "low"
               "medium"
               "high"
-              yield! Option.toList saved.model.reasoningEffort
-              yield! Option.toList effective.model.reasoningEffort
+              yield! configured |> List.choose _.reasoningEffort
               yield! project |> Option.bind (snd >> _.reasoningEffort) |> Option.toList ]
             |> List.distinct
 
         { version = version
-          saved = modelView saved.model
-          effective = modelView effective.model
+          saved = Option.map modelView saved.model
+          effective = Option.map modelView effective.model
           project =
             project
             |> Option.map (fun (workdir, model) ->
@@ -75,9 +73,6 @@ module internal ClientSettings =
                   reasoning_effort = model.reasoningEffort })
           model_choices = choices
           reasoning_choices = reasoningChoices
-          local =
-            { saved_root = saved.localRoot
-              effective_root = effective.localRoot }
           restart_required = (saved <> effective) }
 
     let private ensureObject (parent: JsonObject) (name: string) =
@@ -88,7 +83,7 @@ module internal ClientSettings =
             parent[name] <- created
             created
 
-    let private withConfiguration directory parse body =
+    let private withConfiguration directory body =
         try
             let path = Path.Combine(directory, "config.json")
 
@@ -102,7 +97,7 @@ module internal ClientSettings =
                         with :? Text.DecoderFallbackException as failure ->
                             Error failure.Message
 
-                    let! saved = parse raw
+                    let! saved = Config.parse raw
                     return! body path raw saved (version bytes)
                 })
         with
@@ -131,8 +126,7 @@ module internal ClientSettings =
                     output.Write encoded
                     output.Flush(true)
 
-                if not (OperatingSystem.IsWindows()) then
-                    File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
+                File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
 
                 let latest = BoundedIO.readDirectFile 1_048_576 "configuration" path
 
@@ -147,7 +141,7 @@ module internal ClientSettings =
         }
 
     let get directory (effective: HostConfiguration) workdir =
-        withConfiguration directory Config.parseForSettings (fun _ _ saved previous ->
+        withConfiguration directory (fun _ _ saved previous ->
             result {
 
                 let! project =
@@ -156,14 +150,14 @@ module internal ClientSettings =
                         result {
                             let! model = Config.projectModel directory workdir effective.model
                             let! fullPath = HostFilePath.fullPath workdir
-                            return fullPath, model
+                            return model |> Option.map (fun configured -> fullPath, configured)
                         })
 
-                return settingsView effective saved previous project
+                return settingsView effective saved previous (Option.flatten project)
             })
 
     let setDefaults directory (effective: HostConfiguration) expectedVersion (changes: SettingEdit list) =
-        withConfiguration directory Config.parseForSettings (fun path raw _ previous ->
+        withConfiguration directory (fun path raw _ previous ->
             result {
 
                 do! check (expectedVersion = previous) "Configuration changed; refresh settings before applying."
@@ -175,40 +169,77 @@ module internal ClientSettings =
                     | :? JsonObject as value -> Ok value
                     | _ -> Error "Configuration must be an object."
 
-                let edited = HashSet<string>(StringComparer.Ordinal)
+                let edits = List.map SettingEdit.field changes
+                let edited = edits |> List.map fst |> Set.ofList
+                do! check (edited.Count = edits.Length) "Duplicate settings edit."
 
-                let apply (target: JsonObject) name value =
-                    if edited.Add name then
-                        match value with
-                        | Some value -> target[name] <- JsonSerializer.SerializeToNode value
-                        | None -> target.Remove name |> ignore
+                let kind =
+                    changes
+                    |> List.tryPick (function
+                        | SettingEdit.Kind kind -> Some kind
+                        | _ -> None)
 
-                        Ok()
-                    else
-                        Error "Duplicate settings edit."
+                match kind with
+                | Some None ->
+                    do!
+                        check
+                            (edits |> List.forall (fun (_, value) -> isNull value))
+                            "Choose a provider kind to set model fields."
 
-                let applyModel name value =
-                    let missing = not (tree.ContainsKey "model")
+                    tree.Remove "model" |> ignore
+                | _ ->
+                    do! check (kind.IsSome || tree.ContainsKey "model") "Choose a provider kind first."
                     let model = ensureObject tree "model"
 
-                    if missing then
-                        model["kind"] <- JsonValue.Create(ProviderKind.Stub.key)
+                    for name, value in edits do
+                        if isNull value then
+                            model.Remove name |> ignore
+                        else
+                            model[name] <- value
 
-                    apply model name value
+                    let seed name value =
+                        if not (edited.Contains name || model.ContainsKey name) then
+                            model[name] <- JsonValue.Create(value: string)
 
-                for edit in changes do
-                    do!
-                        match edit with
-                        | SettingEdit.Kind value -> applyModel "kind" (value |> Option.map _.key)
-                        | SettingEdit.Model value -> applyModel "model" value
-                        | SettingEdit.BaseUrl value -> applyModel "base_url" value
-                        | SettingEdit.KeyEnvironment value -> applyModel "key_env" value
-                        | SettingEdit.AuthFile value -> applyModel "auth_file" value
-                        | SettingEdit.ContextWindow value -> applyModel "context_window" value
-                        | SettingEdit.MaxTokens value -> applyModel "max_tokens" value
-                        | SettingEdit.ReasoningEffort value -> applyModel "reasoning_effort" value
-                        | SettingEdit.LocalRoot value ->
-                            apply (ensureObject (ensureObject tree "tools") "local") "root" value
+                    let remove name =
+                        if not (edited.Contains name) then
+                            model.Remove name |> ignore
+
+                    let baseUrl =
+                        model["base_url"]
+                        |> Option.ofObj
+                        |> Option.map (fun value -> value.GetValue<string>().TrimEnd('/'))
+
+                    match kind with
+                    | Some(Some ProviderKind.ChatGpt) ->
+                        remove "key_env"
+
+                        if baseUrl |> Option.exists ((<>) ChatGptOAuth.resource) then
+                            remove "base_url"
+
+                        seed "model" "gpt-5.4"
+                    | Some(Some kind) ->
+                        remove "auth_file"
+
+                        if kind = ProviderKind.Anthropic then
+                            seed "key_env" "ANTHROPIC_API_KEY"
+                            seed "model" "claude-sonnet-4-6"
+
+                            if baseUrl = Some(ProviderKinds.defaultBaseUrl ProviderKind.OpenAi) then
+                                remove "base_url"
+                        else
+                            seed "key_env" "OPENAI_API_KEY"
+
+                            seed
+                                "model"
+                                (if kind = ProviderKind.OpenAi then
+                                     "gpt-5.4"
+                                 else
+                                     "gpt-4o-mini")
+
+                            if baseUrl = Some(ProviderKinds.defaultBaseUrl ProviderKind.Anthropic) then
+                                remove "base_url"
+                    | _ -> ()
 
                 let! parsed, encoded = replace directory path previous tree
                 return settingsView effective parsed (version encoded) None
@@ -217,7 +248,7 @@ module internal ClientSettings =
     /// Appends allow rules to the user configuration's `permissions.allow` and returns the saved rules.
     /// Only this file grants authority; project configuration cannot.
     let addAllowRules directory (rules: string list) =
-        withConfiguration directory Config.parse (fun path raw _ previous ->
+        withConfiguration directory (fun path raw _ previous ->
             result {
                 let! tree =
                     match JsonNode.Parse raw with

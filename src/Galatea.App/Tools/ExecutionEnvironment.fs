@@ -1,49 +1,27 @@
 namespace Galatea.App.Tools
 
-open System
-open Galatea.App.Common
+open System.IO
 
 type internal CommandPlan =
     { program: string
       arguments: string list
-      hostWorkingDirectory: string
-      terminationIsConclusive: bool }
+      hostWorkingDirectory: string }
 
-type ExecutionEnvironment =
-    private
-    | Host of program: string * arguments: string list
-    | DockerSandbox of DockerSandboxBinding
+module internal ExecutionEnvironment =
+    let private shell () =
+        [ "/bin/bash"
+          "/usr/bin/bash"
+          "/usr/local/bin/bash"
+          "/opt/homebrew/bin/bash" ]
+        |> List.tryFind File.Exists
+        |> Option.defaultValue "/bin/sh"
 
-module ExecutionEnvironment =
-    let internal createHost program arguments =
-        ExecutionEnvironment.Host(program, arguments)
-
-    let createDocker binding =
-        ExecutionEnvironment.DockerSandbox binding
-
-    let workingDirectory directory requested =
-        // Resolve arguments without inspecting the host filesystem. Paths belong to the selected execution environment.
-        let requested = Option.defaultValue "." requested
-
-        if String.IsNullOrWhiteSpace requested || requested.Contains '\000' then
-            Error "Invalid command working directory."
+    let plan sandbox (workingDirectory: string) command =
+        if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
+            Error $"The working directory does not exist: %s{workingDirectory}"
         else
-            HostFilePath.fullPathFrom directory requested
-            |> Result.mapError (fun _ -> "Invalid command working directory.")
-
-    let internal plan workingDirectory command environment =
-        match environment with
-        | ExecutionEnvironment.Host(program, arguments) ->
-            Ok
+            Sandbox.command sandbox workingDirectory (Path.GetTempPath()) (shell ()) command
+            |> Result.map (fun (program, arguments, realWorkdir) ->
                 { program = program
-                  arguments = arguments @ [ command ]
-                  hostWorkingDirectory = workingDirectory
-                  terminationIsConclusive = true }
-        | ExecutionEnvironment.DockerSandbox binding ->
-            DockerSandbox.validatePolicy binding
-            |> Result.mapError _.Message
-            |> Result.map (fun () ->
-                { program = DockerSandbox.cli binding
-                  arguments = DockerSandbox.execArguments binding workingDirectory command
-                  hostWorkingDirectory = DockerSandbox.workspace binding
-                  terminationIsConclusive = false })
+                  arguments = arguments
+                  hostWorkingDirectory = realWorkdir })

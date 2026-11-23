@@ -36,6 +36,12 @@ type StoredMessage =
       queued: bool
       message: Message }
 
+type SessionSummaryRecord =
+    { session: Session
+      firstUserParts: Part list option
+      lastActivityAt: DateTimeOffset
+      unfinishedTasks: TaskRecord list }
+
 module internal Json =
     let options =
         let options = JsonSerializerOptions()
@@ -54,11 +60,14 @@ module internal Json =
         | value -> unbox<'T> value
 
 /// Shared persistent storage: the only source of truth for Sessions, messages, and tasks.
-/// It holds no policy. Several hosts may open the same directory; each opens its own connection.
-type Store private (directory: string, connection: SqliteConnection, shared: FileStream) =
-    let gate = obj ()
+/// It holds no policy. Each store owns a reader and a writer over the same WAL database.
+type Store
+    private (directory: string, writeConnection: SqliteConnection, readConnection: SqliteConnection, shared: FileStream)
+    =
+    let writeGate = obj ()
+    let readGate = obj ()
 
-    static let schemaVersion = 2L
+    static let schemaVersion = 3L
 
     static let schema =
         """
@@ -67,14 +76,20 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             parent_id TEXT REFERENCES sessions(id),
             root_id TEXT NOT NULL,
             title TEXT,
+            selector TEXT,
             head_id TEXT,
             settings TEXT NOT NULL,
             spent TEXT NOT NULL,
             budget INTEGER,
             closed INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            needs_recovery INTEGER NOT NULL DEFAULT 0,
+            last_activity_at INTEGER NOT NULL
         ) STRICT;
         CREATE INDEX sessions_root ON sessions(root_id);
+        CREATE INDEX sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
+        CREATE INDEX sessions_recovery ON sessions(id) WHERE needs_recovery = 1;
+        CREATE INDEX sessions_activity ON sessions(closed, last_activity_at DESC);
         CREATE TABLE messages (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             id TEXT NOT NULL UNIQUE,
@@ -84,11 +99,13 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             client_digest TEXT,
             origin_id TEXT,
             queued INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL,
             body TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             UNIQUE (session_id, client_id)
         ) STRICT;
         CREATE INDEX messages_session ON messages(session_id, seq);
+        CREATE INDEX messages_session_queued ON messages(session_id, seq) WHERE queued = 1;
         CREATE TABLE tasks (
             id TEXT PRIMARY KEY NOT NULL,
             session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -97,11 +114,13 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             name TEXT NOT NULL,
             arguments TEXT NOT NULL,
             state TEXT NOT NULL,
+            done INTEGER NOT NULL DEFAULT 0,
             output TEXT NOT NULL,
             started_at INTEGER,
             finished_at INTEGER
         ) STRICT;
         CREATE INDEX tasks_session ON tasks(session_id);
+        CREATE INDEX tasks_unfinished ON tasks(session_id) WHERE done = 0;
         """
 
     static let newId () = Guid.NewGuid().ToString("N")
@@ -120,9 +139,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         | None -> box DBNull.Value
 
     let execute (transaction: SqliteTransaction) sql (parameters: (string * objnull) list) =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-        command.CommandText <- sql
+        use command = new SqliteCommand(sql, transaction.Connection, transaction)
 
         for name, value in parameters do
             parameter command name value
@@ -135,9 +152,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         (parameters: (string * objnull) list)
         (read: SqliteDataReader -> 'T)
         =
-        use command = connection.CreateCommand()
-        command.Transaction <- transaction
-        command.CommandText <- sql
+        use command = new SqliteCommand(sql, transaction.Connection, transaction)
 
         for name, value in parameters do
             parameter command name value
@@ -147,15 +162,18 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         [ while reader.Read() do
               yield read reader ]
 
-    let transact deferred (body: SqliteTransaction -> 'T) =
+    let transact gate (connection: SqliteConnection) deferred (body: SqliteTransaction -> 'T) =
         lock gate (fun () ->
             use transaction = connection.BeginTransaction(deferred = deferred)
             let result = body transaction
             transaction.Commit()
             result)
 
-    let read body = transact true body
-    let write body = transact false body
+    let read body =
+        transact readGate readConnection true body
+
+    let write body =
+        transact writeGate writeConnection false body
 
     let text (reader: SqliteDataReader) (index: int) =
         if reader.IsDBNull index then
@@ -178,10 +196,12 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
           settings = Json.read<Settings> (reader.GetString 5)
           spent = Json.read<Usage> (reader.GetString 6)
           budget = integer reader 7
-          closed = reader.GetInt64 8 <> 0L }
+          closed = reader.GetInt64 8 <> 0L
+          createdAt = ofUnix (reader.GetInt64 9)
+          selector = text reader 10 }
 
     let sessionColumns =
-        "id, parent_id, root_id, title, head_id, settings, spent, budget, closed"
+        "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector"
 
     let readMessage (reader: SqliteDataReader) : Message =
         { id = MessageId(reader.GetString 0)
@@ -218,6 +238,9 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         query transaction $"SELECT %s{sessionColumns} FROM sessions WHERE id = @id;" [ "@id", box id ] readSession
         |> List.tryHead
 
+    let sessionsIn transaction =
+        query transaction $"SELECT %s{sessionColumns} FROM sessions ORDER BY created_at;" [] readSession
+
     let logIn transaction (SessionId id) =
         query
             transaction
@@ -234,6 +257,22 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         |> List.map (fun message -> message.id, message)
         |> Map.ofList
 
+    let messageKind =
+        function
+        | MessageBody.Input(Source.User, _) -> "user"
+        | MessageBody.Input(Source.Agent _, _) -> "agent"
+        | MessageBody.Input(Source.Task _, _) -> "task"
+        | MessageBody.Input(Source.Harness "hook:session_start", _) -> "session_start"
+        | MessageBody.Assistant _ -> "assistant"
+        | MessageBody.Summary _ -> "summary"
+        | _ -> "other"
+
+    let needsRecovery =
+        function
+        | MessageBody.Assistant turn -> not turn.calls.IsEmpty
+        | MessageBody.Result(_, TaskReply.Started _) -> true
+        | _ -> false
+
     let insertMessage
         transaction
         (SessionId session)
@@ -249,7 +288,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         let sequence =
             query
                 transaction
-                "INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued, body, created_at) VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @body, @at) RETURNING seq;"
+                "INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, body, created_at) VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @body, @at) RETURNING seq;"
                 [ "@id", box id
                   "@session", box session
                   "@parent", optional (parent |> Option.map (fun (MessageId p) -> p))
@@ -257,6 +296,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
                   "@digest", optional (client |> Option.map _.digest)
                   "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                   "@queued", box (if queued then 1L else 0L)
+                  "@kind", box (messageKind body)
                   "@body", box (Json.write body)
                   "@at", box (toUnix at) ]
                 (fun reader -> reader.GetInt64 0)
@@ -271,12 +311,32 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
               at = at
               body = body } }
 
-    let setHead transaction (SessionId session) (MessageId head) =
+    let setHead transaction (SessionId session) (message: Message) dirty =
+        let (MessageId head) = message.id
+
         execute
             transaction
-            "UPDATE sessions SET head_id = @head WHERE id = @id;"
-            [ "@head", box head; "@id", box session ]
+            """UPDATE sessions SET head_id = @head, last_activity_at = @at,
+                   needs_recovery = max(needs_recovery, @dirty) WHERE id = @id;"""
+            [ "@head", box head
+              "@at", box (toUnix message.at)
+              "@dirty", box (if dirty then 1L else 0L)
+              "@id", box session ]
         |> ignore
+
+    let queueMessage transaction (SessionId id as session) client origin body now =
+        let stored = insertMessage transaction session None true client origin body now
+
+        execute
+            transaction
+            """UPDATE sessions SET last_activity_at = @at,
+                   needs_recovery = max(needs_recovery, @dirty) WHERE id = @id;"""
+            [ "@at", box (toUnix now)
+              "@dirty", box (if needsRecovery body then 1L else 0L)
+              "@id", box id ]
+        |> ignore
+
+        stored
 
     let byClientId transaction (SessionId session) (clientId: string) =
         query
@@ -286,7 +346,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             (fun reader -> readStoredMessage reader, text reader 7)
         |> List.tryHead
 
-    let moveHead transaction (SessionId id as session) head detached =
+    let moveHead transaction (SessionId id) head detached =
         for MessageId message in detached do
             execute
                 transaction
@@ -294,23 +354,42 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
                 [ "@id", box message; "@session", box id ]
             |> ignore
 
-        match head with
-        | Some message -> setHead transaction session message
-        | None ->
-            execute transaction "UPDATE sessions SET head_id = NULL WHERE id = @id;" [ "@id", box id ]
-            |> ignore
+        // A rewind can expose a call or a background handle whose repair was on the abandoned branch.
+        execute
+            transaction
+            """UPDATE sessions SET head_id = @head,
+                   last_activity_at = coalesce(
+                       (SELECT created_at FROM messages WHERE id = @head AND session_id = @id), created_at),
+                   needs_recovery = CASE
+                       WHEN @head IS NOT NULL AND (head_id IS NOT @head OR @detached = 1) THEN 1
+                       ELSE needs_recovery END
+               WHERE id = @id;"""
+            [ "@head", optional (head |> Option.map (fun (MessageId message) -> message))
+              "@detached", box (if List.isEmpty detached then 0L else 1L)
+              "@id", box id ]
+        |> ignore
 
     let appendAfter transaction session parent bodies =
         let mutable head = parent
+        let mutable dirty = false
 
         let appended =
             [ for body, origin, now in bodies do
                   let message = insertMessage transaction session head false None origin body now
                   head <- Some message.message.id
+                  dirty <- dirty || needsRecovery body
                   yield message ]
 
-        head |> Option.iter (setHead transaction session)
         appended
+        |> List.tryLast
+        |> Option.iter (fun stored -> setHead transaction session stored.message dirty)
+
+        appended
+
+    let doneFlag =
+        function
+        | TaskState.Done _ -> 1L
+        | _ -> 0L
 
     let taskStateIn transaction (TaskId id) =
         query transaction "SELECT state FROM tasks WHERE id = @id;" [ "@id", box id ] (fun reader ->
@@ -318,23 +397,27 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         |> List.tryHead
 
     let setTaskState transaction (TaskId id) state now =
+        let doneValue = doneFlag state
+
         execute
             transaction
-            """UPDATE tasks SET state = @state,
+            """UPDATE tasks SET state = @state, done = @done,
                    started_at = CASE WHEN @running = 1 AND started_at IS NULL THEN @now ELSE started_at END,
                    finished_at = CASE WHEN @done = 1 THEN @now ELSE finished_at END
                WHERE id = @id;"""
             [ "@state", box (Json.write state)
               "@running", box (if state = TaskState.Running then 1L else 0L)
-              "@done",
-              box (
-                  match state with
-                  | TaskState.Done _ -> 1L
-                  | _ -> 0L
-              )
+              "@done", box doneValue
               "@now", box (toUnix now)
               "@id", box id ]
         |> ignore
+
+        if doneValue = 0L then
+            execute
+                transaction
+                "UPDATE sessions SET needs_recovery = 1 WHERE needs_recovery = 0 AND id = (SELECT session_id FROM tasks WHERE id = @id);"
+                [ "@id", box id ]
+            |> ignore
 
     let tasksIn transaction (SessionId id) =
         query
@@ -342,6 +425,108 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             $"SELECT %s{taskColumns} FROM tasks WHERE session_id = @session ORDER BY rowid;"
             [ "@session", box id ]
             readTask
+
+    let unfinishedTasksIn transaction (SessionId id) =
+        query
+            transaction
+            $"SELECT %s{taskColumns} FROM tasks WHERE session_id = @session AND done = 0 ORDER BY rowid;"
+            [ "@session", box id ]
+            readTask
+
+    let hasUnfinishedIn transaction (SessionId id) =
+        query
+            transaction
+            "SELECT 1 FROM tasks WHERE session_id = @session AND done = 0 LIMIT 1;"
+            [ "@session", box id ]
+            ignore
+        |> List.isEmpty
+        |> not
+
+    let branch =
+        """WITH RECURSIVE branch(id, parent_id, depth, kind, seq) AS (
+            SELECT id, parent_id, 0, kind, seq FROM messages
+            WHERE id = @head AND session_id = @session AND queued = 0
+            UNION ALL
+            SELECT m.id, m.parent_id, b.depth + 1, m.kind, m.seq
+            FROM branch b JOIN messages m ON m.id = b.parent_id
+            WHERE (@through_summary = 1 OR b.kind <> 'summary') AND m.session_id = @session AND m.queued = 0
+        )"""
+
+    let branchParameters (SessionId id) head throughSummary =
+        [ "@session", box id
+          "@head", optional (head |> Option.map (fun (MessageId message) -> message))
+          "@through_summary", box (if throughSummary then 1L else 0L) ]
+
+    let pathIn transaction session head throughSummary =
+        query
+            transaction
+            (branch
+             + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
+                   FROM branch b CROSS JOIN messages m ON m.id = b.id ORDER BY b.depth DESC;""")
+            (branchParameters session head throughSummary)
+            readMessage
+
+    let queuedIn transaction (SessionId id) =
+        query
+            transaction
+            $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
+            [ "@session", box id ]
+            readMessage
+
+    let inputPartsPath = "$." + nameof MessageBody.Input + "[1]"
+
+    let firstUserPartsIn transaction (session: Session) =
+        query
+            transaction
+            (branch
+             + """
+                SELECT json_extract(body, @parts) FROM messages WHERE id = coalesce(
+                    (SELECT id FROM branch WHERE kind = 'user' ORDER BY depth DESC LIMIT 1),
+                    (SELECT id FROM messages WHERE session_id = @session AND queued = 1 AND kind = 'user'
+                     ORDER BY seq LIMIT 1));""")
+            (("@parts", box inputPartsPath) :: branchParameters session.id session.head true)
+            (fun reader -> Json.read<Part list> (reader.GetString 0))
+        |> List.tryHead
+
+    let activityRowsIn transaction includeClosed =
+        let openSessions =
+            $"SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 0"
+
+        let sessions =
+            if includeClosed then
+                openSessions
+                + $" UNION ALL SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 1"
+            else
+                openSessions
+
+        query transaction (sessions + " ORDER BY last_activity_at DESC;") [] (fun reader ->
+            readSession reader, ofUnix (reader.GetInt64 11))
+
+    let metadataIn transaction (session, lastActivityAt) : SessionSummaryRecord =
+        { session = session
+          firstUserParts = firstUserPartsIn transaction session
+          lastActivityAt = lastActivityAt
+          unfinishedTasks = unfinishedTasksIn transaction session.id }
+
+    let recoveryPlan transaction (current: Session) plan =
+        let (SessionId id) = current.id
+
+        let queuedReports =
+            query
+                transaction
+                $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 AND kind = 'task' ORDER BY seq;"
+                [ "@session", box id ]
+                readMessage
+
+        let path = pathIn transaction current.id current.head true @ queuedReports
+        plan (tasksIn transaction current.id) path
+
+    let isEmpty (plan: RecoveryPlan) =
+        plan.settle.IsEmpty && plan.results.IsEmpty && plan.notices.IsEmpty
+
+    let markClean transaction (SessionId id) =
+        execute transaction "UPDATE sessions SET needs_recovery = 0 WHERE id = @id;" [ "@id", box id ]
+        |> ignore
 
     let applyRecovery transaction (current: Session) (plan: RecoveryPlan) now =
         for task, outcome in plan.settle do
@@ -358,7 +543,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         if not messages.IsEmpty then
             appendAfter transaction current.id current.head messages |> ignore
 
-    let createSession transaction settings parent title now chosenId =
+    let createSession transaction settings parent title now chosenId selector =
         let root =
             match parent with
             | None -> Ok None
@@ -387,11 +572,12 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
 
             execute
                 transaction
-                "INSERT INTO sessions(id, parent_id, root_id, title, settings, spent, created_at) VALUES (@id, @parent, @root, @title, @settings, @spent, @at);"
+                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, created_at, last_activity_at) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @at, @at);"
                 [ "@id", box id
                   "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
                   "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
                   "@title", optional title
+                  "@selector", optional selector
                   "@settings", box (Json.write settings)
                   "@spent", box (Json.write Usage.zero)
                   "@at", box (toUnix now) ]
@@ -401,17 +587,18 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
 
     let queueFromAgent transaction child origin parent prompt now =
         let body = MessageBody.Input(Source.Agent parent, [ Part.Text prompt ])
-        insertMessage transaction child None true None (Some origin) body now
+        queueMessage transaction child None (Some origin) body now
 
     let createTask transaction session turn (call: ToolCall) state =
         let id = newId ()
         let output = FileRef(Path.Combine("tasks", id + ".out"))
         let (SessionId sessionText) = session
         let (FileRef outputText) = output
+        let doneValue = doneFlag state
 
         execute
             transaction
-            "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, output) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @output);"
+            "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @done, @output);"
             [ "@id", box id
               "@session", box sessionText
               "@turn", optional (turn |> Option.map (fun (MessageId id) -> id))
@@ -419,8 +606,16 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
               "@name", box call.name
               "@arguments", box call.arguments
               "@state", box (Json.write state)
+              "@done", box doneValue
               "@output", box outputText ]
         |> ignore
+
+        if doneValue = 0L then
+            execute
+                transaction
+                "UPDATE sessions SET needs_recovery = 1 WHERE id = @session AND needs_recovery = 0;"
+                [ "@session", box sessionText ]
+            |> ignore
 
         { id = TaskId id
           session = session
@@ -442,7 +637,6 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
     static member Open(directory: string) =
         Directory.CreateDirectory directory |> ignore
         Directory.CreateDirectory(Path.Combine(directory, "sessions")) |> ignore
-        Directory.CreateDirectory(Path.Combine(directory, "owners")) |> ignore
 
         let shared =
             new FileStream(
@@ -452,14 +646,21 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
                 FileShare.ReadWrite
             )
 
-        let connection =
+        let connect mode =
             new SqliteConnection(
-                SqliteConnectionStringBuilder(DataSource = Path.Combine(directory, "agent.sqlite"), Pooling = false)
+                SqliteConnectionStringBuilder(
+                    DataSource = Path.Combine(directory, "agent.sqlite"),
+                    Mode = mode,
+                    Pooling = false,
+                    DefaultTimeout = 10
+                )
                     .ToString()
             )
 
+        let writeConnection = connect SqliteOpenMode.ReadWriteCreate
+
         try
-            connection.Open()
+            writeConnection.Open()
 
             let checkVersion found =
                 if found <> 0L && found <> schemaVersion then
@@ -468,11 +669,11 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
                             $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
                     )
 
-            use version = connection.CreateCommand()
+            use version = writeConnection.CreateCommand()
             version.CommandText <- "PRAGMA user_version;"
             checkVersion (version.ExecuteScalar() :?> int64)
 
-            use pragmas = connection.CreateCommand()
+            use pragmas = writeConnection.CreateCommand()
 
             pragmas.CommandText <-
                 "PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;"
@@ -480,36 +681,54 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             pragmas.ExecuteNonQuery() |> ignore
 
             do
-                use transaction = connection.BeginTransaction(deferred = false)
+                use transaction = writeConnection.BeginTransaction(deferred = false)
                 version.Transaction <- transaction
                 let found = version.ExecuteScalar() :?> int64
                 checkVersion found
 
                 if found = 0L then
-                    use create = connection.CreateCommand()
+                    use create = writeConnection.CreateCommand()
                     create.Transaction <- transaction
                     create.CommandText <- schema + $"PRAGMA user_version = %d{schemaVersion};"
                     create.ExecuteNonQuery() |> ignore
 
                 transaction.Commit()
 
-            new Store(directory, connection, shared)
-        // boundary: A failed open releases the connection and shared lock before rethrowing.
+            let readConnection = connect SqliteOpenMode.ReadOnly
+
+            try
+                readConnection.Open()
+                use pragmas = readConnection.CreateCommand()
+                pragmas.CommandText <- "PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;"
+                pragmas.ExecuteNonQuery() |> ignore
+                new Store(directory, writeConnection, readConnection, shared)
+            with _ ->
+                readConnection.Dispose()
+                reraise ()
         with _ ->
-            connection.Dispose()
-            shared.Dispose()
+            try
+                writeConnection.Dispose()
+            finally
+                shared.Dispose()
+
             reraise ()
 
     /// Creates a Session. A child shares its parent's root; a missing parent is refused. A caller-chosen `id`
     /// names files, so it must be a plain, unused file name.
     member _.CreateSession
-        (settings: Settings, parent: SessionId option, title: string option, now: DateTimeOffset, ?id: SessionId)
-        =
-        write (fun transaction -> createSession transaction settings parent title now id)
+        (
+            settings: Settings,
+            parent: SessionId option,
+            title: string option,
+            now: DateTimeOffset,
+            ?id: SessionId,
+            ?selector: string
+        ) =
+        write (fun transaction -> createSession transaction settings parent title now id selector)
 
     member internal _.CreateAgentSession(settings, parent, origin, prompt, now) =
         write (fun transaction ->
-            createSession transaction settings (Some parent) None now None
+            createSession transaction settings (Some parent) None now None None
             |> Result.map (fun child ->
                 queueFromAgent transaction child.id origin parent prompt now |> ignore
                 child))
@@ -517,9 +736,32 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
     member _.Session(id) =
         read (fun transaction -> sessionIn transaction id)
 
-    member _.Sessions() =
+    member _.Sessions() = read sessionsIn
+
+    member _.RecoveryCandidates() =
         read (fun transaction ->
-            query transaction $"SELECT %s{sessionColumns} FROM sessions ORDER BY created_at;" [] readSession)
+            query transaction $"SELECT %s{sessionColumns} FROM sessions WHERE needs_recovery = 1;" [] readSession)
+
+    member _.DirectChildren(SessionId parent) =
+        read (fun transaction ->
+            query
+                transaction
+                $"SELECT %s{sessionColumns} FROM sessions WHERE parent_id = @parent ORDER BY created_at;"
+                [ "@parent", box parent ]
+                readSession)
+
+    member _.Descendants(SessionId id) =
+        read (fun transaction ->
+            query
+                transaction
+                $"""WITH RECURSIVE tree(child) AS (
+                    SELECT id FROM sessions WHERE parent_id = @id
+                    UNION ALL
+                    SELECT s.id FROM tree t JOIN sessions s ON s.parent_id = t.child
+                )
+                SELECT %s{sessionColumns} FROM tree CROSS JOIN sessions ON id = child;"""
+                [ "@id", box id ]
+                readSession)
 
     member _.UpdateSession(SessionId id as session, change: Session -> Session) =
         write (fun transaction ->
@@ -551,7 +793,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
 
                 if
                     next.directory <> current.settings.directory
-                    && (tasksIn transaction session
+                    && (unfinishedTasksIn transaction session
                         |> List.exists (fun task ->
                             match task.state with
                             | TaskState.WaitingForPermission _ -> true
@@ -587,11 +829,8 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
                 sessionIn transaction session
                 |> Option.defaultWith (fun () -> invalidArg (nameof session) "The Session does not exist.")
 
-            let message =
-                insertMessage transaction session current.head false None None body now
-
-            setHead transaction session message.message.id
-            message)
+            appendAfter transaction session current.head [ body, None, now ]
+            |> List.exactlyOne)
 
     /// Appends a fork's message prefix and advances its head in one transaction.
     member _.AppendBatch(session, messages: Message list) =
@@ -633,7 +872,7 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
         read (fun transaction ->
             query
                 transaction
-                $"SELECT %s{storedMessageColumns}, origin_id FROM messages WHERE session_id = @session AND client_id IS NULL ORDER BY seq;"
+                $"SELECT %s{storedMessageColumns}, origin_id FROM messages WHERE session_id = @session AND client_id IS NULL AND kind = 'agent' ORDER BY seq;"
                 [ "@session", box id ]
                 (fun reader -> readStoredMessage reader, text reader 7 |> Option.map MessageId))
 
@@ -641,12 +880,12 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
     member _.Queue(session, body: MessageBody, now: DateTimeOffset, ?client: ClientRequest) =
         write (fun transaction ->
             match client with
-            | None -> Ok(insertMessage transaction session None true None None body now)
+            | None -> Ok(queueMessage transaction session None None body now)
             | Some request ->
                 match byClientId transaction session request.id with
                 | Some(existing, digest) when digest = Some request.digest -> Ok existing
                 | Some _ -> Error "This request ID was already used for different content."
-                | None -> Ok(insertMessage transaction session None true client None body now))
+                | None -> Ok(queueMessage transaction session client None body now))
 
     /// The message a client request identity produced, with its sequence and content digest.
     member _.Received(session, clientId: string) =
@@ -686,7 +925,12 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
                                   queued = false
                                   message = { stored.message with parent = parent } } ]
 
-                setHead transaction session (Option.get head)
+                let last = List.last attached
+
+                let dirty =
+                    attached |> List.exists (fun stored -> needsRecovery stored.message.body)
+
+                setHead transaction session last.message dirty
                 attached)
 
     member _.HasQueued(SessionId id) =
@@ -699,9 +943,52 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             |> List.isEmpty
             |> not)
 
+    member _.HasObservedMessages(SessionId id) =
+        read (fun transaction ->
+            query transaction """SELECT EXISTS(
+                    SELECT 1 FROM messages WHERE session_id = @session AND kind IN ('assistant', 'session_start') LIMIT 1
+                );""" [ "@session", box id ] (fun reader -> reader.GetBoolean 0)
+            |> List.exactlyOne)
+
     /// Every attached message of a Session, keyed by ID, for path walks.
     member _.Messages(session) =
         read (fun transaction -> messagesIn transaction session)
+
+    member _.SearchMessages<'Hit>
+        (sessionFilter: Session -> bool, tryMatch: Message -> 'Hit option, limit: int)
+        : (Session * Message * 'Hit) list * bool =
+        read (fun transaction ->
+            let sessions = sessionsIn transaction |> List.filter sessionFilter
+
+            if sessions.IsEmpty || limit <= 0 then
+                [], false
+            else
+                let byId = sessions |> List.map (fun session -> session.id, session) |> Map.ofList
+
+                let ids =
+                    sessions |> List.map (fun session -> let (SessionId id) = session.id in id)
+
+                // Walk the sequence directly so SQLite does not sort all rows before yielding the first one.
+                let sql =
+                    $"""SELECT %s{messageColumns}
+                        FROM messages NOT INDEXED
+                        WHERE queued = 0 AND session_id IN (SELECT value FROM json_each(@sessions))
+                        ORDER BY seq DESC;"""
+
+                use command = new SqliteCommand(sql, transaction.Connection, transaction)
+                parameter command "@sessions" (box (Json.write ids))
+
+                use reader = command.ExecuteReader()
+                let hits = ResizeArray<Session * Message * 'Hit>()
+
+                while hits.Count <= limit && reader.Read() do
+                    let message = readMessage reader
+
+                    match tryMatch message with
+                    | Some hit -> hits.Add(byId[message.session], message, hit)
+                    | None -> ()
+
+                hits |> Seq.truncate limit |> List.ofSeq, hits.Count > limit)
 
     /// Whether an attached message is on the Session's active head-to-root path.
     member _.IsOnBranch(SessionId session, MessageId message) : bool =
@@ -742,13 +1029,87 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
             sessionIn transaction id
             |> Option.map (fun session -> session, logIn transaction id, tasksIn transaction id))
 
+    member internal _.ObserveInspection(SessionId id as session) =
+        read (fun transaction ->
+            sessionIn transaction session
+            |> Option.map (fun current ->
+                let counts =
+                    query transaction """SELECT count(*), count(CASE WHEN kind = 'summary' THEN 1 END)
+                           FROM messages WHERE session_id = @id;""" [ "@id", box id ] (fun reader ->
+                        reader.GetInt64 0, reader.GetInt64 1)
+                    |> List.exactlyOne
+
+                current, counts, pathIn transaction session current.head false, tasksIn transaction session))
+
+    member internal _.RewindInputs(SessionId id as session, head) =
+        read (fun transaction ->
+            let kept =
+                query
+                    transaction
+                    (branch + " SELECT id, seq FROM branch;")
+                    (branchParameters session head true)
+                    (fun reader -> MessageId(reader.GetString 0), reader.GetInt64 1)
+
+            let detached =
+                query
+                    transaction
+                    "SELECT id FROM messages WHERE session_id = @id AND queued = 1 ORDER BY seq;"
+                    [ "@id", box id ]
+                    (fun reader -> MessageId(reader.GetString 0))
+
+            kept, detached)
+
+    /// Metadata and current context for one Session from the same committed snapshot.
+    member _.ObserveActive(SessionId id) =
+        read (fun transaction ->
+            query
+                transaction
+                $"SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE id = @id;"
+                [ "@id", box id ]
+                (fun reader -> readSession reader, ofUnix (reader.GetInt64 11))
+            |> List.tryHead
+            |> Option.map (fun ((session, _) as row) ->
+                metadataIn transaction row,
+                pathIn transaction session.id session.head false
+                @ queuedIn transaction session.id))
+
+    member _.ObserveSummaries(?includeClosed: bool) =
+        read (fun transaction ->
+            activityRowsIn transaction (defaultArg includeClosed true)
+            |> List.map (metadataIn transaction))
+
+    member _.HasUnfinishedTasks() : bool =
+        read (fun transaction ->
+            query
+                transaction
+                """SELECT 1 FROM tasks t CROSS JOIN sessions s ON s.id = t.session_id
+                   WHERE s.closed = 0 AND t.done = 0
+                   LIMIT 1;"""
+                []
+                ignore
+            |> List.isEmpty
+            |> not)
+
+    member internal _.UnfinishedTasks(session) =
+        read (fun transaction -> unfinishedTasksIn transaction session)
+
+    member internal _.Head(SessionId id) =
+        read (fun transaction ->
+            query
+                transaction
+                """SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
+                   FROM sessions s JOIN messages m ON m.id = s.head_id
+                   WHERE s.id = @id AND m.session_id = s.id AND m.queued = 0;"""
+                [ "@id", box id ]
+                readMessage
+            |> List.tryHead)
+
     /// The active path of a Session from its latest Summary to its head.
     member _.Path(session) =
-        let messages, head =
-            read (fun transaction ->
-                messagesIn transaction session, sessionIn transaction session |> Option.bind _.head)
-
-        Context.path messages head
+        read (fun transaction ->
+            match sessionIn transaction session with
+            | Some current -> pathIn transaction session current.head false
+            | None -> [])
 
     member _.CreateTask(session, call, state, ?turn: MessageId) =
         write (fun transaction -> createTask transaction session turn call state)
@@ -763,29 +1124,32 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
     member internal _.ApplyRecovery(session, plan, now) =
         write (fun transaction -> applyRecovery transaction (sessionIn transaction session |> Option.get) plan now)
 
-    member internal _.Recover(SessionId id as session, plan, now) =
+    member internal _.Recover(session, plan, now) =
         write (fun transaction ->
             let current = sessionIn transaction session |> Option.get
-            let messages = messagesIn transaction session
+            let recovery = recoveryPlan transaction current plan
 
-            let rec ancestors head path =
-                match head |> Option.bind messages.TryFind with
-                | Some message -> ancestors message.parent (message :: path)
-                | None -> path
+            if not (isEmpty recovery) then
+                applyRecovery transaction current recovery now
 
-            let queuedReports =
+            markClean transaction session)
+
+    member internal _.TryMarkClean(SessionId id as session, plan) =
+        write (fun transaction ->
+            let dirty =
                 query
                     transaction
-                    $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
-                    [ "@session", box id ]
-                    readMessage
-                |> List.filter (fun message ->
-                    match message.body with
-                    | MessageBody.Input(Source.Task _, _) -> true
-                    | _ -> false)
+                    "SELECT 1 FROM sessions WHERE id = @id AND needs_recovery = 1;"
+                    [ "@id", box id ]
+                    ignore
+                |> List.isEmpty
+                |> not
 
-            let path = ancestors current.head [] @ queuedReports
-            applyRecovery transaction current (plan (tasksIn transaction session) path) now)
+            if dirty && not (hasUnfinishedIn transaction session) then
+                let current = sessionIn transaction session |> Option.get
+
+                if recoveryPlan transaction current plan |> isEmpty then
+                    markClean transaction session)
 
     member _.Task(TaskId id) =
         read (fun transaction ->
@@ -797,37 +1161,43 @@ type Store private (directory: string, connection: SqliteConnection, shared: Fil
 
     /// Deletes a Session, its descendants, and their files. Nothing is deleted automatically.
     member this.Delete(SessionId id) =
-        let removed =
-            write (fun transaction ->
-                let ids =
-                    query transaction """WITH RECURSIVE tree(id) AS (
-                               SELECT @id UNION ALL SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id)
-                           SELECT id FROM tree;""" [ "@id", box id ] (fun reader -> reader.GetString 0)
+        write (fun transaction ->
+            let removed =
+                query transaction """WITH RECURSIVE tree(id) AS (
+                           SELECT id FROM sessions WHERE id = @id
+                           UNION ALL SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id)
+                       SELECT id FROM tree;""" [ "@id", box id ] (fun reader -> reader.GetString 0)
 
-                let json = Json.write ids
+            for child in removed do
+                let path = this.SessionDirectory(SessionId child)
 
-                for table in [ "tasks"; "messages" ] do
-                    execute
-                        transaction
-                        $"DELETE FROM %s{table} WHERE session_id IN (SELECT value FROM json_each(@ids));"
-                        [ "@ids", box json ]
-                    |> ignore
+                try
+                    Directory.Delete(path, true)
+                with :? DirectoryNotFoundException when not (Directory.Exists path) ->
+                    ()
 
-                // Children first, so parent references never dangle.
-                for child in List.rev ids do
-                    execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
-                    |> ignore
+            let json = Json.write removed
 
-                ids)
+            for table in [ "tasks"; "messages" ] do
+                execute
+                    transaction
+                    $"DELETE FROM %s{table} WHERE session_id IN (SELECT value FROM json_each(@ids));"
+                    [ "@ids", box json ]
+                |> ignore
 
-        for child in removed do
-            let path = this.SessionDirectory(SessionId child)
+            // Children first, so parent references never dangle.
+            for child in List.rev removed do
+                execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
+                |> ignore
 
-            if Directory.Exists path then
-                Directory.Delete(path, true)
+            List.map SessionId removed)
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () ->
-                connection.Dispose()
-                shared.Dispose())
+            try
+                lock readGate readConnection.Dispose
+            finally
+                try
+                    lock writeGate writeConnection.Dispose
+                finally
+                    shared.Dispose()

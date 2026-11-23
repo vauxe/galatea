@@ -14,7 +14,8 @@
     <Compile Include="Classifier.fs" />
     <Compile Include="HostState.fs" />
     <Compile Include="Loop.fs" />
-    <Compile Include="Ownership.fs" />
+    <Compile Include="SessionHistory.fs" />
+    <Compile Include="Recovery.fs" />
     <Compile Include="Host.fs" />
   </ItemGroup>
 

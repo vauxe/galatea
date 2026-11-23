@@ -2,14 +2,53 @@ namespace Galatea.App.Backend
 
 open System
 open System.IO
+open System.Security.Cryptography
 open System.Text
+open System.Text.RegularExpressions
 open Galatea.App
 open Galatea.App.Common
 
 /// The instruction prefix of every model request: bundled operating instructions, the working directory,
-/// user instructions, and workspace instructions from the workspace root down to the working directory.
+/// user instructions, workspace instructions, and workspace memory.
 module internal AgentInstructions =
     let private maximumFileBytes = 65_536
+    let maximumMemoryLines = 200
+    let maximumMemoryBytes = 16_384
+
+    let memoryDirectory (dataDirectory: string) (working: string) =
+        let canonical =
+            HostFilePath.resolveRealPath working
+            |> Result.defaultWith (fun _ -> Path.GetFullPath working)
+            |> Path.TrimEndingDirectorySeparator
+
+        let segment = Path.GetFileName canonical |> nonNull
+        let slug = Regex.Replace(segment, "[^a-zA-Z0-9_-]", "-").Trim '-'
+
+        let slug =
+            if slug.Length = 0 then
+                "workspace"
+            else
+                slug.Substring(0, min 32 slug.Length)
+
+        let hash =
+            SHA256.HashData(Encoding.UTF8.GetBytes canonical) |> Convert.ToHexStringLower
+
+        Path.Combine(dataDirectory, "memory", slug + "-" + hash.Substring(0, 12))
+
+    let memoryPath dataDirectory working =
+        Path.Combine(memoryDirectory dataDirectory working, "MEMORY.md")
+
+    let resolveMemoryDirectory dataDirectory working =
+        HostFilePath.resolveRealPath dataDirectory
+        |> Result.bind (fun root ->
+            let expected = memoryDirectory root working
+
+            HostFilePath.resolveRealPath expected
+            |> Result.bind (fun resolved ->
+                if HostFilePath.samePath expected resolved then
+                    Ok resolved
+                else
+                    Error "the memory directory must stay within application data without links."))
 
     let private operating =
         lazy
@@ -22,54 +61,89 @@ module internal AgentInstructions =
              reader.ReadToEnd())
 
     /// A regular instruction file as text, or a note explaining why it was left out.
-    let private readFile label (path: string) =
+    let private readFile label (path: string) read =
         try
             let attributes = File.GetAttributes path
 
             if
                 attributes.HasFlag FileAttributes.Directory
                 || attributes.HasFlag FileAttributes.ReparsePoint
+                || attributes.HasFlag FileAttributes.Device
             then
                 Some(label + " (" + path + ") was skipped: it must be a regular file without links.")
             else
-                let bytes = BoundedIO.readDirectFile maximumFileBytes label path
-                Some(label + " (" + path + "):\n" + UTF8Encoding(false, true).GetString bytes)
+                Some(label + " (" + path + "):\n" + read path)
         with
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> None
         | :? IOException
         | :? InvalidDataException
         | :? UnauthorizedAccessException
+        | :? NotSupportedException
         | :? DecoderFallbackException as failure ->
             Some(label + " (" + path + ") could not be read: " + failure.Message)
 
-    /// Directories from `root` down to `working`, or only `working` when it lies outside `root`.
-    let private folders (root: string) (working: string) =
+    let private readInstruction label path =
+        readFile label path (fun file ->
+            let bytes = BoundedIO.readDirectFile maximumFileBytes label file
+            UTF8Encoding(false, true).GetString bytes)
+
+    let private readMemory path =
+        use input = BoundedIO.openDirectFile path
+        let bytes = Array.zeroCreate<byte> maximumMemoryBytes
+        let count = input.ReadAtLeast(Span bytes, maximumMemoryBytes, false)
+        let moreBytes = input.Length > int64 count
+        let decoder = UTF8Encoding(false, true).GetDecoder()
+        let chars = Array.zeroCreate<char> count
+        let length = decoder.GetChars(bytes, 0, count, chars, 0, not moreBytes)
+        let content = String(chars, 0, length)
+
+        let lineEnd =
+            Regex.Matches(content, "\r\n|\r|\n")
+            |> Seq.tryItem (maximumMemoryLines - 1)
+            |> Option.map (fun newline -> newline.Index + newline.Length)
+            |> Option.defaultValue content.Length
+
+        if moreBytes || lineEnd < content.Length then
+            content.Substring(0, lineEnd)
+            + "\n[Project memory truncated at 200 lines / 16 KiB.]"
+        else
+            content
+
+    let private projectMemory directory working path =
+        match resolveMemoryDirectory directory working with
+        | Ok resolved -> readFile "Project memory" path (fun _ -> readMemory (Path.Combine(resolved, "MEMORY.md")))
+        | Error reason -> Some("Project memory (" + path + ") was skipped: " + reason)
+
+    let private folders (working: string) =
         let rec up (path: string) acc remaining =
             if remaining = 0 then
-                acc
-            elif HostFilePath.samePath path root then
-                path :: acc
+                [ working ]
             else
-                match Path.GetDirectoryName path |> Option.ofObj with
-                | Some parent -> up parent (path :: acc) (remaining - 1)
-                | None -> [ working ]
+                let marker = Path.Combine(path, ".git")
+                let folders = path :: acc
 
-        if HostFilePath.within root working then
-            up working [] 128
-        else
-            [ working ]
+                if Directory.Exists marker || File.Exists marker then
+                    folders
+                else
+                    match Path.GetDirectoryName path |> Option.ofObj with
+                    | Some parent -> up parent folders (remaining - 1)
+                    | None -> [ working ]
 
-    let build (directory: string) (config: HostConfiguration) (working: string) =
-        let root = config.localRoot |> Option.defaultValue working
+        up (Path.TrimEndingDirectorySeparator working) [] 128
+
+    let build (directory: string) (working: string) =
+        let memory = memoryPath directory working
 
         [ operating.Value
           "Working directory: " + working
           yield!
-              readFile "User instructions" (Path.Combine(directory, "AGENTS.md"))
+              readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
               |> Option.toList
-          for folder in folders root working do
+          for folder in folders working do
               yield!
-                  readFile "Workspace instructions" (Path.Combine(folder, "AGENTS.md"))
-                  |> Option.toList ]
+                  readInstruction "Workspace instructions" (Path.Combine(folder, "AGENTS.md"))
+                  |> Option.toList
+          "Project memory file (optional persistent notes across sessions): " + memory
+          yield! projectMemory directory working memory |> Option.toList ]
         |> String.concat "\n\n"

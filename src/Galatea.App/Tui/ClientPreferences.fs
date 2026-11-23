@@ -126,14 +126,11 @@ module ClientPreferences =
 
                             match directory with
                             | Some dir when not (Directory.Exists dir) ->
-                                if OperatingSystem.IsWindows() then
-                                    Directory.CreateDirectory dir |> ignore
-                                else
-                                    Directory.CreateDirectory(
-                                        dir,
-                                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                                    )
-                                    |> ignore
+                                Directory.CreateDirectory(
+                                    dir,
+                                    UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                                )
+                                |> ignore
                             | _ -> ()
 
                             let tempDir = directory |> Option.defaultWith Path.GetTempPath
@@ -149,14 +146,13 @@ module ClientPreferences =
                                     output.Write encoded
                                     output.Flush(true)
 
-                                if not (OperatingSystem.IsWindows()) then
-                                    let mode =
-                                        if existed then
-                                            File.GetUnixFileMode path
-                                        else
-                                            UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+                                let mode =
+                                    if existed then
+                                        File.GetUnixFileMode path
+                                    else
+                                        UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
-                                    File.SetUnixFileMode(temporary, mode)
+                                File.SetUnixFileMode(temporary, mode)
 
                                 do! checkWritableTarget path |> Result.map ignore
                                 File.Move(temporary, path, true)

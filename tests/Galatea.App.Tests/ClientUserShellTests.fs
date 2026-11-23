@@ -64,7 +64,7 @@ let tests =
                               task {
                                   use shell =
                                       new UserShell(
-                                          "if test -t 0 || test -t 1 || test -t 2; then exit 9; fi; if IFS= read -r value; then exit 8; fi; printf 'EOF_OK\\n'; yes a | head -c 150000; printf 'error detail\\n' >&2",
+                                          "if test -t 0 || test -t 1 || test -t 2; then exit 9; fi; if IFS= read -r value; then exit 8; fi; printf 'EOF_OK\\n'; head -c 150000 /dev/zero | tr '\\0' a; printf 'error detail\\n' >&2",
                                           root,
                                           (fun _ -> Task.FromResult())
                                       )

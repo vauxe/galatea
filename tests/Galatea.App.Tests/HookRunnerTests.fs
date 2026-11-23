@@ -1,0 +1,178 @@
+module Galatea.App.HookRunnerTests
+
+open System
+open System.Diagnostics
+open System.IO
+open System.Text.Json
+open System.Threading
+open Expecto
+open Galatea.Agent
+open Galatea.App.Tools
+
+let private session = SessionId "session"
+
+let private call =
+    { id = "call"
+      name = "edit"
+      arguments = """{"path":"file.txt"}""" }
+
+let private write command timeout =
+    { matcher = None
+      command = command
+      timeoutMs = timeout }
+
+let private integration name test =
+    testCaseTask name (fun () ->
+        task {
+            if not (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) then
+                skiptest "POSIX hook execution"
+
+            return! Fixtures.withDirectory "galatea-hook-" test
+        })
+
+let tests =
+    testList
+        "hook runner"
+        [ testList
+              "unit"
+              [ testCase "hook matchers support absent, exact, union, and wildcard patterns"
+                <| fun () ->
+                    Expect.isTrue (HookMatcher.matches None "read") "absent matches all"
+                    Expect.isTrue (HookMatcher.matches (Some "shell") "shell") "exact match"
+                    Expect.isFalse (HookMatcher.matches (Some "shell") "shell_other") "anchored match"
+                    Expect.isTrue (HookMatcher.matches (Some " edit | write ") "write") "trimmed union"
+                    Expect.isTrue (HookMatcher.matches (Some "mcp_*") "mcp_search") "glob"
+                    Expect.isFalse (HookMatcher.matches (Some "mcp_*") "Mcp_search") "case sensitive"
+
+                testCase "payload contains event-specific fields and preserves structured input"
+                <| fun () ->
+                    let inspect event name action =
+                        use document = JsonDocument.Parse(HookRunner.payload event)
+                        let root = document.RootElement
+                        let value (key: string) = root.GetProperty(key).GetString()
+                        Expect.equal (value "event") name "event key"
+                        Expect.equal (value "session_id") "session" "session key"
+                        Expect.equal (value "workdir") "/work" "directory"
+                        action root
+
+                    inspect (HookEvent.SessionStart(session, "/work")) "session_start" (fun root ->
+                        Expect.equal (root.EnumerateObject() |> Seq.length) 3 "common fields only")
+
+                    inspect (HookEvent.PreToolUse(session, "/work", call)) "pre_tool_use" (fun root ->
+                        Expect.equal (root.GetProperty("tool_name").GetString()) "edit" "tool name"
+
+                        Expect.equal
+                            (root.GetProperty("tool_input").GetProperty("path").GetString())
+                            "file.txt"
+                            "JSON input carries its type")
+
+                    inspect
+                        (HookEvent.PostToolUse(session, "/work", call, Outcome.Failed "error"))
+                        "post_tool_use"
+                        (fun root ->
+                            let outcome = root.GetProperty("outcome")
+                            Expect.equal (outcome.GetProperty("kind").GetString()) "failed" "outcome kind"
+                            Expect.equal (outcome.GetProperty("text").GetString()) "error" "failure text")
+
+                    inspect (HookEvent.Stop(session, "/work", "done")) "stop" (fun root ->
+                        Expect.equal (root.GetProperty("assistant_text").GetString()) "done" "assistant text")
+
+                testCase "hook exit status determines whether feedback blocks"
+                <| fun () ->
+                    Expect.equal
+                        (HookRunner.decide 0 " feedback \n")
+                        (HookOutcome.Continue(Some "feedback"))
+                        "success uses trimmed output"
+
+                    Expect.equal (HookRunner.decide 0 " ") (HookOutcome.Continue None) "blank success"
+                    Expect.equal (HookRunner.decide 2 " reason ") (HookOutcome.Block "reason") "block reason"
+                    Expect.equal (HookRunner.decide 2 "") (HookOutcome.Block "Blocked by hook.") "default reason"
+                    Expect.equal (HookRunner.decide 3 "error") (HookOutcome.Continue None) "other exits are nonblocking" ]
+          testList
+              "integration"
+              [ integration
+                    "POSIX hooks receive JSON up to EOF and combine successful feedback in config order"
+                    (fun directory ->
+                        task {
+                            let scripts =
+                                [ { write "exit 2" 5_000 with
+                                      matcher = Some "ignored" }
+                                  write "cat" 5_000
+                                  write "printf working > hook-workdir; printf feedback" 5_000 ]
+
+                            let runner =
+                                HookRunner.create
+                                    { HooksConfiguration.empty with
+                                        preToolUse = scripts }
+
+                            let event = HookEvent.PreToolUse(session, directory, call)
+                            let! result = runner event CancellationToken.None
+
+                            Expect.equal
+                                result
+                                (HookOutcome.Continue(Some(HookRunner.payload event + "\nfeedback")))
+                                "stdin closes and output is ordered"
+
+                            Expect.equal
+                                (File.ReadAllText(Path.Combine(directory, "hook-workdir")))
+                                "working"
+                                "the command runs in the Session working directory"
+                        })
+                integration "exit two blocks remaining hooks and other errors continue" (fun directory ->
+                    task {
+                        let scripts =
+                            [ write "exit 3" 5_000
+                              write "printf 'blocked'; exit 2" 5_000
+                              write "touch ran-after-block" 5_000 ]
+
+                        let runner =
+                            HookRunner.create
+                                { HooksConfiguration.empty with
+                                    stop = scripts }
+
+                        let! result = runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
+                        Expect.equal result (HookOutcome.Block "blocked") "exit 2 blocks"
+
+                        Expect.isFalse
+                            (File.Exists(Path.Combine(directory, "ran-after-block")))
+                            "remaining hook never starts"
+                    })
+                integration "timeout stops the owned process tree and later hooks still run" (fun directory ->
+                    task {
+                        let scripts =
+                            [ write "sleep 30 & printf '%s' \"$!\" > descendant; wait" 1_500
+                              write "printf 'after timeout'" 5_000 ]
+
+                        let runner =
+                            HookRunner.create
+                                { HooksConfiguration.empty with
+                                    sessionStart = scripts }
+
+                        let! result = runner (HookEvent.SessionStart(session, directory)) CancellationToken.None
+                        Expect.equal result (HookOutcome.Continue(Some "after timeout")) "timeout is nonblocking"
+                        let pid = Int32.Parse(File.ReadAllText(Path.Combine(directory, "descendant")))
+
+                        let alive =
+                            try
+                                use child = Process.GetProcessById pid
+                                not child.HasExited
+                            with :? ArgumentException ->
+                                false
+
+                        Expect.isFalse alive "descendant was stopped"
+                    })
+                integration "POSIX hook capture keeps at most 64 KiB and drains the pipe" (fun directory ->
+                    task {
+                        let runner =
+                            HookRunner.create
+                                { HooksConfiguration.empty with
+                                    sessionStart =
+                                        [ write "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\000' x" 5_000 ] }
+
+                        let! result = runner (HookEvent.SessionStart(session, directory)) CancellationToken.None
+
+                        Expect.equal
+                            result
+                            (HookOutcome.Continue(Some(String('x', 65_536))))
+                            "overlong output retains a bounded prefix"
+                    }) ] ]

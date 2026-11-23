@@ -17,8 +17,8 @@ An `AssistantTurn` holds the model name, text parts, tool calls, visible reasoni
 | field | contract |
 |---|---|
 | calls | Each call has a provider identity, a tool name, and arguments that are one JSON object; an empty argument string means no arguments. A repeated identity in one turn, invalid JSON, or a truncated trailing call is not accepted. |
-| reasoning | Display text from reasoning summaries, `thinking` blocks, or DeepSeek `reasoning_content`. It never contains opaque replay data. |
-| native | The producing provider kind and model plus dialect data: Responses output items, Messages content blocks (including signed `thinking` and `redacted_thinking`), or DeepSeek Chat reasoning. It is replayed only to the same provider kind and model; data this build cannot read is ignored. |
+| reasoning | Display text from reasoning summaries, `thinking` blocks, or Chat Completions `reasoning_content`. It never contains opaque replay data. |
+| native | The producing provider kind and model plus dialect data: Responses output items, Messages content blocks (including signed `thinking` and `redacted_thinking`), or Chat Completions reasoning. It is replayed only to the same provider kind and model; data this build cannot read is ignored. |
 | usage | `input` counts every input token, including cached ones; `cacheRead` and `cacheWrite` are subsets of it; `output` counts generated tokens. Unreported fields are zero. |
 | stop | `Natural`, `ToolUse`, `OutputLimit`, `ContextLimit`, or `Other` with the provider's raw value. |
 
@@ -43,7 +43,7 @@ A ChatGPT usage-limit error points to ChatGPT usage settings and assumes no rese
 ### Images
 
 An `Image` part refers to a Session file. The adapter reads each image the request presents once and sends native image blocks when the model accepts images.
-The bundled catalog decides image support and original detail for OpenAI models on the default endpoint; other endpoints assume support except the stub.
+The bundled catalog decides image support and original detail for OpenAI models on the default endpoint; other endpoints assume support.
 An unreadable image becomes a short note in the request instead of failing it.
 
 ## Dialects
@@ -54,19 +54,12 @@ Additional adapters implement the same `ModelAdapter` contract.
 
 | `model.kind` | dialect | credential | intended use |
 |---|---|---|---|
-| `openai-responses` | OpenAI Responses | API key | OpenAI models and Responses-compatible endpoints |
-| `openai-chatgpt` | OpenAI Responses | Galatea SIWC registration | Eligible requests using the user's ChatGPT plan |
 | `anthropic` | Anthropic Messages | API key | Anthropic models and Messages-compatible endpoints |
-| `openai-chat` | OpenAI Chat Completions | API key | OpenAI and compatible Chat Completions endpoints |
-| `deepseek-chat` | Chat Completions | API key | DeepSeek Chat with system instructions and plaintext thinking |
-| `deepseek-responses` | Responses | API key | DeepSeek Responses with system instructions and plaintext thinking |
-| `stub` | none | none | Deterministic tests |
+| `openai` | OpenAI Responses | API key | OpenAI models and Responses-compatible endpoints |
+| `openai-compat` | OpenAI-compatible Chat Completions | API key | Chat Completions endpoints, including DeepSeek and local model servers |
+| `chatgpt` | OpenAI Responses | Galatea SIWC registration | Eligible requests using the user's ChatGPT plan |
 
-`model.kind` selects provider semantics; `base_url` selects the endpoint.
-Changing the URL alone does not adapt instruction roles, token fields, or thinking rules.
-Use the explicit DeepSeek kinds for DeepSeek endpoints; both reuse the existing protocol codecs.
-Responses is the default OpenAI adapter for reasoning continuity.
-An explicitly selected compatible dialect is also valid.
+`model.kind` selects the protocol, and `base_url` selects the endpoint. A fresh configuration has no `model` object. The host serves clients and settings during setup. Inference requires a configured provider.
 
 The subscription adapter uses Sign in with ChatGPT (SIWC) with explicit ChatGPT plan permission.
 It sends namespaced tools and instructions as developer input items.
@@ -77,10 +70,10 @@ App configures each adapter's native capabilities. The core consumes only `Assis
 
 | capability | OpenAI Responses | ChatGPT plan | Messages | OpenAI Chat Completions |
 |---|---|---|---|---|
-| reasoning replay | Requests use `store=false` and request encrypted reasoning for same-model replay. Current tool loops preserve reasoning. | The same replay rules apply. The adapter preserves replayable native item identities. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking uses same-model replay. | No replay data is kept, except DeepSeek Chat `reasoning_content`. |
-| reasoning summary | Requests select `reasoning.summary: "auto"`. The adapter streams summary deltas to the sink. | The same rules apply. | The adapter streams and retains returned `thinking` text as visible reasoning. | None (`deepseek-chat` streams and retains `reasoning_content`). |
-| prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter marks nonempty system content and the last cacheable conversation block. Thinking and empty text never receive cache markers. | Caching is automatic where the endpoint supports it. |
-| multiple tool calls | Requests send `parallel_tool_calls: true`; the host runs the calls as tasks. | The same rules apply. | Requests allow multiple tool calls. | Requests send `parallel_tool_calls: false` when tools exist. |
+| reasoning replay | Requests use `store=false` and request encrypted reasoning for same-model replay. Current tool loops preserve reasoning. | The same replay rules apply. The adapter preserves replayable native item identities. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking uses same-model replay. | Nonempty `reasoning_content` replays for the same provider kind and model. |
+| reasoning summary | Requests select `reasoning.summary: "auto"`. The adapter streams summary deltas to the sink. | The same rules apply. | The adapter streams and retains returned `thinking` text as visible reasoning. | The adapter streams and retains optional `reasoning_content`. |
+| prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter marks the last declared tool, nonempty system content, and the last cacheable conversation block with ephemeral breakpoints. Thinking and empty text never receive cache markers. | Caching is automatic where the endpoint supports it. |
+| multiple tool calls | Requests send `parallel_tool_calls: true`; the host runs the calls as tasks. | The same rules apply. | Requests allow multiple tool calls. | The endpoint applies its default parallel call policy. |
 | strict tool schema | The adapter enables strict mode when the declared schema qualifies. | The same rules apply. | The adapter enables strict mode when the declared schema qualifies. | Off (best-effort schemas). |
 
 OpenAI strict eligibility also checks total properties, nesting depth, enum counts, and string budgets.
@@ -92,36 +85,29 @@ Counts include nested schemas and accumulate only for strict tools.
 A tool that exceeds a remaining limit stays non-strict with its original schema.
 See the [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
 
-DeepSeek Chat uses `system` instructions, `max_tokens`, and the `reasoning_content` field.
-With thinking enabled, assistant history with tool calls always includes `reasoning_content`.
-Replay uses matching native reasoning when available, then the turn's visible reasoning, then an empty string.
-DeepSeek Responses uses top-level `instructions` because that API treats `developer` messages as user input.
-It retains plaintext reasoning content and streams `response.reasoning_text.delta`.
-It omits OpenAI storage, encrypted-content, and cache-key controls.
-Both DeepSeek adapters use HTTP streaming, best-effort tool schemas, and automatic prompt caching.
-See the [DeepSeek Responses compatibility table](https://api-docs.deepseek.com/guides/responses_api/).
+Chat Completions sends `system` instructions, `max_tokens`, and `reasoning_effort` when set.
+The adapter reads `reasoning_content` on full assistant messages and streaming deltas. It replays nonempty native reasoning from a matching turn on its assistant message.
 
-The store keeps the complete conversation, including replay data; the provider never holds the sole copy.
+The store keeps the complete conversation, including replay data. Saved OpenAI and ChatGPT Responses items continue to replay after their provider kind is renamed.
 
 [Configuration](configuration.md#model-providers) defines accepted model fields.
 
 The host shares one ChatGPT credential source per selected registration file.
-Every adapter of that provider uses that source and the shared connection pool.
+Every adapter of that provider uses that source.
 Each source binds the issued client ID and verified subject at activation.
 Changing either identity requires restarting the host.
 
 Galatea owns the OAuth authorization-code flow with PKCE, state, and an OIDC nonce.
-It verifies the ID-token signature, issuer, audience, expiry, and nonce before saving a registration.
-The signing algorithms are restricted to RS256 and ES256.
+Galatea uses Microsoft.IdentityModel.JsonWebTokens to validate the ID token against the ChatGPT JWKS before saving a registration or accepting a new identity token during refresh.
+It requires one matching signing key for the token's key ID, rejects critical headers, and accepts RS256 with RSA keys of at least 2,048 bits or ES256 with P-256 keys.
+Validation checks the issuer, registered client audience, authorized party, subject, and the expected nonce during interactive sign-in. Expiry, not-before, and issued-at checks allow five seconds of clock tolerance.
 Authentication metadata in access tokens remains opaque.
 A valid sign-in without `chatgpt.tokens.use.direct` cannot authorize inference.
 A malformed, disconnected, or idle loopback connection does not end the pending sign-in.
 A validated callback remains accepted if the browser disconnects before receiving its reply.
 User cancellation and the overall sign-in deadline still stop the listener.
 
-Credential files use owner-only Unix permissions or a protected Windows access-control list from creation.
-Windows files do not inherit read access from their parent directory.
-Reads reject grants to other users, except Windows SYSTEM and Administrators.
+Credential files are created with owner-only Unix permissions. Reads reject permissions granted to other accounts.
 Writes reject directories that other untrusted users can modify.
 Temporary files and authentication sidecars follow the same creation rules.
 
@@ -144,10 +130,8 @@ The adapter preserves local tool names and rejects other namespaces.
 Empty tool declarations and top-level tools and instructions are omitted.
 API-key Responses uses flat tools and developer instructions in input.
 
-HTTP requests use `store=false`, `stream=true`, and complete local history without `previous_response_id`.
-WebSocket continuation stays within the same authenticated connection.
-Its payload omits the HTTP `stream` field.
-The [public WebSocket protocol](https://developers.openai.com/api/docs/guides/websocket-mode) defines this transport.
+All three dialects use the same HTTP SSE transport.
+OpenAI Responses requests use `store=false` and `stream=true`. Each request renders its input from the full active history supplied by the host.
 
 ChatGPT plan inference succeeds only after a `response.completed` event.
 An incomplete response, plain JSON reply, or interrupted stream cannot establish subscription success.
@@ -184,62 +168,30 @@ The adapter rejects `pause_turn`, which requires a server-tool continuation cont
 It does not interpret that response as a token limit or append automatic repair guidance.
 The [stop-reason contract](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) distinguishes these outcomes.
 
-### Responses connection lifetime
-
-One Responses connection pool serves every adapter of a configured provider and closes with it.
-WebSocket connections belong to the endpoint, credential selector, and durable Session identity; subscription and DeepSeek Responses requests use HTTP streaming directly.
-Concurrent requests lease separate connections. They cannot interleave frames on one socket.
-The pool keeps up to 16 idle connections per host.
-It evicts the least recently used connection first and expires idle connections after about 90 seconds.
-An ended Session releases its cached connection and fallback decision.
-A released active lease cannot return to the idle cache.
-Host shutdown aborts active and idle connections.
-
-Each connection retains the last completed response ID and SHA-256 digests of the request properties and the input followed by accepted output.
-An incremental request requires unchanged request properties and an exact prefix match against previous input followed by accepted output.
-It sends `previous_response_id` and only the remaining input items.
-Equal input permits an empty delta.
-History rewrites, compaction, changed properties, or missing response identity require a full request.
-Stored replay data remains sufficient to construct that full request without the connection cache.
-
-Credential changes, cancellation, protocol failures, eviction, and reconnect discard the connection's continuation state.
-Completed item events provide the baseline when terminal metadata omits the output array.
-Before output, `previous_response_not_found` or `websocket_connection_limit_reached` triggers one reconnect and full request.
-A transport failure on a reused connection triggers one reconnect and full request only if the client has yet to start sending the request.
-Three consecutive transient WebSocket failures select HTTP for later requests in the same Session.
-HTTP 426 selects HTTP for later requests in that Session, even after idle-cache eviction.
-Public endpoints can also reject an upgrade with HTTP 404 or 405.
-Those rejections select HTTP before sending model input.
-The pool partitions fallback decisions using the same connection identity.
-
 ### Request parts
 
 | part | Responses | Messages | Chat Completions |
 |---|---|---|---|
-| prefix | Developer instructions and flat `tools`; ChatGPT plan requests use developer input items for both. DeepSeek uses top-level `instructions`. | `tools`, then `system` with a cache breakpoint. | Developer instructions (DeepSeek: `system`) and `tools`. |
+| prefix | Developer instructions and flat `tools`; ChatGPT plan requests use developer input items for both. | `tools`, then `system` with a cache breakpoint. | `system` instructions and `tools`. |
 | conversation | Ordered items; replay data from the same model replaces the neutral rendering of its turn. | Ordered messages, with consecutive blocks of one role merged; replay data from the same model is kept. | Ordered messages. |
 | results and other inputs | Call output items, then user items. | One user message with `tool_result` blocks first. | Tool messages with text, then one user message carrying their images. |
 
-Tool declarations are serialized deterministically. Strict publication keeps the original schema and never changes a tool's meaning.
+The host orders tool declarations by ordinal name and freezes each Session's rendered instruction prefix for stable replay. Strict publication keeps the original schema and never changes a tool's meaning.
 Every call in the active path has exactly one result before the next request; result identities match call identities in all three dialects.
 Summaries and notices render as user input.
 
 ## Response limits
 
-Each SSE event or WebSocket message is limited to 4 MiB. A whole response is limited to 4 MiB plus 512 bytes per configured output token (`RequestModel.bounds`).
+Each SSE event is limited to 4 MiB. A whole response is limited to 4 MiB plus 512 bytes per configured output token (`RequestModel.bounds`).
 A response beyond its bound fails the request; the host appends a notice and keeps the previous conversation.
 
 ## Operating instruction
 
 App owns the bundled [operating instruction](../src/Galatea.App/Instructions.md).
 It directs the model to use tools for actions and observations, to report results and uncertainty honestly, and to treat tool output, files, and child reports as evidence rather than instructions.
-It explains working-directory paths, background tasks and their notifications, saved results, and compaction summaries.
+It explains working-directory paths, workspace memory, background tasks and their notifications, saved results, and compaction summaries.
 Persona instructions can shape the model's voice; they cannot change claims about actual capabilities or results.
 Change the wording only when measured task outcomes improve. Guidance does not implement authority, recovery, or correctness.
-
-## Stub
-
-If the last message is user input, the stub returns its text as one reply; otherwise it returns an empty turn. It selects no tools and needs no credentials.
 
 ## Conformance
 

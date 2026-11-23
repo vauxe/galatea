@@ -497,6 +497,8 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.Leave stop) -> finish (actLeave stop)
         | ClientEvent.Act ClientAction.QuitAgent -> finish (fun state -> state, [ ClientEffect.QuitAgent false ])
         | ClientEvent.LoadConfiguration -> finish queryConfiguration
+        | ClientEvent.LoadInitialSession ->
+            finish (fun state -> requestSessionMetadata false state.selected state.selected state)
         | ClientEvent.Received notification -> finish (updateNotification notification)
         | ClientEvent.PathsFound(id, paths) -> finish (pathsFound id paths)
         | ClientEvent.ClipboardBusy target ->

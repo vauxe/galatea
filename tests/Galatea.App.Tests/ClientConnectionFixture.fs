@@ -7,7 +7,8 @@ open System.Threading.Tasks
 open Galatea.Protocol
 
 /// Scripted client transport for interaction tests. Each connection owns its queues.
-type ClientConnectionFixture(?reconnect: CancellationToken -> Task<Result<IClientConnection, string>>) =
+type ClientConnectionFixture
+    (?reconnect: CancellationToken -> Task<Result<IClientConnection, string>>, ?exposeSubscriptions: bool) =
     let requests = Channel.CreateUnbounded<Request>()
     let notifications = Channel.CreateUnbounded<Notification>()
 
@@ -41,7 +42,11 @@ type ClientConnectionFixture(?reconnect: CancellationToken -> Task<Result<IClien
         member _.Send(request, cancellation) =
             task {
                 try
-                    do! requests.Writer.WriteAsync(request, cancellation)
+                    match request with
+                    | Request.Subscribe(id, session) when not (defaultArg exposeSubscriptions false) ->
+                        do! notifications.Writer.WriteAsync(Notification.Subscribed(id, session), cancellation)
+                    | _ -> do! requests.Writer.WriteAsync(request, cancellation)
+
                     return Ok()
                 with :? ChannelClosedException ->
                     return

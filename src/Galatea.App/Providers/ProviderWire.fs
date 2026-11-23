@@ -1,9 +1,6 @@
 namespace Galatea.App.Providers
 
 open System
-open System.Buffers
-open System.Globalization
-open System.Numerics
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
@@ -17,7 +14,7 @@ type internal RequestModel =
         configuration: ProviderConfiguration
         model: string
         effort: string option
-        /// Bound on one SSE event or WebSocket message.
+        /// Bound on one SSE event.
         maxEventBytes: int
         /// Bound on the whole response; it grows with the output token limit.
         maxResponseBytes: int
@@ -50,7 +47,15 @@ module internal RequestModel =
     let kind (model: RequestModel) = model.configuration.kind
 
     let endpoint (model: RequestModel) path =
-        model.configuration.baseUrl.TrimEnd('/') + path
+        let baseUrl = model.configuration.baseUrl.TrimEnd('/')
+
+        if
+            model.configuration.kind = ProviderKind.Anthropic
+            && baseUrl = ProviderKinds.defaultBaseUrl ProviderKind.Anthropic
+        then
+            baseUrl + "/v1" + path
+        else
+            baseUrl + path
 
 /// Streamed text for the core's delta callback.
 type internal Delta = { reasoning: bool; text: string }
@@ -157,7 +162,7 @@ type internal NativeData =
     | ResponsesItems of JsonElement list
     /// Messages content blocks, in order.
     | MessagesContent of JsonElement list
-    /// DeepSeek Chat plaintext reasoning.
+    /// Plaintext reasoning returned by Chat Completions.
     | ChatReasoning of string
 
 type internal NativeEnvelope =
@@ -209,6 +214,12 @@ module internal Native =
 
             match Json.peekText "kind" root, Json.peekText "model" root, data with
             | Some kind, Some model, Some data ->
+                let kind =
+                    match kind, data with
+                    | "openai-responses", NativeData.ResponsesItems _ -> ProviderKind.OpenAi.key
+                    | "openai-chatgpt", NativeData.ResponsesItems _ -> ProviderKind.ChatGpt.key
+                    | _ -> kind
+
                 Some
                     { kind = kind
                       model = model
@@ -534,68 +545,6 @@ module internal TurnAccumulator =
 module internal Digest =
     let hex (value: string) =
         SHA256.HashData(Encoding.UTF8.GetBytes value) |> Convert.ToHexStringLower
-
-    // Use exact decimal digits and an exponent so equivalent JSON numbers share a digest.
-    let private number (raw: string) =
-        let exponentIndex = raw.IndexOfAny([| 'E'; 'e' |])
-
-        let mantissa, exponent =
-            if exponentIndex < 0 then
-                raw, BigInteger.Zero
-            else
-                raw.Substring(0, exponentIndex),
-                BigInteger.Parse(raw.AsSpan(exponentIndex + 1), CultureInfo.InvariantCulture)
-
-        let negative = mantissa.StartsWith('-')
-        let separator = mantissa.IndexOf('.')
-        let fractionLength = if separator < 0 then 0 else mantissa.Length - separator - 1
-        let digits = mantissa.Replace(".", "").TrimStart('-', '0')
-        let significant = digits.TrimEnd('0')
-
-        if significant.Length = 0 then
-            "0"
-        else
-            let scale = exponent + bigint (digits.Length - significant.Length - fractionLength)
-            let sign = if negative then "-" else ""
-            sign + significant + "e" + scale.ToString(CultureInfo.InvariantCulture)
-
-    let rec private canonical (writer: Utf8JsonWriter) (node: JsonNode | null) =
-        match node with
-        | null -> writer.WriteNullValue()
-        | :? JsonObject as value ->
-            writer.WriteStartObject()
-
-            for entry in value |> Seq.sortWith (fun a b -> StringComparer.Ordinal.Compare(a.Key, b.Key)) do
-                writer.WritePropertyName entry.Key
-                canonical writer entry.Value
-
-            writer.WriteEndObject()
-        | :? JsonArray as value ->
-            writer.WriteStartArray()
-
-            for item in value do
-                canonical writer item
-
-            writer.WriteEndArray()
-        | value ->
-            match value.GetValueKind() with
-            | JsonValueKind.String -> writer.WriteStringValue(value.GetValue<string>())
-            | JsonValueKind.Number -> writer.WriteRawValue(number (value.ToJsonString()), skipInputValidation = true)
-            | _ -> value.WriteTo writer
-
-    let items (nodes: JsonNode array) =
-        let buffer = ArrayBufferWriter<byte>()
-        use writer = new Utf8JsonWriter(buffer)
-
-        nodes
-        |> Array.map (fun node ->
-            canonical writer node
-            writer.Flush()
-            let digest = SHA256.HashData(buffer.WrittenSpan) |> Convert.ToHexStringLower
-            buffer.ResetWrittenCount()
-            writer.Reset buffer
-            digest)
-
 
 module internal Failures =
     /// Whether a stream event shows that generation produced output.

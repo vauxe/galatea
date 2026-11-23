@@ -39,7 +39,6 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
       budget_limit = budgetLimit
       instance = "inst-1"
       tokens_charged = tokensCharged
-      owner_host = None
       context =
         { estimated_tokens = estimatedTokens
           window_tokens = windowTokens } }

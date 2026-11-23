@@ -43,7 +43,6 @@ let private session =
       budget_limit = None
       instance = "fixture"
       tokens_charged = 0L
-      owner_host = None
       context =
         { estimated_tokens = None
           window_tokens = 1000L } }

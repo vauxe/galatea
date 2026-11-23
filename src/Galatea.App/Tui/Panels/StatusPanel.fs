@@ -17,7 +17,7 @@ module internal StatusPanel =
     let sections (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
         let session = ClientState.selectedSession state
-        let provider = state.conversationDefaults |> Option.map _.effective
+        let provider = state.conversationDefaults |> Option.bind _.effective
 
         let sessionRows =
             [ match session, conversation.session with
@@ -60,9 +60,6 @@ module internal StatusPanel =
 
               for _, description in ClientChrome.activity state |> Option.toList do
                   "Activity", plain description
-
-              for owner in session |> Option.bind _.owner_host |> Option.toList do
-                  "Owner", attention ("host " + owner + " · read-only here")
 
               if not state.attention.IsEmpty then
                   "Alerts", attention (string<int> state.attention.Count) ]

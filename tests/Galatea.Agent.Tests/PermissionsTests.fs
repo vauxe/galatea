@@ -11,6 +11,8 @@ let private config =
 let private directory =
     { directory = "/work"
       sessionDirectory = "/data/sessions/s"
+      readablePaths = []
+      protectedPaths = [ "/work/.git/hooks"; "/work/state" ]
       home = "/home/user" }
 
 let private rule text =
@@ -330,6 +332,26 @@ let tests =
                             (Decision.Deny "A deny rule blocks ask_user.")
                             "explicit denial"
 
+                testCase "session history allows all modes and honors ask and deny rules"
+                <| fun () ->
+                    let history = subject "session_history" ToolKind.Harness Target.Nothing
+
+                    let ask =
+                        { Permissions.empty with
+                            ask = [ rule "session_history" ] }
+
+                    let deny =
+                        { ask with
+                            deny = [ rule "session_history" ] }
+
+                    for mode in modes do
+                        let decide rules =
+                            Permissions.decide mode rules directory history
+
+                        Expect.equal (decide Permissions.empty) Decision.Allow "default in every mode"
+                        Expect.equal (decide ask) Decision.Ask "ask applies to history"
+                        Expect.equal (decide deny) (Decision.Deny "A deny rule blocks session_history.") "deny wins"
+
                 testCase "many overlapping stars finish for matching and failing inputs"
                 <| fun () ->
                     let text = String.replicate 500 "a"
@@ -386,8 +408,30 @@ let tests =
                         Decision.Ask
                         "Session files are not edited without a prompt"
 
-                    Expect.equal (decide PermissionMode.Default (edit "/work/a.fs")) Decision.Ask "edit in Default"
+                    Expect.equal (decide PermissionMode.Default (edit "/work/a.fs")) Decision.Allow "edit in Default"
                     Expect.equal (decide PermissionMode.AcceptEdits (edit "/work/a.fs")) Decision.Allow "AcceptEdits"
+                    Expect.equal (decide PermissionMode.Default (edit "/etc/x")) Decision.Ask "edit outside"
+
+                    Expect.equal
+                        (decide PermissionMode.Default (edit "/work/.git/hooks/pre-commit"))
+                        Decision.Ask
+                        "hooks require approval"
+
+                    Expect.equal
+                        (decide PermissionMode.Default (edit "/work/state/config.json"))
+                        Decision.Ask
+                        "nested data requires approval"
+
+                    Expect.equal
+                        (decide PermissionMode.Auto (edit "/work/a.fs"))
+                        Decision.Allow
+                        "Auto allows workspace edits"
+
+                    Expect.equal
+                        (decide PermissionMode.Auto (edit "/work/state/config.json"))
+                        Decision.Classify
+                        "Auto classifies protected edits"
+
                     Expect.equal (decide PermissionMode.AcceptEdits (edit "/etc/x")) Decision.Ask "edit outside"
                     Expect.equal (decide PermissionMode.Auto (shell "make")) Decision.Classify "Auto classifies"
                     Expect.equal (decide PermissionMode.Bypass (shell "make")) Decision.Allow "Bypass"
@@ -438,9 +482,9 @@ let tests =
               [ testCase "paths and target-free tools suggest exact rules"
                 <| fun () ->
                     Expect.equal
-                        (Permissions.suggest (edit "/work/src/a.fs")
+                        (Permissions.suggest (edit "/elsewhere/src/a.fs")
                          |> Option.map (List.map Permissions.format))
-                        (Some [ "edit(//work/src/a.fs)" ])
+                        (Some [ "edit(//elsewhere/src/a.fs)" ])
                         "an absolute path rule"
 
                     Expect.equal
@@ -453,15 +497,15 @@ let tests =
 
                     let saved =
                         { Permissions.empty with
-                            allow = (Permissions.suggest (edit "/work/src/a.fs")).Value }
+                            allow = (Permissions.suggest (edit "/elsewhere/src/a.fs")).Value }
 
                     Expect.equal
-                        (Permissions.decide PermissionMode.Default saved directory (edit "/work/src/a.fs"))
+                        (Permissions.decide PermissionMode.Default saved directory (edit "/elsewhere/src/a.fs"))
                         Decision.Allow
                         "the saved path is allowed"
 
                     Expect.equal
-                        (Permissions.decide PermissionMode.Default saved directory (edit "/work/src/b.fs"))
+                        (Permissions.decide PermissionMode.Default saved directory (edit "/elsewhere/src/b.fs"))
                         Decision.Ask
                         "another path still asks" ]
           testList

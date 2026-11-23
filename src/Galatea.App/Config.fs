@@ -37,13 +37,11 @@ module PermissionPolicy =
           rules = Galatea.Agent.Permissions.empty }
 
 type HostConfiguration =
-    { model: ProviderConfiguration
+    { model: ProviderConfiguration option
       maxClients: int
-      localRoot: string option
       mcp: McpMountOptions list
-      sandbox: DockerSandboxConfig option
-      permissions: PermissionPolicy
-      plugins: string list }
+      hooks: HooksConfiguration
+      permissions: PermissionPolicy }
 
 /// Fixed host bounds. They protect memory, storage, and responsiveness and are not user configuration.
 module HostLimits =
@@ -68,10 +66,6 @@ type ModelDto =
       context_window: int64 option
       reasoning_effort: string option }
 
-type LocalDto = { root: string option }
-
-type ToolsDto = { local: LocalDto option }
-
 type McpAuthDto =
     { env: string option
       file: string option }
@@ -90,13 +84,22 @@ type PermissionsDto =
       ask: string list option
       deny: string list option }
 
+type HookCommandDto =
+    { matcher: string option
+      command: string
+      timeout_ms: int64 option }
+
+type HooksDto =
+    { pre_tool_use: HookCommandDto list option
+      post_tool_use: HookCommandDto list option
+      stop: HookCommandDto list option
+      session_start: HookCommandDto list option }
+
 type ConfigDto =
     { model: ModelDto option
-      tools: ToolsDto option
       mcp: McpMountDto list option
-      sandbox: DockerSandboxConfig option
-      plugins: string list option
-      permissions: PermissionsDto option }
+      permissions: PermissionsDto option
+      hooks: HooksDto option }
 
 type ProjectConfigDto =
     { model: string option
@@ -119,12 +122,6 @@ module Config =
     let private absolute path (value: string) =
         require path "must be absolute." (Path.IsPathFullyQualified value)
 
-    let private optionalAbsolute path =
-        Option.map (absolute path) >> Option.defaultValue (Ok())
-
-    let private nonBlank path (value: string) =
-        require path "must not be blank." (not (String.IsNullOrWhiteSpace value))
-
     let private httpUri (value: string) =
         match Uri.TryCreate(value, UriKind.Absolute) with
         | true, NonNull uri when uri.Scheme = "http" || uri.Scheme = "https" -> Some uri
@@ -146,15 +143,12 @@ module Config =
 
             let! auth =
                 match kind, model.key_env, model.auth_file with
-                | (ProviderKind.Stub | ProviderKind.ChatGpt), Some _, _ ->
-                    fail "$.model.key_env" "is not used by this model."
+                | ProviderKind.ChatGpt, Some _, _ -> fail "$.model.key_env" "is not used by this model."
                 | ProviderKind.ChatGpt, None, file ->
                     let path = Option.defaultWith ChatGptCredentials.defaultAuthPath file
 
                     absolute "$.model.auth_file" path
                     |> Result.map (fun () -> ProviderAuth.ChatGptAuthFile path)
-                | ProviderKind.Stub, None, None -> Ok ProviderAuth.NoAuth
-                | ProviderKind.Stub, None, Some _ -> fail "$.model.auth_file" "is not used by this model."
                 | _, None, _ -> fail "$.model.key_env" "is required."
                 | _, Some name, _ when not (isName name) -> fail "$.model.key_env" "must name an environment variable."
                 | _, Some _, Some _ -> fail "$.model.auth_file" "is not used by this model."
@@ -175,13 +169,12 @@ module Config =
             do!
                 require
                     "$.model.base_url"
-                    "must be https://api.openai.com/v1 for openai-chatgpt; private Codex and custom endpoints are not supported."
+                    "must be https://api.openai.com/v1 for chatgpt; private Codex and custom endpoints are not supported."
                     (not subscription || baseUrl = ChatGptOAuth.resource)
 
             let! name =
-                match kind, model.model with
-                | ProviderKind.Stub, _ -> Ok "stub"
-                | _, Some name when not (String.IsNullOrWhiteSpace name) -> Ok name
+                match model.model with
+                | Some name when not (String.IsNullOrWhiteSpace name) -> Ok name
                 | _ -> fail "$.model.model" "is required."
 
             let! maxTokens = positive "$.model.max_tokens" model.max_tokens 8192L
@@ -283,39 +276,60 @@ module Config =
                       deny = deny } }
         }
 
-    let private stubModel =
-        { kind = ProviderKind.Stub.key
-          model = None
-          base_url = None
-          key_env = None
-          auth_file = None
-          max_tokens = None
-          context_window = None
-          reasoning_effort = None }
+    let private validateHooks dto =
+        let commands name allowMatcher entries =
+            entries
+            |> Option.defaultValue []
+            |> List.indexed
+            |> traverse (fun (index, hook: HookCommandDto) ->
+                result {
+                    let path = $"$.hooks.%s{name}[%d{index}]"
+                    let timeout = defaultArg hook.timeout_ms 15_000L
 
-    let private validate allowMissingModel (dto: ConfigDto) : Result<HostConfiguration, string> =
+                    do!
+                        require
+                            (path + ".command")
+                            "must be non-blank and contain no NUL characters."
+                            (not (String.IsNullOrWhiteSpace hook.command)
+                             && not (hook.command.Contains '\u0000'))
+
+                    do!
+                        require
+                            (path + ".timeout_ms")
+                            "must be between 1 and 300000."
+                            (timeout >= 1L && timeout <= 300_000L)
+
+                    match hook.matcher with
+                    | Some matcher ->
+                        do! require (path + ".matcher") "is only allowed on tool hooks." allowMatcher
+                        do! require (path + ".matcher") "must be non-blank." (not (String.IsNullOrWhiteSpace matcher))
+                    | None -> ()
+
+                    return
+                        { matcher = hook.matcher
+                          command = hook.command
+                          timeoutMs = int timeout }
+                })
+
+        match dto with
+        | None -> Ok HooksConfiguration.empty
+        | Some hooks ->
+            result {
+                let! pre = commands "pre_tool_use" true hooks.pre_tool_use
+                let! post = commands "post_tool_use" true hooks.post_tool_use
+                let! stop = commands "stop" false hooks.stop
+                let! start = commands "session_start" false hooks.session_start
+
+                return
+                    { preToolUse = pre
+                      postToolUse = post
+                      stop = stop
+                      sessionStart = start }
+            }
+
+    let private validate (dto: ConfigDto) : Result<HostConfiguration, string> =
         result {
-            let! provider =
-                match dto.model with
-                | Some model -> validateModel model
-                | None when allowMissingModel -> validateModel stubModel
-                | None -> Error "$.model is required"
-
-            let local = dto.tools |> Option.bind _.local
-            let localRoot = local |> Option.bind _.root
-            do! optionalAbsolute "$.tools.local.root" localRoot
-
-            let! sandbox =
-                dto.sandbox
-                |> traverseOption (fun value ->
-                    result {
-                        do! nonBlank "$.sandbox.cli" value.cli
-                        do! nonBlank "$.sandbox.name" value.name
-                        do! nonBlank "$.sandbox.workspace" value.workspace
-                        do! absolute "$.sandbox.cli" value.cli
-                        do! absolute "$.sandbox.workspace" value.workspace
-                        return value
-                    })
+            let! provider = traverseOption validateModel dto.model
 
             let mountDtos = dto.mcp |> Option.defaultValue []
             do! require "$.mcp" "must activate at most 32 MCP mounts." (mountDtos.Length <= 32)
@@ -327,25 +341,19 @@ module Config =
                     "must use unique prefixes."
                     ((mounts |> List.map _.prefix |> Set.ofList |> Set.count) = mounts.Length)
 
-            let plugins = dto.plugins |> Option.defaultValue []
-            do! require "$.plugins" "must select at most 64 plugins." (plugins.Length <= 64)
             let! permissions = validatePermissions dto.permissions
+            let! hooks = validateHooks dto.hooks
 
             return
                 { model = provider
                   maxClients = HostLimits.maxClients
-                  plugins = plugins
-                  sandbox = sandbox
                   permissions = permissions
-                  mcp = mounts
-                  localRoot = localRoot }
+                  hooks = hooks
+                  mcp = mounts }
         }
 
     let parse (raw: string) : Result<HostConfiguration, string> =
-        StrictJson.decode<ConfigDto> raw |> Result.bind (validate false)
-
-    let internal parseForSettings raw =
-        StrictJson.decode<ConfigDto> raw |> Result.bind (validate true)
+        StrictJson.decode<ConfigDto> raw |> Result.bind validate
 
     /// Reads a bounded file as strict UTF-8. Only file-system and decoding failures become messages.
     let private readText (read: unit -> byte[]) =
@@ -372,7 +380,11 @@ module Config =
             fail ("$." + name) "must be nonempty and at most 256 UTF-8 bytes."
         | other -> Ok other
 
-    let projectModel (applicationDirectory: string) (workingDirectory: string) (fallback: ProviderConfiguration) =
+    let projectModel
+        (applicationDirectory: string)
+        (workingDirectory: string)
+        (fallback: ProviderConfiguration option)
+        =
         result {
             do!
                 require
@@ -410,7 +422,9 @@ module Config =
                     let! effort = validateSetting "reasoning_effort" dto.reasoning_effort
 
                     return
-                        { fallback with
-                            model = Option.defaultValue fallback.model model
-                            reasoningEffort = Option.orElse fallback.reasoningEffort effort }
+                        fallback
+                        |> Option.map (fun configured ->
+                            { configured with
+                                model = Option.defaultValue configured.model model
+                                reasoningEffort = Option.orElse configured.reasoningEffort effort })
         }

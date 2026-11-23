@@ -24,27 +24,20 @@ module internal ProviderKinds =
 
     let dialect =
         function
-        | ProviderKind.Stub -> None
-        | ProviderKind.Responses
-        | ProviderKind.ChatGpt
-        | ProviderKind.DeepSeekResponses -> Some ProviderDialect.Responses
-        | ProviderKind.Anthropic -> Some ProviderDialect.Messages
-        | ProviderKind.Chat
-        | ProviderKind.DeepSeekChat -> Some ProviderDialect.Chat
+        | ProviderKind.OpenAi
+        | ProviderKind.ChatGpt -> ProviderDialect.Responses
+        | ProviderKind.Anthropic -> ProviderDialect.Messages
+        | ProviderKind.OpenAiCompat -> ProviderDialect.Chat
 
     let defaultBaseUrl =
         function
-        | ProviderKind.Anthropic -> "https://api.anthropic.com/v1"
-        | ProviderKind.DeepSeekChat
-        | ProviderKind.DeepSeekResponses -> "https://api.deepseek.com"
-        | ProviderKind.Stub
-        | ProviderKind.Responses
-        | ProviderKind.ChatGpt
-        | ProviderKind.Chat -> "https://api.openai.com/v1"
+        | ProviderKind.Anthropic -> "https://api.anthropic.com"
+        | ProviderKind.OpenAi
+        | ProviderKind.OpenAiCompat
+        | ProviderKind.ChatGpt -> "https://api.openai.com/v1"
 
 [<RequireQualifiedAccess>]
 type ProviderAuth =
-    | NoAuth
     | ApiKeyEnv of string
     | ChatGptAuthFile of string
 
@@ -61,13 +54,11 @@ type ProviderConfiguration =
     member this.keyEnvironment =
         match this.auth with
         | ProviderAuth.ApiKeyEnv name -> Some name
-        | ProviderAuth.NoAuth
         | ProviderAuth.ChatGptAuthFile _ -> None
 
     member this.authFile =
         match this.auth with
         | ProviderAuth.ChatGptAuthFile path -> Some path
-        | ProviderAuth.NoAuth
         | ProviderAuth.ApiKeyEnv _ -> None
 
 module internal ProviderJson =

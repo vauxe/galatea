@@ -3,6 +3,7 @@ namespace Galatea.App.Common
 open System
 open System.Diagnostics
 open System.IO
+open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
 
@@ -16,11 +17,97 @@ type ICommandProcess =
     abstract Stop: unit -> unit
 
 
-module LinuxCommandProcess =
-    let Start (command: string, directory: string) : ICommandProcess =
-        if not (OperatingSystem.IsLinux()) then
-            raise (PlatformNotSupportedException "The command host requires Linux.")
+module private ProcessGroup =
+    [<DllImport("libc", SetLastError = true)>]
+    extern int kill(int pid, int signal)
 
+/// Starts commands with separate output pipes.
+type CommandProcess =
+    static member internal StartWithInput(program: string, arguments: string list, directory: string) =
+        let setsid = "/usr/bin/setsid"
+        let grouped = OperatingSystem.IsLinux() && File.Exists setsid
+
+        let executable, arguments =
+            if grouped then
+                setsid, program :: arguments
+            else
+                program, arguments
+
+        let info =
+            ProcessStartInfo(executable, WorkingDirectory = directory, UseShellExecute = false)
+
+        for argument in arguments do
+            info.ArgumentList.Add argument
+
+        info.RedirectStandardInput <- true
+        info.RedirectStandardOutput <- true
+        info.RedirectStandardError <- true
+        let child = new Process(StartInfo = info)
+        let lifecycle = obj ()
+        let mutable disposed = false
+
+        try
+            if not (child.Start()) then
+                raise (IOException "The command did not start.")
+
+            let pid = child.Id
+            let mutable groupStopped = false
+
+            let stop () =
+                if grouped && not groupStopped then
+                    let signaled = ProcessGroup.kill (-pid, 9)
+                    let error = Marshal.GetLastPInvokeError()
+
+                    if signaled <> 0 && error <> 3 then
+                        raise (ComponentModel.Win32Exception(error))
+
+                    groupStopped <- signaled = 0 || child.HasExited
+
+                if not groupStopped then
+                    try
+                        if not child.HasExited then
+                            child.Kill true
+                    with :? InvalidOperationException when child.HasExited ->
+                        ()
+
+            let owned =
+                { new ICommandProcess with
+                    member _.StandardOutput = child.StandardOutput.BaseStream
+                    member _.StandardError = child.StandardError.BaseStream
+
+                    member _.WaitForExitAsync(cancellation) =
+                        task {
+                            do! child.WaitForExitAsync cancellation
+
+                            return
+                                lock lifecycle (fun () ->
+                                    if grouped && not disposed then
+                                        stop ()
+
+                                    child.ExitCode)
+                        }
+
+                    member _.Stop() =
+                        lock lifecycle (fun () ->
+                            if not disposed then
+                                stop ())
+
+                    member _.Dispose() =
+                        lock lifecycle (fun () ->
+                            if not disposed then
+                                disposed <- true
+
+                                try
+                                    stop ()
+                                finally
+                                    child.Dispose()) }
+
+            owned, child.StandardInput.BaseStream
+        with _ ->
+            child.Dispose()
+            reraise ()
+
+    static member Start(command: string, directory: string) : ICommandProcess =
         if String.IsNullOrWhiteSpace command || command.Contains '\u0000' then
             invalidArg (nameof command) "Provide a non-empty command without NUL characters."
 
@@ -40,42 +127,12 @@ module LinuxCommandProcess =
             |> Option.filter (fun path -> Path.IsPathFullyQualified path && File.Exists path)
             |> Option.defaultValue "/bin/sh"
 
-        let info =
-            ProcessStartInfo(shell, WorkingDirectory = directory, UseShellExecute = false)
-
-        info.ArgumentList.Add "-c"
-        info.ArgumentList.Add command
-        let owner = OwnedProcess.start info
+        let child, input =
+            CommandProcess.StartWithInput(shell, [ "-c"; command ], directory)
 
         try
-            owner.child.StandardInput.Close()
-
-            { new ICommandProcess with
-                member _.StandardOutput = owner.child.StandardOutput.BaseStream
-                member _.StandardError = owner.child.StandardError.BaseStream
-                member _.WaitForExitAsync(cancellation) = owner.completion.WaitAsync cancellation
-                member _.Stop() = owner.stop ()
-                member _.Dispose() = owner.close () }
-        with failure ->
-            try
-                owner.close ()
-            with cleanup ->
-                raise (AggregateException("Command startup and cleanup failed.", [| failure; cleanup |]))
-
+            input.Dispose()
+            child
+        with _ ->
+            child.Dispose()
             reraise ()
-
-
-/// Starts an owned command with EOF input, separate output pipes, and no terminal.
-type CommandProcess =
-    static member Start(command: string, directory: string) : ICommandProcess =
-        if OperatingSystem.IsWindows() then
-            let owner = WindowsCommandProcess.Start(command, directory)
-
-            { new ICommandProcess with
-                member _.StandardOutput = owner.StandardOutput
-                member _.StandardError = owner.StandardError
-                member _.WaitForExitAsync(cancellation) = owner.WaitForExitAsync cancellation
-                member _.Stop() = owner.Stop()
-                member _.Dispose() = (owner :> IDisposable).Dispose() }
-        else
-            LinuxCommandProcess.Start(command, directory)

@@ -15,6 +15,10 @@ type ModelRequest =
       messages: Message list }
 
 module Context =
+    let microcompactKeepRecent = 6
+    let microcompactThresholdChars = 1_000
+    let microcompactTargetPercent = 80L
+
     /// The active path: from the head back to the latest Summary, oldest first.
     /// Queued input is not part of the tree until it is attached.
     let path (messages: Map<MessageId, Message>) (head: MessageId option) =
@@ -57,6 +61,54 @@ module Context =
         | MessageBody.Summary text
         | MessageBody.Notice text -> int64 text.Length
 
+    let private isOversizedResult body =
+        match body with
+        | MessageBody.Result(_, TaskReply.Finished _) -> bodyChars body > int64 microcompactThresholdChars
+        | _ -> false
+
+    let selectMicrocompactCutoff (path: Message list) =
+        if path.Length <= microcompactKeepRecent then
+            None
+        else
+            path
+            |> List.take (path.Length - microcompactKeepRecent)
+            |> List.tryFindBack (fun message -> isOversizedResult message.body)
+            |> Option.map _.id
+
+    let applyMicrocompact (cutoff: MessageId option) (path: Message list) =
+        match
+            cutoff
+            |> Option.bind (fun id -> path |> List.tryFindIndex (fun (message: Message) -> message.id = id))
+        with
+        | None -> path
+        | Some last ->
+            path
+            |> List.mapi (fun index message ->
+                match message.body with
+                | MessageBody.Result(callId, _) when index <= last && isOversizedResult message.body ->
+                    let (MessageId id) = message.id
+
+                    let tombstone =
+                        $"[Previous tool result cleared to save context (message %s{id}). Use session_history to read it if needed.]"
+
+                    { message with
+                        body = MessageBody.Result(callId, TaskReply.Finished(Outcome.Returned [ Part.Text tombstone ])) }
+                | _ -> message)
+
+    let trimForCompaction (messages: Message list) : Message list option =
+        let length = messages.Length
+        let drop = max 1 (length / 2)
+
+        let kept =
+            messages
+            |> List.skip (min drop length)
+            |> List.skipWhile (fun message ->
+                match message.body with
+                | MessageBody.Result _ -> true
+                | _ -> false)
+
+        if kept.IsEmpty then None else Some kept
+
     /// Per-message framing the provider adds around content.
     let private messageOverhead = 8L
 
@@ -64,7 +116,7 @@ module Context =
 
     /// Estimated input tokens. The latest assistant turn's reported input, when present,
     /// anchors the estimate, with the replayed turn and subsequent messages approximated.
-    let internal estimateInput instructionLength tools messages =
+    let internal estimateInput useReportedInput instructionLength tools messages =
         let fixedTokens =
             charsToTokens (
                 int64 instructionLength
@@ -77,12 +129,15 @@ module Context =
             |> List.sumBy (fun message -> charsToTokens (bodyChars message.body) + messageOverhead)
 
         let anchored =
-            messages
-            |> List.mapi (fun index message -> index, message)
-            |> List.tryFindBack (fun (_, message) ->
-                match message.body with
-                | MessageBody.Assistant turn -> turn.usage.input > 0L
-                | _ -> false)
+            if useReportedInput then
+                messages
+                |> List.mapi (fun index message -> index, message)
+                |> List.tryFindBack (fun (_, message) ->
+                    match message.body with
+                    | MessageBody.Assistant turn -> turn.usage.input > 0L
+                    | _ -> false)
+            else
+                None
 
         match anchored with
         | Some(index, { body = MessageBody.Assistant turn }) ->
@@ -90,7 +145,7 @@ module Context =
         | _ -> fixedTokens + approximate messages
 
     let estimate (request: ModelRequest) =
-        estimateInput request.instructions.Length request.tools request.messages
+        estimateInput true request.instructions.Length request.tools request.messages
 
     /// Compact when the request plus the reserved output would reach the context window.
     let needsCompaction (window: int64) (reservedOutput: int64) (estimatedInput: int64) =

@@ -59,7 +59,7 @@ let private respond (writer: ClientConnectionFixture) kind id (json: string) can
 
 let private settings =
     SettingsFixtures.json
-        """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{}}"""
+        """{"version":"v1","effective":{"kind":"openai","model":"echo"},"saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
 
 let private sessionNotice id selector title state _runningCalls =
     Notification.Session
@@ -82,7 +82,6 @@ let private sessionNotice id selector title state _runningCalls =
           budget_limit = None
           instance = "fixture"
           tokens_charged = 0L
-          owner_host = None
           context =
             { estimated_tokens = None
               window_tokens = 10000L } }
@@ -129,82 +128,84 @@ let private clickText (presentation: TestPresentation) (label: string) =
     let line = row + 1
     presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
 
-let private withClientAt workdir (preferences: ClientPreferences option) check =
+let private withClientAtWithSettings startupSettings workdir (preferences: ClientPreferences option) check =
     task {
-        if not (OperatingSystem.IsWindows()) then
-            use peer = new ClientConnectionFixture()
-            use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+        use peer = new ClientConnectionFixture()
+        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
 
-            let prefRoot =
-                preferences
-                |> Option.map (fun value ->
-                    let dir =
-                        Path.Combine(Path.GetTempPath(), "galatea-ux-prefs-" + Guid.NewGuid().ToString("N"))
+        let prefRoot =
+            preferences
+            |> Option.map (fun value ->
+                let dir =
+                    Path.Combine(Path.GetTempPath(), "galatea-ux-prefs-" + Guid.NewGuid().ToString("N"))
 
-                    Directory.CreateDirectory dir |> ignore
-                    let path = Path.Combine(dir, "tui.json")
+                Directory.CreateDirectory dir |> ignore
+                let path = Path.Combine(dir, "tui.json")
 
-                    match ClientPresentationFixture.writePreferences path value with
-                    | Ok() -> dir, path
-                    | Error err -> failtestf "Failed to write test preferences: %s" err)
+                match ClientPresentationFixture.writePreferences path value with
+                | Ok() -> dir, path
+                | Error err -> failtestf "Failed to write test preferences: %s" err)
 
-            try
-                let reader = peer
-                let writer = peer
-                let connection = peer.Connection
-                let presentation = TestPresentation(width = 110, height = 36)
-                let copies = ConcurrentQueue<string>()
+        try
+            let reader = peer
+            let writer = peer
+            let connection = peer.Connection
+            let presentation = TestPresentation(width = 110, height = 36)
+            let copies = ConcurrentQueue<string>()
 
-                let running =
-                    TerminalClient.runWithPreferences
-                        presentation.Device
-                        presentation.Attach
-                        (fun text ->
-                            copies.Enqueue text
-                            Ok())
-                        (prefRoot |> Option.map snd)
-                        workdir
-                        "main"
-                        connection
-                        cancellation.Token
+            let running =
+                TerminalClient.runWithPreferences
+                    presentation.Device
+                    presentation.Attach
+                    (fun text ->
+                        copies.Enqueue text
+                        Ok())
+                    (prefRoot |> Option.map snd)
+                    workdir
+                    "main"
+                    connection
+                    cancellation.Token
 
-                return!
-                    (Galatea.TestSupport.withAsyncCleanup
-                        (fun () ->
-                            task {
-                                let! awaited14 = read reader cancellation.Token
+            return!
+                (Galatea.TestSupport.withAsyncCleanup
+                    (fun () ->
+                        task {
+                            let! awaited14 = read reader cancellation.Token
 
-                                match awaited14 with
-                                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
-                                    do! respond writer "settings" id settings cancellation.Token
-                                | request -> failtestf "Expected startup settings query, got %A" request
+                            match awaited14 with
+                            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+                                do! send writer (Notification.Settings(id, startupSettings)) cancellation.Token
+                            | request -> failtestf "Expected startup settings query, got %A" request
 
-                                do! presentation.WaitFor("Message Galatea", cancellation.Token) |> waitUnit
+                            do! presentation.WaitFor("Message Galatea", cancellation.Token) |> waitUnit
 
-                                do! presentation.WaitForFocusedRegion("composer", cancellation.Token) |> waitUnit
+                            do! presentation.WaitForFocusedRegion("composer", cancellation.Token) |> waitUnit
 
-                                return! check presentation reader writer peer copies cancellation.Token
-                            })
-                        (fun () ->
-                            task {
-                                cancellation.Cancel()
-                                peer.Disconnect()
+                            return! check presentation reader writer peer copies cancellation.Token
+                        })
+                    (fun () ->
+                        task {
+                            cancellation.Cancel()
+                            peer.Disconnect()
 
-                                try
-                                    return! waitUnit running
-                                with
-                                | :? OperationCanceledException
-                                | :? IOException
-                                | :? AggregateException -> return ()
-                            }))
-            finally
-                cancellation.Cancel()
+                            try
+                                return! waitUnit running
+                            with
+                            | :? OperationCanceledException
+                            | :? IOException
+                            | :? AggregateException -> return ()
+                        }))
+        finally
+            cancellation.Cancel()
 
-                prefRoot
-                |> Option.iter (fun (dir, _) ->
-                    if Directory.Exists dir then
-                        Directory.Delete(dir, true))
+            prefRoot
+            |> Option.iter (fun (dir, _) ->
+                if Directory.Exists dir then
+                    Directory.Delete(dir, true))
     }
+
+let private withClientAt =
+    withClientAtWithSettings (SettingsFixtures.snapshot (Fixtures.parseJson settings))
 
 let private withClientPreferences preferences check =
     withClientAt (Path.GetTempPath()) preferences check
@@ -418,112 +419,128 @@ let tests =
                 <| fun () ->
                     task {
                         do!
-                            withClient (fun presentation _ _ peer _ cancellation ->
-                                task {
-                                    do! presentation.WaitFor("Demo mode · /config", cancellation) |> waitUnit
-                                    clickText presentation "Details"
-                                    do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                    clickText presentation "Hide notice"
-                                    clickText presentation "Back"
-                                    do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
-                                    do! presentation.WaitFor("/ commands", cancellation) |> waitUnit
+                            withClientAtWithSettings
+                                SettingsFixtures.unconfigured
+                                (Path.GetTempPath())
+                                None
+                                (fun presentation _ _ peer _ cancellation ->
+                                    task {
+                                        do!
+                                            presentation.WaitFor(
+                                                "No model configured · press Ctrl+P or type /config",
+                                                cancellation
+                                            )
+                                            |> waitUnit
 
-                                    let footerGeometry () =
-                                        (presentation.Bounds "composer:horizon" |> Option.get).Y,
-                                        (presentation.Bounds "composer:editor" |> Option.get).Y,
-                                        (presentation.Bounds "footer.supporting" |> Option.get).Y,
-                                        (presentation.Bounds "footer.padding" |> Option.get).Y
+                                        clickText presentation "Details"
+                                        do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
+                                        clickText presentation "Hide notice"
+                                        clickText presentation "Back"
+                                        do! presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
+                                        do! presentation.WaitFor("/ commands", cancellation) |> waitUnit
 
-                                    let idleGeometry = footerGeometry ()
-                                    let idleRows = presentation.Screen.Split('\n')
+                                        let footerGeometry () =
+                                            (presentation.Bounds "composer:horizon" |> Option.get).Y,
+                                            (presentation.Bounds "composer:editor" |> Option.get).Y,
+                                            (presentation.Bounds "footer.supporting" |> Option.get).Y,
+                                            (presentation.Bounds "footer.padding" |> Option.get).Y
 
-                                    Expect.isTrue
-                                        (String.IsNullOrWhiteSpace idleRows[idleRows.Length - 1])
-                                        "idle outer row is blank"
+                                        let idleGeometry = footerGeometry ()
+                                        let idleRows = presentation.Screen.Split('\n')
 
-                                    peer.Disconnect()
-                                    do! presentation.WaitFor("Offline", cancellation) |> waitUnit
+                                        Expect.isTrue
+                                            (String.IsNullOrWhiteSpace idleRows[idleRows.Length - 1])
+                                            "idle outer row is blank"
 
-                                    Expect.equal
-                                        (footerGeometry ())
-                                        idleGeometry
-                                        "offline notice reuses the idle footer geometry"
+                                        peer.Disconnect()
+                                        do! presentation.WaitFor("Offline", cancellation) |> waitUnit
 
-                                    let noticeRows = presentation.Screen.Split('\n')
+                                        Expect.equal
+                                            (footerGeometry ())
+                                            idleGeometry
+                                            "offline notice reuses the idle footer geometry"
 
-                                    Expect.isTrue
-                                        (String.IsNullOrWhiteSpace noticeRows[noticeRows.Length - 1])
-                                        "notice keeps outer blank row"
+                                        let noticeRows = presentation.Screen.Split('\n')
 
-                                    let offlineRows = presentation.Screen.Split('\n')
-                                    let offlineY = (presentation.Bounds "composer:horizon" |> Option.get).Y
+                                        Expect.isTrue
+                                            (String.IsNullOrWhiteSpace noticeRows[noticeRows.Length - 1])
+                                            "notice keeps outer blank row"
 
-                                    let offlineX = offlineRows[offlineY].IndexOf("Offline", StringComparison.Ordinal)
+                                        let offlineRows = presentation.Screen.Split('\n')
+                                        let offlineY = (presentation.Bounds "composer:horizon" |> Option.get).Y
 
-                                    Expect.isTrue (offlineX >= 0) "disconnected state remains above the composer"
+                                        let offlineX =
+                                            offlineRows[offlineY].IndexOf("Offline", StringComparison.Ordinal)
 
-                                    Expect.isTrue
-                                        ((presentation.Cell(offlineX, offlineY) |> Option.get).Foreground.HasValue)
-                                        "disconnected state has attention color when the background is unknown"
+                                        Expect.isTrue (offlineX >= 0) "disconnected state remains above the composer"
 
-                                    clickText presentation "Details"
-                                    do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                    clickText presentation "Hide notice"
-                                    clickText presentation "Back"
+                                        Expect.isTrue
+                                            ((presentation.Cell(offlineX, offlineY) |> Option.get).Foreground.HasValue)
+                                            "disconnected state has attention color when the background is unknown"
 
-                                    do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
-                                    let! _ = presentation.WaitForBounds("composer:horizon", cancellation)
+                                        clickText presentation "Details"
+                                        do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
+                                        clickText presentation "Hide notice"
+                                        clickText presentation "Back"
 
-                                    Expect.equal
-                                        (footerGeometry ())
-                                        idleGeometry
-                                        "dismissing notice preserves footer geometry"
+                                        do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
+                                        let! _ = presentation.WaitForBounds("composer:horizon", cancellation)
 
-                                    do! presentation.TabToMetric("composer:editor", cancellation)
-                                    presentation.Push("offline draft")
+                                        Expect.equal
+                                            (footerGeometry ())
+                                            idleGeometry
+                                            "dismissing notice preserves footer geometry"
 
-                                    do!
-                                        eventually presentation cancellation "offline draft entered" (fun () ->
-                                            presentation.FocusedEditor = Some("offline draft", 13))
+                                        do! presentation.TabToMetric("composer:editor", cancellation)
+                                        presentation.Push("offline draft")
 
-                                    do! presentation.WaitFor("Reconnect", cancellation) |> waitUnit
+                                        do!
+                                            eventually presentation cancellation "offline draft entered" (fun () ->
+                                                presentation.FocusedEditor = Some("offline draft", 13))
 
-                                    Expect.isFalse
-                                        (presentation.Screen.Contains "Enter Send")
-                                        "hint omits unavailable backend action"
+                                        do! presentation.WaitFor("Reconnect", cancellation) |> waitUnit
 
-                                    Expect.stringContains presentation.Screen "Offline" "hint explains retained work"
+                                        Expect.isFalse
+                                            (presentation.Screen.Contains "Enter Send")
+                                            "hint omits unavailable backend action"
 
-                                    do! presentation.TabToMetric("footer.reconnect", cancellation)
-                                    presentation.Push("\r")
+                                        Expect.stringContains
+                                            presentation.Screen
+                                            "Offline"
+                                            "hint explains retained work"
 
-                                    do! presentation.WaitFor("No reconnect was scripted.", cancellation) |> waitUnit
+                                        do! presentation.TabToMetric("footer.reconnect", cancellation)
+                                        presentation.Push("\r")
 
-                                    clickText presentation "Details"
-                                    do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
-                                    clickText presentation "Hide notice"
-                                    clickText presentation "Back"
+                                        do!
+                                            presentation.WaitFor("No reconnect was scripted.", cancellation)
+                                            |> waitUnit
 
-                                    do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
+                                        clickText presentation "Details"
+                                        do! presentation.WaitFor("Hide notice", cancellation) |> waitUnit
+                                        clickText presentation "Hide notice"
+                                        clickText presentation "Back"
 
-                                    do! presentation.TabToMetric("composer:editor", cancellation)
+                                        do! presentation.WaitForAbsent("Hide notice", cancellation) |> waitUnit
 
-                                    Expect.equal
-                                        presentation.FocusedEditor
-                                        (Some("offline draft", 13))
-                                        "recovery keeps the draft"
+                                        do! presentation.TabToMetric("composer:editor", cancellation)
 
-                                    presentation.Push("\r")
-
-                                    do! presentation.WaitFor("Reconnect to send.", cancellation) |> waitUnit
-
-
-                                    return
                                         Expect.equal
                                             presentation.FocusedEditor
                                             (Some("offline draft", 13))
-                                            "refusal preserves editor"
-                                })
+                                            "recovery keeps the draft"
+
+                                        presentation.Push("\r")
+
+                                        do! presentation.WaitFor("Reconnect to send.", cancellation) |> waitUnit
+
+
+                                        return
+                                            Expect.equal
+                                                presentation.FocusedEditor
+                                                (Some("offline draft", 13))
+                                                "refusal preserves editor"
+                                    })
 
                     }
                 testCaseTask "blocked draft keeps its Status action through keyboard focus and activation"
@@ -1422,7 +1439,6 @@ let tests =
                                           budget_limit = None
                                           instance = "fixture"
                                           tokens_charged = 0L
-                                          owner_host = None
                                           context =
                                             { estimated_tokens = None
                                               window_tokens = 10000L } }
@@ -1555,7 +1571,6 @@ let tests =
                                           budget_limit = None
                                           instance = "fixture"
                                           tokens_charged = 0L
-                                          owner_host = None
                                           context =
                                             { estimated_tokens = Some 5000L
                                               window_tokens = 10000L } }
@@ -1811,7 +1826,6 @@ let tests =
                                           budget_limit = None
                                           instance = "fixture"
                                           tokens_charged = 0L
-                                          owner_host = None
                                           context =
                                             { estimated_tokens = None
                                               window_tokens = 10000L } }

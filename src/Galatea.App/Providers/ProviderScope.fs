@@ -66,39 +66,6 @@ module internal Exchange =
         | Decoder.Messages state -> MessagesDialect.finish model state
         | Decoder.Chat state -> ChatDialect.finish model state
 
-    let continuation =
-        function
-        | Decoder.Responses state -> ResponsesDialect.completedContinuation state
-        | Decoder.Messages _
-        | Decoder.Chat _ -> None
-
-module internal Stub =
-    /// Echoes the text of a trailing user input. It selects no tools and needs no credentials.
-    let reply (model: RequestModel) (request: ModelRequest) =
-        let text =
-            match request.messages |> List.tryLast |> Option.map _.body with
-            | Some(MessageBody.Input(Source.User, parts)) ->
-                parts
-                |> List.choose (function
-                    | Part.Text value -> Some value
-                    | Part.Image _
-                    | Part.Saved _ -> None)
-                |> String.concat ""
-            | Some(MessageBody.Input _)
-            | Some(MessageBody.Assistant _)
-            | Some(MessageBody.Result _)
-            | Some(MessageBody.Summary _)
-            | Some(MessageBody.Notice _)
-            | None -> ""
-
-        { model = model.model
-          parts = if text = "" then [] else [ Part.Text text ]
-          calls = []
-          reasoning = None
-          native = None
-          usage = Usage.zero
-          stop = StopReason.Natural }
-
 module internal Credentials =
     let apiKeyHeaders (kind: ProviderKind) (key: string) =
         if kind = ProviderKind.Anthropic then
@@ -135,17 +102,14 @@ module internal ImageFiles =
             (session, file), loaded)
         |> Map.ofList
 
-/// Owns the shared state of one configured provider: the Responses connection pool and the ChatGPT
-/// credential source. Adapters it creates share that state; disposing it closes the connections.
+/// Adapters for one provider share its ChatGPT credential source.
 type ProviderScope
     internal
     (
         configuration: ProviderConfiguration,
         files: SessionId -> FileRef -> byte array,
-        maximumIdleConnections: int,
         createSource: string -> Result<ChatGptAuth.Source option, ProviderError * string option>
     ) =
-    let connections = new ResponsesSocket.Pool(maximumIdleConnections)
     let gate = obj ()
     let mutable source: ChatGptAuth.Source option = None
 
@@ -163,7 +127,6 @@ type ProviderScope
 
     let authorize (cancellation: CancellationToken) : Task<Result<(string * string) list, ProviderError>> =
         match configuration.auth with
-        | ProviderAuth.NoAuth -> Task.FromResult(Ok [])
         | ProviderAuth.ChatGptAuthFile path ->
             match subscriptionSource (Path.GetFullPath path) with
             | Error error -> Task.FromResult(Error error)
@@ -214,33 +177,20 @@ type ProviderScope
                 | Ok headers ->
                     let images = ImageFiles.load files model request
 
-                    let! transported =
+                    let render =
                         match dialect with
-                        | ProviderDialect.Responses ->
-                            connections.Read(
-                                model,
-                                ResponsesDialect.session request,
-                                headers,
-                                ResponsesDialect.prepare model images request,
-                                onEvent,
-                                (fun () -> Exchange.continuation state.Value.decoder),
-                                cancellation
-                            )
-                        | ProviderDialect.Messages
-                        | ProviderDialect.Chat ->
-                            let render =
-                                if dialect = ProviderDialect.Messages then
-                                    MessagesDialect.render
-                                else
-                                    ChatDialect.render
+                        | ProviderDialect.Responses -> ResponsesDialect.render
+                        | ProviderDialect.Messages -> MessagesDialect.render
+                        | ProviderDialect.Chat -> ChatDialect.render
 
-                            ProviderHttpStream.read
-                                model
-                                (RequestModel.endpoint model (ProviderDialect.path dialect))
-                                headers
-                                (render model images request)
-                                onEvent
-                                cancellation
+                    let! transported =
+                        ProviderHttpStream.read
+                            model
+                            (RequestModel.endpoint model (ProviderDialect.path dialect))
+                            headers
+                            (render model images request)
+                            onEvent
+                            cancellation
 
                     return
                         transported
@@ -260,29 +210,9 @@ type ProviderScope
         =
         let model = RequestModel.resolve configuration settings
 
-        match ProviderKinds.dialect configuration.kind with
-        | None ->
-            let turn = Stub.reply model request
+        native (ProviderKinds.dialect configuration.kind) model request onDelta cancellation
 
-            for part in turn.parts do
-                match part with
-                | Part.Text text -> onDelta false text
-                | Part.Image _
-                | Part.Saved _ -> ()
-
-            Task.FromResult(Ok turn)
-        | Some dialect -> native dialect model request onDelta cancellation
-
-    new(configuration, files, maximumIdleConnections) =
-        new ProviderScope(configuration, files, maximumIdleConnections, ChatGptAuth.createSource)
-
-    new(configuration, files) = new ProviderScope(configuration, files, 16)
+    new(configuration, files) = ProviderScope(configuration, files, ChatGptAuth.createSource)
 
     /// The adapter for one Session's settings; `settings.model` and `settings.effort` select the model.
     member _.Adapter(settings: Settings) : ModelAdapter = { stream = stream settings }
-
-    /// Releases a Session's cached WebSocket connection and fallback decision.
-    member _.ForgetSession(SessionId id) = connections.ForgetSession id
-
-    interface IDisposable with
-        member _.Dispose() = (connections :> IDisposable).Dispose()

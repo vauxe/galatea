@@ -41,10 +41,9 @@ module internal AuthCommands =
             else
                 Config.load directory
                 |> Result.map (fun config ->
-                    match config.model.auth with
-                    | ProviderAuth.ChatGptAuthFile path -> path
-                    | ProviderAuth.NoAuth
-                    | ProviderAuth.ApiKeyEnv _ -> ChatGptCredentials.defaultAuthPath ())
+                    config.model
+                    |> Option.bind _.authFile
+                    |> Option.defaultWith ChatGptCredentials.defaultAuthPath)
 
     let private nextCommand action path =
         printfn "Run galatea auth %s with this absolute registration-file path: %s" action path
@@ -143,7 +142,7 @@ module internal AuthCommands =
                                 "%s"
                                 (JsonSerializer.Serialize
                                     {| model =
-                                        {| kind = "openai-chatgpt"
+                                        {| kind = ProviderKind.ChatGpt.key
                                            model = "your-model-id"
                                            auth_file = path |} |})
 

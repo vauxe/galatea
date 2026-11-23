@@ -28,7 +28,6 @@ module internal PathPickerTarget =
 
         match field with
         | PanelField.Session SettingField.Workdir -> target SettingField.Workdir.label folder false
-        | PanelField.Default SettingField.LocalRoot -> target SettingField.LocalRoot.label folder true
         | PanelField.Default SettingField.AuthFile -> target SettingField.AuthFile.label (file [ ".json" ]) true
         | PanelField.Avatar AvatarSettingField.Model -> target AvatarSettingField.Model.label (file [ ".pmx" ]) true
         | _ -> None
@@ -131,8 +130,6 @@ module internal PathPicker =
         Path.IsPathFullyQualified input
         || input = "~"
         || input.StartsWith("~/", StringComparison.Ordinal)
-        || input = "~\\"
-        || (OperatingSystem.IsWindows() && input.StartsWith("~\\", StringComparison.Ordinal))
 
     let filter (input: string) =
         let query = input.Trim()

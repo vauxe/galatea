@@ -21,7 +21,7 @@ Wire snapshots carry client data without exposing database records.
 | [ClientProtocol.fs](ClientProtocol.fs) | Encode client requests and decode notifications. |
 
 ```text
-Client Request -> ClientProtocol.encode -> HTTP JSON -> Protocol.decode -> typed backend handler
+Client Request -> ClientProtocol.encode -> JSON line -> Protocol.decode -> typed backend handler
 Client Notification <- ClientProtocol.decode <- JSON line <- Protocol.encode <- backend
 ```
 

@@ -3,7 +3,7 @@ namespace Galatea.Protocol
 open System.Text.Json
 open Galatea.App.Common
 
-/// Client encoding and notification decoding for the shared HTTP protocol.
+/// Client encoding and notification decoding for the shared client protocol.
 module ClientProtocol =
     let encode request =
         match request with
@@ -15,6 +15,25 @@ module ClientProtocol =
                   question_id = question
                   text = answer }
                 : RequestWire.Answer
+            )
+        | Request.Subscribe(id, session) ->
+            HostJson.serialize (
+                { kind = "subscribe"
+                  id = id
+                  session_id =
+                    session
+                    |> Option.map HostJson.serializeToElement
+                    |> Option.defaultValue Unchecked.defaultof<JsonElement> }
+                : RequestWire.Subscribe
+            )
+        | Request.HostStatus id -> HostJson.serialize ({ kind = "host_status"; id = id }: RequestWire.HostStatus)
+        | Request.DeleteSession(id, session, force) ->
+            HostJson.serialize (
+                { kind = "delete_session"
+                  id = id
+                  session_id = session
+                  force = Some force }
+                : RequestWire.DeleteSession
             )
         | Request.QuitAgent id -> HostJson.serialize ({ kind = "quit_agent"; id = id }: RequestWire.Quit)
         | Request.Settings(id, request) -> SettingsRequest.encode id request
@@ -56,7 +75,8 @@ module ClientProtocol =
 
         if root.ValueKind = JsonValueKind.Object then
             match memberText HostJson.tag with
-            | Some("history" | "sessions" | "settings" | "capabilities" | "renamed") -> memberText "id"
+            | Some("history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted") ->
+                memberText "id"
             | _ -> None
         else
             None

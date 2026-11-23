@@ -104,14 +104,13 @@ module TerminalCapabilities =
                 Sixel = false }
         else
             let inWsl = value "WSL_DISTRO_NAME" <> "" || value "WSL_INTEROP" <> ""
-            let conPty = OperatingSystem.IsWindows() || inWsl
 
             let kitty =
                 capabilities.KittyGraphics
                 || value "KITTY_WINDOW_ID" <> ""
                 || term.Equals("xterm-kitty", StringComparison.OrdinalIgnoreCase)
                 || term.Equals("xterm-ghostty", StringComparison.OrdinalIgnoreCase)
-                || (not conPty
+                || (not inWsl
                     && ([ "kitty"; "ghostty"; "WezTerm" ]
                         |> List.exists (fun known -> program.Equals(known, StringComparison.OrdinalIgnoreCase))
                         || [ "kitty"; "ghostty"; "WezTerm" ]

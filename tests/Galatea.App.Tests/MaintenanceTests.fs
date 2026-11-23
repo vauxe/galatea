@@ -8,7 +8,7 @@ open Galatea.App.Common
 open Galatea.App.Providers
 
 let private settings: Galatea.Agent.Settings =
-    { model = "stub"
+    { model = "fixture"
       effort = None
       directory = "/work"
       tools = Set.empty
@@ -66,9 +66,8 @@ let tests =
                                 "bytes"
                                 "Session files survive"
 
-                        Expect.equal
-                            (Config.load target |> ok).model.kind
-                            ProviderKind.Stub
+                        Expect.isNone
+                            (Config.load target |> ok).model
                             "restored data cannot call a paid provider by default"
 
                         Expect.isFalse

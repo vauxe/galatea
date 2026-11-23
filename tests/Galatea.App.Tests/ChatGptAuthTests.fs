@@ -4,8 +4,6 @@ open System
 open System.IO
 open System.Net
 open System.Net.Http
-open System.Security.AccessControl
-open System.Security.Principal
 open System.Security.Cryptography
 open System.Text.Json
 open System.Threading
@@ -32,14 +30,11 @@ let private withFileAsync action =
         let directory =
             Path.Combine(Path.GetTempPath(), "galatea-siwc-" + Guid.NewGuid().ToString("N"))
 
-        if OperatingSystem.IsWindows() then
-            Directory.CreateDirectory directory |> ignore
-        else
-            Directory.CreateDirectory(
-                directory,
-                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-            )
-            |> ignore
+        Directory.CreateDirectory(
+            directory,
+            UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+        )
+        |> ignore
 
         try
             return! action (Path.Combine(directory, "auth.json"))
@@ -177,49 +172,111 @@ let private unitTests =
                         (callback first ("?state=" + first.state + "&error=access_denied"))
                         (Error ConsentDenied)
                         "denial stops verified attempt"
-                testCase "OIDC validates signature, issuer, audience, expiry, nonce and subject"
+                testCaseTask "OIDC validates signature, issuer, audience, lifetime, nonce and subject"
                 <| fun () ->
-                    use rsa = RSA.Create 2048
-                    let jwks = keys rsa
-                    let now = DateTimeOffset.UtcNow
-                    let original = claims (now.ToUnixTimeSeconds())
+                    task {
+                        use rsa = RSA.Create 2048
+                        let jwks = keys rsa
+                        let now = DateTimeOffset.UtcNow
+                        let seconds = now.ToUnixTimeSeconds()
+                        let original = claims seconds
 
-                    let verify body =
-                        verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign rsa body)
+                        let verify body =
+                            verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign rsa body)
 
-                    Expect.equal (verify (original.ToJsonString()) |> valid).subject "subject" "verified identity"
+                        let! verified = verify (original.ToJsonString())
+                        Expect.equal (valid verified).subject "subject" "verified identity"
 
-                    for field, value in
-                        [ "iss", "\"https://other.test\""
-                          "aud", "[\"other\"]"
-                          "aud", "[false]"
-                          "exp", "1"
-                          "exp", "\"not a timestamp\""
-                          "iat", "9999999999"
-                          "nonce", "\"other\""
-                          "sub", "\"\"" ] do
-                        let altered = original.DeepClone()
-                        altered[field] <- System.Text.Json.Nodes.JsonNode.Parse value
-                        Expect.isError (verify (altered.ToJsonString())) "invalid claim"
+                        for field, value in
+                            [ "iss", "\"https://other.test\""
+                              "aud", "[\"other\"]"
+                              "aud", "[false]"
+                              "aud", "[\"oaiapp_test\",\"other\"]"
+                              "aud", "\"oaiapp_test/\""
+                              "azp", "\"other\""
+                              "exp", string (seconds - 5L)
+                              "exp", "\"not a timestamp\""
+                              "iat", string (seconds + 6L)
+                              "nbf", string (seconds + 6L)
+                              "nonce", "\"other\""
+                              "sub", "\"\"" ] do
+                            let altered = original.DeepClone()
+                            altered[field] <- System.Text.Json.Nodes.JsonNode.Parse value
+                            let! invalid = verify (altered.ToJsonString())
+                            Expect.isError invalid ("invalid " + field)
 
-                    use other = RSA.Create 2048
+                        use other = RSA.Create 2048
+                        let body = original.ToJsonString()
+                        let! wrongSignature = verifyIdentity jwks "oaiapp_test" None now (sign other body)
+                        Expect.isError wrongSignature "wrong signing key"
 
-                    Expect.isError
-                        (verifyIdentity jwks "oaiapp_test" (Some "nonce") now (sign other (original.ToJsonString())))
-                        "wrong signing key"
+                        let! duplicated = verify (body.Replace("\"sub\":", "\"sub\":\"duplicate\",\"sub\":"))
+                        Expect.isError duplicated "duplicate claim"
 
-                    Expect.isError
-                        (verify (original.ToJsonString().Replace("\"sub\":", "\"sub\":\"duplicate\",\"sub\":")))
-                        "duplicate claim"
+                        let! unsigned =
+                            verifyIdentity
+                                jwks
+                                "oaiapp_test"
+                                None
+                                now
+                                ("eyJhbGciOiJub25lIn0." + base64 (Utf8.encode body) + ".")
 
-                    Expect.isError
-                        (verifyIdentity
-                            jwks
-                            "oaiapp_test"
-                            (Some "nonce")
-                            now
-                            ("eyJhbGciOiJub25lIn0." + base64 (Utf8.encode (original.ToJsonString())) + "."))
-                        "unsigned token"
+                        Expect.isError unsigned "unsigned token"
+                    }
+                testCaseTask "OIDC accepts ES256 and rejects ambiguous or ineligible signing keys"
+                <| fun () ->
+                    task {
+                        use ec = ECDsa.Create ECCurve.NamedCurves.nistP256
+                        let point = ec.ExportParameters(false).Q
+
+                        let key =
+                            {| kty = "EC"
+                               kid = "ec"
+                               alg = "ES256"
+                               ``use`` = "sig"
+                               crv = "P-256"
+                               x = base64 (nonNull point.X)
+                               y = base64 (nonNull point.Y) |}
+
+                        let keySet values =
+                            JsonSerializer.Serialize {| keys = values |} |> objectOf
+
+                        let now = DateTimeOffset.UtcNow
+
+                        let payload =
+                            claims (now.ToUnixTimeSeconds()) |> _.ToJsonString() |> Utf8.encode |> base64
+
+                        let verify jwks header =
+                            let input = base64 (Utf8.encode header) + "." + payload
+                            let signature = ec.SignData(Utf8.encode input, HashAlgorithmName.SHA256)
+                            verifyIdentity jwks "oaiapp_test" (Some "nonce") now (input + "." + base64 signature)
+
+                        let header = """{"alg":"ES256","kid":"ec"}"""
+                        let! verified = verify (keySet [ key ]) header
+                        Expect.isOk verified "P-256 verifies an ES256 signature"
+                        let! ambiguous = verify (keySet [ key; key ]) header
+                        Expect.isError ambiguous "duplicate key IDs are ambiguous"
+                        let! critical = verify (keySet [ key ]) """{"alg":"ES256","kid":"ec","crit":null}"""
+                        Expect.isError critical "any crit member is unsupported"
+                        let! misuse = verify (keySet [ {| key with ``use`` = "enc" |} ]) header
+                        Expect.isError misuse "an encryption key cannot sign"
+                        let! mismatch = verify (keySet [ {| key with alg = "ES384" |} ]) header
+                        Expect.isError mismatch "the key algorithm must match the token"
+                        let! malformed = verify (objectOf """{"keys":[false]}""") header
+                        Expect.isError malformed "malformed JWKS returns a refusal"
+
+                        use small = RSA.Create 1024
+
+                        let! weak =
+                            verifyIdentity
+                                (keys small)
+                                "oaiapp_test"
+                                None
+                                now
+                                (sign small ((claims (now.ToUnixTimeSeconds())).ToJsonString()))
+
+                        Expect.isError weak "RSA keys must be at least 2,048 bits"
+                    }
                 testCaseTask "missing plan consent retains identity but cannot authorize inference"
                 <| fun () ->
                     task {
@@ -548,90 +605,13 @@ let private unitTests =
                                         saved.clientId
                                         "round trip"
 
-                                    if not (OperatingSystem.IsWindows()) then
-                                        Expect.equal
-                                            (File.GetUnixFileMode path)
-                                            (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
-                                            "owner-only file"
+                                    Expect.equal
+                                        (File.GetUnixFileMode path)
+                                        (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                        "owner-only file"
 
                                     ChatGptCredentials.writeText path """{"auth_mode":"chatgpt","tokens":{}}"""
                                     return rejection (fun () -> ChatGptCredentials.read path |> ignore)
-                                })
-
-                    }
-                testCaseTask "Windows credentials block inherited readers and reject unsafe files and directories"
-                <| fun () ->
-                    task {
-                        if not (OperatingSystem.IsWindows()) then
-                            skiptest "Windows ACL contract"
-
-                        do!
-                            withFileAsync (fun path ->
-                                task {
-                                    let parent = DirectoryInfo(Path.GetDirectoryName path |> nonNull)
-                                    let everyone = SecurityIdentifier(WellKnownSidType.WorldSid, null)
-                                    let directoryAcl = parent.GetAccessControl()
-
-                                    directoryAcl.AddAccessRule(
-                                        FileSystemAccessRule(
-                                            everyone,
-                                            FileSystemRights.ReadAndExecute,
-                                            InheritanceFlags.ObjectInherit ||| InheritanceFlags.ContainerInherit,
-                                            PropagationFlags.None,
-                                            AccessControlType.Allow
-                                        )
-                                    )
-
-                                    parent.SetAccessControl directoryAcl
-                                    let saved = registration (DateTimeOffset.UtcNow.AddHours 1.)
-
-                                    for access in [ "first"; "replacement" ] do
-                                        let value =
-                                            { saved with
-                                                tokens =
-                                                    saved.tokens
-                                                    |> Option.map (fun token -> { token with accessToken = access }) }
-
-                                        ChatGptCredentials.write path value
-                                        Expect.equal (ChatGptCredentials.read path) (Some value) "private round trip"
-                                        let acl = FileInfo(path).GetAccessControl()
-                                        Expect.isTrue acl.AreAccessRulesProtected "inheritance disabled at creation"
-                                        use identity = WindowsIdentity.GetCurrent()
-
-                                        let rules =
-                                            acl.GetAccessRules(true, true, typeof<SecurityIdentifier>)
-                                            |> Seq.cast<FileSystemAccessRule>
-                                            |> Seq.toList
-
-                                        Expect.equal rules.Length 1 "only the account has a grant"
-
-                                        Expect.equal
-                                            rules.Head.IdentityReference
-                                            (identity.User |> nonNull :> IdentityReference)
-                                            "owner grant"
-
-                                    let! awaited14 = ChatGptCredentials.acquire path CancellationToken.None |> run
-                                    use held = awaited14
-
-                                    Expect.isTrue
-                                        (held.GetAccessControl().AreAccessRulesProtected)
-                                        "lock created privately"
-
-                                    let exposed = FileInfo(path).GetAccessControl()
-
-                                    exposed.AddAccessRule(
-                                        FileSystemAccessRule(everyone, FileSystemRights.Read, AccessControlType.Allow)
-                                    )
-
-                                    FileInfo(path).SetAccessControl exposed
-                                    rejection (fun () -> ChatGptCredentials.read path |> ignore)
-
-                                    directoryAcl.AddAccessRule(
-                                        FileSystemAccessRule(everyone, FileSystemRights.Write, AccessControlType.Allow)
-                                    )
-
-                                    parent.SetAccessControl directoryAcl
-                                    return rejection (fun () -> ChatGptCredentials.write path saved)
                                 })
 
                     }
@@ -769,7 +749,7 @@ let private unitTests =
                         let config =
                             JsonSerializer.Serialize
                                 {| model =
-                                    {| kind = "openai-chatgpt"
+                                    {| kind = "chatgpt"
                                        model = "test"
                                        base_url = endpoint |} |}
 

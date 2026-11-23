@@ -45,6 +45,10 @@ type ToolContext =
         directory: string
         /// The Session's storage directory, where task outputs and saved files live.
         sessionDirectory: string
+        /// The resolved path from the permission decision, when the host admitted a path target.
+        reviewedPath: string option
+        /// Publishes adapter state while the Session and issuing turn are active.
+        commitObservation: (unit -> unit) -> unit
         /// Appends to the task's output file, which clients and the model can read while it runs.
         write: string -> unit
         /// Saves bytes under the Session directory and returns their reference, for images and attachments.
@@ -56,8 +60,8 @@ type ToolAdapter =
         spec: ToolSpec
         source: string
         kind: ToolKind
-        /// How long a step waits for the result before the call continues in the background.
-        inlineWait: TimeSpan
+        /// How long the final tool batch waits for the result before the call continues in the background.
+        inlineWait: string -> TimeSpan
         /// What the call acts on, for permission decisions.
         target: ToolScope -> string -> Result<Target, string>
         run: ToolContext -> string -> CancellationToken -> Task<Outcome>
@@ -78,6 +82,18 @@ type ClassifyRequest =
 type Classifier = ClassifyRequest -> CancellationToken -> Task<Result<Verdict * Usage, string>>
 
 [<RequireQualifiedAccess>]
+type HookEvent =
+    | SessionStart of session: SessionId * workdir: string
+    | PreToolUse of session: SessionId * workdir: string * call: ToolCall
+    | PostToolUse of session: SessionId * workdir: string * call: ToolCall * outcome: Outcome
+    | Stop of session: SessionId * workdir: string * text: string
+
+[<RequireQualifiedAccess>]
+type HookOutcome =
+    | Continue of feedback: string option
+    | Block of reason: string
+
+[<RequireQualifiedAccess>]
 type Event =
     | MessageAppended of StoredMessage
     | Delta of SessionId * reasoning: bool * text: string
@@ -91,11 +107,13 @@ type HostConfig =
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
         instructions: Session -> string
+        hooks: HookEvent -> CancellationToken -> Task<HookOutcome>
+        permissionScope: Scope -> Result<Scope, string>
         rules: unit -> Rules
         classifier: Classifier option
         contextWindow: Settings -> int64
         reservedOutput: int64
-        /// Concurrent running tasks in this host; further tasks wait as Pending.
+        /// Concurrent leaf tool tasks in this host; further leaf tasks wait as Pending.
         maxTasks: int
         /// Child agent depth below a root Session.
         maxDepth: int
@@ -106,9 +124,8 @@ type HostConfig =
         clock: unit -> DateTimeOffset
         /// The user's home directory, for `~/` permission patterns.
         home: string
-        /// The name recorded beside each root this host claims, so other hosts can name the owner.
-        holder: string option
         publish: Event -> unit
+        onSessionCleared: SessionId -> unit
     }
 
 module HostConfig =
@@ -116,6 +133,8 @@ module HostConfig =
         { model = model
           tools = tools
           instructions = fun _ -> ""
+          hooks = fun _ _ -> Task.FromResult(HookOutcome.Continue None)
+          permissionScope = Ok
           rules = fun () -> Permissions.empty
           classifier = None
           contextWindow = fun _ -> 200_000L
@@ -127,5 +146,5 @@ module HostConfig =
           classifierTimeout = TimeSpan.FromSeconds 30.
           clock = fun () -> DateTimeOffset.UtcNow
           home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
-          holder = None
-          publish = ignore }
+          publish = ignore
+          onSessionCleared = ignore }

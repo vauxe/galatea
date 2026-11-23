@@ -336,6 +336,7 @@ module ClientChrome =
             match session with
             | Some value -> Some value.binding.model
             | None -> conversation.model
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
             |> Option.map (singleLine >> abbreviate (min 18 (max 8 (columns / 4))))
 
         let effortText =
@@ -347,7 +348,6 @@ module ClientChrome =
         let sessionBadge =
             match session with
             | Some value when value.state = SessionRunState.Closed -> Some(StatusRole.Secondary, "Closed")
-            | Some value when value.owner_host.IsSome -> Some(StatusRole.Secondary, "Read-only")
             | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
             | _ -> None
 

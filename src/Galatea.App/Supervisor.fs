@@ -1,4 +1,4 @@
-namespace Galatea.App
+namespace Galatea.App.Transport
 
 open System
 open System.ComponentModel
@@ -8,7 +8,6 @@ open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
-open Galatea.App.Transport
 
 /// The background host of an application data directory. An interactive launch starts it when no shared host is
 /// running; it outlives the terminal and exits after a period without clients or active Sessions.
@@ -31,44 +30,30 @@ module internal Supervisor =
                     Win32Exception(Marshal.GetLastPInvokeError(), $"Cannot redirect file descriptor %d{destination}.")
                 )
 
-    let private sharedHost directory =
-        BackendDiscovery.list directory
-        |> Result.map (
-            List.tryPick (function
-                | HostRecord.Shared endpoint -> Some endpoint
-                | HostRecord.Standalone _ -> None)
-        )
-
     /// Leaves the launching terminal: a new Unix session receives no hangup when the terminal closes, and
     /// diagnostics go to the private log instead of the closed standard streams.
     let detach directory =
         let path = BackendDiscovery.supervisorLog directory
 
         let log =
-            if OperatingSystem.IsWindows() then
-                new StreamWriter(
-                    new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read),
-                    AutoFlush = true
-                )
-            else
-                Native.setsid () |> ignore
-                use input = File.OpenHandle("/dev/null", FileMode.Open, FileAccess.Read)
+            Native.setsid () |> ignore
+            use input = File.OpenHandle("/dev/null", FileMode.Open, FileAccess.Read)
 
-                use output =
-                    File.OpenHandle(path, FileMode.Create, FileAccess.Write, FileShare.Read)
+            use output =
+                File.OpenHandle(path, FileMode.Create, FileAccess.Write, FileShare.Read)
 
-                Native.redirect input 0
-                Native.redirect output 1
-                Native.redirect output 2
+            Native.redirect input 0
+            Native.redirect output 1
+            Native.redirect output 2
 
-                // Managed and native writes share the descriptor's file offset.
-                new StreamWriter(Console.OpenStandardOutput(), AutoFlush = true)
+            // Managed and native writes share the descriptor's file offset.
+            new StreamWriter(Console.OpenStandardOutput(), AutoFlush = true)
 
         let writer = TextWriter.Synchronized log
         Console.SetOut writer
         Console.SetError writer
 
-    let private launch () =
+    let private launch directory =
         let executable =
             Environment.ProcessPath |> Option.ofObj |> Option.defaultValue "dotnet"
 
@@ -77,10 +62,11 @@ module internal Supervisor =
 
         // A framework-dependent run names the application assembly; an apphost is the application itself.
         if String.Equals(Path.GetFileNameWithoutExtension executable, "dotnet", StringComparison.OrdinalIgnoreCase) then
-            info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
+            info.ArgumentList.Add(typeof<ClientTransport>.Assembly.Location)
 
         info.ArgumentList.Add "host"
         info.ArgumentList.Add "--background"
+        info.Environment["GALATEA_HOME"] <- directory
         info.RedirectStandardInput <- true
         info.RedirectStandardOutput <- true
         info.RedirectStandardError <- true
@@ -105,27 +91,27 @@ module internal Supervisor =
             false
         | Error detail -> detail = BackendDiscovery.supervisorBusy
 
-    /// The running shared host's endpoint, starting the background host when none runs.
+    /// The running shared host's socket path, starting the background host when none runs.
     let ensure directory (cancellation: CancellationToken) =
         task {
-            match sharedHost directory with
+            match BackendDiscovery.running directory with
             | Error detail -> return Error detail
-            | Ok(Some endpoint) -> return Ok endpoint
+            | Ok(Some path) -> return Ok path
             | Ok None ->
-                use child = launch ()
+                use child = launch directory
                 use _stdout = child.StandardOutput
                 use stderr = child.StandardError
                 let errors = stderr.ReadToEndAsync cancellation
-                let deadline = DateTimeOffset.UtcNow + startupLimit
+                let elapsed = Stopwatch.StartNew()
                 let mutable outcome = None
 
                 while outcome.IsNone do
                     cancellation.ThrowIfCancellationRequested()
 
-                    match sharedHost directory with
+                    match BackendDiscovery.running directory with
                     | Error detail -> outcome <- Some(Error detail)
-                    | Ok(Some endpoint) -> outcome <- Some(Ok endpoint)
-                    | Ok None when DateTimeOffset.UtcNow > deadline ->
+                    | Ok(Some path) -> outcome <- Some(Ok path)
+                    | Ok None when elapsed.Elapsed > startupLimit ->
                         outcome <- Some(Error "The background host did not start within 60 seconds.")
                     | Ok None when child.HasExited ->
                         let! diagnostics = errors
@@ -143,12 +129,16 @@ module internal Supervisor =
                                     |> Option.defaultValue $"it exited with code %d{child.ExitCode}"
 
                             outcome <- Some(Error("The background host did not start: " + detail))
-                    // A child that lost the supervisor lock to a concurrent launch exits; the winner publishes its
-                    // record once it listens, after loading configuration and starting its tools.
+                    // A child that lost the supervisor lock to a concurrent launch exits; the winner starts
+                    // listening, after loading configuration and starting its tools.
                     | Ok None -> do! Task.Delay(100, cancellation)
 
                 return outcome.Value
         }
 
-    /// The running shared host's endpoint, if any.
-    let running directory = sharedHost directory
+    /// The running shared host's socket path.
+    let running directory =
+        BackendDiscovery.running directory
+        |> Result.bind (function
+            | Some path -> Ok path
+            | None -> Error "No background host is running.")

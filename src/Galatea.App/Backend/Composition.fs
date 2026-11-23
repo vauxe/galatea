@@ -14,9 +14,10 @@ type internal Services =
     {
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
+        hooks: HookEvent -> CancellationToken -> Task<HookOutcome>
+        onSessionCleared: SessionId -> unit
         /// Optional components that did not start, reported when clients attach.
         notices: string list
-        forgetSession: SessionId -> unit
         close: unit -> Task
     }
 
@@ -28,15 +29,6 @@ module internal Composition =
     /// Reads a file stored under a Session directory, for attachments and images in model requests.
     let private sessionFiles directory (SessionId session) (FileRef file) =
         File.ReadAllBytes(Path.Combine(Config.storeDirectory directory, "sessions", session, file))
-
-    /// Shell runs on the host unless a Docker Sandbox is configured; permission rules govern both.
-    let private shellBackend directory (config: HostConfiguration) =
-        match config.sandbox with
-        | None -> Ok ShellBackend.Host
-        | Some sandbox ->
-            DockerSandbox.activate directory sandbox
-            |> Result.map ShellBackend.DockerSandbox
-            |> Result.mapError _.Message
 
     let private imageExtension mediaType =
         match mediaType with
@@ -67,41 +59,50 @@ module internal Composition =
             let saved = context.save name image.bytes
             [ Part.Text(describeImage path image); Part.Image(saved, image.mediaType) ])
 
-    let readFile =
-        FileTools.read BackendContent.maximumImageBytes (fun bytes -> ContentMedia.detect bytes None) readImage
+    let readFile tracker =
+        FileTools.read tracker BackendContent.maximumImageBytes (fun bytes -> ContentMedia.detect bytes None) readImage
+
+    let private unconfigured _ : ModelAdapter =
+        { stream =
+            fun _ _ _ ->
+                Task.FromResult(
+                    Error
+                        { kind = ProviderErrorKind.Authentication
+                          message =
+                            "No model is configured. Open /config or edit config.json to choose a provider and model, then restart Galatea."
+                          started = false
+                          retryAfter = None }
+                ) }
 
     let services: ServiceFactory =
         fun directory config cancellation ->
             task {
-                match shellBackend directory config with
+                match Sandbox.require directory with
                 | Error message -> return Error message
                 | Ok shell ->
                     let options =
-                        { shell = Some shell
+                        { shell = shell
                           fileRead = readFile
                           prepareImage =
                             ImagePreparation.tryPrepareHigh
                             >> Result.map (fun image -> image.mediaType, image.bytes)
                           mcp = config.mcp
-                          skillDirectories = [ Path.Combine(directory, "skills") ]
-                          pluginsDirectory = Path.Combine(directory, "plugins")
-                          plugins = config.plugins }
+                          skillDirectories = [ Path.Combine(directory, "skills") ] }
 
                     let! toolSet = ToolSet.create options cancellation
 
                     return
                         toolSet
                         |> Result.map (fun toolSet ->
-                            let scope = new ProviderScope(config.model, sessionFiles directory)
+                            let model =
+                                match config.model with
+                                | Some configured -> ProviderScope(configured, sessionFiles directory).Adapter
+                                | None -> unconfigured
 
-                            { model = scope.Adapter
+                            { model = model
                               tools = toolSet.tools
+                              hooks = HookRunner.create config.hooks
+                              onSessionCleared = toolSet.onSessionCleared
                               notices = toolSet.notices
-                              forgetSession = scope.ForgetSession
-                              close =
-                                fun () ->
-                                    task {
-                                        use _scope = scope
-                                        do! toolSet.close ()
-                                    } })
+                              close = toolSet.close })
             }

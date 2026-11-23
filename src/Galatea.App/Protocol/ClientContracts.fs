@@ -84,6 +84,41 @@ module internal RequestChecks =
         | _ -> Error(path + " must be text or null.")
 
 
+type HostTaskStatus =
+    { task_id: string
+      name: string
+      state: string
+      elapsed_ms: int64 option }
+
+type HostSessionStatus =
+    { session: string
+      selector: string
+      parent: string option
+      title: string option
+      workdir: string
+      model: string
+      state: SessionRunState
+      stepping: bool
+      turn_steps: int
+      consecutive_tool_failures: int
+      tokens_charged: int64
+      budget_limit: int64 option
+      last_activity: int64
+      tasks: HostTaskStatus list }
+
+type HostStatusSnapshot =
+    { instance: string
+      pid: int
+      uptime_ms: int64
+      connected_clients: int
+      db_bytes: int64
+      wal_bytes: int64
+      sessions_dir_bytes: int64
+      leaf_tasks_running: int
+      leaf_tasks_pending: int
+      leaf_tasks_limit: int
+      sessions: HostSessionStatus list }
+
 /// Stable filters for an authorized, paged Session listing.
 type SessionsQuery =
     { session_id: string option

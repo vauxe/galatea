@@ -23,11 +23,9 @@
     <Compile Include="ProjectConfigurationTests.fs" />
     <Compile Include="ChatGptAuthTests.fs" />
     <Compile Include="ProviderAdapterTests.fs" />
+    <Compile Include="HookRunnerTests.fs" />
     <Compile Include="ImagePreparationTests.fs" />
-    <Compile Include="OwnedProcessTests.fs" />
-    <Compile Include="DockerSandboxTests.fs" />
     <Compile Include="ToolAdapterTests.fs" />
-    <Compile Include="AgentPluginsTests.fs" />
     <Compile Include="McpHttpTests.fs" />
     <Compile Include="MaintenanceTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
@@ -35,13 +33,14 @@
     <Compile Include="ReplyDecodingTests.fs" />
     <Compile Include="ProtocolSchemaTests.fs" />
     <Compile Include="InProcessTransportTests.fs" />
-    <Compile Include="HttpInputTests.fs" />
+    <Compile Include="SocketInputTests.fs" />
     <Compile Include="ClientLayoutStateTests.fs" />
     <Compile Include="ClientReaderStateTests.fs" />
     <Compile Include="ClientHistoryStateTests.fs" />
     <Compile Include="ClientRequestStateTests.fs" />
     <Compile Include="ClientAdmissionTests.fs" />
     <Compile Include="TuiTests.fs" />
+    <Compile Include="MockProviderServer.fs" />
     <Compile Include="HostProcessTests.fs" />
     <Compile Include="ClientSettingsTests.fs" />
     <Compile Include="ClientPreferencesTests.fs" />
@@ -52,7 +51,7 @@
     <Compile Include="ToolPresentationTests.fs" />
     <Compile Include="ClientConnectionFixture.fs" />
     <Compile Include="BackendDiscoveryTests.fs" />
-    <Compile Include="HttpClientConnectionTests.fs" />
+    <Compile Include="SocketClientConnectionTests.fs" />
     <Compile Include="ScriptClientTests.fs" />
     <Compile Include="TerminalInteractionTests.fs" />
     <Compile Include="ClientPathPickerTests.fs" />

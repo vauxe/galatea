@@ -9,30 +9,28 @@ This document defines how the terminal client and scripts talk to a host.
 |---|---|
 | in-process client | Shared request and notification values, passed directly. |
 | script standard input and output | Plain text lines or JSONL requests in; JSONL out. |
-| attached client | JSON requests over loopback HTTP and an NDJSON event stream, authorized by the host's access key. |
+| attached client | Requests and notifications as UTF-8 NDJSON over one user-private Unix socket. |
 
-Plain text input maps to a message. The meanings of requests and notifications do not depend on the transport.
+The script client subscribes to its generated root selector before sending the first plain text message. Structured scripts send `subscribe` explicitly for live Session detail.
 Several clients can display and operate one Session. The host orders accepted input by commit; a second window never creates a second loop.
 Drafts, selection, and reading position stay local to each client.
 
 ## Synchronization
 
 The protocol carries the agent core's records: Session snapshots, stored messages, and tasks. Clients derive what they display from them.
-On connection the host sends `host` metadata, then a `session` snapshot for every Session and any `startup_notice` notifications.
-An HTTP attachment succeeds after the client decodes the first nonblank event stream line as `host` metadata. If the greeting is invalid, run `galatea stop` and start Galatea again.
+On connection the host sends `host` metadata, then a `session` snapshot for each open Session and any `startup_notice` notifications.
+Attachment succeeds when the first nonblank line decodes as `host` metadata. The host queues the initial snapshots before registering the connection for live notifications.
 Clients apply snapshots in arrival order and keep each startup notice by its host instance and index across reconnects.
 
-Every stored message arrives as a `message` notification and every task change as a `task` notification, so a connected client holds the conversation as it grows.
+Every connection starts unsubscribed and may subscribe to one Session. Only subscribers receive its stored `message` records, `task` changes, and provisional `delta` text. The terminal client subscribes to the selected conversation or draft and restores that subscription after reconnecting. Clients can list archived Sessions using the paged `sessions` request with `include_ended`.
 Messages are identified by ID and change only when queued input joins the path, which resends it with its `parent`.
 The path is the walk through `parent` links from its newest message; `sequence` orders arrival, not the path, because queued input keeps its arrival sequence.
 A snapshot's `head` names the newest message on the active path. When the head is a message the client has not read, the client reads history after the newest message it holds, paging until it reaches the head; this repairs a reconnect or a missed notification.
 When the head moves back to a message the client holds that a held message follows, the path was rewound: the client reloads the conversation, keeps local drafts, and drops provisional output. A branch that a rewind abandoned while the client was away leaves the path once the newer branch is read.
 
-Live notifications go to every connected client; receipts and query results go only to the requester.
+The host sends `host`, `startup_notice`, `quitting`, and live `session` snapshots to all connected clients. Other receipts and query results go to the requester.
 A `delta` is provisional text of the model step that follows message `after`; the stored assistant message replaces it without duplication, and deltas can be lost on disconnection.
-A slow client is disconnected rather than blocking work.
-
-A Session that another live host runs carries `owner_host`. Its snapshot is current when read; this host does not stream the other host's changes.
+The host disconnects a slow client when its output queue fills or a write times out.
 
 ## Requests
 
@@ -41,6 +39,9 @@ Every request receives one answer: its result or a correlated `problem`. An unex
 
 | kind | purpose | answer |
 |---|---|---|
+| `subscribe` | Select one Session's live detail stream or unsubscribe. | `subscribed` |
+| `host_status` | Read current host, Session, and unfinished task facts. | `host_status` |
+| `delete_session` | Delete a Session and its descendants. | `deleted` |
 | `message` | Add user text and attachments to a Session, creating a root Session when the selector is new. | `accepted` |
 | `answer` | Answer a permission prompt. | `accepted` |
 | `control` | Change a Session; see [Controls](#controls). | `accepted` |
@@ -49,6 +50,26 @@ Every request receives one answer: its result or a correlated `problem`. An unex
 | `history` | Read conversation pages, record text, or an input draft. | `history` |
 | `settings` | Read or edit saved defaults, or inspect capabilities. | `settings` or `capabilities` |
 | `quit_agent` | Stop the host and all its Sessions. | `quitting` |
+
+### Subscriptions
+
+Send `session_id` as a stored Session ID or as a root selector. For a selector, the host can derive the canonical ID before the first message creates the Session. An omitted or null `session_id` unsubscribes. The `subscribed` reply carries the canonical `session_id` when set. The new subscription takes effect when the host queues the reply, before it processes the next ordinary request on this connection.
+
+```json
+{"kind":"subscribe","id":"s1","session_id":"main"}
+{"kind":"subscribe","id":"s2","session_id":null}
+```
+
+### Host status and deletion
+
+`host_status` takes only a request ID. Its `status` object contains the host instance and PID, uptime in milliseconds, connected client count, byte counts for the database, WAL and Session files, and running, pending and configured leaf slots. Each open Session row gives its canonical ID, selector, parent, title, working directory, model, run state, stepping flag, turn steps, consecutive tool failures, token spend, budget and last activity as Unix milliseconds. It includes unfinished tasks with their IDs, names, states and elapsed milliseconds when a start time exists. The host omits absent optional fields.
+
+`delete_session` takes a `session_id` containing a canonical ID or root selector and an optional boolean `force` that defaults to false. The host refuses an open or active subtree unless forced. A `deleted` reply carries the canonical `session_id` and `deleted_count`, including the target and all descendants. See [Session lifecycle](agent.md#loop).
+
+```json
+{"kind":"host_status","id":"status-1"}
+{"kind":"delete_session","id":"delete-1","session_id":"main","force":true}
+```
 
 ### Messages
 
@@ -82,7 +103,6 @@ A refusal leaves the client's draft intact. Acceptance does not prove that the m
 ```
 
 The `input_draft` history view returns a user input's text, so a client can restore the draft after a rewind is accepted.
-Requests that need the Session to run in this host are refused for a Session another host runs.
 
 ### Permission prompts and questions
 
@@ -111,7 +131,10 @@ Other permission replies are refused and leave the prompt open. Ordinary message
 | `delta` | Provisional `text` of the step that follows message `after`. The boolean `reasoning` marks visible reasoning. |
 | `accepted` | Input or a control committed: `session`, `input` (the history entry), and `sequence`. |
 | `problem` | A refusal, failure, or host problem in the `problem` object. Its optional `id` correlates it with a request. |
-| `quitting` | Shutdown was requested; cleanup can still be running. |
+| `quitting` | Shutdown was requested. The request ID identifies its requester and cleanup can still be running. |
+| `subscribed` | The subscription request `id` and optional canonical `session_id`. |
+| `host_status` | A request `id` and the `status` snapshot. |
+| `deleted` | A request `id`, canonical `session_id`, and `deleted_count`. |
 | `sessions`, `history`, `settings`, `capabilities` | Query results with a request `id` and typed `items`. |
 | `renamed` | The renamed `session` and the request `id`. |
 
@@ -120,7 +143,7 @@ Every `problem` carries `code`; clients branch on it and show `text` to people.
 | code | meaning |
 |---|---|
 | `invalid_request` | The request could not be decoded or failed validation. |
-| `refused` | The host declined it because of current state, ownership, or a rule. |
+| `refused` | The host declined it because of current state or a rule. |
 | `too_large` | A request or reply exceeds a size limit. |
 | `unavailable` | The host is stopping, the request did not arrive in time, or a model retry is pending. |
 | `internal` | An unexpected host fault; the host keeps serving other requests. |
@@ -129,7 +152,7 @@ Every `problem` carries `code`; clients branch on it and show `text` to people.
 Both sides decode JSON strictly and refuse unknown members.
 
 Host messages omit absent members and never contain `null`; a member the host always writes is required.
-Requests accept `null` only where documented: settings edits and `bind` `reasoning_effort`.
+Requests accept `null` only where documented, including subscription targets, settings edits, and `bind` `reasoning_effort`.
 
 ### Session snapshots
 
@@ -142,8 +165,7 @@ Requests accept `null` only where documented: settings edits and `bind` `reasoni
 | `question` | The open permission prompt, when any. |
 | `root`, `budget_limit`, `tokens_charged` | The root Session, which owns the budget, the budget, and recorded spend. A root's spend includes its children; a child's remaining budget is its root's limit less its root's spend. |
 | `head` | The newest message on the active path, absent before the first message. |
-| `context` | Estimated input tokens and the context window. The estimate uses the instruction length last prepared for the working directory. |
-| `owner_host` | Another live host that runs this Session; absent when this host runs it or nobody does. |
+| `context` | The context window and optional `estimated_tokens`. Live snapshots and queries for one `session_id` estimate input tokens using the active path and the instruction length last prepared for the working directory. Handshake and list snapshots omit the estimate. |
 | `instance` | The publishing host. |
 
 Each Session list entry carries a `snapshot`, `activity` text, a `priority` (0 needs attention, 1 runs, 2 rests), and `last_activity`.
@@ -182,9 +204,9 @@ The protocol has no file-browsing operations. A client runs on the same machine 
 
 ## Settings
 
-A settings read returns saved defaults, effective settings, optional project defaults for a `workdir`, and the saved configuration version.
+A settings read returns optional `saved` and `effective` provider settings, optional project defaults for a `workdir`, and the saved configuration version. A missing provider is omitted.
 An edit names that version; omitted fields stay unchanged and `null` removes a saved value. The complete candidate is validated before an atomic replacement. Saved defaults apply after a restart.
-When the saved file omits `model`, Settings shows the stub defaults and creates the model section on a model edit. Host startup requires a model section.
+`values.kind` accepts `anthropic`, `openai`, `openai-compat`, and `chatgpt`. Setting a kind creates the model object when absent and fills in the provider defaults. Other model edits require a configured kind. Setting `kind` to `null` clears the model object when the batch has no other non-null values.
 Capability inspection lists the tools a Session can select from the configured adapters and core built-ins.
 Each entry has a unique tool `name`, a `description`, a `source`, and a boolean `selected` that reflects the Session binding.
 Descriptions come from the tool definition and are limited to 1,024 UTF-8 bytes. MCP tools identify their configured server by name.
@@ -193,5 +215,6 @@ Inspection never invokes a tool or a model and never exposes credentials.
 ## Local access
 
 All connected clients act for the same user and can inspect every Session in the store. Session IDs route requests; they are not user identities.
-Attached clients authenticate with the access key from the host's private registry record; in-process clients need no transport credential.
-Request bodies must arrive within 10 seconds; transports and script decoders bound bodies and lines before reading them.
+The operating system enforces access to the owner-only socket and data directory. In-process clients pass typed values directly.
+Each socket line is limited to 1 MiB before decoding. Blank lines are ignored. An invalid request object receives a `problem` carrying its request ID when one can be decoded. The host closes a connection after invalid UTF-8 or an oversized frame.
+Ordinary requests execute in order per connection. `quit_agent` can interrupt pending work and sends `quitting` before closing the connection.

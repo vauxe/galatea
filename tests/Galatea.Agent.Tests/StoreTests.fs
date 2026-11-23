@@ -33,6 +33,15 @@ let private withDirectory (body: string -> unit) =
     finally
         cleanDirectory directory
 
+let private invalidateBody directory (MessageId id) =
+    let database = Path.Combine(directory, "agent.sqlite")
+    use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
+    connection.Open()
+    use command = connection.CreateCommand()
+    command.CommandText <- "UPDATE messages SET body = 'invalid JSON' WHERE id = @id;"
+    command.Parameters.AddWithValue("@id", id) |> ignore
+    command.ExecuteNonQuery() |> ignore
+
 let private user text =
     MessageBody.Input(Source.User, [ Part.Text text ])
 
@@ -70,7 +79,106 @@ let tests =
         "store"
         [ testList
               "integration"
-              [ testCase "appended messages form the active path and round-trip every body"
+              [ testCaseTask "WAL readers hold a snapshot while the same Store commits writes"
+                <| fun () ->
+                    task {
+                        let directory = temporaryDirectory ()
+                        let timeout = TimeSpan.FromSeconds 5.
+
+                        let reading =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let resume =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        try
+                            use store = Store.Open directory
+                            let session = created store (settings, None, None, now, None)
+                            let first = store.Append(session.id, user "first", now).message
+
+                            let reader =
+                                Task.Run(fun () ->
+                                    store.SearchMessages(
+                                        (fun _ -> true),
+                                        (fun message ->
+                                            reading.TrySetResult() |> ignore
+                                            resume.Task.WaitAsync(timeout + timeout).GetAwaiter().GetResult()
+                                            Some message.id),
+                                        10
+                                    ))
+
+                            try
+                                do! reading.Task.WaitAsync timeout
+
+                                let writer =
+                                    Task.Run(fun () ->
+                                        let next = store.Append(session.id, user "next", now.AddSeconds 1.).message
+                                        let pending = store.CreateTask(session.id, call "next", TaskState.Pending)
+                                        next, pending)
+
+                                let! next, pending = writer.WaitAsync timeout
+                                resume.SetResult()
+                                let! held, more = reader.WaitAsync timeout
+
+                                Expect.equal
+                                    (held |> List.map (fun (_, _, id) -> id))
+                                    [ first.id ]
+                                    "the held snapshot is stable"
+
+                                Expect.isFalse more "the held snapshot has only one message"
+
+                                let summary = store.ObserveSummaries() |> List.exactlyOne
+                                Expect.equal summary.session.head (Some next.id) "a new metadata read sees the append"
+                                Expect.equal summary.unfinishedTasks [ pending ] "a new metadata read sees the task"
+
+                                let hits, _ =
+                                    store.SearchMessages((fun _ -> true), (fun message -> Some message.id), 10)
+
+                                Expect.equal
+                                    (hits |> List.map (fun (_, _, id) -> id))
+                                    [ next.id; first.id ]
+                                    "a new search sees the append"
+                            finally
+                                resume.TrySetResult() |> ignore
+                        finally
+                            cleanDirectory directory
+                    }
+
+                testCase "only unfinished tasks in open Sessions keep the host busy"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+
+                        let model _ : ModelAdapter = failtest "no model request is expected"
+                        use host = new Host(store, HostConfig.defaults model [])
+                        let root = host.CreateSession settings |> Result.defaultWith failtest
+                        let child = created store (settings, Some root.id, None, now, None)
+                        let closed = created store (settings, Some root.id, None, now, None)
+
+                        store.CloseSessions [ closed.id ]
+                        store.CreateTask(closed.id, call "closed", TaskState.Pending) |> ignore
+                        let doneState = TaskState.Done(Outcome.Returned [])
+                        store.CreateTask(root.id, call "done", doneState) |> ignore
+
+                        Expect.isFalse (store.HasUnfinishedTasks()) "closed and done tasks are ignored"
+                        Expect.isFalse (host.Busy()) "the host ignores those tasks"
+
+                        let task = store.CreateTask(child.id, call "child", TaskState.Pending)
+
+                        for state in
+                            [ TaskState.Pending
+                              TaskState.Running
+                              TaskState.WaitingForPermission child.settings.directory
+                              TaskState.WaitingForAnswer ] do
+                            store.SetTaskState(task.id, state, now) |> ignore
+                            Expect.isTrue (store.HasUnfinishedTasks()) "the child has unfinished work"
+                            Expect.isTrue (host.Busy()) ("the host is busy for " + string<TaskState> state)
+
+                        store.SetTaskState(task.id, doneState, now) |> ignore
+                        Expect.isFalse (store.HasUnfinishedTasks()) "settled tasks are ignored"
+                        Expect.isFalse (host.Busy()) "the host is idle after settlement")
+
+                testCase "appended messages form the active path and round-trip every body"
                 <| fun () ->
                     withDirectory (fun directory ->
                         use store = Store.Open directory
@@ -278,34 +386,6 @@ let tests =
                         finally
                             cleanDirectory directory
                     }
-
-                testCase "two hosts share a store but only one owns a root at a time"
-                <| fun () ->
-                    withDirectory (fun directory ->
-                        use hostA = Store.Open directory
-                        use hostB = Store.Open directory
-                        let root = created hostA (settings, None, None, now, None)
-                        let other = created hostB (settings, None, None, now, None)
-
-                        let owned = Ownership.TryClaim(hostA, root.id)
-                        Expect.isSome owned "first host claims"
-                        Expect.isNone (Ownership.TryClaim(hostB, root.id)) "second host is refused"
-
-                        Expect.isSome
-                            (Ownership.TryClaim(hostB, other.id)
-                             |> Option.map (fun o -> (o :> IDisposable).Dispose()))
-                            "other roots stay free"
-
-                        hostA.Append(root.id, user "from A", now) |> ignore
-
-                        Expect.equal
-                            (bodies (hostB.Path root.id))
-                            [ user "from A" ]
-                            "other hosts read appended messages"
-
-                        (owned.Value :> IDisposable).Dispose()
-                        use taken = (Ownership.TryClaim(hostB, root.id)).Value
-                        Expect.equal taken.Root root.id "released ownership can be claimed")
 
                 testCase "read methods see committed data while another connection holds the writer lock"
                 <| fun () ->
@@ -615,12 +695,11 @@ let tests =
 
                         Expect.isFalse (Directory.Exists nested) "overlap is refused before writing"
 
-                        if not (OperatingSystem.IsWindows()) then
-                            let alias = Path.Combine(directory, "alias")
-                            Directory.CreateSymbolicLink(alias, Path.Combine(source, "sessions")) |> ignore
-                            let destination = Path.Combine(alias, "backup")
-                            Expect.isError (Backup.create source destination) "alias enters the source tree"
-                            Expect.isFalse (Directory.Exists destination) "aliased overlap is refused before writing"
+                        let alias = Path.Combine(directory, "alias")
+                        Directory.CreateSymbolicLink(alias, Path.Combine(source, "sessions")) |> ignore
+                        let destination = Path.Combine(alias, "backup")
+                        Expect.isError (Backup.create source destination) "alias enters the source tree"
+                        Expect.isFalse (Directory.Exists destination) "aliased overlap is refused before writing"
 
                         let backup = Path.Combine(directory, "backup;copy")
                         Expect.isOk (Backup.create source backup) "a sibling backup succeeds"
@@ -661,14 +740,222 @@ let tests =
                         let files = store.SessionDirectory child.id
                         Directory.CreateDirectory files |> ignore
 
-                        store.Delete root.id
+                        Expect.sequenceEqual (store.Delete root.id) [ root.id; child.id ] "deleted subtree IDs"
 
                         Expect.isNone (store.Session root.id) "root removed"
                         Expect.isNone (store.Session child.id) "child removed"
                         Expect.isFalse (Directory.Exists files) "files removed"
                         Expect.isSome (store.Session keep.id) "other Sessions remain")
 
-                testCase "a version 1 store is refused without changing its database"
+                testCase "only flagged Sessions need recovery and cleanup verifies the active branch"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+
+                        let create () =
+                            created store (settings, None, None, now, None)
+
+                        let clean, unfinished, unpaired, unreported =
+                            create (), create (), create (), create ()
+
+                        let candidates () =
+                            store.RecoveryCandidates() |> List.map _.id |> Set.ofList
+
+                        let unusedPlan _ _ =
+                            failtest "clean or unfinished Sessions must skip the planner"
+
+                        let cleanTurn = store.Append(clean.id, assistant [], now).message.id
+                        store.TryMarkClean(clean.id, unusedPlan)
+                        Expect.isEmpty (candidates ()) "a plain assistant turn is clean"
+
+                        let pending = store.CreateTask(unfinished.id, call "pending", TaskState.Pending)
+                        store.TryMarkClean(unfinished.id, unusedPlan)
+                        let issued = store.Append(unpaired.id, assistant [ call "call" ], now).message
+                        let finished = Outcome.Returned [ Part.Text "complete" ]
+
+                        let task =
+                            store.CreateTask(unreported.id, call "background", TaskState.Done finished)
+
+                        store.Append(
+                            unreported.id,
+                            MessageBody.Result(task.callId, TaskReply.Started(task.id, task.output)),
+                            now
+                        )
+                        |> ignore
+
+                        store.TryMarkClean(unpaired.id, Recovery.plan)
+                        store.TryMarkClean(unreported.id, Recovery.plan)
+
+                        Expect.equal
+                            (candidates ())
+                            (Set.ofList [ unfinished.id; unpaired.id; unreported.id ])
+                            "each cause independently marks its Session dirty"
+
+                        store.Queue(unreported.id, MessageBody.Input(Source.Task task.id, []), now)
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        store.TryMarkClean(unreported.id, Recovery.plan)
+                        Expect.isFalse ((candidates ()).Contains unreported.id) "a queued report is sufficient"
+
+                        let recoveredAt = now.AddSeconds 1.
+                        Recovery.recover store (store.RecoveryCandidates()) recoveredAt
+                        Expect.equal (store.Task pending.id).Value.state (TaskState.Done Outcome.Cancelled) "settled"
+                        Expect.isEmpty (candidates ()) "a restart has no remaining candidates"
+
+                        let metadata =
+                            store.ObserveSummaries() |> List.find (fun row -> row.session.id = unpaired.id)
+
+                        Expect.equal metadata.lastActivityAt recoveredAt "recovery appends advance activity"
+                        let abandoned = (store.Session unpaired.id).Value.head.Value
+                        store.MoveHead(unpaired.id, Some issued.id)
+                        invalidateBody directory abandoned
+                        invalidateBody directory cleanTurn
+                        Expect.equal (candidates ()) (Set.singleton unpaired.id) "rewind exposed an unpaired call"
+
+                        store.TryMarkClean(unpaired.id, Recovery.plan)
+                        Expect.equal (candidates ()) (Set.singleton unpaired.id) "the exposed call still needs pairing"
+
+                        let model _ : ModelAdapter =
+                            failtest "startup must not make a model request"
+
+                        use _host = new Host(store, HostConfig.defaults model [])
+                        Expect.isEmpty (candidates ()) "startup skipped the clean Session and abandoned message"
+
+                        Expect.equal
+                            (store.Path unpaired.id |> List.last |> _.parent)
+                            (Some issued.id)
+                            "repaired on the active branch")
+
+                testCase "metadata lists preserve compaction and rewind previews and indexed activity"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let root = created store (settings, None, None, now, None)
+                        let child = created store (settings, Some root.id, None, now, None)
+                        let closed = created store (settings, Some child.id, None, now, None)
+                        let other = created store (settings, None, None, now, None)
+                        Expect.equal (store.DirectChildren root.id) [ child ] "only direct children"
+                        Expect.equal (store.Descendants root.id |> Set.ofList) (Set.ofList [ child; closed ]) "subtree"
+                        Expect.isEmpty (store.Descendants other.id) "unrelated root has no descendants"
+
+                        let append (session: Session) seconds body =
+                            store.Append(session.id, body, now.AddSeconds seconds).message
+
+                        let rows includeClosed =
+                            store.ObserveSummaries(includeClosed = includeClosed)
+
+                        let row id =
+                            rows true |> List.find (fun item -> item.session.id = id)
+
+                        Expect.equal (row root.id).lastActivityAt now "creation stamps empty Sessions"
+                        let first = append root 1. (user "original preview")
+                        Expect.isFalse (store.HasObservedMessages root.id) "user input does not count"
+                        let answer = append root 2. (assistant [])
+                        Expect.isTrue (store.HasObservedMessages root.id) "assistant messages count"
+
+                        let latest =
+                            store.AppendSummary(root.id, Some answer.id, "summary", [], now.AddSeconds 3.)
+                            |> List.exactlyOne
+
+                        Expect.equal
+                            (row root.id).firstUserParts
+                            (Some [ Part.Text "original preview" ])
+                            "compaction preview"
+
+                        Expect.equal (row root.id).lastActivityAt latest.message.at "summary moves activity"
+
+                        append root 4. (user "discarded") |> ignore
+                        store.MoveHead(root.id, Some first.id)
+                        Expect.equal (row root.id).lastActivityAt first.at "rewind restores activity to the head"
+
+                        Expect.equal
+                            (row root.id).firstUserParts
+                            (Some [ Part.Text "original preview" ])
+                            "rewound preview"
+
+                        store.MoveHead(root.id, None)
+                        Expect.isTrue (store.HasObservedMessages root.id) "rewound assistant messages still count"
+                        Expect.equal (row root.id).lastActivityAt now "empty rewind restores creation time"
+                        Expect.isNone (row root.id).firstUserParts "abandoned input cannot supply a preview"
+
+                        let hook = MessageBody.Input(Source.Harness "hook:session_start", [])
+                        append other 1. hook |> ignore
+                        Expect.isTrue (store.HasObservedMessages other.id) "stored start hook counts"
+
+                        store.Queue(root.id, user "queued preview", now.AddSeconds 5.)
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        let pending = store.CreateTask(root.id, call "wait", TaskState.WaitingForAnswer)
+                        let doneState = TaskState.Done Outcome.Cancelled
+                        store.CreateTask(root.id, call "done", doneState) |> ignore
+                        Expect.equal (row root.id).unfinishedTasks [ pending ] "only unfinished tasks"
+
+                        Expect.equal
+                            (row root.id).firstUserParts
+                            (Some [ Part.Text "queued preview" ])
+                            "queued preview"
+
+                        store.SetTaskState(pending.id, doneState, now) |> ignore
+                        Expect.isEmpty (row root.id).unfinishedTasks "settled tasks leave the unfinished list"
+
+                        store.QueueFromAgent(child.id, answer.id, root.id, "work", now.AddSeconds 4.)
+                        |> ignore
+
+                        Expect.equal (row child.id).lastActivityAt (now.AddSeconds 4.) "agent input stamps activity"
+
+                        append closed 6. (user "closed") |> ignore
+                        let closedTurn = append closed 7. (assistant [])
+                        store.CloseSessions [ closed.id ]
+                        invalidateBody directory closedTurn.id
+
+                        Expect.equal
+                            (store.ObserveSummaries(includeClosed = false)
+                             |> List.map (fun item -> item.session.id))
+                            [ root.id; child.id; other.id ]
+                            "closed transcripts are never decoded by an open-only snapshot"
+
+                        Expect.equal
+                            (rows true |> List.map (fun item -> item.session.id))
+                            [ closed.id; root.id; child.id; other.id ]
+                            "all rows follow activity, including closed Sessions"
+
+                        Expect.equal
+                            (rows false |> List.map (fun item -> item.session.id))
+                            [ root.id; child.id; other.id ]
+                            "closed Sessions are omitted")
+
+                testCase "schema 3 stores selectors in SQLite across opens"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        let session =
+                            use store = Store.Open directory
+
+                            use host =
+                                new Host(store, HostConfig.defaults (fun _ -> failtest "unexpected model call") [])
+
+                            host.CreateSession(settings, selector = "my-selector")
+                            |> Result.defaultWith failtest
+
+                        use store = Store.Open directory
+                        let database = Path.Combine(directory, "agent.sqlite")
+                        use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
+                        connection.Open()
+                        use version = connection.CreateCommand()
+                        version.CommandText <- "PRAGMA user_version;"
+                        Expect.equal (version.ExecuteScalar() :?> int64) 3L "a fresh database has schema 3"
+
+                        Expect.equal
+                            (store.Session session.id |> Option.bind _.selector)
+                            (Some "my-selector")
+                            "reopened selector"
+
+                        Expect.isFalse
+                            (File.Exists(Path.Combine(store.SessionDirectory session.id, "selector")))
+                            "no selector sidecar")
+
+                testCase "a version 2 store is refused without changing its database"
                 <| fun () ->
                     withDirectory (fun directory ->
                         Directory.CreateDirectory directory |> ignore
@@ -679,18 +966,18 @@ let tests =
 
                             connection.Open()
                             use command = connection.CreateCommand()
-                            command.CommandText <- "PRAGMA user_version = 1; CREATE TABLE preserved(value TEXT);"
+                            command.CommandText <- "PRAGMA user_version = 2; CREATE TABLE preserved(value TEXT);"
                             command.ExecuteNonQuery() |> ignore
 
                         let before = File.ReadAllBytes database
 
                         try
                             use _store = Store.Open directory
-                            failtest "a version 1 store must be refused"
+                            failtest "a version 2 store must be refused"
                         with :? InvalidDataException as error ->
                             Expect.stringContains
                                 error.Message
-                                "version 1 does not match this build (2)"
+                                "version 2 does not match this build (3)"
                                 "version refusal"
 
                         Expect.equal

@@ -40,11 +40,14 @@ module internal ChatGptAuth =
                 | Ok next ->
                     let! keys = signingKeys cancellation
 
-                    return
-                        match keys with
-                        | Error error -> Uncertain error
-                        | Ok keys ->
-                            match verifyIdentity keys registration.clientId None DateTimeOffset.UtcNow next.idToken with
+                    match keys with
+                    | Error error -> return Uncertain error
+                    | Ok keys ->
+                        let! verified =
+                            verifyIdentity keys registration.clientId None DateTimeOffset.UtcNow next.idToken
+
+                        return
+                            match verified with
                             | Ok identity when identity.subject = registration.subject -> Refreshed next
                             | Ok _ -> Uncertain(localError "ChatGPT refresh changed identity. Sign in again.")
                             | Error reason -> Uncertain(localError reason)

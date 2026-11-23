@@ -373,8 +373,6 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
     let mutable metadata: WorkerCamera option = None
     let mutable pipe: NamedPipeServerStream option = None
     let mutable child: Process option = None
-    let mutable terminate: unit -> unit = ignore
-    let mutable releaseHandle: unit -> unit = ignore
     let mutable cleanup: Task option = None
     let mutable disposed = false
     let mutable rendering = false
@@ -387,7 +385,6 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         | Some work -> work
         | None ->
             let connection, workerProcess = pipe, child
-            let terminateWorker, releaseProcessHandle = terminate, releaseHandle
             let graceful = not force && not rendering && metadata.IsSome
 
             let work =
@@ -420,15 +417,17 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
                                     connection.Dispose()
 
-                                    if not workerProcess.HasExited then
-                                        terminateWorker ()
+                                    try
+                                        if not workerProcess.HasExited then
+                                            workerProcess.Kill true
+                                    with :? InvalidOperationException when workerProcess.HasExited ->
+                                        ()
 
                                     use exitDeadline = new CancellationTokenSource(deadlines.Shutdown)
                                     do! workerProcess.WaitForExitAsync(exitDeadline.Token)
                                 | _ -> ()
                             finally
                                 connection |> Option.iter _.Dispose()
-                                releaseProcessHandle ()
                                 workerProcess |> Option.iter _.Dispose()
                         })
                 )
@@ -488,16 +487,6 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
                     child <- Some workerProcess
 
-                    if OperatingSystem.IsLinux() then
-                        match LinuxChildProcesses.capture workerProcess with
-                        | Some handle ->
-                            terminate <- fun () -> LinuxChildProcesses.terminate handle
-                            releaseHandle <- handle.Dispose
-                        | None -> raise (IOException "Avatar worker exited during startup.")
-                    elif OperatingSystem.IsWindows() then
-                        workerProcess.SafeHandle |> ignore
-                        terminate <- workerProcess.Kill
-                    // Other hosts use the child's pipe-loss watchdog; never signal a recycled PID.
                     workerProcess.StandardInput.Close()
 
                     workerProcess.StandardOutput.BaseStream.CopyToAsync(Stream.Null)

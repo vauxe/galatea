@@ -18,8 +18,10 @@ let private writeProject workdir (text: string) =
     File.WriteAllText(path, text)
     path
 
-let private fallback =
-    (Config.parse """{"model":{"kind":"stub","reasoning_effort":"low"}}""" |> ok).model
+let private rawConfig =
+    """{"model":{"kind":"openai","model":"default","key_env":"FIXTURE_KEY","reasoning_effort":"low"}}"""
+
+let private fallback = (Config.parse rawConfig |> ok).model |> Option.get
 
 let private run directory requests =
     task {
@@ -67,13 +69,18 @@ let tests =
         "project configuration/integration"
         [ projCase "project defaults preserve provider settings and use only the selected directory" (fun root ->
               let home = Path.Combine(root, "home")
-              Expect.equal (Config.projectModel home root fallback |> ok) fallback "missing config inherits"
+
+              Expect.equal
+                  (Config.projectModel home root (Some fallback) |> ok)
+                  (Some fallback)
+                  "missing config inherits"
+
               Expect.isFalse (Directory.Exists(Path.Combine(root, ".galatea"))) "query does not create config"
 
               writeProject root """{"model":"project-model","reasoning_effort":"high"}"""
               |> ignore
 
-              let chosen = Config.projectModel home root fallback |> ok
+              let chosen = Config.projectModel home root (Some fallback) |> ok |> Option.get
               Expect.equal chosen.model "project-model" "project model"
               Expect.equal chosen.reasoningEffort (Some "high") "project effort"
 
@@ -86,14 +93,14 @@ let tests =
 
               let child = Path.Combine(root, "child")
               Directory.CreateDirectory child |> ignore
-              Expect.equal (Config.projectModel home child fallback |> ok) fallback "no parent discovery"
+              Expect.equal (Config.projectModel home child (Some fallback) |> ok) (Some fallback) "no parent discovery"
 
               for candidate in
                   [ Path.Combine(root, ".galatea")
                     Path.Combine(root, ".galatea") + string Path.DirectorySeparatorChar ] do
                   Expect.equal
-                      (Config.projectModel candidate root fallback |> ok)
-                      fallback
+                      (Config.projectModel candidate root (Some fallback) |> ok)
+                      (Some fallback)
                       "user home is not a project layer")
           projCase "invalid project configuration fails without falling back" (fun root ->
               let home = Path.Combine(root, "home")
@@ -110,19 +117,22 @@ let tests =
                   writeProject root raw |> ignore
 
                   Expect.isError
-                      (Config.projectModel home root fallback)
+                      (Config.projectModel home root (Some fallback))
                       (if raw.Length > 64 then "bounded file" else raw))
           testCase "linked project configuration is refused" (fun () ->
-              if not (OperatingSystem.IsWindows()) then
-                  withDirectorySync "gp-" (fun root ->
-                      let external = Path.Combine(root, "external")
-                      Directory.CreateDirectory external |> ignore
-                      File.WriteAllText(Path.Combine(external, "config.json"), "{}")
-                      Directory.CreateSymbolicLink(Path.Combine(root, ".galatea"), external) |> ignore
-                      Expect.isError (Config.projectModel (Path.Combine(root, "home")) root fallback) "directory link"))
+              withDirectorySync "gp-" (fun root ->
+                  let external = Path.Combine(root, "external")
+                  Directory.CreateDirectory external |> ignore
+                  File.WriteAllText(Path.Combine(external, "config.json"), "{}")
+                  Directory.CreateSymbolicLink(Path.Combine(root, ".galatea"), external) |> ignore
+
+                  Expect.isError
+                      (Config.projectModel (Path.Combine(root, "home")) root (Some fallback))
+                      "directory link"))
           projCase "Settings exposes project defaults without replacing user settings" (fun root ->
               let home = Path.Combine(root, "home")
               AgentDirectory.initialize home
+              File.WriteAllText(Path.Combine(home, "config.json"), rawConfig)
 
               writeProject root """{"model":"project-model","reasoning_effort":"high"}"""
               |> ignore
@@ -140,7 +150,7 @@ let tests =
                   |> ok
 
               Expect.equal view.project.Value.model "project-model" "project projection"
-              Expect.equal view.effective.model configuration.model.model "global remains global"
+              Expect.equal view.effective.Value.model configuration.model.Value.model "global remains global"
               Expect.isFalse view.restart_required "project defaults do not require host restart")
           projTask
               "one host applies independent project defaults and preserves existing bindings and redelivery"
@@ -151,6 +161,7 @@ let tests =
                       writeProject a """{"reasoning_effort":"high"}""" |> ignore
                       writeProject b """{"model":"unavailable","reasoning_effort":"low"}""" |> ignore
                       AgentDirectory.initialize home
+                      File.WriteAllText(Path.Combine(home, "config.json"), rawConfig)
                       let first = message "first" "a" a None
 
                       let explicit =

@@ -80,20 +80,19 @@ let tests =
                   File.WriteAllText(path, "{broken")
                   Expect.isError (ClientPreferences.load path) "invalid preferences visible"
 
-                  if not (OperatingSystem.IsWindows()) then
-                      let target = Path.Combine(root, "target.json")
-                      File.WriteAllText(target, "{}")
-                      File.Delete path
-                      File.CreateSymbolicLink(path, target) |> ignore
+                  let target = Path.Combine(root, "target.json")
+                  File.WriteAllText(target, "{}")
+                  File.Delete path
+                  File.CreateSymbolicLink(path, target) |> ignore
 
-                      for targetExists in [ true; false ] do
-                          if not targetExists then
-                              File.Delete target
+                  for targetExists in [ true; false ] do
+                      if not targetExists then
+                          File.Delete target
 
-                          Expect.equal
-                              (ClientPreferences.load path)
-                              (Error "Preferences file cannot be a link.")
-                              "links are refused even if the target is missing")
+                      Expect.equal
+                          (ClientPreferences.load path)
+                          (Error "Preferences file cannot be a link.")
+                          "links are refused even if the target is missing")
           testCase "missing fields use defaults and removed or malformed fields are rejected"
           <| fun () ->
               temporary (fun root ->
@@ -219,20 +218,19 @@ let tests =
                       (Error "Preferences exceed 64 KiB.")
                       "oversized preferences refused"
 
-                  if not (OperatingSystem.IsWindows()) then
-                      let link = Path.Combine(root, "tui-link.json")
-                      let target = Path.Combine(root, "real-target.json")
-                      File.WriteAllText(target, "{}")
-                      File.CreateSymbolicLink(link, target) |> ignore
+                  let link = Path.Combine(root, "tui-link.json")
+                  let target = Path.Combine(root, "real-target.json")
+                  File.WriteAllText(target, "{}")
+                  File.CreateSymbolicLink(link, target) |> ignore
 
-                      for targetExists in [ true; false ] do
-                          if not targetExists then
-                              File.Delete target
+                  for targetExists in [ true; false ] do
+                      if not targetExists then
+                          File.Delete target
 
-                          Expect.equal
-                              (ClientPreferences.save link prefs)
-                              (Error "Preferences file cannot be a link.")
-                              "saving never follows symbolic links")
+                      Expect.equal
+                          (ClientPreferences.save link prefs)
+                          (Error "Preferences file cannot be a link.")
+                          "saving never follows symbolic links")
           testCase "unknown terminal background uses ANSI 16 semantic colors on the default canvas"
           <| fun () ->
               let palette = TerminalTheme.createForBackground None

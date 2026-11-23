@@ -101,15 +101,14 @@ let private requests: (string * Request) list =
           "s",
           SettingsRequest.SetDefaults(
               "version",
-              [ SettingEdit.Kind(Some Galatea.App.Common.ProviderKind.Responses)
+              [ SettingEdit.Kind(Some Galatea.App.Common.ProviderKind.OpenAi)
                 SettingEdit.Model None
                 SettingEdit.BaseUrl(Some "https://example.test")
                 SettingEdit.KeyEnvironment(Some "KEY")
                 SettingEdit.AuthFile None
                 SettingEdit.ContextWindow(Some 4096L)
                 SettingEdit.MaxTokens None
-                SettingEdit.ReasoningEffort(Some "high")
-                SettingEdit.LocalRoot None ]
+                SettingEdit.ReasoningEffort(Some "high") ]
           )
       )
       "settings capabilities",
@@ -273,7 +272,7 @@ let tests =
 
               refuses
                   (Some "x")
-                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename"
+                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, subscribe, host_status, delete_session"
                   """{"kind":"nope","id":"x"}"""
 
               refuses

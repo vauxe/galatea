@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open System
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Protocol
@@ -9,7 +10,7 @@ open TerminalClientRuntime
 module TerminalClient =
     let internal eventHandler = TerminalClientRuntime.eventHandler
 
-    let internal runWithAvatar
+    let private runClient
         (createAvatar: Galatea.Avatar.AvatarOptions -> (unit -> unit) -> AvatarView)
         (device: ITerminalDevice)
         (attach: UiApp -> unit)
@@ -17,6 +18,7 @@ module TerminalClient =
         preferencesPath
         workdir
         selector
+        loadInitialSession
         (initialConnection: IClientConnection)
         (cancellation: CancellationToken)
         =
@@ -41,6 +43,10 @@ module TerminalClient =
 
             run.Start()
             run.LoadPreferences()
+
+            if loadInitialSession then
+                run.LoadInitialSession()
+
             run.LoadConfiguration()
             let receive = run.Receive()
 
@@ -52,6 +58,19 @@ module TerminalClient =
             do! run.Run(ui, receive)
         }
 
+    let internal runWithAvatar
+        createAvatar
+        device
+        attach
+        copyText
+        preferencesPath
+        workdir
+        selector
+        connection
+        cancellation
+        =
+        runClient createAvatar device attach copyText preferencesPath workdir selector false connection cancellation
+
     let internal runWithPreferences device attach copyText preferencesPath workdir selector connection cancellation =
         runWithAvatar AvatarView.create device attach copyText preferencesPath workdir selector connection cancellation
 
@@ -59,19 +78,25 @@ module TerminalClient =
     let runWith (device: ITerminalDevice) attach copyText workdir selector connection cancellation =
         runWithPreferences device attach copyText None workdir selector connection cancellation
 
-    let run preferencesPath workdir selector connection cancellation =
+    let run preferencesPath workdir (session: string option) connection cancellation =
+        let selector =
+            session
+            |> Option.defaultWith (fun () -> "session-" + Guid.NewGuid().ToString("N"))
+
         match TerminalDevice.console () with
         | Error problem -> Task.FromResult(Error problem)
         | Ok device ->
             task {
                 do!
-                    runWithPreferences
+                    runClient
+                        AvatarView.create
                         device
                         ignore
                         ClientClipboard.copyText
                         (Some preferencesPath)
                         workdir
                         selector
+                        session.IsSome
                         connection
                         cancellation
 

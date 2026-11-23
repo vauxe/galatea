@@ -1,62 +1,20 @@
 namespace Galatea.Agent
 
 open System
-open System.IO
-
-/// Execution ownership of one root Session and its descendants. The operating system releases
-/// the lock when the owning process exits or crashes, so ownership needs no lease renewal.
-type Ownership private (root: SessionId, lock: FileStream) =
-    member _.Root = root
-
-    static member private Paths(store: Store, SessionId id) =
-        let folder = Path.Combine(store.Directory, "owners")
-        Path.Combine(folder, id + ".lock"), Path.Combine(folder, id + ".holder")
-
-    /// Claims a root Session for this host, or returns None while another host owns it. A holder name is
-    /// recorded beside the lock so other hosts can say who runs the Session; it is a hint, not the lock.
-    static member TryClaim(store: Store, root: SessionId, ?holder: string) =
-        let lockPath, holderPath = Ownership.Paths(store, root)
-
-        let held =
-            try
-                Some(new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
-            with :? IOException ->
-                None
-
-        held
-        |> Option.map (fun held ->
-            try
-                holder
-                |> Option.iter (fun name ->
-                    let temporary = holderPath + "." + Guid.NewGuid().ToString("N")
-                    File.WriteAllText(temporary, name)
-                    File.Move(temporary, holderPath, true))
-
-                new Ownership(root, held)
-            with _ ->
-                held.Dispose()
-                reraise ())
-
-    /// The holder name last recorded for a root, whether or not that holder still runs.
-    static member Holder(store: Store, root: SessionId) =
-        let _, holderPath = Ownership.Paths(store, root)
-
-        try
-            Some(File.ReadAllText holderPath)
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> None
-
-    interface IDisposable with
-        member _.Dispose() = lock.Dispose()
 
 module Recovery =
     let interrupted = "The host stopped before this task finished."
 
+    let internal interruptionFor (task: TaskRecord) =
+        if task.name = "agent" then
+            "The host stopped before this child agent finished. Its state and any side effects are unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
+        else
+            interrupted
+
     let plan (tasks: TaskRecord list) (path: Message list) =
         let outcome (task: TaskRecord) =
             match task.state with
-            | TaskState.Running -> Outcome.Unknown interrupted
+            | TaskState.Running -> Outcome.Unknown(interruptionFor task)
             | TaskState.Pending
             | TaskState.WaitingForPermission _
             | TaskState.WaitingForAnswer -> Outcome.Cancelled
@@ -134,7 +92,7 @@ module Recovery =
                     let parts =
                         match task.state with
                         | TaskState.Done result -> Loop.describeOutcome task result
-                        | TaskState.Running -> [ Part.Text interrupted ]
+                        | TaskState.Running -> [ Part.Text(interruptionFor task) ]
                         | TaskState.Pending
                         | TaskState.WaitingForPermission _
                         | TaskState.WaitingForAnswer -> [ Part.Text "The task was cancelled before it started." ]

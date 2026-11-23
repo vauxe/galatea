@@ -48,7 +48,7 @@ let private run argv =
               HostProcessTests.tests
               ScriptClientTests.tests
               BackendDiscoveryTests.tests
-              HttpClientConnectionTests.tests
+              SocketClientConnectionTests.tests
               TerminalPtyTests.tests
               ClientTransportTests.tests
               AgentBackendTests.tests
@@ -56,18 +56,16 @@ let private run argv =
               ReplyDecodingTests.tests
               ProtocolSchemaTests.tests
               InProcessTransportTests.tests
-              HttpInputTests.tests
+              SocketInputTests.tests
               MaintenanceTests.tests
               HostConfigurationTests.tests
+              HookRunnerTests.tests
               AgentDirectoryTests.tests
               ProjectConfigurationTests.tests
               ChatGptAuthTests.tests
               ProviderAdapterTests.tests
               ImagePreparationTests.tests
-              OwnedProcessTests.tests
               ToolAdapterTests.tests
-              DockerSandboxTests.tests
-              AgentPluginsTests.tests
               McpHttpTests.tests
               ClientRenderingTests.tests ])
 

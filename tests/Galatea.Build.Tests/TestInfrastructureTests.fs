@@ -4,16 +4,11 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Reflection
-open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
 open System.Xml.Linq
 open Expecto
 open Galatea.TestSupport
-
-module private Native =
-    [<DllImport("libc", EntryPoint = "setsid")>]
-    extern int createSession()
 
 let private start mode root =
     let info =
@@ -81,25 +76,7 @@ let tryRun argv =
                     [ testList "unit" [ testList "nested" [ testCase "one" ignore; testCase "two" ignore ] ]
                       testList "integration" [ testCase "excluded" (fun () -> failtest "wrong kind executed") ] ])
             |> Some
-        elif mode = "reap" then
-            use parent = Process.Start(start "orphan" root) |> nonNull
-
-            if not (parent.WaitForExit 5000) then
-                failwith "The orphaning parent did not exit."
-
-            use orphan =
-                Process.GetProcessById(Int32.Parse(File.ReadAllText(Path.Combine(root, "child.pid"))))
-
-            File.WriteAllText(Path.Combine(root, "release"), "")
-
-            if not (orphan.WaitForExit 5000) then
-                failwith "The adopted exit was not reaped while the command remained alive."
-
-            Some 0
         else
-            if mode = "detached-child" && Native.createSession () < 0 then
-                failwith "Could not detach the fixture child."
-
             use _held =
                 new FileStream(
                     Path.Combine(root, mode + ".lock"),
@@ -108,20 +85,13 @@ let tryRun argv =
                     FileShare.None
                 )
 
-            if mode = "parent" || mode.StartsWith "orphan" then
-                let childMode =
-                    if mode = "orphan-detached" then
-                        "detached-child"
-                    else
-                        "child"
-
-                use child = Process.Start(start childMode root) |> nonNull
-                File.WriteAllText(Path.Combine(root, "child.pid"), child.Id.ToString())
+            if mode = "parent" then
+                use child = Process.Start(start "child" root) |> nonNull
 
                 if
                     not (
                         SpinWait.SpinUntil(
-                            (fun () -> File.Exists(Path.Combine(root, childMode + ".ready"))),
+                            (fun () -> File.Exists(Path.Combine(root, "child.ready"))),
                             TimeSpan.FromSeconds 5.
                         )
                     )
@@ -132,9 +102,8 @@ let tryRun argv =
             Console.Error.Write "stderr-before-wait"
             File.WriteAllText(Path.Combine(root, mode + ".ready"), "")
 
-            if not (mode.StartsWith "orphan") then
-                SpinWait.SpinUntil((fun () -> File.Exists(Path.Combine(root, "release"))), TimeSpan.FromSeconds 30.)
-                |> ignore
+            SpinWait.SpinUntil((fun () -> File.Exists(Path.Combine(root, "release"))), TimeSpan.FromSeconds 30.)
+            |> ignore
 
             Some 7
     | _ -> None
@@ -176,10 +145,27 @@ let private readLog path =
     reader.ReadToEnd()
 
 let private assertLockReleased root mode message =
-    use released =
-        new FileStream(Path.Combine(root, mode + ".lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+    task {
+        let! released =
+            TestWait.Until(
+                (fun () ->
+                    try
+                        use lockFile =
+                            new FileStream(
+                                Path.Combine(root, mode + ".lock"),
+                                FileMode.Open,
+                                FileAccess.ReadWrite,
+                                FileShare.None
+                            )
 
-    Expect.isTrue released.CanWrite message
+                        lockFile.CanWrite
+                    with :? IOException ->
+                        false),
+                TimeSpan.FromSeconds 2.
+            )
+
+        Expect.isTrue released message
+    }
 
 let tests =
     testList
@@ -327,49 +313,25 @@ let tests =
 
                             Expect.equal running.Result 7 "nonzero exit codes are preserved"
                         }))
-                testCase "process deadlines retain logs and terminate descendants" (fun () ->
-                    temporary (fun root ->
-                        let log = Path.Combine(root, "timeout.log")
+                testCaseTask "process deadlines retain logs and terminate descendants" (fun () ->
+                    temporaryAsync (fun root ->
+                        task {
+                            let log = Path.Combine(root, "timeout.log")
 
-                        Expect.throwsT<TimeoutException>
-                            (fun () ->
-                                TestSuites.runProcess (start "parent" root) (TimeSpan.FromSeconds 3.) log
-                                |> ignore)
-                            "a blocked fixture has a deadline"
+                            Expect.throwsT<TimeoutException>
+                                (fun () ->
+                                    TestSuites.runProcess (start "parent" root) (TimeSpan.FromSeconds 3.) log
+                                    |> ignore)
+                                "a blocked fixture has a deadline"
 
-                        Expect.stringContains (File.ReadAllText log) "before-wait" "diagnostics survive the timeout"
+                            Expect.stringContains
+                                (File.ReadAllText log)
+                                "before-wait"
+                                "diagnostics survive the timeout"
 
-                        for mode in [ "parent"; "child" ] do
-                            assertLockReleased root mode "both processes released their exclusive handles"))
-                testCase "command exit cleans descendants that retain output pipes" (fun () ->
-                    let modes =
-                        if OperatingSystem.IsLinux() then
-                            [ "orphan"; "orphan-detached" ]
-                        else
-                            [ "orphan" ]
-
-                    for mode in modes do
-                        temporary (fun root ->
-                            let log = Path.Combine(root, "orphan.log")
-                            let code = TestSuites.runProcess (start mode root) (TimeSpan.FromSeconds 10.) log
-                            Expect.equal code 7 "the exited command's status survives descendant cleanup"
-                            Expect.stringContains (File.ReadAllText log) "before-wait" "output remains available"
-
-                            let childMode =
-                                if mode = "orphan-detached" then
-                                    "detached-child"
-                                else
-                                    "child"
-
-                            assertLockReleased root childMode "the orphan released its exclusive handle before return"))
-                testCase "adopted exits are reaped while the command is still running" (fun () ->
-                    temporary (fun root ->
-                        let log = Path.Combine(root, "reap.log")
-
-                        Expect.equal
-                            (TestSuites.runProcess (start "reap" root) (TimeSpan.FromSeconds 10.) log)
-                            0
-                            (File.ReadAllText log)))
+                            for mode in [ "parent"; "child" ] do
+                                do! assertLockReleased root mode "both processes released their exclusive handles"
+                        }))
                 testCase "Git fixtures ignore inherited configuration and repository overrides" (fun () ->
                     temporary (fun root ->
                         let config = Path.Combine(root, "external.gitconfig")

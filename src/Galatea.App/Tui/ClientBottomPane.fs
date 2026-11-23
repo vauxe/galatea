@@ -135,7 +135,7 @@ module ClientBottomPane =
             { text = "Cannot send: " + singleLine restriction
               action = Some FooterAction.Status }
         | Some notice, _, _ when
-            notice = ClientFeedback.demoEchoNotice
+            notice = ClientFeedback.unconfiguredModelHint
             && not hasDraft
             && not conversation.shellMode
             && ClientState.composerFocused state

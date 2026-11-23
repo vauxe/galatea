@@ -6,7 +6,7 @@ open Galatea.TestSupport
 [<EntryPoint>]
 let main argv =
     match argv with
-    | [| "--hold-claim"; directory; root |] -> HostTests.holdClaim directory root
+    | [| "--crash-host"; directory |] -> HostTests.runCrashHost directory
     | _ ->
         runTests
             argv

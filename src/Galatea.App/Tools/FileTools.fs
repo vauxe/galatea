@@ -148,9 +148,6 @@ module FileText =
 module FileTools =
     let private inlineWait = TimeSpan.FromSeconds 30.
 
-    [<Literal>]
-    let private maximumTextBytes = 20 * 1024 * 1024
-
     let private readInput (path: string) read =
         try
             use input = BoundedIO.openBoundedFile path
@@ -162,9 +159,11 @@ module FileTools =
         | :? UnauthorizedAccessException as failure -> Error $"%s{path}: %s{failure.Message}"
 
     let private readText path input =
-        BoundedIO.readOpenFile maximumTextBytes "text file" input
-        |> FileText.decode
+        let bytes = BoundedIO.readOpenFile FileTracker.maximumTextBytes "text file" input
+
+        FileText.decode bytes
         |> ofOption $"%s{path} is not UTF-8 text."
+        |> Result.map (fun text -> text, bytes)
 
 
     let private outcome result =
@@ -181,13 +180,13 @@ module FileTools =
               schema = schema }
           source = "Galatea"
           kind = kind
-          inlineWait = inlineWait
+          inlineWait = fun _ -> inlineWait
           target = target
           run =
             fun context arguments cancellation ->
                 task {
                     cancellation.ThrowIfCancellationRequested()
-                    return run context arguments |> outcome
+                    return run context arguments cancellation |> outcome
                 } }
 
     // ---- read ----
@@ -229,30 +228,53 @@ module FileTools =
             return [ Part.Text shown ]
         }
 
-    let private runRead maximumImageBytes detectMedia readImage (context: ToolContext) arguments =
+    let private runRead
+        (tracker: FileTracker)
+        maximumImageBytes
+        detectMedia
+        readImage
+        (context: ToolContext)
+        arguments
+        cancellation
+        =
         result {
             let! request = parseRead arguments
-            let! path = ToolPaths.resolveReadable File.Exists (ToolPaths.scopeOf context) request.path
-            do! check (not (Directory.Exists path)) $"%s{path} is a directory, not a file."
-            do! check (File.Exists path) $"File not found: %s{path}"
 
-            return!
-                readInput path (fun stream ->
-                    let prefix = sample stream
+            let! path =
+                ToolPaths.resolveReadable File.Exists (ToolPaths.scopeOf context) request.path
+                |> Result.bind (ToolPaths.confirm context)
 
-                    match FileText.classify detectMedia prefix with
-                    | FileKind.Image _ ->
-                        let bytes =
-                            BoundedIO.readOpenFileWithPrefix maximumImageBytes "image file" prefix stream
+            let read () =
+                result {
+                    do! check (not (Directory.Exists path)) $"%s{path} is a directory, not a file."
+                    do! check (File.Exists path) $"File not found: %s{path}"
 
-                        readImage context path bytes
-                    | FileKind.Binary -> Error $"%s{path} is a binary file and cannot be shown as text."
-                    | FileKind.Text ->
-                        stream.Position <- 0L
-                        readText path stream |> Result.bind (showLines request))
+                    return!
+                        readInput path (fun stream ->
+                            let prefix = sample stream
+
+                            match FileText.classify detectMedia prefix with
+                            | FileKind.Image _ ->
+                                let bytes =
+                                    BoundedIO.readOpenFileWithPrefix maximumImageBytes "image file" prefix stream
+
+                                readImage context path bytes
+                            | FileKind.Binary -> Error $"%s{path} is a binary file and cannot be shown as text."
+                            | FileKind.Text ->
+                                stream.Position <- 0L
+
+                                result {
+                                    let! current, bytes = readText path stream
+                                    let! shown = showLines request current
+                                    tracker.Record(context.session, path, bytes, context.commitObservation)
+                                    return shown
+                                })
+                }
+
+            return! tracker.WithPathLock(path, read, cancellation)
         }
 
-    let read maximumImageBytes detectMedia readImage : ToolAdapter =
+    let internal read tracker maximumImageBytes detectMedia readImage : ToolAdapter =
         adapter
             "read"
             ("Read a file. `path` is absolute, relative to the working directory, or a Session file such as "
@@ -265,7 +287,7 @@ module FileTools =
                 parseRead arguments
                 |> Result.bind (fun request -> ToolPaths.resolveReadable File.Exists scope request.path)
                 |> Result.map Target.Path)
-            (runRead maximumImageBytes detectMedia readImage)
+            (runRead tracker maximumImageBytes detectMedia readImage)
 
     // ---- edit ----
 
@@ -296,24 +318,61 @@ module FileTools =
                         Occurrences.Unique }
         }
 
-    let private runEdit (context: ToolContext) arguments =
+    let private writeAtomic (path: string) (bytes: byte array) =
+        let directory = Path.GetDirectoryName path |> nonNull
+
+        let temporary =
+            Path.Combine(directory, Guid.NewGuid().ToString("N") + ".galatea.tmp")
+
+        let stream =
+            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+        let mutable moved = false
+
+        try
+            do
+                use stream = stream
+                stream.Write bytes
+                stream.Flush(flushToDisk = true)
+
+            if not (OperatingSystem.IsWindows()) && File.Exists path then
+                File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
+
+            File.Move(temporary, path, overwrite = true)
+            moved <- true
+        finally
+            if not moved then
+                File.Delete temporary
+
+    let private runEdit (tracker: FileTracker) (context: ToolContext) arguments cancellation =
         result {
             let! request = parseEdit arguments
-            let! path = ToolPaths.resolve context.directory request.path
-            do! check (File.Exists path) $"File not found: %s{path}"
 
-            let! current = readInput path (readText path)
+            let! path =
+                ToolPaths.resolve context.directory request.path
+                |> Result.bind (ToolPaths.confirm context)
 
-            let! edited, count =
-                FileText.replace current.text request.oldText request.newText request.occurrences
-                |> Result.mapError FileText.refusalMessage
+            let edit () =
+                result {
+                    do! check (File.Exists path) $"File not found: %s{path}"
+                    do! tracker.VerifyUnchanged(context.session, path)
+                    let! current, _ = readInput path (readText path)
 
-            File.WriteAllBytes(path, FileText.encode { current with text = edited })
-            let noun = if count = 1 then "occurrence" else "occurrences"
-            return! text $"Edited %s{path}: replaced %d{count} %s{noun}."
+                    let! edited, count =
+                        FileText.replace current.text request.oldText request.newText request.occurrences
+                        |> Result.mapError FileText.refusalMessage
+
+                    let bytes = FileText.encode { current with text = edited }
+                    writeAtomic path bytes
+                    tracker.Record(context.session, path, bytes, context.commitObservation)
+                    let noun = if count = 1 then "occurrence" else "occurrences"
+                    return! text $"Edited %s{path}: replaced %d{count} %s{noun}."
+                }
+
+            return! tracker.WithPathLock(path, edit, cancellation)
         }
 
-    let edit: ToolAdapter =
+    let internal edit tracker : ToolAdapter =
         adapter
             "edit"
             ("Replace exact text in a file. `old_string` must occur exactly once unless `replace_all` is true; "
@@ -324,7 +383,7 @@ module FileTools =
                 parseEdit arguments
                 |> Result.bind (fun request -> ToolPaths.resolve scope.directory request.path)
                 |> Result.map Target.Path)
-            runEdit
+            (runEdit tracker)
 
     // ---- write ----
 
@@ -338,25 +397,32 @@ module FileTools =
             return { path = path; content = content }
         }
 
-    let private runWrite (context: ToolContext) arguments =
+    let private runWrite (tracker: FileTracker) (context: ToolContext) arguments cancellation =
         result {
             let! request = parseWrite arguments
-            let! path = ToolPaths.resolve context.directory request.path
-            do! check (not (Directory.Exists path)) $"%s{path} is a directory."
-            let existed = File.Exists path
 
-            Path.GetDirectoryName path
-            |> Option.ofObj
-            |> Option.filter (String.IsNullOrEmpty >> not)
-            |> Option.iter (Directory.CreateDirectory >> ignore)
+            let! path =
+                ToolPaths.resolve context.directory request.path
+                |> Result.bind (ToolPaths.confirm context)
 
-            let bytes = FileText.encode { bom = false; text = request.content }
-            File.WriteAllBytes(path, bytes)
-            let verb = if existed then "Overwrote" else "Created"
-            return! text $"%s{verb} %s{path} (%d{bytes.Length} bytes)."
+            let write () =
+                result {
+                    do! check (not (Directory.Exists path)) $"%s{path} is a directory."
+                    do! tracker.VerifyUnchanged(context.session, path)
+                    let existed = File.Exists path
+                    Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
+
+                    let bytes = FileText.encode { bom = false; text = request.content }
+                    writeAtomic path bytes
+                    tracker.Record(context.session, path, bytes, context.commitObservation)
+                    let verb = if existed then "Overwrote" else "Created"
+                    return! text $"%s{verb} %s{path} (%d{bytes.Length} bytes)."
+                }
+
+            return! tracker.WithPathLock(path, write, cancellation)
         }
 
-    let write: ToolAdapter =
+    let internal write tracker : ToolAdapter =
         adapter
             "write"
             "Create or overwrite a file with `content`, creating parent directories. Prefer `edit` for changes to existing files."
@@ -366,4 +432,4 @@ module FileTools =
                 parseWrite arguments
                 |> Result.bind (fun request -> ToolPaths.resolve scope.directory request.path)
                 |> Result.map Target.Path)
-            runWrite
+            (runWrite tracker)

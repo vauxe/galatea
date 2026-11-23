@@ -123,7 +123,10 @@ module internal ClientState =
             | Some settings ->
                 match settings.project with
                 | Some project when project.workdir = workdir -> Some project.model, project.reasoning_effort
-                | _ -> Some settings.effective.model, settings.effective.reasoning_effort
+                | _ ->
+                    match settings.effective with
+                    | Some provider -> Some provider.model, provider.reasoning_effort
+                    | None -> None, None
             | None -> None, None
 
         { fresh workdir with
@@ -131,6 +134,10 @@ module internal ClientState =
             effortChoice = BindingChoice.Inherited effort }
 
     let conversation state = state.conversations[state.selected]
+
+    let desiredSubscription state =
+        (conversation state).session
+        |> Option.orElseWith (fun () -> Some state.selected |> Option.filter (String.IsNullOrWhiteSpace >> not))
 
     let panelFree (state: ClientSnapshot) =
         state.panel.IsNone && state.interaction.omniPalette.IsNone
@@ -174,13 +181,13 @@ module internal ClientState =
 
         let model =
             view.model
-            |> Option.orElseWith (fun () -> settings |> Option.map _.effective.model)
+            |> Option.orElseWith (fun () -> settings |> Option.bind _.effective |> Option.map _.model)
 
         let effort =
             if view.session.IsSome || view.model.IsSome then
                 view.effort
             else
-                settings |> Option.bind _.effective.reasoning_effort
+                settings |> Option.bind _.effective |> Option.bind _.reasoning_effort
 
         model, effort
 
@@ -935,5 +942,5 @@ module internal LeaveChoices =
         match state.host |> Option.map _.mode with
         | Some HostMode.Shared ->
             state.sessions
-            |> Map.exists (fun _ session -> session.state = SessionRunState.Running && session.owner_host.IsNone)
+            |> Map.exists (fun _ session -> session.state = SessionRunState.Running)
         | _ -> false

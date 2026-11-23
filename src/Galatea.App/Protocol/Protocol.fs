@@ -51,6 +51,9 @@ type Request =
     | Control of id: string * request: ControlRequest
     | ReadHistory of id: string * request: HistoryRead
     | Settings of id: string * request: SettingsRequest
+    | Subscribe of id: string * session: string option
+    | HostStatus of id: string
+    | DeleteSession of id: string * session: string * force: bool
     | QuitAgent of id: string
 
 module Request =
@@ -63,6 +66,9 @@ module Request =
         | Request.Control(id, _)
         | Request.ReadHistory(id, _)
         | Request.Settings(id, _)
+        | Request.Subscribe(id, _)
+        | Request.HostStatus id
+        | Request.DeleteSession(id, _, _)
         | Request.QuitAgent id -> id
 
     let responseKind =
@@ -75,6 +81,9 @@ module Request =
         | Request.Settings _ -> "settings"
         | Request.Sessions _ -> "sessions"
         | Request.Rename _ -> "renamed"
+        | Request.Subscribe _ -> "subscribed"
+        | Request.HostStatus _ -> "host_status"
+        | Request.DeleteSession _ -> "deleted"
         | Request.QuitAgent _ -> "quitting"
 
 /// What kind of failure a `problem` reports. Clients branch on the code; `text` is for people.
@@ -136,6 +145,9 @@ type Notification =
     | Sessions of id: string * items: SessionPage
     | Capabilities of id: string * items: CapabilityPage
     | Renamed of id: string * session: string
+    | Subscribed of id: string * session_id: string option
+    | HostStatus of id: string * status: HostStatusSnapshot
+    | Deleted of id: string * session_id: string * deleted_count: int
 
 module Response =
     let key =
@@ -146,6 +158,9 @@ module Response =
         | Notification.Sessions(id, _) -> Some(id, Some "sessions")
         | Notification.Capabilities(id, _) -> Some(id, Some "capabilities")
         | Notification.Renamed(id, _) -> Some(id, Some "renamed")
+        | Notification.Subscribed(id, _) -> Some(id, Some "subscribed")
+        | Notification.HostStatus(id, _) -> Some(id, Some "host_status")
+        | Notification.Deleted(id, _, _) -> Some(id, Some "deleted")
         | Notification.Quitting id -> Some(id, Some "quitting")
         | Notification.Problem { id = Some id } -> Some(id, None)
         | _ -> None
@@ -165,6 +180,7 @@ module Response =
                 | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
                 | Request.ReadHistory _, _
                 | _, Notification.History _ -> false
+                | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
                 | Request.Rename(_, req), Notification.Renamed(_, session) -> req.session_id = session
                 | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
                 | _ -> true
@@ -189,6 +205,20 @@ module RequestWire =
           text: string }
 
     type Quit = { kind: string; id: string }
+
+    type HostStatus = { kind: string; id: string }
+
+    type Subscribe =
+        { kind: string
+          id: string
+          [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)>]
+          session_id: JsonElement }
+
+    type DeleteSession =
+        { kind: string
+          id: string
+          session_id: string
+          force: bool option }
 
     type Submit =
         { kind: string
@@ -275,6 +305,21 @@ module Protocol =
                       context_only = defaultArg wire.context_only false }
         }
 
+    let private subscribe id root =
+        result {
+            let! wire = StrictJson.decodeElement<RequestWire.Subscribe> root
+            let! session = RequestChecks.optionalText "$.session_id" wire.session_id
+            let! session = session |> traverseOption (identity "$.session_id")
+            return Request.Subscribe(id, session)
+        }
+
+    let private deleteSession id root =
+        result {
+            let! wire = StrictJson.decodeElement<RequestWire.DeleteSession> root
+            let! session = identity "$.session_id" wire.session_id
+            return Request.DeleteSession(id, session, defaultArg wire.force false)
+        }
+
     let private requestCases id =
         [ "answer", answer id
           "quit_agent",
@@ -292,7 +337,13 @@ module Protocol =
           "history",
           HistoryRead.decode
           >> Result.map (fun request -> Request.ReadHistory(id, request))
-          "rename", rename id ]
+          "rename", rename id
+          "subscribe", subscribe id
+          "host_status",
+          (fun root ->
+              StrictJson.decodeElement<RequestWire.HostStatus> root
+              |> Result.map (fun _ -> Request.HostStatus id))
+          "delete_session", deleteSession id ]
 
     let private readId (root: JsonElement) =
         match root.EnumerateObject() |> Seq.filter _.NameEquals("id") |> Seq.toList with
@@ -337,3 +388,5 @@ module Protocol =
             decodeRoot document.RootElement
 
     let encode (notification: Notification) = HostJson.serialize notification
+
+    let encodeStatus (status: HostStatusSnapshot) = HostJson.serialize status

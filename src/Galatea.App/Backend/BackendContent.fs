@@ -105,22 +105,6 @@ module internal BackendContent =
 
 /// File I/O for attachments and stored Session content.
 module internal BackendFiles =
-    /// The client selector that named a root Session, stored with the Session so it survives restarts.
-    let private selectorFile sessionDirectory =
-        Path.Combine(sessionDirectory, "selector")
-
-    let writeSelector sessionDirectory (selector: string) =
-        Directory.CreateDirectory(sessionDirectory: string) |> ignore
-        File.WriteAllText(selectorFile sessionDirectory, selector)
-
-    let readSelector sessionDirectory =
-        let path = selectorFile sessionDirectory
-
-        if File.Exists path then
-            Some(File.ReadAllText path)
-        else
-            None
-
     let private maximumAttachmentBytes = 64L * 1024L * 1024L
 
     /// Reads explicit local attachment paths. They come only from local clients and never widen file authority.
@@ -198,6 +182,50 @@ module internal BackendFiles =
         | :? IOException
         | :? UnauthorizedAccessException
         | :? NotSupportedException -> None
+
+    let observedLength (path: string) =
+        try
+            FileInfo(path).Length
+        with
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> 0L
+
+    let treeLength (root: string) (cancellation: System.Threading.CancellationToken) =
+        let mutable bytes = 0L
+        let mutable remaining = 1_000_000
+        let mutable complete = true
+
+        let rec walk path depth =
+            try
+                let attributes = File.GetAttributes(path: string)
+
+                if not (attributes.HasFlag FileAttributes.ReparsePoint) then
+                    if attributes.HasFlag FileAttributes.Directory then
+                        if depth = 64 then
+                            complete <- false
+                        else
+                            use entries = (Directory.EnumerateFileSystemEntries path).GetEnumerator()
+
+                            while complete && entries.MoveNext() do
+                                cancellation.ThrowIfCancellationRequested()
+                                remaining <- remaining - 1
+
+                                if remaining < 0 then
+                                    complete <- false
+                                else
+                                    walk entries.Current (depth + 1)
+                    else
+                        bytes <- bytes + observedLength path
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> ()
+
+        walk root 0
+
+        if complete then
+            Ok bytes
+        else
+            Error "The sessions directory exceeds the status scan limit."
 
     let readText (path: string) =
         try

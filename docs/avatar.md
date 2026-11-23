@@ -411,8 +411,7 @@ Shutdown cancels pending frame work before requesting renderer disposal.
 If disposal overlaps initialization or frame I/O, it closes the connection and cleans up the worker directly.
 Graceful child exit allows two seconds; forced termination allows another two seconds of exit waiting.
 The client limits its cleanup-task wait to five seconds and reports unsuccessful cleanup as a failure.
-Linux uses a stable pidfd; Windows retains the process handle before authorizing initialization.
-Linux requires x64 or arm64 with pidfd support.
+The client uses process-tree termination when the worker is still running after the connection closes.
 
 On WSL, renderer cleanup retains an already-loaded D3D12 core library until process exit.
 Its thread-exit callbacks must remain callable after Mesa releases the graphics context.
@@ -420,7 +419,6 @@ GPU objects are released normally; this changes no system files or environment s
 
 An independent child pipe reader remains active during native initialization, rendering, and disposal.
 Loss of the client connection terminates the child without waiting for GPU cleanup.
-Other hosts rely on this pipe-loss behavior instead of signaling a potentially reused process identifier.
 These deadlines bound managed waiting, not operating system I/O or recovery from a system-wide driver failure.
 The [process boundary](execution.md#avatar-renderer) defines the helper's authority.
 

@@ -1,345 +1,553 @@
 namespace Galatea.App.Tools
 
 open System
+open System.Buffers.Text
+open System.Collections.Generic
 open System.IO
+open System.Net
+open System.Net.Http
+open System.Net.Http.Headers
+open System.Runtime.ExceptionServices
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
 open Galatea.App.Common
+open ModelContextProtocol
+open ModelContextProtocol.Client
+open ModelContextProtocol.Protocol
 
-/// Tools discovered on configured MCP servers, named `mcp__<server>__<tool>`.
 module McpToolAdapters =
-    [<Literal>]
     let private maximumMediaBytes = 20 * 1024 * 1024
 
-    type private ConnectionState =
-        | Disconnected
-        | Connecting of McpClient
-        | Ready of McpClient
+    let internal credential auth =
+        try
+            let token =
+                match auth with
+                | None -> None
+                | Some(McpAuth.Environment name) -> Environment.GetEnvironmentVariable name |> Option.ofObj
+                | Some(McpAuth.File path) ->
+                    BoundedIO.readFile 16_386 "MCP credential file" path
+                    |> Utf8.decode
+                    |> _.Trim()
+                    |> Some
 
-    type private Connection(options: McpMountOptions, connect: unit -> McpClient, first: McpClient) =
-        let own (client: McpClient) =
-            let release = lazy (client.dispose ())
+            match auth, token with
+            | None, _ -> Ok None
+            | Some _, None -> Error "MCP credential environment variable is missing."
+            | _, Some value when
+                value.Length > 0
+                && value.Length <= 16_384
+                && Seq.forall (fun c -> c >= '!' && c <= '~') value
+                ->
+                Ok token
+            | _ -> Error "MCP credential must contain 1 to 16,384 visible ASCII characters."
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? System.Text.DecoderFallbackException -> Error "Cannot read the MCP credential file."
 
-            { client with
-                dispose = fun () -> release.Value }
+    let private limitError maximum =
+        InvalidDataException $"MCP response exceeds the %d{maximum}-byte limit."
 
-        let gate = new SemaphoreSlim(1, 1)
-        let stateGate = obj ()
-        let mutable current = Ready(own first)
-        let activity = McpLifetime("MCP mount", gate.Dispose)
+    type private BoundedStream(stream: Stream, maximum: int, perLine: bool, release: unit -> unit) =
+        inherit Stream()
 
-        let replace state =
-            let previous = current
-            current <- state
-            previous
+        let mutable used = 0
 
-        let dispose =
-            function
-            | Ready client
-            | Connecting client -> client.dispose ()
-            | Disconnected -> ()
+        let reject () =
+            release ()
+            raise (limitError maximum)
 
-        let cleanup =
-            lazy (activity.Close(fun () -> lock stateGate (fun () -> replace Disconnected) |> dispose))
+        let count (bytes: ReadOnlySpan<byte>) =
+            if perLine then
+                for value in bytes do
+                    if value = 10uy || value = 13uy then
+                        used <- 0
+                    else
+                        used <- used + 1
 
-        let publish state =
-            lock stateGate (fun () ->
-                if activity.IsClosed then
-                    false
-                else
-                    current <- state
-                    true)
+                        if used > maximum then
+                            reject ()
+            else
+                if bytes.Length > maximum - used then
+                    reject ()
 
-        let ready () =
-            lock stateGate (fun () ->
-                ObjectDisposedException.ThrowIf(activity.IsClosed, "MCP mount")
+                used <- used + bytes.Length
 
-                match current with
-                | Ready client when not (client.isClosed ()) -> Some client
-                | _ -> None)
+            bytes.Length
 
-        member _.Client(cancellation: CancellationToken) =
+        override _.CanRead = true
+        override _.CanSeek = false
+        override _.CanWrite = false
+        override _.Length = raise (NotSupportedException())
+
+        override _.Position
+            with get () = raise (NotSupportedException())
+            and set _ = raise (NotSupportedException())
+
+        override _.Flush() = raise (NotSupportedException())
+        override _.Seek(_, _) = raise (NotSupportedException())
+        override _.SetLength(_) = raise (NotSupportedException())
+        override _.Write(_, _, _) = raise (NotSupportedException())
+
+        override _.Read(buffer, offset, length) =
+            count (ReadOnlySpan(buffer, offset, stream.Read(buffer, offset, length)))
+
+        override _.ReadAsync(buffer: Memory<byte>, cancellation) =
+            ValueTask<int>(
+                task {
+                    let! read = stream.ReadAsync(buffer, cancellation)
+                    return count (Span<byte>.op_Implicit (buffer.Span.Slice(0, read)))
+                }
+            )
+
+        override this.ReadAsync(buffer, offset, length, cancellation) =
+            this.ReadAsync(buffer.AsMemory(offset, length), cancellation).AsTask()
+
+        override this.Dispose(disposing) =
+            if disposing then
+                release ()
+
+            base.Dispose disposing
+
+    type internal ResponseHandler(maximum: int, endpoint: Uri, auth: McpAuth option, inner: HttpMessageHandler) =
+        inherit DelegatingHandler(inner)
+
+        member private _.Send(request, cancellation) = base.SendAsync(request, cancellation)
+
+        override this.SendAsync(request, cancellation) =
             task {
-                cancellation.ThrowIfCancellationRequested()
-                use _active = activity.Enter()
+                match request.RequestUri with
+                | null -> raise (InvalidDataException "MCP HTTP transport requested a different origin.")
+                | destination when
+                    endpoint.GetLeftPart(UriPartial.Authority)
+                    <> destination.GetLeftPart(UriPartial.Authority)
+                    ->
+                    raise (InvalidDataException "MCP HTTP transport requested a different origin.")
+                | _ -> ()
 
-                match ready () with
-                | Some client -> return client
-                | None ->
-                    do! gate.WaitAsync cancellation
+                match credential auth with
+                | Error reason -> raise (InvalidDataException reason)
+                | Ok(Some token) -> request.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
+                | Ok None -> ()
 
-                    try
-                        match ready () with
-                        | Some client -> return client
-                        | None ->
-                            lock stateGate (fun () -> replace Disconnected) |> dispose
-                            cancellation.ThrowIfCancellationRequested()
-                            let next = connect () |> own
+                let! response = this.Send(request, cancellation)
 
-                            if not (publish (Connecting next)) then
-                                next.dispose ()
-                                raise (ObjectDisposedException "MCP mount")
+                try
+                    let body = response.Content
+                    let length = body.Headers.ContentLength
 
-                            try
-                                do! McpDiscovery.initialize options.discoveryTimeout next cancellation
+                    if length.HasValue && length.Value > int64 maximum then
+                        raise (limitError maximum)
 
-                                if not (publish (Ready next)) then
-                                    raise (ObjectDisposedException "MCP mount")
+                    let! stream = body.ReadAsStreamAsync cancellation
 
-                                return next
-                            finally
-                                lock stateGate (fun () ->
-                                    match current with
-                                    | Connecting _ -> current <- Disconnected
-                                    | _ -> ())
-                    finally
-                        gate.Release() |> ignore
+                    let bounded =
+                        new StreamContent(new BoundedStream(stream, maximum, false, body.Dispose))
+
+                    for header in body.Headers do
+                        bounded.Headers.TryAddWithoutValidation(header.Key, header.Value) |> ignore
+
+                    response.Content <- bounded
+                    return response
+                with failure ->
+                    response.Dispose()
+                    return raise failure
             }
 
-        member _.Close() = cleanup.Value
+    let private asyncResource (release: unit -> Task) =
+        { new IAsyncDisposable with
+            member _.DisposeAsync() = ValueTask(release ()) }
 
-    [<RequireQualifiedAccess>]
-    type internal Item =
-        | Text of string
-        | Image of byte array
-        | Audio of mediaType: string * bytes: byte array
+    type private Connection(client: McpClient, release: unit -> Task) =
+        let mutable retired = false
+        member _.Client = client
+        member _.IsClosed = Volatile.Read(&retired) || client.Completion.IsCompleted
+        member _.Retire() = Volatile.Write(&retired, true)
 
-    let private stringProperty (name: string) (item: JsonElement) =
-        match item.TryGetProperty name with
-        | true, value -> StrictJson.text value
-        | _ -> None
+        member _.Close() : Task =
+            task {
+                use _transport = asyncResource release
+                do! client.DisposeAsync()
+            }
 
-    let private decodeMedia label (encoded: string) =
-        if int64 encoded.Length > int64 maximumMediaBytes / 3L * 4L + 8L then
-            Error $"%s{label} exceeds the %d{maximumMediaBytes}-byte limit."
-        else
+    let private connect (options: McpMountOptions) (cancellation: CancellationToken) =
+        task {
+            cancellation.ThrowIfCancellationRequested()
+
+            let transport, release =
+                match options.transport with
+                | McpMountTransport.Stdio(maximum, command, args) ->
+                    let child, input =
+                        CommandProcess.StartWithInput(command, args, Environment.CurrentDirectory)
+
+                    let output =
+                        new BoundedStream(child.StandardOutput, maximum, true, child.StandardOutput.Dispose)
+
+                    let stderr = child.StandardError.CopyToAsync Stream.Null
+                    let exited = child.WaitForExitAsync CancellationToken.None
+
+                    let release () =
+                        task {
+                            use _child = child
+                            use _output = output
+                            input.Dispose()
+                            child.Stop()
+                            let! _ = exited.WaitAsync ResourceCleanup.timeout
+                            do! stderr.WaitAsync ResourceCleanup.timeout
+                        }
+                        :> Task
+
+                    StreamClientTransport(input, output) :> IClientTransport, release
+                | McpMountTransport.Http(maximum, url) ->
+                    let endpoint = Uri url
+
+                    let inner =
+                        new SocketsHttpHandler(
+                            AllowAutoRedirect = false,
+                            UseCookies = false,
+                            AutomaticDecompression = DecompressionMethods.All
+                        )
+
+                    let handler = new ResponseHandler(maximum, endpoint, options.auth, inner)
+                    let http = new HttpClient(handler, Timeout = Timeout.InfiniteTimeSpan)
+
+                    let settings =
+                        HttpClientTransportOptions(
+                            Name = options.prefix,
+                            Endpoint = endpoint,
+                            ConnectionTimeout = options.discoveryTimeout
+                        )
+
+                    let transport = new HttpClientTransport(settings, http, ownsHttpClient = true)
+                    transport :> IClientTransport, (fun () -> transport.DisposeAsync().AsTask())
+
             try
-                let bytes = Convert.FromBase64String encoded
+                let clientOptions =
+                    McpClientOptions(InitializationTimeout = options.discoveryTimeout)
 
-                if bytes.Length > maximumMediaBytes then
-                    Error $"%s{label} exceeds the %d{maximumMediaBytes}-byte limit."
+                match options.transport with
+                | McpMountTransport.Stdio _ -> clientOptions.ProtocolVersion <- "2025-11-25"
+                | McpMountTransport.Http _ -> ()
+
+                let! client = McpClient.CreateAsync(transport, clientOptions, cancellationToken = cancellation)
+                return Connection(client, release)
+            // boundary: failed SDK initialization releases the transport before propagating.
+            with failure ->
+                do! release ()
+                ExceptionDispatchInfo.Throw failure
+                return raise failure
+        }
+
+    type private MountConnection(options: McpMountOptions, first: Connection) =
+        let gate = new SemaphoreSlim(1, 1)
+        let shutdown = new CancellationTokenSource()
+        let stopped = shutdown.Token
+        let mutable current = Some first
+
+        let disconnect () =
+            let previous = current
+            current <- None
+
+            match previous with
+            | Some connection -> connection.Close()
+            | None -> Task.CompletedTask
+
+        let close =
+            lazy
+                (task {
+                    shutdown.Cancel()
+                    do! gate.WaitAsync()
+
+                    try
+                        do! disconnect ()
+                    finally
+                        gate.Release() |> ignore
+                        shutdown.Dispose()
+                }
+                :> Task)
+
+        member _.Get(cancellation: CancellationToken) =
+            task {
+                use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopped)
+                do! gate.WaitAsync linked.Token
+
+                try
+                    linked.Token.ThrowIfCancellationRequested()
+
+                    match current with
+                    | Some connection when not connection.IsClosed -> return connection
+                    | _ ->
+                        do! disconnect ()
+                        use deadline = CancellationTokenSource.CreateLinkedTokenSource linked.Token
+                        deadline.CancelAfter options.discoveryTimeout
+                        let! next = connect options deadline.Token
+                        current <- Some next
+                        return next
+                finally
+                    gate.Release() |> ignore
+            }
+
+        member _.Close() = close.Value
+
+    let private failureReason maximum (failure: exn) =
+        match failure.GetBaseException() with
+        | :? McpException as error when
+            error.Message.StartsWith("Server protocol version mismatch.", StringComparison.Ordinal)
+            ->
+            "The MCP server did not negotiate a supported protocol version."
+        | :? InvalidDataException as invalid when
+            invalid.Message = (limitError maximum).Message
+            || invalid.Message.StartsWith("MCP credential", StringComparison.Ordinal)
+            || invalid.Message = "Cannot read the MCP credential file."
+            || invalid.Message = "MCP HTTP transport requested a different origin."
+            || invalid.Message.StartsWith("MCP discovery ", StringComparison.Ordinal)
+            ->
+            invalid.Message
+        | :? HttpRequestException as http when http.StatusCode.HasValue ->
+            $"MCP HTTP request failed with status %d{int http.StatusCode.Value}."
+        | :? OperationCanceledException
+        | :? TimeoutException -> "MCP request timed out or the connection closed."
+        | :? System.ComponentModel.Win32Exception -> "The MCP server process could not be started or stopped."
+        | :? McpProtocolException -> "The MCP server rejected the protocol request."
+        | _ -> "The MCP connection closed or returned an invalid response."
+
+    let private responseLimit =
+        function
+        | McpMountTransport.Stdio(maximum, _, _)
+        | McpMountTransport.Http(maximum, _) -> maximum
+
+    let private describe (content: ContentBlock) =
+        match content with
+        | :? TextContentBlock as text -> text.Text
+        | :? ImageContentBlock as image -> $"[MCP image: %s{image.MimeType}]"
+        | :? AudioContentBlock as audio -> $"[MCP audio: %s{audio.MimeType}]"
+        | :? EmbeddedResourceBlock as resource -> $"[MCP embedded resource: %s{resource.Resource.Uri}]"
+        | :? ResourceLinkBlock as link -> $"[MCP resource link: %s{link.Uri}]"
+        | _ -> $"[MCP content: %s{content.Type}]"
+
+    let internal outcome prepareImage (context: ToolContext) name (response: CallToolResult) =
+        let structured =
+            response.StructuredContent
+            |> Option.ofNullable
+            |> Option.map _.GetRawText()
+            |> Option.toList
+
+        if response.IsError.GetValueOrDefault() then
+            let text =
+                Seq.append (Seq.map describe response.Content) structured |> String.concat "\n"
+
+            Outcome.Failed(
+                if text = "" then
+                    "The MCP tool reported an error."
                 else
-                    Ok bytes
-            with :? FormatException ->
-                Error $"%s{label} contains invalid base64."
-
-    let private item (value: JsonElement) : Result<Item, string> =
-        if value.ValueKind <> JsonValueKind.Object then
-            Error "MCP content items must be objects."
+                    text
+            )
         else
-            match stringProperty "type" value with
-            | Some "text" ->
-                stringProperty "text" value
-                |> Option.map (Item.Text >> Ok)
-                |> Option.defaultValue (Error "MCP text content requires string field 'text'.")
-            | Some("image" | "audio" as kind) ->
-                match stringProperty "data" value, stringProperty "mimeType" value with
-                | Some data, Some mediaType ->
-                    decodeMedia ("MCP " + kind) data
-                    |> Result.map (fun bytes ->
-                        if kind = "image" then
-                            Item.Image bytes
-                        else
-                            Item.Audio(mediaType, bytes))
-                | _ -> Error $"MCP %s{kind} content requires string fields 'data' and 'mimeType'."
-            // Resources and later content kinds are shown to the model as their JSON.
-            | Some _ -> Ok(Item.Text(value.GetRawText()))
-            | None -> Error "MCP content items require string field 'type'."
+            let parts =
+                [ for content in response.Content do
+                      match content with
+                      | :? ImageContentBlock as image ->
+                          let data = image.Data
 
-    /// The error flag and content of a `tools/call` result.
-    let internal resultItems (response: JsonElement) =
-        if response.ValueKind <> JsonValueKind.Object then
-            Error "The MCP tools/call result must be an object."
-        else
-            let failed =
-                match response.TryGetProperty "isError" with
-                | false, _ -> Ok false
-                | true, value when value.ValueKind = JsonValueKind.True -> Ok true
-                | true, value when value.ValueKind = JsonValueKind.False -> Ok false
-                | true, _ -> Error "The MCP result field 'isError' must be a boolean."
+                          if data.Length > (maximumMediaBytes + 2) / 3 * 4 then
+                              Part.Text "MCP image exceeds the 20 MiB limit."
+                          else
+                              let mutable length = 0
 
-            let content =
-                match response.TryGetProperty "content" with
-                | false, _ -> Ok []
-                | true, value when value.ValueKind = JsonValueKind.Array ->
-                    value.EnumerateArray()
-                    |> Seq.fold
-                        (fun items value ->
-                            items
-                            |> Result.bind (fun items -> item value |> Result.map (fun i -> i :: items)))
-                        (Ok [])
-                    |> Result.map List.rev
-                | true, _ -> Error "The MCP result field 'content' must be an array."
+                              match Base64.IsValid(data.Span, &length) with
+                              | true when length > maximumMediaBytes -> Part.Text "MCP image exceeds the 20 MiB limit."
+                              | true ->
+                                  match prepareImage (image.DecodedData.ToArray()) with
+                                  | Ok(mediaType, bytes) ->
+                                      let extension =
+                                          match mediaType with
+                                          | "image/png" -> ".png"
+                                          | "image/jpeg" -> ".jpg"
+                                          | "image/webp" -> ".webp"
+                                          | _ -> ".bin"
 
-            let structured =
-                match response.TryGetProperty "structuredContent" with
-                | false, _ -> Ok []
-                | true, value when value.ValueKind = JsonValueKind.Object -> Ok [ Item.Text(value.GetRawText()) ]
-                | true, _ -> Error "The MCP result field 'structuredContent' must be an object."
+                                      Part.Image(context.save (name + extension) bytes, mediaType)
+                                  | Error reason -> Part.Text("MCP image could not be prepared. " + reason)
+                              | false -> Part.Text "MCP image contains invalid base64."
+                      | other -> Part.Text(describe other)
+                  yield! List.map Part.Text structured ]
 
-            match failed, content, structured with
-            | Ok failed, Ok content, Ok structured -> Ok(failed, content @ structured)
-            | Error reason, _, _
-            | _, Error reason, _
-            | _, _, Error reason -> Error reason
-
-    let private extension (mediaType: string) =
-        match mediaType with
-        | "image/png" -> ".png"
-        | "image/jpeg" -> ".jpg"
-        | "image/gif" -> ".gif"
-        | "image/webp" -> ".webp"
-        | "audio/wav" -> ".wav"
-        | "audio/mpeg" -> ".mp3"
-        | "audio/ogg" -> ".ogg"
-        | "audio/flac" -> ".flac"
-        | _ -> ".bin"
-
-    let private parts prepareImage (context: ToolContext) (name: string) items =
-        items
-        |> ResultWorkflow.traverse (function
-            | Item.Text text -> Ok(fun () -> Part.Text text)
-            | Item.Image bytes ->
-                prepareImage bytes
-                |> Result.map (fun (mediaType, prepared) ->
-                    fun () -> Part.Image(context.save (name + extension mediaType) prepared, mediaType))
-            | Item.Audio(mediaType, bytes) ->
-                Ok(fun () ->
-                    let (FileRef file) = context.save (name + extension mediaType) bytes
-                    Part.Text $"The tool returned %s{mediaType} content, saved as %s{file}."))
-        |> Result.map (List.map (fun save -> save ()))
+            Outcome.Returned(
+                if parts.IsEmpty then
+                    [ Part.Text "(no content)" ]
+                else
+                    parts
+            )
 
     let private adapter
         prepareImage
-        source
-        (connection: Connection)
-        (declaration: McpDiscovery.MountedDeclaration)
+        (options: McpMountOptions)
+        (connection: MountConnection)
+        name
+        (spec: ToolSpec)
         : ToolAdapter =
-        { spec =
-            { name = declaration.publicName
-              description = declaration.description
-              schema = McpDiscovery.schemaText declaration }
-          source = source
+        { spec = spec
+          source = "MCP (" + options.prefix + ")"
           kind = ToolKind.External
-          inlineWait = TimeSpan.FromSeconds 30.
-          target = fun _ arguments -> ToolJson.parseAnyObject arguments |> Result.map (fun _ -> Target.Nothing)
+          inlineWait = fun _ -> TimeSpan.FromSeconds 30.
+          target = fun _ _ -> Ok Target.Nothing
           run =
             fun context arguments cancellation ->
                 task {
-                    cancellation.ThrowIfCancellationRequested()
-
                     match ToolJson.parseAnyObject arguments with
                     | Error reason -> return Outcome.Failed reason
                     | Ok arguments ->
-                        try
-                            let! client = connection.Client cancellation
+                        let parameters = Dictionary<string, obj>(StringComparer.Ordinal)
 
-                            let! response =
-                                client.call
-                                    "tools/call"
-                                    {| name = declaration.serverName
-                                       arguments = arguments |}
-                                    cancellation
+                        for property in arguments.EnumerateObject() do
+                            parameters.Add(property.Name, box property.Value |> nonNull)
 
-                            cancellation.ThrowIfCancellationRequested()
+                        use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                        deadline.CancelAfter options.callTimeout
 
-                            match resultItems response with
-                            | Error reason -> return Outcome.Unknown reason
-                            | Ok(true, items) ->
-                                let text =
-                                    items
-                                    |> List.choose (function
-                                        | Item.Text text -> Some text
-                                        | Item.Image _
-                                        | Item.Audio _ -> None)
-                                    |> String.concat "\n"
+                        let mutable active = None
 
-                                return
-                                    Outcome.Failed(
-                                        if text = "" then
-                                            "The MCP tool reported an error."
-                                        else
-                                            text
-                                    )
-                            | Ok(false, []) -> return Outcome.Returned [ Part.Text "(no content)" ]
-                            | Ok(false, items) ->
-                                match parts prepareImage context declaration.serverName items with
-                                | Ok parts -> return Outcome.Returned parts
-                                | Error reason -> return Outcome.Unknown reason
-                        with :? McpSessionExpiredException as failure ->
-                            return Outcome.Failed failure.Message
+                        let! result =
+                            task {
+                                try
+                                    let! connected = connection.Get deadline.Token
+                                    active <- Some connected
+
+                                    let! response =
+                                        connected.Client.CallToolAsync(
+                                            name,
+                                            parameters,
+                                            cancellationToken = deadline.Token
+                                        )
+
+                                    return Ok response
+                                // boundary: MCP invocation maps external SDK and transport failures to a tool outcome.
+                                with failure ->
+                                    cancellation.ThrowIfCancellationRequested()
+
+                                    match failure with
+                                    | :? ClientTransportClosedException -> active |> Option.iter _.Retire()
+                                    | :? HttpRequestException as http when
+                                        http.StatusCode = Nullable HttpStatusCode.NotFound
+                                        || not http.StatusCode.HasValue
+                                        ->
+                                        active |> Option.iter _.Retire()
+                                    | _ -> ()
+
+                                    return Error(failureReason (responseLimit options.transport) failure)
+                            }
+
+                        cancellation.ThrowIfCancellationRequested()
+
+                        return
+                            match result with
+                            | Ok response -> outcome prepareImage context name response
+                            | Error reason -> Outcome.Failed reason
                 } }
 
-    /// A mounted server: its tools and the owner of its connection.
-    type Mount =
-        { tools: ToolAdapter list
-          close: unit -> unit }
-
-    let internal mountClient
-        prepareImage
-        (options: McpMountOptions)
-        (connect: unit -> McpClient)
-        (cancellation: CancellationToken)
-        =
+    let private discover (client: McpClient) cancellation =
         task {
-            cancellation.ThrowIfCancellationRequested()
-            let first = connect ()
-            let prefix = "mcp__" + options.prefix
-            let! declarations = McpDiscovery.discoverClient prefix options.discoveryTimeout first cancellation
-            let connection = Connection(options, connect, first)
+            let tools = ResizeArray<Tool>()
+            let cursors = HashSet<string>(StringComparer.Ordinal)
+            let mutable cursor = null
+            let mutable more = not (isNull client.ServerCapabilities.Tools)
 
-            return
-                { tools =
-                    declarations
-                    |> List.map (adapter prepareImage ("MCP: " + options.prefix) connection)
-                  close = connection.Close }
+            while more do
+                if cursors.Count >= 256 then
+                    raise (InvalidDataException "MCP discovery exceeded 256 pages.")
+
+                let! page =
+                    client.ListToolsAsync(ListToolsRequestParams(Cursor = cursor), cancellationToken = cancellation)
+
+                if page.Tools.Count > 4096 - tools.Count then
+                    raise (InvalidDataException "MCP discovery exceeded 4,096 tools.")
+
+                tools.AddRange page.Tools
+                cursor <- page.NextCursor
+                more <- not (isNull cursor)
+
+                if more && not (cursors.Add(nonNull cursor)) then
+                    raise (InvalidDataException "MCP discovery repeated a page cursor.")
+
+            return tools
         }
 
-    let private credential auth =
-        match auth with
-        | None -> Ok None
-        | Some(McpAuth.Environment name) ->
-            Environment.GetEnvironmentVariable name
-            |> Option.ofObj
-            |> Option.map Some
-            |> ResultWorkflow.ofOption "MCP credential environment variable is missing."
-        | Some(McpAuth.File path) ->
-            let bytes = BoundedIO.readFile 16_384 "MCP credential file" path
-            Ok(Some((Utf8.decode bytes).Trim()))
-        |> Result.bind McpHttpClient.validateCredential
+    let private specs prefix (tools: seq<Tool>) =
+        let names = HashSet<string>(StringComparer.Ordinal)
 
-    let private connect (options: McpMountOptions) () =
-        match options.transport with
-        | McpMountTransport.Stdio(maximum, command, arguments) ->
-            McpStdioTransport.stdioTransport maximum command arguments
-            |> McpJsonRpcClient.connect options.callTimeout
-        | McpMountTransport.Http(maximum, url) ->
-            McpHttpClient.connectHttp options.callTimeout maximum url (fun () ->
-                credential options.auth |> Result.defaultWith (InvalidDataException >> raise))
+        tools
+        |> Seq.toList
+        |> ResultWorkflow.traverse (fun tool ->
+            let name = $"mcp__%s{prefix}__%s{tool.Name}"
 
-    /// Connects to one server and discovers its tools. Startup failures are an `Error`.
+            if
+                String.IsNullOrWhiteSpace tool.Name
+                || name.Length > 64
+                || not (Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '-' || c = '_') name)
+            then
+                Error
+                    "MCP tool name must produce a model-facing name of 1 to 64 ASCII letters, digits, hyphens, or underscores."
+            elif not (names.Add name) then
+                Error $"MCP mount discovered duplicate tool '%s{name}'."
+            elif tool.InputSchema.ValueKind <> JsonValueKind.Object then
+                Error $"MCP tool '%s{name}' input schema must be a JSON object."
+            else
+                let schema = tool.InputSchema.GetRawText()
+
+                if Utf8.byteCount schema > 65_536 then
+                    Error $"MCP tool '%s{name}' input schema exceeds the schema size limit."
+                else
+                    StrictJson.parseObject "MCP input schema" schema
+                    |> Result.map (fun parsed ->
+                        tool.Name,
+                        { name = name
+                          description = tool.Description |> Option.ofObj |> Option.defaultValue tool.Name
+                          schema = JsonSerializer.Serialize parsed }))
+
+    type Mount =
+        { tools: ToolAdapter list
+          close: unit -> Task }
+
+        interface IAsyncDisposable with
+            member this.DisposeAsync() = ValueTask(this.close ())
+
     let mount prepareImage (options: McpMountOptions) (cancellation: CancellationToken) : Task<Result<Mount, string>> =
         task {
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter options.discoveryTimeout
+
             try
+                let! first = connect options deadline.Token
+
+                let! discovered =
+                    task {
+                        try
+                            let! tools = discover first.Client deadline.Token
+                            return specs options.prefix tools
+                        // boundary: failed discovery closes the initialized client before propagating.
+                        with failure ->
+                            do! first.Close()
+                            ExceptionDispatchInfo.Throw failure
+                            return raise failure
+                    }
+
+                match discovered with
+                | Error reason ->
+                    do! first.Close()
+                    return Error reason
+                | Ok declarations ->
+                    let connection = MountConnection(options, first)
+
+                    return
+                        Ok
+                            { tools =
+                                declarations
+                                |> List.map (fun (name, spec) -> adapter prepareImage options connection name spec)
+                              close = connection.Close }
+            // boundary: MCP initialization and discovery turn external failures into mount errors.
+            with failure ->
                 cancellation.ThrowIfCancellationRequested()
-
-                let authorization =
-                    match options.transport with
-                    | McpMountTransport.Stdio _ -> Ok None
-                    | McpMountTransport.Http _ -> credential options.auth
-
-                match authorization with
-                | Error reason -> return Error reason
-                | Ok _ ->
-                    let! mounted = mountClient prepareImage options (connect options) cancellation
-                    return Ok mounted
-            with
-            | :? OperationCanceledException as failure when
-                cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
-                ->
-                return raise failure
-            // boundary: MCP mount converts discovery, transport, or auth startup exceptions into configuration Error.
-            | failure -> return Error failure.Message
+                return Error(failureReason (responseLimit options.transport) failure)
         }

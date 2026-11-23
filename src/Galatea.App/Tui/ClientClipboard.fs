@@ -20,9 +20,7 @@ module ClientClipboard =
     let private clipboardCandidates () =
         let isWsl = [ "WSL_DISTRO_NAME"; "WSL_INTEROP" ] |> List.exists isSet
 
-        if OperatingSystem.IsWindows() then
-            [ "powershell.exe", powerShellArguments ]
-        elif OperatingSystem.IsMacOS() then
+        if OperatingSystem.IsMacOS() then
             [ "pbcopy", [] ]
         else
             [ if isSet "WAYLAND_DISPLAY" then

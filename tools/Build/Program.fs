@@ -91,7 +91,4 @@ let private run argv =
         1
 
 [<EntryPoint>]
-let main argv =
-    match TestProcess.tryRun argv with
-    | Some code -> code
-    | None -> run argv
+let main argv = run argv

@@ -6,7 +6,6 @@ open System.IO
 open System.Net
 open System.Net.Http
 open System.Net.Sockets
-open System.Net.WebSockets
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -118,7 +117,7 @@ let private responsesTurn =
 let private messagesTurn =
     """{"type":"message","content":[{"type":"thinking","thinking":"brief","signature":"signed"},{"type":"text","text":"Checking"},{"type":"tool_use","id":"call_1","name":"sum","input":{"value":1}}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":8,"cache_read_input_tokens":10,"cache_creation_input_tokens":3}}"""
 
-let private deepSeekTurn =
+let private chatTurn =
     """{"object":"chat.completion","choices":[{"message":{"content":"Checking","reasoning_content":"marker-thought","tool_calls":[{"id":"call_1","type":"function","function":{"name":"sum","arguments":"{\"value\":1}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":10}}}"""
 
 /// Requests a continuation after the decoded turn: its tool result and a new user input.
@@ -135,7 +134,7 @@ let private renderingTests =
         "rendering"
         [ testCase "Responses renders provenance, summaries, notices, saved output, and background results"
           <| fun () ->
-              let model = resolved ProviderKind.Responses "fixture-model"
+              let model = resolved ProviderKind.OpenAi "fixture-model"
 
               let body =
                   ResponsesDialect.render
@@ -188,7 +187,7 @@ let private renderingTests =
           <| fun () ->
               let model =
                   RequestModel.resolve
-                      (configuration ProviderKind.Responses "http://provider.invalid")
+                      (configuration ProviderKind.OpenAi "http://provider.invalid")
                       { settings "other-model" with
                           effort = Some "high" }
 
@@ -229,7 +228,7 @@ let private renderingTests =
 
           testCase "Responses replays native items only for the same provider and model"
           <| fun () ->
-              let model = resolved ProviderKind.Responses "fixture-model"
+              let model = resolved ProviderKind.OpenAi "fixture-model"
               let turn = (ResponsesDialect.decode model "" (element responsesTurn) |> decoded)
               Expect.isSome turn.native "native items are retained"
 
@@ -243,7 +242,16 @@ let private renderingTests =
               Expect.equal (str (at "3.id" sameInput)) "msg_1" "message identity replays"
               Expect.equal (str (at "4.call_id" sameInput)) "call_1" "call replays"
 
-              let other = resolved ProviderKind.Responses "other-model"
+              let prior =
+                  turn.native
+                  |> Option.map (fun value -> value.Replace("\"kind\":\"openai\"", "\"kind\":\"openai-responses\""))
+
+              let replayed =
+                  ResponsesDialect.render model noImages (continuation "fixture-model" { turn with native = prior })
+
+              Expect.equal replayed (same.ToJsonString()) "stored Responses data survives the kind rename"
+
+              let other = resolved ProviderKind.OpenAi "other-model"
 
               let changed =
                   ResponsesDialect.render other noImages (continuation "other-model" turn)
@@ -263,10 +271,10 @@ let private renderingTests =
               Expect.equal (str (at "2.content" changedInput)) "Checking" "neutral text"
               Expect.equal (str (at "3.call_id" changedInput)) "call_1" "neutral call"
 
-              let deepSeek = resolved ProviderKind.DeepSeekResponses "fixture-model"
+              let subscription = resolved ProviderKind.ChatGpt "fixture-model"
 
               let otherKind =
-                  ResponsesDialect.render deepSeek noImages (continuation "fixture-model" turn)
+                  ResponsesDialect.render subscription noImages (continuation "fixture-model" turn)
                   |> parse
 
               Expect.isFalse
@@ -276,6 +284,27 @@ let private renderingTests =
                        |> Option.ofObj
                        |> Option.exists (fun t -> str t = "reasoning")))
                   "another provider kind receives no native items"
+
+          testCase "Messages marks only the last declared tool for caching"
+          <| fun () ->
+              let model = resolved ProviderKind.Anthropic "fixture-model"
+              let baseRequest = request "fixture-model" [ user "calculate" ]
+
+              let render tools =
+                  MessagesDialect.render model noImages { baseRequest with tools = tools }
+                  |> parse
+
+              Expect.isNull (at "tools" (render [])) "no tools or breakpoint for an empty declaration"
+
+              let body = render [ sumTool; { sumTool with name = "other" } ]
+              Expect.isNull (at "tools.0.cache_control" body) "earlier declaration remains unmarked"
+              Expect.equal (str (at "tools.1.cache_control.type" body)) "ephemeral" "last tool breakpoint"
+              Expect.equal (str (at "system.0.cache_control.type" body)) "ephemeral" "system breakpoint remains"
+
+              Expect.equal
+                  (str (at "messages.0.content.0.cache_control.type" body))
+                  "ephemeral"
+                  "last cacheable message remains"
 
           testCase "Messages merges results with following input and replays signed thinking for the same model"
           <| fun () ->
@@ -311,14 +340,14 @@ let private renderingTests =
               Expect.equal (str (at "1.type" neutral)) "tool_use" "neutral call"
               Expect.equal (((at "1.input" neutral) |> nonNull).ToJsonString()) """{"value":1}""" "call input"
 
-          testCase "DeepSeek Chat maps Session effort to its thinking toggle"
+          testCase "Chat Completions sends only the standard effort field"
           <| fun () ->
               let config =
-                  { configuration ProviderKind.DeepSeekChat "http://provider.invalid" with
+                  { configuration ProviderKind.OpenAiCompat "http://provider.invalid" with
                       reasoningEffort = Some "high" }
 
-              for effort, expected in [ None, None; Some "none", Some "disabled"; Some "high", Some "enabled" ] do
-                  let request = request "deepseek" [ user "hi" ]
+              for effort in [ None; Some "none"; Some "high" ] do
+                  let request = request "fixture-model" [ user "hi" ]
 
                   let request =
                       { request with
@@ -329,14 +358,14 @@ let private renderingTests =
                   let model = RequestModel.resolve config request.settings
                   let body = ChatDialect.render model noImages request |> parse
 
-                  Expect.isNull (at "reasoning_effort" body) "OpenAI effort is never sent"
-                  let thinking = at "thinking.type" body |> Option.ofObj |> Option.map str
-                  Expect.equal thinking expected "thinking matches the Session effort"
+                  Expect.equal (at "reasoning_effort" body |> Option.ofObj |> Option.map str) effort "Session effort"
+                  Expect.isNull (at "thinking" body) "no vendor-specific toggle"
+                  Expect.isNull (at "parallel_tool_calls" body) "parallel calls use the endpoint's default"
 
-          testCase "DeepSeek Chat preserves the reasoning field on thinking tool history"
+          testCase "Chat Completions replays provider reasoning only for the matching model"
           <| fun () ->
-              let model = resolved ProviderKind.DeepSeekChat "fixture-model"
-              let turn = (ChatDialect.decode model (element deepSeekTurn) |> decoded)
+              let model = resolved ProviderKind.OpenAiCompat "fixture-model"
+              let turn = (ChatDialect.decode model (element chatTurn) |> decoded)
 
               let body =
                   ChatDialect.render model noImages (continuation "fixture-model" turn) |> parse
@@ -346,57 +375,28 @@ let private renderingTests =
               Expect.equal (str (at "2.reasoning_content" messages)) "marker-thought" "reasoning replays"
               Expect.equal (str (at "2.tool_calls.0.id" messages)) "call_1" "call identity"
               Expect.equal (str (at "3.role" messages)) "tool" "tool result"
-              Expect.isNotNull (at "max_tokens" body) "DeepSeek output field"
+              Expect.isNotNull (at "max_tokens" body) "standard output field"
 
-              let other = resolved ProviderKind.DeepSeekChat "other-model"
+              let other = resolved ProviderKind.OpenAiCompat "other-model"
 
               let changed =
                   ChatDialect.render other noImages (continuation "other-model" turn) |> parse
 
-              Expect.equal
-                  (str (at "messages.2.reasoning_content" changed))
-                  "marker-thought"
-                  "visible reasoning fallback"
+              Expect.isNull (at "messages.2.reasoning_content" changed) "another model receives no native reasoning"
 
               let empty =
-                  ChatDialect.decode model (element (deepSeekTurn.Replace("marker-thought", "")))
+                  ChatDialect.decode model (element (chatTurn.Replace("marker-thought", "")))
                   |> decoded
 
-              Expect.equal
-                  (Native.matching model empty.native)
-                  (Some(NativeData.ChatReasoning ""))
-                  "non-streaming decode preserves empty native reasoning"
+              for turn in [ empty; { turn with native = None } ] do
+                  let body =
+                      ChatDialect.render model noImages (continuation "fixture-model" turn) |> parse
 
-              let missing =
-                  { turn with
-                      native = None
-                      reasoning = None }
-
-              let body =
-                  ChatDialect.render model noImages (continuation "fixture-model" missing)
-                  |> parse
-
-              Expect.equal (str (at "messages.2.reasoning_content" body)) "" "legacy history without reasoning"
-
-              let disabled = { model with effort = Some "none" }
-
-              let body =
-                  ChatDialect.render disabled noImages (continuation "fixture-model" missing)
-                  |> parse
-
-              Expect.isNull (at "messages.2.reasoning_content" body) "the fallback is only needed with thinking"
-
-              let openAi = resolved ProviderKind.Chat "fixture-model"
-
-              let plain =
-                  ChatDialect.render openAi noImages (continuation "fixture-model" turn) |> parse
-
-              Expect.equal (str (at "messages.0.role" plain)) "developer" "OpenAI Chat uses developer instructions"
-              Expect.isNull (at "messages.2.reasoning_content" plain) "OpenAI Chat has no reasoning replay"
+                  Expect.isNull (at "messages.2.reasoning_content" body) "absent and empty native reasoning are omitted"
 
           testCase "Images load from Session files and follow Chat tool results in one user message"
           <| fun () ->
-              let model = resolved ProviderKind.Chat "fixture-model"
+              let model = resolved ProviderKind.OpenAiCompat "fixture-model"
               let mutable requested = []
 
               let files (owner: SessionId) (FileRef file) =
@@ -437,7 +437,7 @@ let private decodingTests =
         "decoding"
         [ testCase "Responses streams deltas and normalizes usage, calls, reasoning, and native data"
           <| fun () ->
-              let model = resolved ProviderKind.Responses "fixture-model"
+              let model = resolved ProviderKind.OpenAi "fixture-model"
 
               let turn, deltas =
                   runStream
@@ -470,7 +470,7 @@ let private decodingTests =
                   "input includes cached tokens"
 
               let native = Native.decode turn.native.Value |> Option.get
-              Expect.equal native.kind "openai-responses" "native names the provider kind"
+              Expect.equal native.kind "openai" "native names the provider kind"
               Expect.equal native.model "fixture-model" "native names the model"
 
               match native.data with
@@ -479,7 +479,7 @@ let private decodingTests =
 
           testCase "Responses incomplete reasons map to output limit or Other while keeping output"
           <| fun () ->
-              let model = resolved ProviderKind.Responses "fixture-model"
+              let model = resolved ProviderKind.OpenAi "fixture-model"
 
               let decode reason =
                   ResponsesDialect.decode
@@ -501,7 +501,7 @@ let private decodingTests =
 
           testCase "Responses without a terminal event is a malformed stream, not an exception"
           <| fun () ->
-              let model = resolved ProviderKind.Responses "fixture-model"
+              let model = resolved ProviderKind.OpenAi "fixture-model"
 
               let state =
                   ResponsesDialect.step
@@ -567,9 +567,36 @@ let private decodingTests =
               Expect.equal (MessagesDialect.stopReason "pause_turn") (StopReason.Other "pause_turn") "pause"
               Expect.equal (MessagesDialect.stopReason "novel") (StopReason.Other "novel") "unknown"
 
+          testCase "Chat Completions streams reasoning and replays it on the assistant message"
+          <| fun () ->
+              let model = resolved ProviderKind.OpenAiCompat "fixture-model"
+
+              let turn, deltas =
+                  runStream
+                      (ChatDialect.step model)
+                      ChatDialect.initial
+                      (ChatDialect.finish model)
+                      [ """{"choices":[{"index":0,"delta":{"reasoning_content":"first "}}]}"""
+                        """{"choices":[{"index":0,"delta":{"reasoning_content":"thought"}}]}"""
+                        """{"choices":[{"index":0,"delta":{"content":"reply"},"finish_reason":"stop"}]}""" ]
+
+              Expect.equal (deltas |> List.filter fst |> List.map snd) [ "first "; "thought" ] "reasoning deltas"
+              Expect.equal turn.reasoning (Some "first thought") "stored reasoning"
+
+              Expect.equal
+                  (Native.matching model turn.native)
+                  (Some(NativeData.ChatReasoning "first thought"))
+                  "native reasoning"
+
+              let history =
+                  request "fixture-model" [ user "question"; MessageBody.Assistant turn ]
+
+              let body = ChatDialect.render model noImages history |> parse
+              Expect.equal (str (at "messages.2.reasoning_content" body)) "first thought" "same model replay"
+
           testCase "Chat stream settles repeated ids and names without concatenation and tolerates missing indexes"
           <| fun () ->
-              let model = resolved ProviderKind.Chat "fixture-model"
+              let model = resolved ProviderKind.OpenAiCompat "fixture-model"
 
               let turn, _ =
                   runStream
@@ -626,7 +653,10 @@ let private decodingTests =
 
               Expect.isSome (Native.matching model (Some encoded)) "same kind and model"
               Expect.isNone (Native.matching (resolved ProviderKind.Anthropic "other") (Some encoded)) "other model"
-              Expect.isNone (Native.matching (resolved ProviderKind.Chat "fixture-model") (Some encoded)) "other kind" ]
+
+              Expect.isNone
+                  (Native.matching (resolved ProviderKind.OpenAiCompat "fixture-model") (Some encoded))
+                  "other kind" ]
 
 let private failureTests =
     testList
@@ -639,7 +669,7 @@ let private failureTests =
                   for name, value in headers do
                       response.Headers.TryAddWithoutValidation(name, value) |> ignore
 
-                  ProviderErrors.statusFailure ProviderKind.Chat response body
+                  ProviderErrors.statusFailure ProviderKind.OpenAiCompat response body
                   |> fst
                   |> Fault.toProviderError false
 
@@ -705,7 +735,7 @@ let private failureTests =
               Expect.stringContains (classify ProviderKind.ChatGpt).message "request_id=body_req" "error body"
 
               let malformed, _ =
-                  ProviderErrors.statusFailure ProviderKind.Chat response """{"error":{}}"""
+                  ProviderErrors.statusFailure ProviderKind.OpenAiCompat response """{"error":{}}"""
 
               Expect.equal malformed.kind ProviderErrorKind.InvalidRequest "HTTP status survives malformed error data"
 
@@ -761,89 +791,10 @@ let private failureTests =
               Expect.equal (recognized (InvalidDataException "too large")) (Some ProviderErrorKind.Other) "size"
               Expect.isNone (recognized (InvalidOperationException "bug")) "bugs stay exceptions"
 
-          testCase "WebSocket fallback is bounded and reset by a completed response"
-          <| fun () ->
-              let after outcomes = outcomes |> List.fold Fallback.next 0
-
-              Expect.isFalse
-                  (Fallback.httpOnly (after (List.replicate (Fallback.failureLimit - 1) SocketOutcome.Transient)))
-                  "below the limit"
-
-              Expect.isTrue
-                  (Fallback.httpOnly (after (List.replicate Fallback.failureLimit SocketOutcome.Transient)))
-                  "at the limit"
-
-              Expect.equal (after [ SocketOutcome.Transient; SocketOutcome.Completed ]) 0 "completion resets"
-              Expect.isTrue (Fallback.httpOnly (after [ SocketOutcome.UpgradeRejected ])) "upgrade rejection"
-
-          testCaseTask "Responses reads many synchronous events across small and empty fragments"
-          <| fun () ->
-              task {
-                  use wire = new MemoryStream()
-                  let fragmented = [| 0x01uy; 1uy; byte '{'; 0uy; 0uy; 0x80uy; 1uy; byte '}' |]
-
-                  for _ in 1..12000 do
-                      wire.Write(fragmented, 0, fragmented.Length)
-
-                  wire.Position <- 0L
-                  use socket = WebSocket.CreateFromStream(wire, false, null, Timeout.InfiniteTimeSpan)
-                  let model = resolved ProviderKind.Responses "fixture-model"
-                  let mutable events = 0
-
-                  let onEvent (_: JsonElement) =
-                      events <- events + 1
-                      if events = 12000 then Next.Stop else Next.Continue
-
-                  let reading =
-                      ResponsesSocket.readMessages model false onEvent socket CancellationToken.None
-
-                  Expect.isTrue reading.IsCompletedSuccessfully "all fragment reads complete synchronously"
-                  let! result = reading
-                  Expect.equal (decoded result) ResponsesSocket.Ending.Finished "all events are decoded"
-                  Expect.equal events 12000 "all fragmented messages reached the consumer"
-              }
-
-          testCaseTask "Responses bounds consecutive empty fragments"
-          <| fun () ->
-              task {
-                  use wire = new MemoryStream()
-                  wire.WriteByte 0x01uy
-                  wire.WriteByte 0uy
-
-                  for _ in 1..2048 do
-                      wire.WriteByte 0uy
-                      wire.WriteByte 0uy
-
-                  wire.Position <- 0L
-                  use socket = WebSocket.CreateFromStream(wire, false, null, Timeout.InfiniteTimeSpan)
-                  let model = resolved ProviderKind.Responses "fixture-model"
-
-                  match!
-                      ResponsesSocket.readMessages model false (fun _ -> Next.Stop) socket CancellationToken.None
-                  with
-                  | Error failure -> Expect.stringContains failure.message "empty Responses fragments" "fragment bound"
-                  | Ok _ -> failtest "expected empty fragments to exceed the limit"
-              }
-
           testCase "Response bounds keep the event limit and scale the total with output tokens"
           <| fun () ->
               Expect.equal (RequestModel.bounds 4096 100L) (4096, 4096 + 100 * 512) "scaled total"
-              Expect.equal (RequestModel.bounds 4096 Int64.MaxValue |> snd) Int32.MaxValue "capped total"
-
-          testCase "Continuation digests compare JSON values and preserve array order"
-          <| fun () ->
-              let first = parse """{"number":1.2300e24,"items":["\u00e9",null,1,-0]}"""
-              let equivalent = parse """{"items":["é",null,1.0,0],"number":123e22}"""
-              let differentOrder = parse """{"items":["é",1,null,0],"number":123e22}"""
-
-              let differentNumber =
-                  parse """{"items":["é",null,1,0],"number":123.000000000000000000000001e22}"""
-
-              let digests = Digest.items [| first; equivalent; differentOrder; differentNumber |]
-              Expect.equal digests[0] digests[1] "equivalent properties, escapes and numbers"
-              Expect.notEqual digests[0] digests[2] "array order is significant"
-              Expect.notEqual digests[0] digests[3] "exact numbers are significant"
-              Expect.equal digests[0].Length 64 "SHA-256 in hex" ]
+              Expect.equal (RequestModel.bounds 4096 Int64.MaxValue |> snd) Int32.MaxValue "capped total" ]
 
 let private propertyConfig =
     Config.QuickThrowOnFailure.WithMaxTest(100).WithEndSize(20).WithQuietOnSuccess(true)
@@ -875,7 +826,7 @@ let private propertyTests =
         "properties"
         [ testCase "Chat decoding does not depend on how text and arguments are chunked"
           <| fun () ->
-              let model = resolved ProviderKind.Chat "fixture-model"
+              let model = resolved ProviderKind.OpenAiCompat "fixture-model"
 
               let decode (content: string list) (arguments: string list) =
                   let events =
@@ -941,7 +892,7 @@ let private propertyTests =
 
           testCase "Responses replays exactly the output items it decoded for the same model"
           <| fun () ->
-              let model = resolved ProviderKind.Responses "fixture-model"
+              let model = resolved ProviderKind.OpenAi "fixture-model"
 
               let outputGen =
                   Gen.zip (Gen.listOf safeText) (Gen.listOf argumentsGen)
@@ -1064,27 +1015,6 @@ let private withKey (action: string -> Task<unit>) =
             Environment.SetEnvironmentVariable(name, null)
     }
 
-let private receiveSocket (socket: WebSocket) (token: CancellationToken) =
-    task {
-        let buffer = Array.zeroCreate<byte> 65536
-        use message = new MemoryStream()
-        let mutable complete = false
-
-        while not complete do
-            let! frame = socket.ReceiveAsync(buffer.AsMemory(), token)
-
-            if frame.MessageType = WebSocketMessageType.Close then
-                failtest "unexpected client close"
-
-            message.Write(buffer, 0, frame.Count)
-            complete <- frame.EndOfMessage
-
-        return parse (Encoding.UTF8.GetString(message.ToArray()))
-    }
-
-let private sendSocket (socket: WebSocket) (value: string) token =
-    socket.SendAsync((Encoding.UTF8.GetBytes value).AsMemory(), WebSocketMessageType.Text, true, token).AsTask()
-
 let private ok (result: Result<AssistantTurn, ProviderError>) =
     match result with
     | Ok turn -> turn
@@ -1095,17 +1025,9 @@ let private failed (result: Result<AssistantTurn, ProviderError>) =
     | Ok turn -> failtestf "unexpected success: %A" turn
     | Error error -> error
 
-let private completed id output =
-    """{"type":"response.completed","response":{"id":"""
-    + JsonSerializer.Serialize(id: string)
-    + ""","status":"completed","output":"""
-    + output
-    + "}}"
-
 let private refreshFailure config refresh : Task<ProviderError> =
     task {
-        use scope =
-            new ProviderScope(config, noFiles, 0, ChatGptAuth.createSourceWith refresh)
+        let scope = ProviderScope(config, noFiles, ChatGptAuth.createSourceWith refresh)
 
         let! result =
             (scope.Adapter(settings "fixture-model")).stream
@@ -1121,14 +1043,11 @@ let private withAuthDirectory (action: string -> Task<unit>) =
         let directory =
             Path.Combine(Path.GetTempPath(), "galatea-adapter-auth-" + Guid.NewGuid().ToString "N")
 
-        if OperatingSystem.IsWindows() then
-            Directory.CreateDirectory directory |> ignore
-        else
-            Directory.CreateDirectory(
-                directory,
-                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-            )
-            |> ignore
+        Directory.CreateDirectory(
+            directory,
+            UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+        )
+        |> ignore
 
         try
             do! action directory
@@ -1176,7 +1095,7 @@ let private httpTests =
                               return body
                           }
 
-                      use scope = new ProviderScope(config, noFiles, 0)
+                      let scope = ProviderScope(config, noFiles)
                       let deltas = ResizeArray<string>()
 
                       let! result =
@@ -1193,6 +1112,73 @@ let private httpTests =
                       Expect.equal (str (at "model" (parse body))) "fixture-model" "settings model"
                   })
 
+          testCaseTask "Responses posts full local history through HTTP SSE"
+          <| fun () ->
+              withKey (fun key ->
+                  task {
+                      let listener, endpoint = listen ()
+                      use listener = listener
+                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                      let config =
+                          { configuration ProviderKind.OpenAi endpoint with
+                              auth = ProviderAuth.ApiKeyEnv key }
+
+                      let server =
+                          task {
+                              for expected in [ [ "first" ]; [ "first"; "second" ] ] do
+                                  let! context = listener.GetContextAsync().WaitAsync deadline.Token
+                                  Expect.equal context.Request.HttpMethod "POST" "Responses starts with a POST"
+                                  Expect.equal context.Request.RawUrl "/responses" "Responses endpoint"
+                                  Expect.equal context.Request.Headers["Accept"] "text/event-stream" "SSE requested"
+
+                                  Expect.equal
+                                      context.Request.Headers["Authorization"]
+                                      "Bearer fixture-key"
+                                      "API-key authentication"
+
+                                  let! body = readBody context
+                                  let body = parse body
+                                  Expect.isTrue ((nonNull body["stream"]).GetValue<bool>()) "stream is enabled"
+                                  Expect.isNull body["previous_response_id"] "history is local"
+
+                                  let input = (nonNull body["input"]).AsArray()
+
+                                  Expect.equal (str (at "0.role" input)) "developer" "instructions come first"
+
+                                  let userHistory =
+                                      input
+                                      |> Seq.choose (fun item ->
+                                          let item = nonNull item
+
+                                          if str (at "role" item) = "user" then
+                                              Some(str (at "content" item))
+                                          else
+                                              None)
+                                      |> List.ofSeq
+
+                                  Expect.equal userHistory expected "full user history is sent"
+
+                                  do!
+                                      respond
+                                          context
+                                          200
+                                          "text/event-stream"
+                                          []
+                                          (sse
+                                              [ """{"type":"response.completed","response":{"status":"completed","output":[]}}""" ])
+                          }
+
+                      let scope = ProviderScope(config, noFiles)
+                      let adapter = scope.Adapter(settings "fixture-model")
+
+                      for history in [ [ user "first" ]; [ user "first"; user "second" ] ] do
+                          let! result = adapter.stream (request "fixture-model" history) (fun _ _ -> ()) deadline.Token
+                          Expect.equal (ok result).stop StopReason.Natural "SSE response completes"
+
+                      do! server
+                  })
+
           testCaseTask "HTTP refusals and mid-stream errors carry started and retry-after"
           <| fun () ->
               withKey (fun key ->
@@ -1202,7 +1188,7 @@ let private httpTests =
                       use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                       let config =
-                          { configuration ProviderKind.Chat endpoint with
+                          { configuration ProviderKind.OpenAiCompat endpoint with
                               auth = ProviderAuth.ApiKeyEnv key }
 
                       let server =
@@ -1244,7 +1230,7 @@ let private httpTests =
                                           [ """{"request_id":"stream_event","error":{"type":"server_error","message":"busy"}}""" ])
                           }
 
-                      use scope = new ProviderScope(config, noFiles, 0)
+                      let scope = ProviderScope(config, noFiles)
                       let adapter = scope.Adapter(settings "fixture-model")
 
                       let! refused =
@@ -1285,8 +1271,8 @@ let private httpTests =
           testCaseTask "Missing credentials refuse before any request"
           <| fun () ->
               task {
-                  use scope =
-                      new ProviderScope(configuration ProviderKind.Responses "http://127.0.0.1:9", noFiles, 0)
+                  let scope =
+                      ProviderScope(configuration ProviderKind.OpenAi "http://127.0.0.1:9", noFiles)
 
                   let! result =
                       (scope.Adapter(settings "fixture-model")).stream
@@ -1309,7 +1295,7 @@ let private httpTests =
                       use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                       let config =
-                          { configuration ProviderKind.Chat endpoint with
+                          { configuration ProviderKind.OpenAiCompat endpoint with
                               auth = ProviderAuth.ApiKeyEnv key
                               maxResponseBytes = 2048
                               maxOutputTokens = 100L }
@@ -1335,7 +1321,7 @@ let private httpTests =
                                   do! respond context 200 "text/event-stream" [] (sse events)
                           }
 
-                      use scope = new ProviderScope(config, noFiles, 0)
+                      let scope = ProviderScope(config, noFiles)
                       let adapter = scope.Adapter(settings "fixture-model")
                       let! first = adapter.stream (request "fixture-model" [ user "a" ]) (fun _ _ -> ()) deadline.Token
                       let turn = ok first
@@ -1426,529 +1412,8 @@ let private httpTests =
                       Expect.stringContains blocked.message "galatea auth login" "recovery guidance"
                   }) ]
 
-let private socketTests =
-    testList
-        "websocket"
-        [ testCaseTask "Responses WebSocket sends only the delta after image history and native replay"
-          <| fun () ->
-              withKey (fun key ->
-                  task {
-                      let listener, endpoint = listen ()
-                      use listener = listener
-                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                      let config =
-                          { configuration ProviderKind.Responses endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key }
-
-                      let reasoning =
-                          """{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","encrypted_content":"cipher","summary":[]}}"""
-
-                      let call =
-                          """{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sum","arguments":"{\"value\":1}","status":"completed"}}"""
-
-                      let server =
-                          task {
-                              let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                              Expect.isTrue context.Request.IsWebSocketRequest "API-key Responses uses WebSocket"
-                              let! accepted = context.AcceptWebSocketAsync(null)
-                              use socket = accepted.WebSocket
-                              let! first = receiveSocket socket deadline.Token
-                              Expect.equal (str (at "type" first)) "response.create" "create message"
-                              Expect.isNull (at "stream" first) "WebSocket payload omits stream"
-                              Expect.isNull (at "previous_response_id" first) "first request is full"
-                              let image = str (at "input.1.content.1.image_url" first)
-                              Expect.isGreaterThan image.Length (2 * 1024 * 1024) "full request includes the image"
-                              do! sendSocket socket reasoning deadline.Token
-                              do! sendSocket socket call deadline.Token
-
-                              do!
-                                  sendSocket
-                                      socket
-                                      """{"type":"response.completed","response":{"id":"resp_1"}}"""
-                                      deadline.Token
-
-                              let! second = receiveSocket socket deadline.Token
-                              Expect.equal (str (at "previous_response_id" second)) "resp_1" "continuation"
-                              let input = (nonNull second["input"]).AsArray()
-                              Expect.equal input.Count 2 "only the new items are sent"
-                              Expect.equal (str (at "0.type" input)) "function_call_output" "result"
-                              Expect.equal (str (at "1.content" input)) "explain" "new input"
-
-                              do!
-                                  sendSocket
-                                      socket
-                                      (completed
-                                          "resp_2"
-                                          """[{"type":"message","id":"msg_2","content":[{"type":"output_text","text":"done"}]}]""")
-                                      deadline.Token
-
-                              let! third = receiveSocket socket deadline.Token
-
-                              Expect.equal
-                                  (str (at "previous_response_id" third))
-                                  "resp_2"
-                                  "equal history can continue"
-
-                              Expect.equal ((nonNull third["input"]).AsArray().Count) 0 "empty delta"
-                              do! sendSocket socket (completed "resp_3" "[]") deadline.Token
-
-                              let! rewritten = receiveSocket socket deadline.Token
-                              Expect.isNull (at "previous_response_id" rewritten) "rewritten image forces full history"
-                              Expect.equal ((nonNull rewritten["input"]).AsArray().Count) 7 "full rewritten input"
-                              Expect.notEqual (str (at "input.1.content.1.image_url" rewritten)) image "changed image"
-                              do! sendSocket socket (completed "resp_4" "[]") deadline.Token
-
-                              let! changed = receiveSocket socket deadline.Token
-                              Expect.isNull (at "previous_response_id" changed) "changed properties force full history"
-                              Expect.equal (str (at "reasoning.effort" changed)) "high" "updated effort"
-
-                              Expect.equal
-                                  ((nonNull changed["input"]).AsArray().Count)
-                                  7
-                                  "full input after effort change"
-
-                              do! sendSocket socket (completed "resp_5" "[]") deadline.Token
-                          }
-
-                      let file = FileRef "files/example.png"
-                      let image = Array.zeroCreate<byte> (2 * 1024 * 1024)
-                      use scope = new ProviderScope(config, (fun _ _ -> image), 1)
-                      let adapter = scope.Adapter(settings "fixture-model")
-
-                      let firstRequest =
-                          request
-                              "fixture-model"
-                              [ MessageBody.Input(
-                                    Source.User,
-                                    [ Part.Text "calculate"; Part.Image(file, "image/png") ]
-                                ) ]
-
-                      let send (adapter: ModelAdapter) input =
-                          adapter.stream input (fun _ _ -> ()) deadline.Token
-
-                      let! first = send adapter firstRequest
-                      let turn = ok first
-
-                      let next =
-                          { firstRequest with
-                              messages =
-                                  firstRequest.messages
-                                  @ ([ MessageBody.Assistant turn
-                                       MessageBody.Result(
-                                           "call_1",
-                                           TaskReply.Finished(Outcome.Returned [ Part.Text "1" ])
-                                       )
-                                       user "explain" ]
-                                     |> List.map message) }
-
-                      let! second = send adapter next
-                      Expect.equal (ok second).parts [ Part.Text "done" ] "continued response"
-
-                      let equal =
-                          { next with
-                              messages = next.messages @ [ message (MessageBody.Assistant(ok second)) ] }
-
-                      let! third = send adapter equal
-                      Expect.isEmpty (ok third).parts "response to empty delta"
-
-                      image[image.Length - 1] <- 1uy
-                      let! rewritten = send adapter equal
-                      ok rewritten |> ignore
-
-                      let higherEffort =
-                          scope.Adapter(
-                              { settings "fixture-model" with
-                                  effort = Some "high" }
-                          )
-
-                      let! changed = send higherEffort equal
-                      ok changed |> ignore
-                      do! server
-                  })
-
-          testCaseTask "A missing response or connection limit reconnects and retries with full history"
-          <| fun () ->
-              withKey (fun key ->
-                  task {
-                      let listener, endpoint = listen ()
-                      use listener = listener
-                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                      let config =
-                          { configuration ProviderKind.Responses endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key }
-
-                      let accept () =
-                          task {
-                              let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                              let! accepted = context.AcceptWebSocketAsync(null)
-                              return accepted.WebSocket
-                          }
-
-                      let server =
-                          task {
-                              use! first = accept ()
-                              let! initial = receiveSocket first deadline.Token
-                              let full = (nonNull initial["input"]).ToJsonString()
-                              do! sendSocket first (completed "first" "[]") deadline.Token
-
-                              let reject socket id error =
-                                  task {
-                                      let! incremental = receiveSocket socket deadline.Token
-
-                                      Expect.equal
-                                          (str incremental["previous_response_id"])
-                                          id
-                                          "continuation before rejection"
-
-                                      Expect.equal ((nonNull incremental["input"]).AsArray().Count) 0 "empty delta"
-
-                                      let event =
-                                          """{"type":"error","code":""" + JsonSerializer.Serialize(error: string) + "}"
-
-                                      do! sendSocket socket event deadline.Token
-                                  }
-
-                              let verifyFull socket =
-                                  task {
-                                      let! retry = receiveSocket socket deadline.Token
-                                      Expect.isNull retry["previous_response_id"] "retry has no previous ID"
-
-                                      Expect.equal
-                                          ((nonNull retry["input"]).ToJsonString())
-                                          full
-                                          "all original input is sent"
-                                  }
-
-                              do! reject first "first" "previous_response_not_found"
-                              use! second = accept ()
-                              do! verifyFull second
-                              do! sendSocket second (completed "second" "[]") deadline.Token
-                              do! reject second "second" "websocket_connection_limit_reached"
-                              use! third = accept ()
-                              do! verifyFull third
-                              do! sendSocket third (completed "third" "[]") deadline.Token
-                          }
-
-                      use scope = new ProviderScope(config, noFiles, 1)
-                      let adapter = scope.Adapter(settings "fixture-model")
-
-                      for _ in 1..3 do
-                          let! result =
-                              adapter.stream (request "fixture-model" [ user "a" ]) (fun _ _ -> ()) deadline.Token
-
-                          ok result |> ignore
-
-                      do! server
-                  })
-
-          testCaseTask "An aborted pooled Responses socket is replaced before sending"
-          <| fun () ->
-              task {
-                  let listener, endpoint = listen ()
-                  use listener = listener
-                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                  let sockets = ResizeArray<ClientWebSocket>()
-
-                  use pool =
-                      new ResponsesSocket.Pool(
-                          1,
-                          createSocket =
-                              fun () ->
-                                  let socket = new ClientWebSocket()
-                                  sockets.Add socket
-                                  socket
-                      )
-
-                  let model =
-                      RequestModel.resolve (configuration ProviderKind.Responses endpoint) (settings "fixture-model")
-
-                  let exchange id =
-                      task {
-                          let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                          let! accepted = context.AcceptWebSocketAsync(null)
-                          use socket = accepted.WebSocket
-                          let! payload = receiveSocket socket deadline.Token
-                          do! sendSocket socket (completed id "[]") deadline.Token
-                          return payload
-                      }
-
-                  let read id =
-                      task {
-                          let received = exchange id
-
-                          let response =
-                              pool.Read(
-                                  model,
-                                  "session",
-                                  [],
-                                  ResponsesDialect.prepare model noImages (request "fixture-model" [ user "a" ]),
-                                  (fun _ -> Next.Stop),
-                                  (fun () -> Some(id, [||])),
-                                  deadline.Token
-                              )
-
-                          let! payload = received
-                          let! result = response
-                          decoded result
-                          Expect.isNull payload["previous_response_id"] "each connection starts with full input"
-                          return payload
-                      }
-
-                  let! first = read "first"
-                  sockets[0].Abort()
-                  let! second = read "second"
-
-                  Expect.isTrue
-                      (JsonNode.DeepEquals(first["input"], second["input"]))
-                      "the replacement sends full input"
-
-                  Expect.equal sockets.Count 2 "one replacement connection is opened"
-              }
-
-          testCaseTask "A reused Responses socket that closes after receiving the request does not replay it"
-          <| fun () ->
-              withKey (fun key ->
-                  task {
-                      let listener, endpoint = listen ()
-                      use listener = listener
-                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                      let config =
-                          { configuration ProviderKind.Responses endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key }
-
-                      let accept () =
-                          task {
-                              let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                              let! accepted = context.AcceptWebSocketAsync(null)
-                              return accepted.WebSocket
-                          }
-
-                      let server =
-                          task {
-                              use! first = accept ()
-                              let! _ = receiveSocket first deadline.Token
-                              do! sendSocket first (completed "first" "[]") deadline.Token
-                              let! incremental = receiveSocket first deadline.Token
-
-                              Expect.equal
-                                  (str incremental["previous_response_id"])
-                                  "first"
-                                  "the pooled socket is reused"
-
-                              do! first.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", deadline.Token)
-
-                          }
-
-                      use scope = new ProviderScope(config, noFiles, 1)
-                      let adapter = scope.Adapter(settings "fixture-model")
-
-                      let read () =
-                          adapter.stream (request "fixture-model" [ user "a" ]) (fun _ _ -> ()) deadline.Token
-
-                      let! first = read ()
-                      ok first |> ignore
-
-                      let response = read ()
-                      do! server
-                      let unexpectedReplay = listener.GetContextAsync()
-                      let! finished = Task.WhenAny(response :> Task, unexpectedReplay :> Task).WaitAsync deadline.Token
-
-                      Expect.equal
-                          finished
-                          (response :> Task)
-                          "the failed read returns without opening a new connection"
-
-                      match! response with
-                      | Error error ->
-                          Expect.equal error.kind ProviderErrorKind.Unavailable "the socket closed mid-response"
-                          Expect.isTrue error.started "the submitted request may have started"
-                      | Ok _ -> failtest "expected the submitted request to fail"
-                  })
-
-          testCaseTask "An upgrade rejection selects HTTP for the Session"
-          <| fun () ->
-              let verify status =
-                  withKey (fun key ->
-                      task {
-                          let listener, endpoint = listen ()
-                          use listener = listener
-                          use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                          let config =
-                              { configuration ProviderKind.Responses endpoint with
-                                  auth = ProviderAuth.ApiKeyEnv key }
-
-                          let reply =
-                              sse
-                                  [ completed
-                                        "resp"
-                                        """[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]""" ]
-
-                          let server =
-                              task {
-                                  let! upgrade = listener.GetContextAsync().WaitAsync deadline.Token
-                                  Expect.isTrue upgrade.Request.IsWebSocketRequest "first attempt is WebSocket"
-                                  upgrade.Response.StatusCode <- status
-                                  upgrade.Response.Close()
-
-                                  for _ in 1..2 do
-                                      let! post = listener.GetContextAsync().WaitAsync deadline.Token
-                                      Expect.isFalse post.Request.IsWebSocketRequest "HTTP is used"
-                                      let! _ = readBody post
-                                      do! respond post 200 "text/event-stream" [] reply
-                              }
-
-                          use scope = new ProviderScope(config, noFiles, 1)
-                          let adapter = scope.Adapter(settings "fixture-model")
-
-                          for text in [ "a"; "b" ] do
-                              let! result =
-                                  adapter.stream (request "fixture-model" [ user text ]) (fun _ _ -> ()) deadline.Token
-
-                              Expect.equal (ok result).parts [ Part.Text "ok" ] "HTTP response"
-
-                          do! server
-                      })
-
-              task {
-                  for status in [ 404; 405; 426 ] do
-                      do! verify status
-              }
-
-          testCaseTask "Disposing the pool during completion retires the leased connection"
-          <| fun () ->
-              task {
-                  let listener, endpoint = listen ()
-                  use listener = listener
-                  use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                  use pool = new ResponsesSocket.Pool(1)
-
-                  let model =
-                      RequestModel.resolve (configuration ProviderKind.Responses endpoint) (settings "fixture-model")
-
-                  let server =
-                      task {
-                          let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                          let! accepted = context.AcceptWebSocketAsync(null)
-                          use socket = accepted.WebSocket
-                          let! _ = receiveSocket socket deadline.Token
-                          do! sendSocket socket (completed "last" "[]") deadline.Token
-                      }
-
-                  let read continuation =
-                      pool.Read(
-                          model,
-                          "session",
-                          [],
-                          ResponsesDialect.prepare model noImages (request "fixture-model" [ user "a" ]),
-                          (fun _ -> Next.Stop),
-                          continuation,
-                          deadline.Token
-                      )
-
-                  let! result =
-                      read (fun () ->
-                          (pool :> IDisposable).Dispose()
-                          Some("last", [||]))
-
-                  result |> decoded
-                  do! server
-
-                  do!
-                      Galatea.TestSupport.throwsTask<ObjectDisposedException>
-                          (fun () ->
-                              task {
-                                  let! _ = read (fun () -> None)
-                                  return ()
-                              })
-                          "the completed lease cannot return to the disposed pool"
-              }
-
-          testCaseTask "Repeated transient WebSocket failures fall back to HTTP after a bounded count"
-          <| fun () ->
-              withKey (fun key ->
-                  task {
-                      let listener, endpoint = listen ()
-                      use listener = listener
-                      use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                      let config =
-                          { configuration ProviderKind.Responses endpoint with
-                              auth = ProviderAuth.ApiKeyEnv key }
-
-                      let server =
-                          task {
-                              for _ in 1 .. Fallback.failureLimit do
-                                  let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                                  Expect.isTrue context.Request.IsWebSocketRequest "WebSocket is retried"
-                                  let! accepted = context.AcceptWebSocketAsync(null)
-                                  use socket = accepted.WebSocket
-                                  let! _ = receiveSocket socket deadline.Token
-                                  socket.Abort()
-
-                              let! post = listener.GetContextAsync().WaitAsync deadline.Token
-                              Expect.isFalse post.Request.IsWebSocketRequest "repeated failures select HTTP"
-                              let! _ = readBody post
-
-                              do!
-                                  respond
-                                      post
-                                      200
-                                      "text/event-stream"
-                                      []
-                                      (sse
-                                          [ completed
-                                                "resp"
-                                                """[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]""" ])
-                          }
-
-                      use scope = new ProviderScope(config, noFiles, 1)
-                      let adapter = scope.Adapter(settings "fixture-model")
-
-                      for _ in 1 .. Fallback.failureLimit do
-                          let! result =
-                              adapter.stream (request "fixture-model" [ user "a" ]) (fun _ _ -> ()) deadline.Token
-
-                          let error = failed result
-                          Expect.equal error.kind ProviderErrorKind.Unavailable "transport failure"
-                          Expect.isTrue error.started "the socket failed after submitting the request"
-
-                      let! final = adapter.stream (request "fixture-model" [ user "a" ]) (fun _ _ -> ()) deadline.Token
-                      Expect.equal (ok final).parts [ Part.Text "ok" ] "HTTP response"
-                      do! server
-                  }) ]
-
-let private stubTests =
-    testList
-        "stub"
-        [ testCaseTask "The stub echoes a trailing user input"
-          <| fun () ->
-              task {
-                  use scope = new ProviderScope(configuration ProviderKind.Stub "", noFiles, 0)
-                  let adapter = scope.Adapter(settings "stub")
-                  let deltas = ResizeArray<string>()
-
-                  let! result =
-                      adapter.stream
-                          (request "stub" [ user "echo" ])
-                          (fun _ text -> deltas.Add text)
-                          CancellationToken.None
-
-                  let turn = ok result
-                  Expect.equal turn.parts [ Part.Text "echo" ] "echo"
-                  Expect.equal (List.ofSeq deltas) [ "echo" ] "delta"
-
-                  let! quiet =
-                      adapter.stream (request "stub" [ MessageBody.Notice "n" ]) (fun _ _ -> ()) CancellationToken.None
-
-                  Expect.isEmpty (ok quiet).parts "no reply to non-user input"
-              } ]
-
 let tests =
     testList
         "provider adapters"
-        [ testList "unit" [ renderingTests; decodingTests; failureTests; propertyTests; stubTests ]
-          testList "integration" [ httpTests; socketTests ] ]
+        [ testList "unit" [ renderingTests; decodingTests; failureTests; propertyTests ]
+          testList "integration" [ httpTests ] ]

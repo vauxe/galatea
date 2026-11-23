@@ -53,17 +53,32 @@ let private layerDependencies =
 let tests =
     testList
         "unit.source conventions"
-        [ testCase "source code never catches InvalidOperationException"
+        [ testCase "only guarded process-exit races can catch InvalidOperationException"
           <| fun _ ->
               let offenders =
                   sources ()
-                  |> Seq.filter (fun path -> (File.ReadAllText path).Contains pattern)
-                  |> Seq.map (fun path -> Path.GetRelativePath(repo, path).Replace('\\', '/'))
+                  |> Seq.collect (fun path ->
+                      File.ReadAllLines path
+                      |> Array.pairwise
+                      |> Array.choose (fun (previous, line) ->
+                          if line.Contains pattern then
+                              let killed = previous.Trim()
+
+                              let guarded =
+                                  killed.EndsWith(".Kill true", StringComparison.Ordinal)
+                                  && line.Trim() = $"with :? InvalidOperationException when {killed[.. killed.Length - 11]}.HasExited ->"
+
+                              if guarded then
+                                  None
+                              else
+                                  Some(Path.GetRelativePath(repo, path))
+                          else
+                              None))
                   |> List.ofSeq
 
               Expect.isEmpty
                   offenders
-                  "Return Result for expected failures. Read JSON text through StrictJson, and track process state instead of catching BCL state errors."
+                  "Return Result for expected failures. Process termination may handle a concurrent exit only after checking HasExited."
           testCase "SQL names stored JSON members through StorePath"
           <| fun _ ->
               let offenders =

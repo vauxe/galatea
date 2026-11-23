@@ -3,699 +3,317 @@ module Galatea.App.McpHttpTests
 open System
 open System.IO
 open System.Net
+open System.Net.Http
 open System.Net.Sockets
-open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
-open Galatea.App.Tools
 open Expecto
+open Galatea.Agent
+open Galatea.App.Common
+open Galatea.App.Tools
+open Galatea.TestSupport
 
-let private reverseReplyCase status malformed toolFailed =
-    task {
-        use port = new TcpListener(IPAddress.Loopback, 0)
-        port.Start()
-        let number = (port.LocalEndpoint :?> IPEndPoint).Port
-        port.Stop()
-        use listener = new HttpListener()
-        let endpoint = $"http://127.0.0.1:{number}/"
-        listener.Prefixes.Add endpoint
-        listener.Start()
-        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.0)
+let private maximum = 4 * 1024 * 1024
 
-        let incoming () =
-            task {
-                let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
-                let! raw = reader.ReadToEndAsync deadline.Token
-                use json = JsonDocument.Parse raw
-                return context, json.RootElement.Clone()
-            }
+let private mountOptions transport =
+    { prefix = "fixture"
+      required = true
+      auth = None
+      discoveryTimeout = TimeSpan.FromSeconds 3.
+      callTimeout = TimeSpan.FromSeconds 3.
+      transport = transport }
 
-        let write (response: HttpListenerResponse) text =
-            task {
-                let bytes = Encoding.UTF8.GetBytes(text: string)
-                do! response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
-                do! response.OutputStream.FlushAsync deadline.Token
-            }
+let private context: ToolContext =
+    { session = SessionId "test"
+      directory = "/"
+      sessionDirectory = "/"
+      reviewedPath = None
+      commitObservation = fun commit -> commit ()
+      write = ignore
+      save = fun _ _ -> failtest "This fixture returns text." }
 
-        let initialize () =
-            task {
-                let! context, request = incoming ()
-                Expect.equal (request.GetProperty("method").GetString()) "initialize" "session initialization"
-                context.Response.ContentType <- "application/json"
-                context.Response.Headers["Mcp-Session-Id"] <- "fixture-session"
+let private noImages _ = failtest "This fixture returns text."
+let private bearer value = Some(McpAuth.Environment value)
 
-                do!
-                    write
-                        context.Response
-                        (JsonSerializer.Serialize
-                            {| jsonrpc = "2.0"
-                               id = request.GetProperty("id")
-                               result =
-                                {| protocolVersion = "2025-11-25"
-                                   capabilities = {| tools = dict [] |}
-                                   serverInfo = {| name = "fixture"; version = "1" |} |} |})
-
-                context.Response.Close()
-            }
-
-        let result =
-            JsonSerializer.SerializeToElement
-                {| content =
-                    [| {| ``type`` = "text"
-                          text = "completed" |} |]
-                   isError = toolFailed |}
-
-        let server =
-            task {
-                do! initialize ()
-                let! context, request = incoming ()
-                Expect.equal (request.GetProperty("method").GetString()) "tools/call" "original tool call"
-                context.Response.ContentType <- "text/event-stream"
-                context.Response.SendChunked <- true
-                do! write context.Response "data: {\"jsonrpc\":\"2.0\",\"id\":\"ping\",\"method\":\"ping\"}\n\n"
-                let! reverse, reverseRequest = incoming ()
-                Expect.equal (reverseRequest.GetProperty("id").GetString()) "ping" "reverse response identity"
-                Expect.isTrue (reverseRequest.TryGetProperty("result") |> fst) "ping receives a result"
-
-                let terminal =
-                    if malformed then
-                        "{broken"
-                    else
-                        JsonSerializer.Serialize
-                            {| jsonrpc = "2.0"
-                               id = request.GetProperty("id")
-                               result = result |}
-
-                do! write context.Response ("data: " + terminal + "\n\n")
-                context.Response.Close()
-
-                if status = 0 then
-                    // Keep the reverse response open beyond the caller's deadline.
-                    do! Task.Delay(1500, deadline.Token)
-                    reverse.Response.Abort()
-                else
-                    reverse.Response.StatusCode <- status
-                    reverse.Response.ContentLength64 <- 0L
-                    reverse.Response.Close()
-
-                if status = 404 && not malformed then
-                    do! initialize ()
-                    let! initialized, notification = incoming ()
-
-                    Expect.equal
-                        (notification.GetProperty("method").GetString())
-                        "notifications/initialized"
-                        "new session becomes ready"
-
-                    initialized.Response.StatusCode <- 202
-                    initialized.Response.ContentLength64 <- 0L
-                    initialized.Response.Close()
-
-                if not malformed && status <> 500 then
-                    let! later, request = incoming ()
-
-                    Expect.equal
-                        (request.GetProperty("method").GetString())
-                        "tools/list"
-                        "only the new request runs after recovery"
-
-                    later.Response.ContentType <- "application/json"
-
-                    do!
-                        write
-                            later.Response
-                            (JsonSerializer.Serialize
-                                {| jsonrpc = "2.0"
-                                   id = request.GetProperty("id")
-                                   result = {| tools = ([||]: obj[]) |} |})
-
-                    later.Response.Close()
-            }
-
-        let client =
-            McpHttpClient.connectHttp (TimeSpan.FromSeconds 1.0) 4096 endpoint (fun () -> None)
+let private credentials =
+    testCase "MCP bearer credentials require a nonempty visible ASCII token"
+    <| fun () ->
+        let variable = "GALATEA_MCP_TEST_" + Guid.NewGuid().ToString("N")
+        let file = Path.GetTempFileName()
 
         try
-            do!
-                (task {
-                    let! _ = client.call "initialize" (dict []) Threading.CancellationToken.None
-                    return ()
-                })
+            let current () =
+                McpToolAdapters.credential (bearer variable)
 
-            if malformed then
+            Expect.isError (current ()) "missing environment credential"
+            Environment.SetEnvironmentVariable(variable, "visible.token")
+            Expect.equal (current ()) (Ok(Some "visible.token")) "environment credential"
+
+            for invalid in [ "two words"; "x\ny"; "x\u007f"; "中文"; String('a', 16_385) ] do
+                Environment.SetEnvironmentVariable(variable, invalid)
+                Expect.isError (current ()) "invalid environment credential"
+
+            let fromFile () =
+                McpToolAdapters.credential (Some(McpAuth.File file))
+
+            let limit = String('x', 16_384)
+            File.WriteAllText(file, limit + "\r\n")
+            Expect.equal (fromFile ()) (Ok(Some limit)) "file credentials allow a trailing newline"
+            File.WriteAllText(file, "one\ntwo")
+            Expect.isError (fromFile ()) "multiple lines are invalid"
+            File.WriteAllText(file, "\n")
+            Expect.isError (fromFile ()) "a blank token is invalid"
+        finally
+            Environment.SetEnvironmentVariable(variable, null)
+            File.Delete file
+
+let private responseLimit =
+    testCaseTask "MCP HTTP enforces the 4 MiB limit with and without Content-Length"
+    <| fun () ->
+        task {
+            let endpoint = Uri "https://example.test/mcp"
+
+            for declared in [ true; false ] do
+                use inner =
+                    { new HttpMessageHandler() with
+                        override _.SendAsync(_, _) =
+                            let streamed =
+                                { new MemoryStream(Array.zeroCreate<byte> (maximum + 1), false) with
+                                    override _.CanSeek = false }
+
+                            let content = new StreamContent(streamed)
+
+                            if declared then
+                                content.Headers.ContentLength <- Nullable(int64 maximum + 1L)
+
+                            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK, Content = content)) }
+
+                use handler = new McpToolAdapters.ResponseHandler(maximum, endpoint, None, inner)
+                use http = new HttpClient(handler, false)
+
                 do!
-                    (Galatea.TestSupport.throwsTask<InvalidDataException>
+                    throwsTask<InvalidDataException>
                         (fun () ->
                             task {
-                                let! _ = client.call "tools/call" (dict []) Threading.CancellationToken.None
+                                use! response = http.GetAsync(endpoint, HttpCompletionOption.ResponseHeadersRead)
+                                use! body = response.Content.ReadAsStreamAsync()
+                                let! _ = body.ReadExactlyAsync(Array.zeroCreate<byte> (maximum + 1)).AsTask()
                                 return ()
                             })
-                        "stream failure keeps its classification even if the reverse reply fails")
-            else
-                let! actual = (client.call "tools/call" (dict []) Threading.CancellationToken.None)
+                        "oversized content is refused"
 
-                Expect.equal
-                    (actual.GetRawText())
-                    (result.GetRawText())
-                    "confirmed result survives reverse response failure"
+        }
 
-                if status <> 500 then
-                    do!
-                        (task {
-                            let! _ = client.call "tools/list" (dict []) Threading.CancellationToken.None
-                            return ()
-                        })
-                else
-                    do!
-                        (Galatea.TestSupport.throwsTask<ObjectDisposedException>
-                            (fun () ->
-                                task {
-                                    let! _ = client.call "tools/list" (dict []) Threading.CancellationToken.None
-                                    return ()
-                                })
-                            "failed transport is closed before the next call")
+let private declaration =
+    """{"name":"echo","description":"Echo.","inputSchema":{ "type": "object" }}"""
 
-            return! server
-        finally
-            client.dispose ()
-    }
+let private initialization =
+    """{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}"""
 
-let private cancelWithPendingReverseRequest () =
-    task {
-        use port = new TcpListener(IPAddress.Loopback, 0)
-        port.Start()
-        let number = (port.LocalEndpoint :?> IPEndPoint).Port
-        port.Stop()
-        use listener = new HttpListener()
-        let endpoint = $"http://127.0.0.1:{number}/"
-        listener.Prefixes.Add endpoint
-        listener.Start()
-        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-        use cancelled = new CancellationTokenSource()
+let private echoResult = """{"content":[{"type":"text","text":"echoed"}]}"""
 
-        let receive () =
-            task {
-                let! context = listener.GetContextAsync().WaitAsync(deadline.Token)
-                use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
-                use document = JsonDocument.Parse(reader.ReadToEnd())
-                return context, document.RootElement.Clone()
-            }
+let private stdioScript =
+    """
+reply() { printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"; }
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"initialize"'*) reply 'INITIALIZATION' ;;
+        *'"tools/list"'*) reply "$1" ;;
+        *'"disconnect":true'*) exit 0 ;;
+        *'"oversized":true'*) head -c 4194305 /dev/zero | tr '\0' x; printf '\n' ;;
+        *'"tools/call"'*) reply 'ECHO_RESULT' ;;
+    esac
+done
+"""
+        .Replace("INITIALIZATION", initialization)
+        .Replace("ECHO_RESULT", echoResult)
 
-        let write (context: HttpListenerContext) (text: string) =
-            let bytes = Encoding.UTF8.GetBytes text
-            context.Response.OutputStream.Write(bytes, 0, bytes.Length)
-            context.Response.OutputStream.Flush()
+let private listResult declarations =
+    "{\"tools\":[" + String.concat "," declarations + "]}"
 
-        let reply (context: HttpListenerContext, request: JsonElement) =
-            context.Response.ContentType <- "application/json"
-            context.Response.Headers["Mcp-Session-Id"] <- "fixture"
+let private stdio declarations =
+    mountOptions (
+        McpMountTransport.Stdio(maximum, "/bin/sh", [ "-c"; stdioScript; "mcp-fixture"; listResult declarations ])
+    )
 
-            write
-                context
-                (JsonSerializer.Serialize
-                    {| jsonrpc = "2.0"
-                       id = request.GetProperty("id")
-                       result = {| answer = "ok" |} |})
+let private validateTool (tool: ToolAdapter) =
+    Expect.equal tool.spec.name "mcp__fixture__echo" "tool names include the mount prefix"
+    Expect.equal tool.spec.schema """{"type":"object"}""" "input schema is normalized"
+    Expect.equal tool.spec.description "Echo." "description is published"
+    Expect.equal tool.kind ToolKind.External "MCP tools require external authority"
+    Expect.equal (tool.inlineWait "{}") (TimeSpan.FromSeconds 30.) "inline wait"
 
-            context.Response.Close()
+let private stdioCases =
+    [ testCaseTask "MCP stdio discovers tools, reconnects after exit, and bounds server messages"
+      <| fun () ->
+          task {
+              let! result = McpToolAdapters.mount noImages (stdio [ declaration ]) CancellationToken.None
+              use mount = Result.defaultWith failtest result
+              let tool = List.exactlyOne mount.tools
+              validateTool tool
 
-        let result (call: Task<JsonElement>) =
-            task { return! call.WaitAsync(deadline.Token) }
+              let run arguments =
+                  tool.run context arguments CancellationToken.None
 
-        let client =
-            McpHttpClient.connectHttp (TimeSpan.FromSeconds 8.) 4096 endpoint (fun () -> None)
+              let! echoed = run "{}"
+              Expect.equal echoed (Outcome.Returned [ Part.Text "echoed" ]) "stdio invocation"
+              let! dropped = run """{"disconnect":true}"""
 
-        try
-            let initial = client.call "initialize" (dict []) deadline.Token
-            let! awaited9 = receive ()
-            reply (awaited9)
-            let! awaited10 = result initial
-            awaited10 |> ignore
-            let first = client.call "tools/call" (dict []) cancelled.Token
-            let! firstContext, firstRequest = receive ()
-            firstContext.Response.ContentType <- "text/event-stream"
-            firstContext.Response.SendChunked <- true
-            write firstContext "data: {\"jsonrpc\":\"2.0\",\"id\":\"ping\",\"method\":\"ping\"}\n\n"
-            let! reverse, _ = receive ()
-            let second = client.call "tools/call" (dict []) deadline.Token
-            let! secondRequest = receive ()
-            cancelled.Cancel()
+              match dropped with
+              | Outcome.Failed _ -> ()
+              | other -> failtestf "Expected a connection failure but received %A." other
 
-            do!
-                (Galatea.TestSupport.throwsTask<OperationCanceledException>
-                    (fun () ->
-                        task {
-                            let! _ = result first
-                            return ()
-                        })
-                    "the caller receives its cancellation")
+              let! reconnected = run "{}"
+              Expect.equal reconnected echoed "the next call reconnects"
+              let! oversized = run """{"oversized":true}"""
 
-            Expect.isFalse (client.isClosed ()) "cancelling a reverse POST does not close the mount"
-            let! notification, request = receive ()
+              match oversized with
+              | Outcome.Failed reason -> Expect.stringContains reason "4194304-byte limit" "stdio bounds each message"
+              | other -> failtestf "Expected an oversized response failure but received %A." other
+          }
+      testCaseTask "MCP discovery refuses duplicate names, invalid names, and invalid schemas"
+      <| fun () ->
+          task {
+              for declarations in
+                  [ [ declaration; declaration ]
+                    [ declaration.Replace("echo", "bad name") ]
+                    [ declaration.Replace("{ \"type\": \"object\" }", "[]") ] ] do
+                  let! result = McpToolAdapters.mount noImages (stdio declarations) CancellationToken.None
 
-            Expect.equal
-                (request.GetProperty("method").GetString())
-                "notifications/cancelled"
-                "the server is told to stop"
+                  match result with
+                  | Error _ -> ()
+                  | Ok mount ->
+                      do! mount.close ()
+                      failtest "Invalid tool metadata was published."
+          } ]
 
-            Expect.equal
-                (request.GetProperty("params").GetProperty("requestId").GetInt32())
-                (firstRequest.GetProperty("id").GetInt32())
-                "only the cancelled request is named"
+let private streamableHttp =
+    testCaseTask "MCP Streamable HTTP preserves typed arguments and reconnects after session expiry"
+    <| fun () ->
+        task {
+            use port = new TcpListener(IPAddress.Loopback, 0)
+            port.Start()
+            let number = (port.LocalEndpoint :?> IPEndPoint).Port
+            port.Stop()
+            let url = $"http://127.0.0.1:%d{number}/"
+            use listener = new HttpListener()
+            listener.Prefixes.Add url
+            listener.Start()
+            use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+            let authorization = "GALATEA_MCP_TEST_" + Guid.NewGuid().ToString("N")
+            Environment.SetEnvironmentVariable(authorization, "fixture-token")
 
-            notification.Response.StatusCode <- 202
-            notification.Response.ContentLength64 <- 0L
-            notification.Response.Close()
-            reply secondRequest
-            let! awaited16 = result second
-            Expect.equal ((awaited16).GetProperty("answer").GetString()) "ok" "the concurrent call still completes"
-            Expect.isFalse (client.isClosed ()) "the mount remains available"
-            reverse.Response.Abort()
-            return firstContext.Response.Abort()
-        finally
-            client.dispose ()
-    }
+            try
+                let options =
+                    { mountOptions (McpMountTransport.Http(maximum, url)) with
+                        auth = bearer authorization }
 
-let private sessionRecoveryCase reuseId =
-    task {
-        use port = new TcpListener(IPAddress.Loopback, 0)
-        port.Start()
-        let number = (port.LocalEndpoint :?> IPEndPoint).Port
-        port.Stop()
-        use listener = new HttpListener()
-        let endpoint = $"http://127.0.0.1:{number}/"
-        listener.Prefixes.Add endpoint
-        listener.Start()
-        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-        use cancelled = new CancellationTokenSource()
+                let arguments = """{"number":3.25,"flag":true,"list":[0,null],"object":{"x":"y"}}"""
 
-        let client =
-            McpHttpClient.connectHttp (TimeSpan.FromSeconds 8.) 4096 endpoint (fun () -> None)
+                let server =
+                    task {
+                        let mutable session = 0
+                        let mutable calls = 0
 
-        let currentId = if reuseId then "old" else "new"
+                        let mutable closed = false
 
-        let receive () =
-            task {
-                let! context = listener.GetContextAsync().WaitAsync(deadline.Token)
-                use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
-                use document = JsonDocument.Parse(reader.ReadToEnd())
-                return context, document.RootElement.Clone()
-            }
+                        while not closed do
+                            let! request = listener.GetContextAsync().WaitAsync stop.Token
+                            use response = request.Response
 
-        let write (context: HttpListenerContext) (text: string) =
-            let bytes = Encoding.UTF8.GetBytes text
-            context.Response.OutputStream.Write(bytes, 0, bytes.Length)
-            context.Response.OutputStream.Flush()
+                            Expect.equal
+                                request.Request.Headers["Authorization"]
+                                "Bearer fixture-token"
+                                "configured bearer header"
 
-        let reply (context: HttpListenerContext, request: JsonElement) session result =
-            context.Response.ContentType <- "application/json"
-            context.Response.Headers["Mcp-Session-Id"] <- session
+                            if request.Request.HttpMethod = "POST" then
+                                use! body =
+                                    JsonDocument.ParseAsync(request.Request.InputStream, cancellationToken = stop.Token)
 
-            write
-                context
-                (JsonSerializer.Serialize
-                    {| jsonrpc = "2.0"
-                       id = request.GetProperty("id")
-                       result = result |})
+                                let root = body.RootElement
+                                let methodName = root.GetProperty("method").GetString()
 
-            context.Response.Close()
+                                let respond result stream =
+                                    task {
+                                        let envelope =
+                                            "{\"jsonrpc\":\"2.0\",\"id\":"
+                                            + root.GetProperty("id").GetRawText()
+                                            + ",\"result\":"
+                                            + result
+                                            + "}"
 
-        let empty (context: HttpListenerContext) status =
-            context.Response.StatusCode <- status
-            context.Response.ContentLength64 <- 0L
-            context.Response.Close()
+                                        let bytes =
+                                            Utf8.encode (if stream then "data: " + envelope + "\n\n" else envelope)
 
-        let initialize incoming session =
-            reply
-                incoming
-                session
-                {| protocolVersion = "2025-11-25"
-                   capabilities = {| tools = dict [] |}
-                   serverInfo = {| name = "fixture"; version = "1" |} |}
+                                        response.ContentType <-
+                                            if stream then "text/event-stream" else "application/json"
 
-        let result (call: Task<JsonElement>) =
-            task {
-                let! _ = call.WaitAsync(deadline.Token)
-                return ()
-            }
+                                        response.ContentLength64 <- int64 bytes.Length
+                                        do! response.OutputStream.WriteAsync(bytes, stop.Token)
+                                    }
 
-        let expired call =
+                                match methodName with
+                                | "server/discover" -> response.StatusCode <- 400
+                                | "initialize" ->
+                                    session <- session + 1
+                                    response.Headers["Mcp-Session-Id"] <- string session
+                                    do! respond initialization false
+                                | "notifications/initialized" -> response.StatusCode <- 202
+                                | "tools/list" -> do! respond (listResult [ declaration ]) false
+                                | "tools/call" ->
+                                    calls <- calls + 1
 
-            Galatea.TestSupport.throwsTask<McpSessionExpiredException>
+                                    Expect.equal
+                                        request.Request.Headers["Mcp-Session-Id"]
+                                        (string session)
+                                        "SDK tracks the session"
 
-                (fun () -> task { return! result call })
+                                    let actual = root.GetProperty("params").GetProperty("arguments")
+                                    use expected = JsonDocument.Parse arguments
 
-                "the expired request is not retried"
+                                    Expect.isTrue
+                                        (JsonElement.DeepEquals(actual, expected.RootElement))
+                                        "argument JSON types are preserved"
 
-        try
-            let first = client.call "initialize" (dict []) deadline.Token
-            let! awaited20 = receive ()
-            initialize (awaited20) "old"
-            do! result first
+                                    if calls = 2 then
+                                        response.StatusCode <- 404
+                                    else
+                                        do! respond echoResult true
+                                | other -> failtestf "Unexpected MCP method %s." other
+                            elif request.Request.HttpMethod = "DELETE" then
+                                response.StatusCode <- 204
+                                closed <- calls = 3 && request.Request.Headers["Mcp-Session-Id"] = string session
+                            else
+                                response.StatusCode <- 405
 
-            let start token =
-                task {
-                    let call = client.call "tools/call" (dict []) token
-                    let! awaited22 = receive ()
-                    return call, awaited22
-                }
+                        Expect.equal session 2 "an expired session is initialized once, on the next call"
+                    }
 
-            let! awaited23 = start deadline.Token
-            let first, (firstContext, _) = awaited23
-            let! awaited24 = start deadline.Token
-            let late404, (late404Context, _) = awaited24
-            let! lateSuccess, successRequest = start deadline.Token
-            let! lateCancel, _ = start cancelled.Token
-            let! awaited27 = start deadline.Token
-            let reverse, (reverseContext, reverseRequest) = awaited27
-            empty firstContext 404
-            do! expired first
-            let replacement = client.call "tools/call" (dict []) deadline.Token
-            let! awaited28 = receive ()
-            initialize (awaited28) currentId
-            let! initialized, notification = receive ()
+                let! mounted = McpToolAdapters.mount noImages options stop.Token
+                use mount = Result.defaultWith failtest mounted
+                let tool = List.exactlyOne mount.tools
+                validateTool tool
+                let run () = tool.run context arguments stop.Token
+                let! first = run ()
+                Expect.equal first (Outcome.Returned [ Part.Text "echoed" ]) "SSE tool response"
+                let! expired = run ()
 
-            Expect.equal
-                (notification.GetProperty("method").GetString())
-                "notifications/initialized"
-                "replacement handshake"
+                match expired with
+                | Outcome.Failed _ -> ()
+                | other -> failtestf "Expected session expiry but received %A." other
 
-            empty initialized 202
-            let! awaited30 = receive ()
-            reply (awaited30) currentId {| answer = "replacement" |}
-            do! result replacement
-            reply successRequest "old" {| answer = "late success" |}
-            do! result lateSuccess
-            reverseContext.Response.ContentType <- "text/event-stream"
-            reverseContext.Response.Headers["Mcp-Session-Id"] <- "old"
-            reverseContext.Response.SendChunked <- true
-            write reverseContext "data: {\"jsonrpc\":\"2.0\",\"id\":\"ping\",\"method\":\"ping\"}\n\n"
-            let! reverseReply, _ = receive ()
-            Expect.equal reverseReply.Request.Headers["Mcp-Session-Id"] "old" "reverse response uses the old session"
-            empty reverseReply 202
-
-            let terminal =
-                JsonSerializer.Serialize
-                    {| jsonrpc = "2.0"
-                       id = reverseRequest.GetProperty("id")
-                       result = {| answer = "reverse" |} |}
-
-            write reverseContext ("data: " + terminal + "\n\n")
-            reverseContext.Response.Close()
-            do! result reverse
-            cancelled.Cancel()
-
-            do!
-                (Galatea.TestSupport.throwsTask<OperationCanceledException>
-                    (fun () -> task { return! result lateCancel })
-                    "the original call is cancelled")
-
-            let! cancellation, notification = receive ()
-
-            Expect.equal
-                (notification.GetProperty("method").GetString())
-                "notifications/cancelled"
-                "cancellation is delivered"
-
-            Expect.equal cancellation.Request.Headers["Mcp-Session-Id"] "old" "cancellation uses the original session"
-            empty cancellation 404
-            empty late404Context 404
-            do! expired late404
-            let! awaited37 = start deadline.Token
-            let next, (context, request) = awaited37
-
-            Expect.equal
-                (request.GetProperty("method").GetString())
-                "tools/call"
-                "late failures do not initialize another session"
-
-            Expect.equal context.Request.Headers["Mcp-Session-Id"] currentId "the replacement remains current"
-            reply (context, request) currentId {| answer = "still current" |}
-            return! result next
-        finally
-            client.dispose ()
-    }
+                let! recovered = run ()
+                Expect.equal recovered first "the next call succeeds after reconnect"
+                do! mount.close ()
+                do! server
+            finally
+                Environment.SetEnvironmentVariable(authorization, null)
+        }
 
 let tests =
     testList
-        "MCP HTTP"
-        [ testList
-              "integration"
-              [ testCaseTask "each POST uses the selected bearer and session binding"
-                <| fun () ->
-                    task {
-                        use port = new TcpListener(IPAddress.Loopback, 0)
-                        port.Start()
-                        let number = (port.LocalEndpoint :?> IPEndPoint).Port
-                        port.Stop()
-                        use listener = new HttpListener()
-                        let endpoint = $"http://127.0.0.1:{number}/"
-                        listener.Prefixes.Add endpoint
-                        listener.Start()
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
-
-                        let server =
-                            task {
-                                for index in 1..2 do
-                                    let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
-
-                                    Expect.equal
-                                        incoming.Request.Headers["Authorization"]
-                                        (if index = 1 then "Bearer first" else "Bearer rotated")
-                                        "request-scoped bearer"
-
-                                    Expect.equal
-                                        incoming.Request.Headers["MCP-Protocol-Version"]
-                                        "2025-11-25"
-                                        "protocol revision"
-
-                                    if index = 2 then
-                                        Expect.equal
-                                            incoming.Request.Headers["Mcp-Session-Id"]
-                                            "fixture-session"
-                                            "session identity is preserved"
-
-                                    use reader = new StreamReader(incoming.Request.InputStream, Encoding.UTF8)
-                                    let! raw = reader.ReadToEndAsync deadline.Token
-                                    use request = JsonDocument.Parse raw
-
-                                    let response =
-                                        JsonSerializer.Serialize
-                                            {| jsonrpc = "2.0"
-                                               id = request.RootElement.GetProperty("id").GetInt32()
-                                               result = {| answer = index |} |}
-
-                                    incoming.Response.ContentType <- "application/json"
-
-                                    if index = 1 then
-                                        incoming.Response.Headers["Mcp-Session-Id"] <- "fixture-session"
-
-                                    let bytes = Encoding.UTF8.GetBytes response
-                                    incoming.Response.ContentLength64 <- int64 bytes.Length
-                                    do! incoming.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
-                                    incoming.Response.Close()
-                            }
-
-                        let mutable bearer = "first"
-
-                        let client =
-                            McpHttpClient.connectHttp (TimeSpan.FromSeconds 4.0) 4096 endpoint (fun () -> Some bearer)
-
-                        try
-                            do!
-                                (task {
-                                    let! _ = client.call "initialize" (dict []) Threading.CancellationToken.None
-                                    return ()
-                                })
-
-                            bearer <- "rotated"
-                            let! result = (client.call "tools/call" (dict []) Threading.CancellationToken.None)
-                            Expect.equal (result.GetProperty("answer").GetInt32()) 2 "second response is matched"
-                            do! server
-                        finally
-                            client.dispose ()
-                    }
-                testCaseTask "a slow HTTP tool call does not block another call on the same session"
-                <| fun () ->
-                    task {
-                        use port = new TcpListener(IPAddress.Loopback, 0)
-                        port.Start()
-                        let number = (port.LocalEndpoint :?> IPEndPoint).Port
-                        port.Stop()
-                        use listener = new HttpListener()
-                        let endpoint = $"http://127.0.0.1:{number}/"
-                        listener.Prefixes.Add endpoint
-                        listener.Start()
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
-
-                        let receive () =
-                            task {
-                                let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                                use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
-                                let! raw = reader.ReadToEndAsync deadline.Token
-                                use json = JsonDocument.Parse raw
-                                return context, json.RootElement.GetProperty("id").GetInt32()
-                            }
-
-                        let reply (context: HttpListenerContext) (id: int) (answer: string) =
-                            task {
-                                let bytes =
-                                    Encoding.UTF8.GetBytes(
-                                        JsonSerializer.Serialize
-                                            {| jsonrpc = "2.0"
-                                               id = id
-                                               result = {| answer = answer |} |}
-                                    )
-
-                                context.Response.ContentType <- "application/json"
-                                context.Response.Headers["Mcp-Session-Id"] <- "fixture-session"
-                                context.Response.ContentLength64 <- int64 bytes.Length
-                                do! context.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
-                                context.Response.Close()
-                            }
-
-                        let server =
-                            task {
-                                let! initialized, id = receive ()
-                                do! reply initialized id "initialized"
-                                // The first call stays open until the second one arrives.
-                                let! slow, slowId = receive ()
-                                let! fast, fastId = receive ()
-                                do! reply fast fastId "fast"
-                                do! reply slow slowId "slow"
-                            }
-
-                        let client =
-                            McpHttpClient.connectHttp (TimeSpan.FromSeconds 4.0) 4096 endpoint (fun () -> None)
-
-                        try
-                            do!
-                                (task {
-                                    let! _ = client.call "initialize" (dict []) CancellationToken.None
-                                    return ()
-                                })
-
-                            let! answers =
-                                [ client.call "tools/call" (dict []) CancellationToken.None
-                                  client.call "tools/call" (dict []) CancellationToken.None ]
-                                |> List.map (fun call ->
-                                    task {
-                                        let! awaited43 = call
-                                        return awaited43.GetProperty("answer").GetString()
-                                    })
-                                |> Task.WhenAll
-
-                            Expect.equal
-                                (Set.ofArray answers)
-                                (set [ "fast"; "slow" ])
-                                "both concurrent calls receive their own result"
-
-                            do! server
-                        finally
-                            client.dispose ()
-                    }
-                testCaseTask "late HTTP responses and cancellation stay with their original session"
-                <| fun () ->
-                    task {
-                        for reuseId in [ false; true ] do
-                            do! sessionRecoveryCase reuseId
-                    }
-                testCaseTask "HTTP cancellation with a pending reverse request preserves concurrent calls"
-                <| cancelWithPendingReverseRequest
-                testCaseTask "a cancelled HTTP call tells the server to stop"
-                <| fun () ->
-                    task {
-                        use port = new TcpListener(IPAddress.Loopback, 0)
-                        port.Start()
-                        let number = (port.LocalEndpoint :?> IPEndPoint).Port
-                        port.Stop()
-                        use listener = new HttpListener()
-                        let endpoint = $"http://127.0.0.1:{number}/"
-                        listener.Prefixes.Add endpoint
-                        listener.Start()
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
-
-                        let receive () =
-                            task {
-                                let! context = listener.GetContextAsync().WaitAsync deadline.Token
-                                use reader = new StreamReader(context.Request.InputStream, Encoding.UTF8)
-                                let! raw = reader.ReadToEndAsync deadline.Token
-                                use json = JsonDocument.Parse raw
-                                return context, json.RootElement.Clone()
-                            }
-
-                        let server =
-                            task {
-                                let! initialized, request = receive ()
-                                initialized.Response.ContentType <- "application/json"
-                                initialized.Response.Headers["Mcp-Session-Id"] <- "fixture-session"
-
-                                let bytes =
-                                    Encoding.UTF8.GetBytes(
-                                        JsonSerializer.Serialize
-                                            {| jsonrpc = "2.0"
-                                               id = request.GetProperty("id").GetInt32()
-                                               result = {| ready = true |} |}
-                                    )
-
-                                do! initialized.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
-                                initialized.Response.Close()
-                                // The tool call stays open; the cancellation notice arrives on a separate POST.
-                                let! _, call = receive ()
-                                let! notice, cancelled = receive ()
-                                notice.Response.StatusCode <- 202
-                                notice.Response.ContentLength64 <- 0L
-                                notice.Response.Close()
-                                return call, cancelled
-                            }
-
-                        let client =
-                            McpHttpClient.connectHttp (TimeSpan.FromSeconds 4.0) 4096 endpoint (fun () -> None)
-
-                        try
-                            do!
-                                (task {
-                                    let! _ = client.call "initialize" (dict []) CancellationToken.None
-                                    return ()
-                                })
-
-                            use stop = new CancellationTokenSource(TimeSpan.FromMilliseconds 200.)
-
-                            do!
-                                (Galatea.TestSupport.throwsTask<OperationCanceledException>
-                                    (fun () ->
-                                        task {
-                                            let! _ = client.call "tools/call" (dict []) stop.Token
-                                            return ()
-                                        })
-                                    "the caller stops waiting")
-
-                            let! call, cancelled = server
-
-                            Expect.equal
-                                (cancelled.GetProperty("method").GetString())
-                                "notifications/cancelled"
-                                "the server is told the request was cancelled"
-
-                            Expect.equal
-                                (cancelled.GetProperty("params").GetProperty("requestId").GetInt32())
-                                (call.GetProperty("id").GetInt32())
-                                "the notice names the cancelled request"
-                        finally
-                            client.dispose ()
-                    }
-                testCaseTask "reverse reply failures preserve confirmed tool results and session recovery"
-                <| fun () ->
-                    task {
-                        for status in [ 202; 404; 500; 0 ] do
-                            for toolFailed in [ false; true ] do
-                                do! reverseReplyCase status false toolFailed
-                    }
-                testCaseTask "malformed streams cancel reverse replies and retain their own failure"
-                <| fun () ->
-                    task {
-                        for status in [ 404; 0 ] do
-                            do! reverseReplyCase status true false
-                    } ] ]
+        "MCP SDK adapters"
+        [ testList "unit" [ credentials; responseLimit ]
+          testList "integration" (streamableHttp :: stdioCases) ]

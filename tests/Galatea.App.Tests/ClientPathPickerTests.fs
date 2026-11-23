@@ -318,7 +318,6 @@ let tests =
                 <| fun () ->
                     for field, kind in
                         [ PanelField.Default SettingField.AuthFile, PathPickerKind.File [ ".json" ]
-                          PanelField.Default SettingField.LocalRoot, PathPickerKind.Folder
                           model, PathPickerKind.File [ ".pmx" ] ] do
                         Expect.equal
                             (PathPickerTarget.tryCreate field |> Option.map _.kind)
@@ -563,38 +562,34 @@ let tests =
                 testSequenced (
                     testCase "home shorthands normalize a trailing separator before Parent navigation"
                     <| fun () ->
-                        if not (OperatingSystem.IsWindows()) then
-                            let root = Directory.CreateTempSubdirectory("galatea-picker-home-")
-                            let saved = Environment.GetEnvironmentVariable "HOME"
+                        let root = Directory.CreateTempSubdirectory("galatea-picker-home-")
+                        let saved = Environment.GetEnvironmentVariable "HOME"
 
-                            try
-                                let home = Directory.CreateDirectory(Path.Combine(root.FullName, "home")).FullName
-                                Environment.SetEnvironmentVariable("HOME", home + "/")
+                        try
+                            let home = Directory.CreateDirectory(Path.Combine(root.FullName, "home")).FullName
+                            Environment.SetEnvironmentVariable("HOME", home + "/")
 
-                                Expect.equal
-                                    (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
-                                    (home + "/")
-                                    "fixture sets HOME with a trailing separator"
+                            Expect.equal
+                                (Environment.GetFolderPath Environment.SpecialFolder.UserProfile)
+                                (home + "/")
+                                "fixture sets HOME with a trailing separator"
 
-                                for request in
-                                    [ PathPickerRead.Home
-                                      for input in [ "~"; "~/"; "~\\" ] do
-                                          PathPickerRead.Resolve(input, PathPickerKind.Folder) ] do
-                                    match PathPickerIO.read request CancellationToken.None with
-                                    | Ok(PathPickerReadResult.Directory(listing, _)) ->
-                                        Expect.equal
-                                            listing.directory
-                                            home
-                                            "all home spellings normalize to the same path"
+                            for request in
+                                [ PathPickerRead.Home
+                                  for input in [ "~"; "~/" ] do
+                                      PathPickerRead.Resolve(input, PathPickerKind.Folder) ] do
+                                match PathPickerIO.read request CancellationToken.None with
+                                | Ok(PathPickerReadResult.Directory(listing, _)) ->
+                                    Expect.equal listing.directory home "all home spellings normalize to the same path"
 
-                                        Expect.equal
-                                            (Path.GetDirectoryName listing.directory)
-                                            root.FullName
-                                            "Parent leaves the home directory"
-                                    | result -> failtestf "Could not read home %A" result
-                            finally
-                                Environment.SetEnvironmentVariable("HOME", saved)
-                                root.Delete true
+                                    Expect.equal
+                                        (Path.GetDirectoryName listing.directory)
+                                        root.FullName
+                                        "Parent leaves the home directory"
+                                | result -> failtestf "Could not read home %A" result
+                        finally
+                            Environment.SetEnvironmentVariable("HOME", saved)
+                            root.Delete true
                 )
 
                 testCaseTask "Inspector focus moves between tabs, Filter, and settings rows"

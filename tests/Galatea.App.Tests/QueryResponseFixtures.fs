@@ -24,7 +24,6 @@ let snapshot session : SessionSnapshot =
       head = None
       budget_limit = None
       tokens_charged = 0L
-      owner_host = None
       context =
         { estimated_tokens = None
           window_tokens = 1000L } }

@@ -7,9 +7,9 @@ open Galatea.Protocol
 
 let defaults: SettingsSnapshot =
     let provider: ProviderSettings =
-        { kind = Galatea.App.Common.ProviderKind.Stub
+        { kind = Galatea.App.Common.ProviderKind.OpenAi
           model = "echo"
-          base_url = ""
+          base_url = "https://api.openai.com/v1"
           key_env = None
           auth_file = None
           context_window = 32_768L
@@ -17,15 +17,17 @@ let defaults: SettingsSnapshot =
           reasoning_effort = None }
 
     { version = "fixture-version"
-      saved = provider
-      effective = provider
+      saved = Some provider
+      effective = Some provider
       project = None
       model_choices = []
       reasoning_choices = []
-      local =
-        { saved_root = None
-          effective_root = None }
       restart_required = false }
+
+let unconfigured =
+    { defaults with
+        saved = None
+        effective = None }
 
 /// Construct complete display fixtures from explicit overrides.
 /// Boundary-validation tests must call the production decoder directly.

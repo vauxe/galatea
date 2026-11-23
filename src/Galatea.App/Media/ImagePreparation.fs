@@ -70,9 +70,10 @@ module internal ImagePreparation =
             | Error failure, _
             | _, Error failure -> Error failure
             | Ok media, Ok info ->
-                // A null destination color space disables ICC conversion, including Skia's sRGB fallback.
+                use colorSpace = SKColorSpace.CreateSrgb()
+
                 let decodedInfo =
-                    SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul)
+                    SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul, colorSpace)
 
                 use bitmap = new SKBitmap(decodedInfo)
 
@@ -146,7 +147,7 @@ module internal ImagePreparation =
 
                 let swapped = int origin >= int SKEncodedOrigin.LeftTop
 
-                { bytes = ImageColorProfile.preserve media bytes ((nonNull encoded).ToArray())
+                { bytes = (nonNull encoded).ToArray()
                   mediaType = if media = "image/gif" then "image/png" else media
                   sourceWidth = if swapped then bitmap.Height else bitmap.Width
                   sourceHeight = if swapped then bitmap.Width else bitmap.Height

@@ -198,6 +198,8 @@ module internal ScriptClient =
                   quitRequested = None
                   quitConfirmed = false }
 
+            let mutable plainSubscription = None
+
             let mutable step = Step.Reading(read ())
             // One decoded lookahead packet bounds input while an ordinary send or receipt waits.
             // Plain input gets its Session binding only when its predecessor has been acknowledged.
@@ -231,7 +233,10 @@ module internal ScriptClient =
                             receiving <- Some(receive ())
 
                             match notification with
-                            | Notification.Problem problem when problem.id.IsSome && problem.id = relay.quitRequested ->
+                            | Notification.Problem problem when
+                                problem.id.IsSome
+                                && (problem.id = relay.quitRequested || problem.id = plainSubscription)
+                                ->
                                 outcome <- Some(Error problem.text)
                             | _ -> ()
                         | Some(Error detail) -> outcome <- Some(Error detail)
@@ -268,8 +273,23 @@ module internal ScriptClient =
                                 | Ok input ->
                                     let plain, request = requestFor workdir selector relay.plainSessionCreated input
 
+                                    let sending =
+                                        if plain && plainSubscription.IsNone then
+                                            let id = Guid.NewGuid().ToString("N")
+                                            let subscribe = Request.Subscribe(id, Some selector)
+                                            plainSubscription <- Some id
+                                            relay <- admit false subscribe relay
+
+                                            task {
+                                                match! connection.Send(subscribe, stop.Token) with
+                                                | Ok() -> return! connection.Send(request, stop.Token)
+                                                | Error problem -> return Error { problem with id = Some id }
+                                            }
+                                        else
+                                            connection.Send(request, stop.Token)
+
                                     relay <- admit plain request relay
-                                    step <- Step.Sending(request, connection.Send(request, stop.Token))
+                                    step <- Step.Sending(request, sending)
 
                                     if relay.quitRequested.IsNone then
                                         lookahead <- Some(read ())
@@ -293,6 +313,8 @@ module internal ScriptClient =
 
                                 match request with
                                 | Request.QuitAgent _ -> outcome <- Some(Error problem.text)
+                                | _ when problem.id.IsSome && problem.id = plainSubscription ->
+                                    outcome <- Some(Error problem.text)
                                 | _ -> ()
 
                             step <-

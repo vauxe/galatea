@@ -3,14 +3,16 @@ namespace Galatea.Agent
 open System
 open System.Collections.Generic
 open System.IO
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
 /// Stateless compute over a shared store. Scheduling facts live in one immutable `HostState` value updated by
-/// pure transitions; the remaining fields are live resources (cancellation, completion signals, running work,
-/// ownership locks). Every fact needed to continue a Session is in the store.
+/// pure transitions; the remaining fields are live resources (cancellation, completion signals, running work). Every fact needed to continue a Session is in the store.
 type Host(store: Store, config: HostConfig) =
+    static let maxStopHookBlocks = 3
+
     static let builtins =
         [ { name = "agent"
             description =
@@ -28,21 +30,32 @@ type Host(store: Store, config: HostConfig) =
             description =
               "Ask the user a question when a decision belongs to them. Returns at once; the answer arrives as a task notification. Offer up to 6 short options (60 characters each) when they help; the user can always answer in their own words."
             schema =
-              """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}""" } ]
+              """{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}""" }
+          SessionHistory.spec ]
+
+    static let builtInNames = builtins |> List.map _.name |> Set.ofList
+    static let usesLeafSlot (name: string) = not (builtInNames.Contains name)
+
+    let startedAt = config.clock ()
+
+    do Recovery.recover store (store.RecoveryCandidates()) startedAt
 
     let gate = obj ()
     let mutable state = HostState.empty
+    let instructionSnapshots = Dictionary<SessionId, string * string>()
 
     let mutable stepsIdle =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
     let shutdown = new CancellationTokenSource()
     let slots = new SemaphoreSlim(config.maxTasks)
-    let owned = Dictionary<SessionId, Ownership>()
+    let mutable leafRunning = 0
+    let mutable leafPending = 0
     let stepTokens = Dictionary<SessionId, CancellationTokenSource>()
     let taskTokens = Dictionary<TaskId, CancellationTokenSource>()
     let childWaiters = Dictionary<SessionId, TaskCompletionSource<Outcome>>()
-    let work = HashSet<Task>()
+    let work = Dictionary<SessionId, HashSet<Task>>()
+    let closing = obj ()
     let outputGate = obj ()
 
     /// Applies a pure transition atomically and returns its result.
@@ -66,18 +79,39 @@ type Host(store: Store, config: HostConfig) =
         |> List.map (fun adapter -> adapter.spec.name, adapter)
         |> Map.ofList
 
+    let toolFor name =
+        match name with
+        | "agent"
+        | "agent_send" -> Some(ToolKind.Agent, None)
+        | "task_stop"
+        | "session_history"
+        | "ask_user" -> Some(ToolKind.Harness, None)
+        | _ -> adapters.TryFind name |> Option.map (fun adapter -> adapter.kind, Some adapter)
+
     let classifier = config.classifier |> Option.map AutoClassifier.bounded
 
-    let scope (session: Session) : Scope =
+    let scope (session: Session) =
         { directory = session.settings.directory
           sessionDirectory = store.SessionDirectory session.id
+          readablePaths = []
+          protectedPaths = []
           home = config.home }
+        |> config.permissionScope
 
-    let track (running: Task) =
-        lock gate (fun () -> work.Add running |> ignore)
+    let track id (running: Task) =
+        lock gate (fun () ->
+            match work.TryGetValue id with
+            | true, tasks -> tasks.Add running |> ignore
+            | false, _ -> work.Add(id, HashSet([ running ])))
 
         running.ContinueWith(
-            (fun (_: Task) -> lock gate (fun () -> work.Remove running |> ignore)),
+            (fun (_: Task) ->
+                lock gate (fun () ->
+                    let tasks = work[id]
+                    tasks.Remove running |> ignore
+
+                    if tasks.Count = 0 then
+                        work.Remove id |> ignore)),
             TaskScheduler.Default
         )
         |> ignore
@@ -105,12 +139,8 @@ type Host(store: Store, config: HostConfig) =
         store.Session id
         |> Option.defaultWith (fun () -> invalidArg (nameof id) "The Session does not exist.")
 
-    let ownsRoot (current: Session) =
-        lock gate (fun () -> owned.ContainsKey current.root)
-
     let isOpen id =
-        store.Session id
-        |> Option.exists (fun current -> not current.closed && ownsRoot current)
+        store.Session id |> Option.exists (fun current -> not current.closed)
 
     let append id body =
         lock gate (fun () ->
@@ -125,15 +155,6 @@ type Host(store: Store, config: HostConfig) =
     let rec belongsTo id (current: Session) =
         current.id = id
         || (current.parent |> Option.bind store.Session |> Option.exists (belongsTo id))
-
-    let children () =
-        let byParent = store.Sessions() |> List.groupBy _.parent |> Map.ofList
-        fun id -> byParent |> Map.tryFind (Some id) |> Option.defaultValue []
-
-    let rec descendants direct id =
-        [ for child: Session in direct id do
-              yield child
-              yield! descendants direct child.id ]
 
     let cancel (token: CancellationTokenSource) =
         try
@@ -153,18 +174,148 @@ type Host(store: Store, config: HostConfig) =
     let offeredTools (current: Session) =
         Loop.offered config.maxDepth (depth current) builtins (config.tools |> List.map _.spec) current.settings
 
+    let frozenInstructions (current: Session) =
+        match instructionSnapshots.TryGetValue current.id with
+        | true, (directory, rendered) when directory = current.settings.directory -> Some rendered
+        | _ -> None
+
     let requestBuilder (current: Session) =
-        Context.build current.settings (config.instructions current) (offeredTools current)
+        let instructions =
+            lock gate (fun () ->
+                match frozenInstructions current with
+                | Some rendered -> rendered
+                | None ->
+                    let rendered = config.instructions current
+
+                    match store.Session current.id with
+                    | Some latest when not latest.closed && latest.settings.directory = current.settings.directory ->
+                        if
+                            instructionSnapshots.Count >= 256
+                            && not (instructionSnapshots.ContainsKey current.id)
+                        then
+                            let idle =
+                                instructionSnapshots.Keys
+                                |> Seq.filter (fun id -> not (state.stepping.Contains id))
+                                |> Seq.toArray
+
+                            for id in idle do
+                                instructionSnapshots.Remove id |> ignore
+
+                        instructionSnapshots[current.id] <- current.settings.directory, rendered
+                    | _ -> ()
+
+                    rendered)
+
+        Context.build current.settings instructions (offeredTools current)
+
+    let currentCutoff id =
+        lock gate (fun () -> state.microcompactCutoff.TryFind id)
+
+    let instructionLength current =
+        lock gate (fun () -> frozenInstructions current)
+        |> Option.defaultWith (fun () -> config.instructions current)
+        |> String.length
+
+    let estimateContext (current: Session) path =
+        let cutoff = currentCutoff current.id
+        let messages = Context.applyMicrocompact cutoff path
+        Context.estimateInput cutoff.IsNone (instructionLength current) (offeredTools current) messages
+
+    let estimate cutoff (request: ModelRequest) =
+        // The last reported usage may include tool results that the pinned view has replaced.
+        match cutoff with
+        | None -> Context.estimate request
+        | Some _ -> Context.estimateInput false request.instructions.Length request.tools request.messages
+
+    let clearContext id =
+        instructionSnapshots.Remove id |> ignore
+        state <- HostState.clearMicrocompactCutoff id state
+
+    let clearClosed ids =
+        for id in ids do
+            instructionSnapshots.Remove id |> ignore
+            state <- HostState.clearSession id state
+            config.onSessionCleared id
+
+    let startSessionHook (current: Session) =
+        lock gate (fun () ->
+            if state.sessionStarted.Contains current.id || not (isOpen current.id) then
+                false
+            else
+                state <- HostState.markSessionStarted current.id state
+                not (store.HasObservedMessages current.id))
+
+    let postToolFeedback outcome hook =
+        let feedback =
+            match hook with
+            | HookOutcome.Continue feedback -> feedback
+            | HookOutcome.Block reason -> Some reason
+
+        match feedback |> Option.filter (String.IsNullOrWhiteSpace >> not), outcome with
+        | Some text, Outcome.Returned parts -> Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ])
+        | Some text, Outcome.Failed failure -> Outcome.Failed(failure + "\n[Hook feedback]\n" + text)
+        | _ -> outcome
 
     let isStepping id =
         lock gate (fun () -> state.stepping.Contains id)
 
-    let ancestors (messages: Map<MessageId, Message>) head =
-        head
-        |> Seq.unfold (fun next ->
-            next
-            |> Option.bind messages.TryFind
-            |> Option.map (fun message -> message, message.parent))
+    let sessionHistory current arguments =
+        let observe target =
+            match store.Observe target with
+            | Some snapshot -> Ok snapshot
+            | None -> Error "No Session with that ID exists."
+
+        let inspect target (session: Session, counts, path, tasks) =
+            let stepping = lock gate (fun () -> state.stepping)
+
+            let stateOf (session: Session) tasks =
+                Loop.sessionState session tasks (stepping.Contains session.id)
+
+            let children =
+                store.DirectChildren target
+                |> List.map (fun child -> child, stateOf child (store.UnfinishedTasks child.id))
+
+            let output task =
+                let (FileRef relative) = task.output
+                let full = Path.GetFullPath(Path.Combine(store.SessionDirectory target, relative))
+                task, if File.Exists full then full else relative
+
+            SessionHistory.formatInspect
+                config.inlineChars
+                session
+                (stateOf session tasks)
+                counts
+                (estimateContext session path)
+                (config.contextWindow session.settings)
+                children
+                (SessionHistory.recentTasks tasks |> List.map output)
+
+        SessionHistory.parse current arguments
+        |> Result.bind (function
+            | SessionHistory.Request.List options ->
+                let summaries = store.ObserveSummaries(includeClosed = options.includeClosed)
+                let stepping = lock gate (fun () -> state.stepping)
+                Ok(SessionHistory.formatList config.inlineChars current.id stepping options summaries)
+            | SessionHistory.Request.Search options ->
+                let sessionFilter (session: Session) =
+                    (options.includeClosed || not session.closed)
+                    && (options.workdir
+                        |> Option.forall (fun directory -> Permissions.within directory session.settings.directory))
+
+                let hits, hasMore =
+                    store.SearchMessages(sessionFilter, SessionHistory.tryMatchMessage options.query, options.limit)
+
+                Ok(SessionHistory.formatSearch config.inlineChars current.id hits hasMore)
+            | SessionHistory.Request.Inspect target ->
+                match store.ObserveInspection target with
+                | Some inspection -> Ok(inspect target inspection)
+                | None -> Error "No Session with that ID exists."
+            | SessionHistory.Request.Read options ->
+                observe options.target
+                |> Result.bind (fun (_, log, _) -> SessionHistory.formatRead config.inlineChars options log))
+        |> function
+            | Ok text -> Outcome.Returned [ Part.Text text ]
+            | Error reason -> Outcome.Failed reason
 
     let publishTask id =
         store.Task id |> Option.iter (Event.TaskChanged >> publish)
@@ -172,8 +323,27 @@ type Host(store: Store, config: HostConfig) =
     let writeSaved (current: Session) files =
         for relative: string, text: string in files do
             let path = Path.Combine(store.SessionDirectory current.id, relative)
-            Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
-            File.WriteAllText(path, text)
+            let directory = Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull)
+
+            let temporary =
+                Path.Combine(directory.FullName, Guid.NewGuid().ToString("N") + ".galatea.tmp")
+
+            let stream =
+                new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+            let mutable moved = false
+
+            try
+                do
+                    use stream = stream
+                    stream.Write(Encoding.UTF8.GetBytes text)
+                    stream.Flush(flushToDisk = true)
+
+                File.Move(temporary, path, overwrite = true)
+                moved <- true
+            finally
+                if not moved then
+                    File.Delete temporary
 
     let agentArguments arguments =
         let parse (root: JsonElement) =
@@ -208,7 +378,10 @@ type Host(store: Store, config: HostConfig) =
                     if again && not shutdown.IsCancellationRequested && isOpen id then
                         HostState.wake id next
                     else
-                        next, false))
+                        if not shutdown.IsCancellationRequested then
+                            store.TryMarkClean(id, Recovery.plan)
+
+                        HostState.resetTurnSteps id next, false))
 
         token.Dispose()
         again
@@ -223,7 +396,11 @@ type Host(store: Store, config: HostConfig) =
                 scheduleLoop id)
 
     and scheduleLoop id =
-        track (Task.Run(fun () -> runLoop id :> Task))
+        lock gate (fun () ->
+            if isOpen id then
+                track id (Task.Run(fun () -> runLoop id :> Task))
+            else
+                transition (fun current -> HostState.loopEnded id current |> fst, ()))
 
     and publishStepEnded id again =
         try
@@ -245,7 +422,7 @@ type Host(store: Store, config: HostConfig) =
                 deliver task.session (MessageBody.Input(Source.Task task.id, Loop.describeOutcome task outcome)))
 
     /// Runs a task in the background. Its single report follows `HostState.taskFinished`.
-    and launch (current: Session) (record: TaskRecord) origin background =
+    and launch (current: Session) (record: TaskRecord) origin background reviewedPath =
         let cancellation = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
 
         let completion =
@@ -258,11 +435,20 @@ type Host(store: Store, config: HostConfig) =
         let execute () =
             task {
                 let started = ref false
+                let leaf = usesLeafSlot record.name
 
                 let! outcome =
                     task {
                         try
-                            do! slots.WaitAsync cancellation.Token
+                            if leaf then
+                                Interlocked.Increment(&leafPending) |> ignore
+
+                                try
+                                    do! slots.WaitAsync cancellation.Token
+                                finally
+                                    Interlocked.Decrement(&leafPending) |> ignore
+
+                                Interlocked.Increment(&leafRunning) |> ignore
 
                             try
                                 lock gate (fun () ->
@@ -272,24 +458,53 @@ type Host(store: Store, config: HostConfig) =
 
                                 if started.Value then
                                     publishTask record.id
-                                    let! result = runTool current origin record cancellation.Token
-                                    let outcome, files = Loop.saveLarge config.inlineChars record.id result
-                                    writeSaved current files
-                                    return outcome
+                                    let! result = runTool current origin record reviewedPath cancellation.Token
+
+                                    let call =
+                                        { id = record.callId
+                                          name = record.name
+                                          arguments = record.arguments }
+
+                                    let! hook =
+                                        config.hooks
+                                            (HookEvent.PostToolUse(current.id, current.settings.directory, call, result))
+                                            cancellation.Token
+
+                                    let result = postToolFeedback result hook
+
+                                    if record.name = SessionHistory.spec.name then
+                                        return result
+                                    else
+                                        let outcome, files = Loop.saveLarge config.inlineChars record.id result
+                                        writeSaved current files
+                                        return outcome
                                 else
                                     return Outcome.Cancelled
                             finally
-                                slots.Release() |> ignore
+                                if leaf then
+                                    Interlocked.Decrement(&leafRunning) |> ignore
+                                    slots.Release() |> ignore
                         with
                         | :? OperationCanceledException when not started.Value -> return Outcome.Cancelled
                         | :? OperationCanceledException when shutdown.IsCancellationRequested ->
-                            return Outcome.Unknown Recovery.interrupted
+                            return Outcome.Unknown(Recovery.interruptionFor record)
                         | :? OperationCanceledException -> return Outcome.Unknown "Stopped before it finished."
                         // boundary: A tool fault becomes that task's failure; the host keeps serving other work.
                         | failure -> return Outcome.Failed failure.Message
                     }
 
-                store.SetTaskState(record.id, TaskState.Done outcome, now ()) |> ignore
+                let outcome =
+                    if record.name = SessionHistory.spec.name then
+                        SessionHistory.boundOutcome config.inlineChars outcome
+                    else
+                        outcome
+
+                lock gate (fun () ->
+                    store.SetTaskState(record.id, TaskState.Done outcome, now ()) |> ignore
+
+                    if onBranch current.id origin then
+                        state <- HostState.recordToolOutcome current.id outcome state)
+
                 publishTask record.id
 
                 let decision =
@@ -309,15 +524,13 @@ type Host(store: Store, config: HostConfig) =
                 | Report.None -> ()
             }
 
-        track (Task.Run(fun () -> execute () :> Task))
+        track current.id (Task.Run(fun () -> execute () :> Task))
         completion.Task
 
-    /// Waits up to the inline window, or until an interrupt, then answers the call exactly once.
+    /// Waits for completion, the inline deadline, or an interrupt, then answers the call exactly once.
     and reply (record: TaskRecord) (completed: Task) (inlineWait: TimeSpan) (cancellation: CancellationToken) =
         task {
-            if inlineWait > TimeSpan.Zero then
-                let! _ = Task.WhenAny(completed, Task.Delay(inlineWait, cancellation))
-                ()
+            let! _ = Task.WhenAny(completed, Task.Delay(inlineWait, cancellation))
 
             return
                 match transition (HostState.waitEnded record.id) with
@@ -327,7 +540,7 @@ type Host(store: Store, config: HostConfig) =
                 | Report.None -> TaskReply.Started(record.id, record.output)
         }
 
-    and toolContext (current: Session) (task: TaskRecord) =
+    and toolContext (current: Session) (task: TaskRecord) origin reviewedPath =
         let sessionDirectory = store.SessionDirectory current.id
         let (FileRef output) = task.output
         let outputPath = Path.Combine(sessionDirectory, output)
@@ -336,6 +549,12 @@ type Host(store: Store, config: HostConfig) =
         { session = current.id
           directory = current.settings.directory
           sessionDirectory = sessionDirectory
+          reviewedPath = reviewedPath
+          commitObservation =
+            fun commit ->
+                lock gate (fun () ->
+                    if onBranch current.id origin then
+                        commit ())
           write =
             fun text ->
                 lock outputGate (fun () ->
@@ -349,15 +568,21 @@ type Host(store: Store, config: HostConfig) =
                 File.WriteAllBytes(path, bytes)
                 FileRef relative }
 
-    and runTool (current: Session) origin (task: TaskRecord) : CancellationToken -> Task<Outcome> =
+    and runTool (current: Session) origin (task: TaskRecord) reviewedPath : CancellationToken -> Task<Outcome> =
         match task.name with
         | "agent" -> runAgent current origin task.arguments
         | "agent_send" -> sendToAgent current origin task.arguments
         | "task_stop" -> stopFromTool current task.arguments
+        | "session_history" ->
+            fun cancellation ->
+                cancellation.ThrowIfCancellationRequested()
+                Task.FromResult(sessionHistory current task.arguments)
         | name ->
             match Map.tryFind name adapters with
             | None -> fun _ -> Task.FromResult(Outcome.Failed "This tool is no longer available.")
-            | Some adapter -> fun cancellation -> adapter.run (toolContext current task) task.arguments cancellation
+            | Some adapter ->
+                fun cancellation ->
+                    adapter.run (toolContext current task origin reviewedPath) task.arguments cancellation
 
     and onBranch id origin =
         isOpen id && store.IsOnBranch(id, origin)
@@ -451,7 +676,7 @@ type Host(store: Store, config: HostConfig) =
                         store.Task(TaskId target)
                         |> Option.filter (fun task ->
                             store.Session task.session
-                            |> Option.exists (fun owner -> ownsRoot owner && belongsTo current.id owner))
+                            |> Option.exists (fun owner -> not owner.closed && belongsTo current.id owner))
                         |> Option.map (fun task -> prepareStopTask task true))
 
                 match stop with
@@ -491,68 +716,78 @@ type Host(store: Store, config: HostConfig) =
                     | true, token -> Some token
                     | _ -> None
 
-                token, store.Tasks id |> List.map (fun task -> prepareStopTask task true))
+                token, store.UnfinishedTasks id |> List.map (fun task -> prepareStopTask task true))
 
         token |> Option.iter cancel
 
         for stop in tasks do
             stop ()
 
-    and subject (current: Session) (call: ToolCall) =
-        match call.name, Map.tryFind call.name adapters with
-        | ("agent" | "agent_send"), _ ->
-            Ok
-                { tool = call.name
-                  kind = ToolKind.Agent
-                  target = Target.Nothing }
-        | ("task_stop" | "ask_user"), _ ->
-            Ok
-                { tool = call.name
-                  kind = ToolKind.Harness
-                  target = Target.Nothing }
-        | _, Some adapter ->
-            adapter.target
-                { directory = current.settings.directory
-                  sessionDirectory = store.SessionDirectory current.id }
-                call.arguments
-            |> Result.map (fun target ->
-                { tool = call.name
-                  kind = adapter.kind
-                  target = target })
-        | _, None -> Error "This tool is not available."
-
-    and decide (current: Session) (call: ToolCall) (cancellation: CancellationToken) =
+    and decide (current: Session) (call: ToolCall) tool (cancellation: CancellationToken) =
         task {
-            match subject current call with
-            | Error message -> return Decision.Deny message, None
+            let subject =
+                match tool with
+                | None -> Error "This tool is not available."
+                | Some(kind, adapter) ->
+                    let target =
+                        match adapter with
+                        | Some(adapter: ToolAdapter) ->
+                            adapter.target
+                                { directory = current.settings.directory
+                                  sessionDirectory = store.SessionDirectory current.id }
+                                call.arguments
+                        | _ -> Ok Target.Nothing
+
+                    target
+                    |> Result.map (fun target ->
+                        { tool = call.name
+                          kind = kind
+                          target = target })
+
+            match subject with
+            | Error message -> return Decision.Deny message, None, None
             | Ok _ when not (current.settings.tools.Contains call.name) ->
-                return Decision.Deny "This tool is not selected for the Session.", None
+                return Decision.Deny "This tool is not selected for the Session.", None, None
             | Ok subject ->
-                match
-                    Permissions.decide current.settings.mode (config.rules ()) (scope current) subject, classifier
-                with
-                | Decision.Classify, None -> return Decision.Ask, None
-                | Decision.Classify, Some classify ->
-                    use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                    timeout.CancelAfter config.classifierTimeout
+                let reviewedPath =
+                    match subject.target with
+                    | Target.Path path -> Some path
+                    | _ -> None
 
-                    let request =
-                        { settings = current.settings
-                          userMessages = Loop.userRequests 5 (store.Path current.id)
-                          call = call
-                          subject = subject }
+                let! decision, usage =
+                    task {
+                        match
+                            scope current
+                            |> Result.map (fun scope ->
+                                Permissions.decide current.settings.mode (config.rules ()) scope subject),
+                            classifier
+                        with
+                        | Ok Decision.Classify, None -> return Decision.Ask, None
+                        | Ok Decision.Classify, Some classify ->
+                            use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                            timeout.CancelAfter config.classifierTimeout
 
-                    let! verdict =
-                        task {
-                            try
-                                return! classify request timeout.Token
-                            // An interrupt or timeout leaves the decision to the user.
-                            with :? OperationCanceledException ->
-                                return Error "The classifier did not answer."
-                        }
+                            let request =
+                                { settings = current.settings
+                                  userMessages = Loop.userRequests 5 (store.Path current.id)
+                                  call = call
+                                  subject = subject }
 
-                    return Loop.classified verdict
-                | decision, _ -> return decision, None
+                            let! verdict =
+                                task {
+                                    try
+                                        return! classify request timeout.Token
+                                    // An interrupt or timeout leaves the decision to the user.
+                                    with :? OperationCanceledException ->
+                                        return Error "The classifier did not answer."
+                                }
+
+                            return Loop.classified verdict
+                        | Ok decision, _ -> return decision, None
+                        | Error reason, _ -> return Decision.Deny reason, None
+                    }
+
+                return decision, usage, reviewedPath
         }
 
     /// Charges a Session and, for a child, its root, so the root's spend covers the whole tree.
@@ -596,34 +831,77 @@ type Host(store: Store, config: HostConfig) =
 
         attempt 1 config.retryDelays
 
-    and compact (current: Session) (path: Message list) cancellation =
-        task {
-            let request =
-                { settings = current.settings
-                  instructions = Loop.compactionInstructions
-                  tools = []
-                  messages =
-                    path
-                    @ [ { id = MessageId "compact"
-                          session = current.id
-                          parent = None
-                          at = now ()
-                          body = MessageBody.Input(Source.Harness "compaction", [ Part.Text "Write the summary now." ]) } ] }
+    and compact (current: Session) (summaryInput: Message list) (cancellation: CancellationToken) =
+        let prompt =
+            { id = MessageId "compact"
+              session = current.id
+              parent = None
+              at = now ()
+              body = MessageBody.Input(Source.Harness "compaction", [ Part.Text "Write the summary now." ]) }
 
-            match! stream current request cancellation with
+        let rec summarize retries cutoff messages =
+            task {
+                cancellation.ThrowIfCancellationRequested()
+
+                let request =
+                    Context.build current.settings Loop.compactionInstructions [] (messages @ [ prompt ])
+
+                match! stream current request cancellation with
+                | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started && retries > 0 ->
+                    match cutoff with
+                    | Some _ -> return! summarize (retries - 1) None (Context.applyMicrocompact cutoff messages)
+                    | None ->
+                        match Context.trimForCompaction messages with
+                        | Some kept -> return! summarize (retries - 1) None kept
+                        | None -> return Error error
+                | result -> return result
+            }
+
+        task {
+            let fullPath = store.Path current.id
+
+            let fallbackCutoff =
+                match currentCutoff current.id with
+                | Some _ -> None
+                | None -> Context.selectMicrocompactCutoff summaryInput
+
+            match! summarize 2 fallbackCutoff summaryInput with
             | Ok turn ->
+                cancellation.ThrowIfCancellationRequested()
                 addSpend current.id turn.usage
-                let trailing = Loop.trailingInputs path
+                let trailing = Loop.trailingInputs fullPath
+                let files = Loop.recentTouchedFiles 10 fullPath
+
+                let summary =
+                    let text = Loop.textOf turn.parts
+
+                    let recent =
+                        if files.IsEmpty then
+                            ""
+                        else
+                            "\n\nRecently referenced files:\n"
+                            + (files |> List.map (fun p -> "- " + p) |> String.concat "\n")
+
+                    text
+                    + recent
+                    + "\n\nUse session_history to search or read earlier messages from before this summary."
 
                 let parent =
                     match trailing with
                     | first :: _ -> first.parent
-                    | [] -> (List.last path).id |> Some
+                    | [] -> (List.last fullPath).id |> Some
+
+                cancellation.ThrowIfCancellationRequested()
 
                 let appended =
                     lock gate (fun () ->
                         if isOpen current.id then
-                            store.AppendSummary(current.id, parent, Loop.textOf turn.parts, trailing, now ())
+                            let appended = store.AppendSummary(current.id, parent, summary, trailing, now ())
+
+                            if not appended.IsEmpty then
+                                clearContext current.id
+
+                            appended
                         else
                             [])
 
@@ -638,14 +916,35 @@ type Host(store: Store, config: HostConfig) =
                 return false
         }
 
-    and answerCall (current: Session) origin (call: ToolCall) cancellation =
+    and answerCall (current: Session) origin (call: ToolCall) tool hasNextBatch (cancellation: CancellationToken) =
         task {
-            let! decision, usage = decide current call cancellation
+            let! decision, usage, reviewedPath =
+                task {
+                    try
+                        match!
+                            config.hooks
+                                (HookEvent.PreToolUse(current.id, current.settings.directory, call))
+                                cancellation
+                        with
+                        | HookOutcome.Block reason -> return Decision.Deny reason, None, None
+                        | HookOutcome.Continue _ ->
+                            cancellation.ThrowIfCancellationRequested()
+                            return! decide current call tool cancellation
+                    with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                        return Decision.Deny "Interrupted.", None, None
+                }
+
             usage |> Option.iter (addSpend current.id)
 
             let initial =
                 match decision with
-                | Decision.Deny reason -> TaskState.Done(Outcome.Denied reason)
+                | Decision.Deny reason ->
+                    let outcome = Outcome.Denied reason
+
+                    if call.name = SessionHistory.spec.name then
+                        TaskState.Done(SessionHistory.boundOutcome config.inlineChars outcome)
+                    else
+                        TaskState.Done outcome
                 | Decision.Ask
                 | Decision.Classify -> TaskState.WaitingForPermission current.settings.directory
                 | Decision.Allow when call.name = "ask_user" ->
@@ -654,14 +953,32 @@ type Host(store: Store, config: HostConfig) =
                     | Error reason -> TaskState.Done(Outcome.Failed reason)
                 | Decision.Allow -> TaskState.Pending
 
+            let inlineWait =
+                match initial, tool, call.name with
+                | TaskState.Pending, Some(_, Some adapter), _ ->
+                    let wait = adapter.inlineWait call.arguments
+
+                    if wait <> TimeSpan.Zero && hasNextBatch then
+                        Timeout.InfiniteTimeSpan
+                    else
+                        wait
+                | TaskState.Pending, _, "agent" -> TimeSpan.Zero
+                | _ -> TimeSpan.FromSeconds 10.
+
+            let background = inlineWait = TimeSpan.Zero
+
             let admitted =
                 lock gate (fun () ->
-                    if isOpen current.id then
+                    if not cancellation.IsCancellationRequested && isOpen current.id then
                         let record = store.CreateTask(current.id, call, initial, origin)
+
+                        match initial with
+                        | TaskState.Done outcome -> state <- HostState.recordToolOutcome current.id outcome state
+                        | _ -> ()
 
                         let completed =
                             if initial = TaskState.Pending then
-                                launch current record origin false :> Task
+                                launch current record origin background reviewedPath :> Task
                             else
                                 Task.CompletedTask
 
@@ -682,49 +999,139 @@ type Host(store: Store, config: HostConfig) =
                 | TaskState.WaitingForAnswer ->
                     publish (Event.TaskChanged record)
                     return call.id, TaskReply.Started(record.id, record.output)
+                | TaskState.Pending when background -> return call.id, TaskReply.Started(record.id, record.output)
                 | _ ->
-                    let inlineWait =
-                        match Map.tryFind call.name adapters, call.name with
-                        | Some adapter, _ -> adapter.inlineWait
-                        | None, "agent" -> TimeSpan.Zero
-                        | None, _ -> TimeSpan.FromSeconds 10.
-
                     let! answer = reply record completed inlineWait cancellation
                     return call.id, answer
+        }
+
+    and finishTurn (current: Session) (turn: AssistantTurn) (cancellation: CancellationToken) =
+        task {
+            cancellation.ThrowIfCancellationRequested()
+
+            let canBlock =
+                lock gate (fun () ->
+                    isOpen current.id
+                    && HostState.stopBlockCount current.id state < maxStopHookBlocks)
+
+            let! outcome =
+                if canBlock then
+                    config.hooks
+                        (HookEvent.Stop(current.id, current.settings.directory, Loop.textOf turn.parts))
+                        cancellation
+                else
+                    Task.FromResult(HookOutcome.Continue None)
+
+            cancellation.ThrowIfCancellationRequested()
+
+            match outcome with
+            | HookOutcome.Block reason ->
+                let appended =
+                    append current.id (MessageBody.Input(Source.Harness "hook:stop", [ Part.Text reason ]))
+
+                if appended.IsSome then
+                    lock gate (fun () ->
+                        if isOpen current.id && not cancellation.IsCancellationRequested then
+                            state <- HostState.incrementStopBlocks current.id state)
+
+                return appended.IsSome
+            | HookOutcome.Continue _ ->
+                lock gate (fun () -> state <- HostState.resetStopBlocks current.id state)
+                return false
         }
 
     /// One model step and its tool calls. Returns whether the loop should continue.
     and step (current: Session) (cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
-            let buildRequest = requestBuilder current
-            let build () = buildRequest (store.Path current.id)
 
-            let request = build ()
+            let path = store.Path current.id
 
-            let tooLarge =
-                Context.needsCompaction
-                    (config.contextWindow current.settings)
-                    config.reservedOutput
-                    (Context.estimate request)
+            let! path =
+                task {
+                    if startSessionHook current then
+                        let! outcome =
+                            config.hooks (HookEvent.SessionStart(current.id, current.settings.directory)) cancellation
 
-            let! proceed =
-                if tooLarge then
-                    compact current request.messages cancellation
+                        cancellation.ThrowIfCancellationRequested()
+
+                        match outcome with
+                        | HookOutcome.Continue(Some feedback) when not (String.IsNullOrWhiteSpace feedback) ->
+                            append
+                                current.id
+                                (MessageBody.Input(Source.Harness "hook:session_start", [ Part.Text feedback ]))
+                            |> ignore
+
+                            return store.Path current.id
+                        | _ -> return path
+                    else
+                        return path
+                }
+
+            let build cutoff =
+                requestBuilder current (Context.applyMicrocompact cutoff path)
+
+            let cutoff = currentCutoff current.id
+            let request = build cutoff
+            let window = config.contextWindow current.settings
+            let reserved = config.reservedOutput
+
+            let! prepared =
+                if Context.needsCompaction window reserved (estimate cutoff request) then
+                    task {
+                        let candidate = Context.selectMicrocompactCutoff path
+
+                        let lighter =
+                            match candidate with
+                            | Some next when candidate <> cutoff ->
+                                let pinned =
+                                    lock gate (fun () ->
+                                        if isOpen current.id then
+                                            state <- HostState.setMicrocompactCutoff current.id next state
+                                            true
+                                        else
+                                            false)
+
+                                if pinned then Some(build candidate) else None
+                            | _ -> None
+
+                        let candidateRequest = lighter |> Option.defaultValue request
+
+                        let fits request =
+                            let input = estimate candidate request
+
+                            not (Context.needsCompaction window reserved input)
+                            && decimal input + decimal reserved < decimal window
+                                                                  * decimal Context.microcompactTargetPercent
+                                                                  / 100M
+
+                        if Option.exists fits lighter then
+                            return Some candidateRequest
+                        else
+                            let! compacted = compact current candidateRequest.messages cancellation
+
+                            return
+                                if compacted then
+                                    Some(requestBuilder current (store.Path current.id))
+                                else
+                                    None
+                    }
                 else
-                    Task.FromResult true
+                    Task.FromResult(Some request)
 
-            if not proceed then
-                return false
-            else
+            match prepared with
+            | None -> return false
+            | Some request ->
+                cancellation.ThrowIfCancellationRequested()
+
                 let! result =
                     task {
-                        match! stream current (build ()) cancellation with
+                        match! stream current request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
-                            let! compacted = compact current (store.Path current.id) cancellation
+                            let! compacted = compact current request.messages cancellation
 
                             if compacted then
-                                return! stream current (build ()) cancellation
+                                return! stream current (requestBuilder current (store.Path current.id)) cancellation
                             else
                                 return Error error
                         | other -> return other
@@ -741,24 +1148,50 @@ type Host(store: Store, config: HostConfig) =
 
                     match append current.id (MessageBody.Assistant turn) with
                     | None -> return false
+                    | Some _ when turn.calls.IsEmpty -> return! finishTurn current turn cancellation
                     | Some assistant ->
+                        lock gate (fun () -> state <- HostState.resetStopBlocks current.id state)
                         let latest = session current.id
 
-                        let! replies =
+                        let batches =
                             turn.calls
-                            |> List.map (fun call -> answerCall latest assistant.message.id call cancellation)
-                            |> Task.WhenAll
+                            |> List.map (fun call -> call, toolFor call.name)
+                            |> Loop.toolBatches (fun (_, tool) -> Option.exists (fst >> Loop.isConcurrencySafe) tool)
+                            |> List.indexed
+
+                        let last = batches.Length - 1
+
+                        let answer hasNextBatch ((call: ToolCall), tool) =
+                            // Keep the stored assistant turn paired even when an interrupt skips later batches.
+                            if cancellation.IsCancellationRequested then
+                                Task.FromResult(call.id, TaskReply.Finished Outcome.Cancelled)
+                            else
+                                answerCall latest assistant.message.id call tool hasNextBatch cancellation
+
+                        let replies = ResizeArray<_>()
+
+                        for index, (batch, concurrent) in batches do
+                            let answer = answer (index < last)
+
+                            if concurrent then
+                                let! answers = batch |> List.map answer |> Task.WhenAll
+                                replies.AddRange answers
+                            else
+                                for call in batch do
+                                    let! reply = answer call
+                                    replies.Add reply
 
                         for callId, answer in replies do
                             append current.id (MessageBody.Result(callId, answer)) |> ignore
 
-                        return not turn.calls.IsEmpty
+                        cancellation.ThrowIfCancellationRequested()
+                        return true
         }
 
     and childFinished id =
         lock gate (fun () ->
-            if isOpen id && not (isStepping id) && not (Loop.unfinished (store.Tasks id)) then
-                let outcome = Loop.childOutcome (store.Path id |> List.tryLast |> Option.map _.body)
+            if isOpen id && not (isStepping id) && (store.UnfinishedTasks id).IsEmpty then
+                let outcome = Loop.childOutcome (store.Head id |> Option.map _.body)
 
                 match childWaiters.TryGetValue id, (session id).parent, outcome with
                 | (true, waiter), _, _ ->
@@ -782,15 +1215,31 @@ type Host(store: Store, config: HostConfig) =
                     while continuing do
                         let current = session id
 
-                        if current.closed || not (ownsRoot current) then
+                        if current.closed then
                             continuing <- false
                         else
-                            let attached = lock gate (fun () -> if isOpen id then store.AttachQueued id else [])
+                            let attached =
+                                lock gate (fun () ->
+                                    if isOpen id then
+                                        let attached = store.AttachQueued id
+
+                                        if
+                                            attached
+                                            |> List.exists (fun stored ->
+                                                match stored.message.body with
+                                                | MessageBody.Input(Source.User, _) -> true
+                                                | _ -> false)
+                                        then
+                                            state <- HostState.resetStopBlocks id state
+
+                                        attached
+                                    else
+                                        [])
 
                             for message in attached do
                                 publish (Event.MessageAppended message)
 
-                            if not (Loop.needsStep (store.Path id)) then
+                            if not (Loop.needsStep (store.Head id |> Option.map _.body)) then
                                 continuing <- false
                             elif
                                 Loop.budgetSpent current
@@ -800,6 +1249,10 @@ type Host(store: Store, config: HostConfig) =
                                 append id (MessageBody.Notice "The Session budget is spent.") |> ignore
                                 continuing <- false
                             else
+                                lock gate (fun () ->
+                                    if isOpen id then
+                                        state <- HostState.modelStepped id state)
+
                                 let! more = step current token.Token
                                 continuing <- more
                 with
@@ -833,12 +1286,19 @@ type Host(store: Store, config: HostConfig) =
                 waiter.TrySetResult(Outcome.Unknown "The child Session was closed.") |> ignore
             | _ -> ())
 
+        store.TryMarkClean(id, Recovery.plan)
         publish (Event.SessionChanged id)
 
-    let requireOwned id =
+    let subtree (current: Session) = current :: store.Descendants current.id
+
+    let openOrActive (current: Session) =
+        not current.closed
+        || isStepping current.id
+        || not (store.UnfinishedTasks current.id).IsEmpty
+
+    let requireOpen id =
         match store.Session id with
         | None -> Error "The Session does not exist."
-        | Some current when not (ownsRoot current) -> Error "Another host owns this Session."
         | Some current when current.closed -> Error "The Session is closed."
         | Some current -> Ok current
 
@@ -846,54 +1306,39 @@ type Host(store: Store, config: HostConfig) =
 
     member _.Store = store
 
-    member _.EstimateContext(current: Session, path: Message list, instructionLength: int) =
-        Context.estimateInput instructionLength (offeredTools current) path
+    member _.RuntimeMetrics() =
+        startedAt, Volatile.Read(&leafRunning), Volatile.Read(&leafPending), config.maxTasks
 
-    /// Claims a root Session for this host and recovers its interrupted work.
-    member _.Claim(root: SessionId) =
-        match Ownership.TryClaim(store, root, ?holder = config.holder) with
-        | None -> Error "Another host owns this Session."
-        | Some ownership ->
-            try
-                Recovery.recover store (store.Sessions() |> List.filter (fun s -> s.root = root)) (now ())
-                lock gate (fun () -> owned[root] <- ownership)
-                Ok()
-            // boundary: Recovery must release a failed claim before another host can retry it.
-            with _ ->
-                (ownership :> IDisposable).Dispose()
-                reraise ()
+    member _.SessionMetrics(id: SessionId) : int * int =
+        lock gate (fun () ->
+            defaultArg (state.turnSteps.TryFind id) 0, defaultArg (state.consecutiveToolFailures.TryFind id) 0)
 
-    /// Whether this host owns a root Session.
-    member _.Owns(root: SessionId) =
-        lock gate (fun () -> owned.ContainsKey root)
+    member _.InstructionLength(current: Session) = instructionLength current
+
+    member _.EstimateContext(current: Session, path: Message list) = estimateContext current path
 
     member _.IsStepping(id: SessionId) : bool = isStepping id
 
     /// The derived display state of a Session, or None when it does not exist.
     member _.State(id: SessionId) =
         store.Session id
-        |> Option.map (fun current -> Loop.sessionState current (store.Tasks id) (isStepping id))
+        |> Option.map (fun current -> Loop.sessionState current (store.UnfinishedTasks id) (isStepping id))
 
-    /// Whether a Session this host owns is running or waiting for the user. A supervisor stays alive while true.
-    member this.Busy() =
-        let roots = lock gate (fun () -> Set.ofSeq owned.Keys)
+    /// Whether a Session is running or waiting for the user. A supervisor stays alive while true.
+    member _.Busy() =
+        lock gate (fun () -> not state.stepping.IsEmpty || store.HasUnfinishedTasks())
 
-        store.Sessions()
-        |> List.exists (fun session ->
-            roots.Contains session.root
-            && match this.State session.id with
-               | Some(SessionState.Running | SessionState.WaitingForUser _) -> true
-               | _ -> false)
-
-    member this.CreateSession(settings: Settings, ?title: string, ?id: SessionId) =
-        store.CreateSession(settings, None, title, now (), ?id = id)
-        |> Result.bind (fun created -> this.Claim created.id |> Result.map (fun () -> created))
+    member _.CreateSession(settings: Settings, ?title: string, ?id: SessionId, ?selector: string) =
+        lock gate (fun () -> store.CreateSession(settings, None, title, now (), ?id = id, ?selector = selector))
 
     member _.Send(id, parts: Part list, ?client: ClientRequest) =
         lock gate (fun () ->
-            requireOwned id
+            requireOpen id
             |> Result.bind (fun _ -> store.Queue(id, MessageBody.Input(Source.User, parts), now (), ?client = client))
             |> Result.map (fun stored ->
+                if stored.queued then
+                    state <- HostState.resetStopBlocks id state
+
                 wake id
                 stored))
 
@@ -909,7 +1354,19 @@ type Host(store: Store, config: HostConfig) =
         token |> Option.iter cancel
 
     member _.Bind(id: SessionId, change: Settings -> Settings) =
-        lock gate (fun () -> requireOwned id |> Result.bind (fun _ -> store.Bind(id, change)))
+        lock gate (fun () ->
+            let mutable directoryChanged = false
+
+            store.Bind(
+                id,
+                fun settings ->
+                    let next = change settings
+                    directoryChanged <- next.directory <> settings.directory
+                    next
+            )
+            |> Result.map (fun () ->
+                if directoryChanged then
+                    instructionSnapshots.Remove id |> ignore))
 
     member _.Answer(id: TaskId, allow: bool, ?beforeApprove: unit -> Result<unit, string>) =
         let outcome = Outcome.Denied "The user denied this call."
@@ -917,7 +1374,7 @@ type Host(store: Store, config: HostConfig) =
         lock gate (fun () ->
             match store.Task id with
             | Some({ state = TaskState.WaitingForPermission directory } as task) ->
-                requireOwned task.session
+                requireOpen task.session
                 |> Result.bind (fun current ->
                     if allow && current.settings.directory <> directory then
                         Error "The working directory changed after this permission prompt opened."
@@ -929,7 +1386,7 @@ type Host(store: Store, config: HostConfig) =
                              | None -> Ok())
                             |> Result.map (fun () ->
                                 store.SetTaskState(id, TaskState.Pending, now ()) |> ignore
-                                launch current task origin true |> ignore
+                                launch current task origin true None |> ignore
                                 task)
                         | _ -> Error "The calling turn is no longer active."
                     else
@@ -948,9 +1405,10 @@ type Host(store: Store, config: HostConfig) =
         lock gate (fun () ->
             match store.Task id with
             | Some({ state = TaskState.WaitingForAnswer } as task) ->
-                requireOwned task.session
+                requireOpen task.session
                 |> Result.map (fun _ ->
                     store.SetTaskState(id, TaskState.Done outcome, now ()) |> ignore
+                    state <- HostState.recordToolOutcome task.session outcome state
                     task)
             | _ -> Error "No question is open for that task.")
         |> Result.map (fun task ->
@@ -962,26 +1420,59 @@ type Host(store: Store, config: HostConfig) =
     member _.StopAll(id: SessionId) = stopSession id
 
     member _.Close(id: SessionId) =
-        let closed =
-            lock gate (fun () ->
-                match store.Session id with
-                | Some current when ownsRoot current ->
-                    let ids =
-                        current :: descendants (children ()) id
-                        |> List.filter (fun child -> not child.closed)
-                        |> List.map _.id
+        lock closing (fun () ->
+            let stopping =
+                lock gate (fun () ->
+                    match store.Session id with
+                    | Some current ->
+                        let active = subtree current |> List.filter openOrActive
 
-                    store.CloseSessions ids
-                    ids
-                | _ -> [])
+                        let closed = active |> List.filter (fun child -> not child.closed) |> List.map _.id
 
-        closed |> List.iter stopClosed
+                        if not closed.IsEmpty then
+                            store.CloseSessions closed
+                            clearClosed closed
+
+                        active |> List.map (fun (current: Session) -> current.id)
+                    | None -> [])
+
+            stopping |> List.iter stopClosed)
+
+    member this.Delete(id: SessionId, force: bool) : Result<SessionId list, string> =
+        lock closing (fun () ->
+            let target =
+                lock gate (fun () -> store.Session id |> Option.map (subtree >> List.exists openOrActive))
+
+            match target with
+            | None -> Error "No Session with that ID exists."
+            | Some true when not force ->
+                Error "The Session or a descendant is still open or active. Stop it first or pass --force."
+            | Some active ->
+                if active then
+                    this.Close id
+
+                let ids = id :: (store.Descendants id |> List.map _.id)
+
+                let pending () =
+                    lock gate (fun () ->
+                        [| for session in ids do
+                               match work.TryGetValue session with
+                               | true, tasks -> yield! tasks |> Seq.filter (fun task -> not task.IsCompleted)
+                               | false, _ -> () |])
+
+                if (waitForIdle (TimeSpan.FromSeconds 5.) pending).GetAwaiter().GetResult() then
+                    lock gate (fun () ->
+                        let deleted = store.Delete id
+                        clearClosed deleted
+                        Ok deleted)
+                else
+                    Error "The Session is still stopping. Retry deletion once its work exits.")
 
     /// Summarizes the active path now, as the loop does near the context limit. It occupies the Session
     /// like a step, so Interrupt stops it and input waits for it; a busy Session is refused.
     member _.Compact(id: SessionId) =
         lock gate (fun () ->
-            match requireOwned id with
+            match requireOpen id with
             | Error message -> Error message
             | Ok _ when not (transition (HostState.tryBegin id)) ->
                 Error "The Session is busy; interrupt it or wait before compacting."
@@ -998,7 +1489,9 @@ type Host(store: Store, config: HostConfig) =
                                 match store.Path id with
                                 | [] -> ()
                                 | path ->
-                                    let! _ = compact current path token.Token
+                                    let! _ =
+                                        compact current (Context.applyMicrocompact (currentCutoff id) path) token.Token
+
                                     ()
                             with
                             | :? OperationCanceledException when token.IsCancellationRequested ->
@@ -1013,36 +1506,24 @@ type Host(store: Store, config: HostConfig) =
                             publishStepEnded id again
                     }
 
-                track (Task.Run(fun () -> run () :> Task))
+                track id (Task.Run(fun () -> run () :> Task))
                 Ok())
 
     member _.Rewind(id: SessionId, head: MessageId option) =
         lock gate (fun () ->
-            requireOwned id
+            requireOpen id
             |> Result.bind (fun _ ->
                 if isStepping id then
                     Error "Stop the Session before rewinding it."
                 else
-                    let log = store.Log id
-
-                    let messages =
-                        log
-                        |> List.filter (fun stored -> not stored.queued)
-                        |> List.map (fun stored -> stored.message.id, stored.message)
-                        |> Map.ofList
-
-                    let kept = ancestors messages head |> Seq.map _.id |> Set.ofSeq
+                    let branch, detached = store.RewindInputs(id, head)
+                    let kept = branch |> List.map fst |> Set.ofList
 
                     let cutoff =
-                        log
-                        |> List.tryFindBack (fun stored -> kept.Contains stored.message.id)
-                        |> Option.map _.sequence
-                        |> Option.defaultValue 0L
-
-                    let direct = children ()
+                        branch |> List.fold (fun cutoff (_, sequence) -> max cutoff sequence) 0L
 
                     let abandonedChildren =
-                        direct id
+                        store.DirectChildren id
                         |> List.filter (fun child ->
                             store.AgentInputs child.id
                             |> List.exists (fun (stored, origin) ->
@@ -1055,18 +1536,18 @@ type Host(store: Store, config: HostConfig) =
 
                     let closed =
                         abandonedChildren
-                        |> List.collect (fun child -> child :: descendants direct child.id)
+                        |> List.collect (fun child -> child :: store.Descendants child.id)
                         |> List.filter (fun child -> not child.closed)
                         |> List.map _.id
 
-                    let detached =
-                        log
-                        |> List.choose (fun stored -> if stored.queued then Some stored.message.id else None)
-
                     store.CloseSessions(closed, rewind = (id, head, detached))
+                    clearContext id
+                    state <- HostState.resetSessionMetrics id state
+                    config.onSessionCleared id
+                    clearClosed closed
 
                     let stops =
-                        store.Tasks id
+                        store.UnfinishedTasks id
                         |> List.filter (fun task -> not (task.turn |> Option.exists kept.Contains))
                         |> List.map (fun task -> prepareStopTask task false)
 
@@ -1076,6 +1557,7 @@ type Host(store: Store, config: HostConfig) =
                 stop ()
 
             closed |> List.iter stopClosed
+            store.TryMarkClean(id, Recovery.plan)
             publish (Event.SessionChanged id))
 
     /// Waits until no model step runs, ignoring background tasks. Headless callers use this to decide
@@ -1091,7 +1573,11 @@ type Host(store: Store, config: HostConfig) =
     /// Waits until no Session loop or task of this host is running.
     member _.WhenIdle(timeout: TimeSpan) =
         waitForIdle timeout (fun () ->
-            lock gate (fun () -> work |> Seq.filter (fun task -> not task.IsCompleted) |> Seq.toArray))
+            lock gate (fun () ->
+                work.Values
+                |> Seq.collect id
+                |> Seq.filter (fun task -> not task.IsCompleted)
+                |> Seq.toArray))
 
     interface IDisposable with
         member this.Dispose() =
@@ -1101,12 +1587,5 @@ type Host(store: Store, config: HostConfig) =
                 finally
                     this.WhenIdle(TimeSpan.FromSeconds 5.).Wait()
             finally
-                try
-                    lock gate (fun () ->
-                        for ownership in owned.Values do
-                            (ownership :> IDisposable).Dispose()
-
-                        owned.Clear())
-                finally
-                    shutdown.Dispose()
-                    slots.Dispose()
+                shutdown.Dispose()
+                slots.Dispose()
