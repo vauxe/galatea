@@ -58,57 +58,8 @@ Remaining tasks in order.
 
 Keep exact file paths, identifiers, commands, and short code snippets where they matter."""
 
-    let private transcriptPart =
-        function
-        | Part.Text text -> text
-        | Part.Saved(FileRef path, preview) -> $"[saved: %s{path}]\n%s{preview}"
-        | Part.Image(FileRef path, mediaType) -> $"[image: %s{path} (%s{mediaType})]"
-
-    let private transcriptParts parts =
-        parts |> List.map transcriptPart |> List.filter (String.IsNullOrEmpty >> not)
-
-    let private transcriptOutcome =
-        function
-        | Outcome.Returned parts -> transcriptParts parts
-        | Outcome.Failed text -> [ "[failed]"; text ]
-        | Outcome.Denied text -> [ "[denied]"; text ]
-        | Outcome.Cancelled -> [ "[cancelled]" ]
-        | Outcome.Unknown text -> [ "[unknown]"; text ]
-
-    let private transcriptSource =
-        function
-        | Source.User -> "user"
-        | Source.Agent(SessionId id) -> "agent:" + id
-        | Source.Task(TaskId id) -> "task:" + id
-        | Source.Harness name -> "harness:" + name
-
-    let formatTranscript (messages: Message list) : string =
-        messages
-        |> List.mapi (fun index message ->
-            let role, lines =
-                match message.body with
-                | MessageBody.Input(source, parts) -> transcriptSource source, transcriptParts parts
-                | MessageBody.Assistant turn ->
-                    let calls =
-                        turn.calls
-                        |> List.map (fun call -> $"[tool_call %s{call.id}: %s{call.name} %s{call.arguments}]")
-
-                    "assistant", transcriptParts turn.parts @ calls
-                | MessageBody.Result(callId, reply) ->
-                    let output =
-                        match reply with
-                        | TaskReply.Finished outcome -> transcriptOutcome outcome
-                        | TaskReply.Started(TaskId id, FileRef path) -> [ $"[started %s{id}: %s{path}]" ]
-
-                    "tool", $"[tool_result %s{callId}]" :: output
-                | MessageBody.Summary text -> "summary", [ "[summary]"; text ]
-                | MessageBody.Notice text -> "notice", [ "[notice]"; text ]
-
-            let (MessageId id) = message.id
-            let timestamp = message.at.ToString("O")
-            let header = $"### [%d{index + 1}] %s{role} (%s{id}, %s{timestamp})"
-            String.concat "\n" (header :: lines))
-        |> String.concat "\n\n"
+    let formatTranscript messages =
+        Transcript.formatMessages false None messages
 
     let textOf parts =
         parts

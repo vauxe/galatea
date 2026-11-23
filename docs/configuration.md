@@ -266,7 +266,7 @@ Both port numbers must match the current login URL; rerun login for a new port a
 ## Store and backup
 
 The store is SQLite in WAL mode; [Agent core](agent.md#store) defines its schema.
-This build uses schema version 3. To move on from an earlier development store, use a fresh `GALATEA_HOME` and keep the old directory.
+This build uses schema version 4. To move on from an earlier development store, use a fresh `GALATEA_HOME` and keep the old directory.
 [Store compatibility](../AGENTS.md#store-compatibility) defines when development changes require a new version.
 
 A copy of `agent.sqlite` alone is not a consistent backup. Stop every host, then run `galatea backup /absolute/destination`.

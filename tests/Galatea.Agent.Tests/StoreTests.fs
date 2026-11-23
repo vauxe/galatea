@@ -74,6 +74,16 @@ let private created (store: Store) (settings, parent, title, now, id) =
     | Ok session -> session
     | Error message -> failtest message
 
+let private allMessages =
+    { sessionFilter = fun _ -> true
+      includeClosed = true
+      rootsOnly = false
+      kinds = None
+      errorsOnly = false
+      since = None
+      until = None
+      query = "" }
+
 let tests =
     testList
         "store"
@@ -99,7 +109,7 @@ let tests =
                             let reader =
                                 Task.Run(fun () ->
                                     store.SearchMessages(
-                                        (fun _ -> true),
+                                        allMessages,
                                         (fun message ->
                                             reading.TrySetResult() |> ignore
                                             resume.Task.WaitAsync(timeout + timeout).GetAwaiter().GetResult()
@@ -132,7 +142,7 @@ let tests =
                                 Expect.equal summary.unfinishedTasks [ pending ] "a new metadata read sees the task"
 
                                 let hits, _ =
-                                    store.SearchMessages((fun _ -> true), (fun message -> Some message.id), 10)
+                                    store.SearchMessages(allMessages, (fun message -> Some message.id), 10)
 
                                 Expect.equal
                                     (hits |> List.map (fun (_, _, id) -> id))
@@ -850,7 +860,8 @@ let tests =
 
                         Expect.equal (row root.id).lastActivityAt now "creation stamps empty Sessions"
                         let first = append root 1. (user "original preview")
-                        Expect.isFalse (store.HasObservedMessages root.id) "user input does not count"
+                        Expect.isTrue (store.HasObservedMessages root.id) "user input counts as observed"
+                        Expect.isFalse (store.HasStartedSession root.id) "user input does not suppress the start hook"
                         let answer = append root 2. (assistant [])
                         Expect.isTrue (store.HasObservedMessages root.id) "assistant messages count"
 
@@ -881,7 +892,8 @@ let tests =
 
                         let hook = MessageBody.Input(Source.Harness "hook:session_start", [])
                         append other 1. hook |> ignore
-                        Expect.isTrue (store.HasObservedMessages other.id) "stored start hook counts"
+                        Expect.isFalse (store.HasObservedMessages other.id) "the hook is excluded from observations"
+                        Expect.isTrue (store.HasStartedSession other.id) "stored start hook counts"
 
                         store.Queue(root.id, user "queued preview", now.AddSeconds 5.)
                         |> Result.defaultWith failtest
@@ -926,7 +938,119 @@ let tests =
                             [ root.id; child.id; other.id ]
                             "closed Sessions are omitted")
 
-                testCase "schema 3 stores selectors in SQLite across opens"
+                testCase "trigram search indexes literal visible bodies and applies storage filters"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let root = created store (settings, None, None, now, None)
+                        let child = created store (settings, Some root.id, None, now, None)
+
+                        let append (s: Session) seconds body =
+                            store.Append(s.id, body, now.AddSeconds seconds).message
+
+                        let input =
+                            append
+                                root
+                                1.
+                                (user "SocketException (13) \"quoted\" a-b:c* 跨会话检索 ok 查 😀x ꭰꭱꭲ alpha\000beta")
+
+                        let result seconds outcome =
+                            append root seconds (MessageBody.Result("call", TaskReply.Finished outcome))
+
+                        let failed = result 2. (Outcome.Failed "SocketException (13)")
+                        let denied = result 3. (Outcome.Denied "SocketException (13)")
+                        let unknown = result 4. (Outcome.Unknown "SocketException (13)")
+                        result 5. Outcome.Cancelled |> ignore
+                        let peer = append child 6. (user "SocketException (13)")
+
+                        let search filter =
+                            store.SearchMessages(filter, SessionHistory.tryMatchMessage filter.query, 50)
+                            |> fst
+                            |> List.map (fun (_, message, _) -> message.id)
+
+                        let filter =
+                            { allMessages with
+                                query = "socketexception (13)" }
+
+                        Expect.equal
+                            (search filter)
+                            [ peer.id; unknown.id; denied.id; failed.id; input.id ]
+                            "arrival order"
+
+                        for literal in [ "\"quoted\""; "a-b:c*"; "跨会话检索"; "ok"; "查"; "😀x"; "ᎠᎡᎢ"; "a\000b"; "beta" ] do
+                            Expect.equal (search { filter with query = literal }) [ input.id ] literal
+
+                        Expect.equal
+                            (search
+                                { filter with
+                                    kinds = Some [ "user"; "assistant" ] })
+                            [ peer.id; input.id ]
+                            "kinds"
+
+                        Expect.equal
+                            (search { filter with errorsOnly = true })
+                            [ unknown.id; denied.id; failed.id ]
+                            "errors"
+
+                        Expect.equal
+                            (search { filter with rootsOnly = true })
+                            [ unknown.id; denied.id; failed.id; input.id ]
+                            "roots"
+
+                        store.MoveHead(root.id, Some input.id)
+                        Expect.equal (store.ActiveBranch root.id |> List.map _.id) [ input.id ] "rewound branch"
+
+                        let range =
+                            { filter with
+                                since = Some(now.AddSeconds(2.).AddTicks(1L))
+                                until = Some(now.AddSeconds 4.) }
+
+                        Expect.equal (search range) [ unknown.id; denied.id ] "inclusive dates on abandoned branches"
+
+                        let queued =
+                            store.Queue(root.id, user "queued-marker", now) |> Result.defaultWith failtest
+
+                        Expect.isEmpty (search { filter with query = "queued-marker" }) "queued index row is hidden"
+                        store.AttachQueued root.id |> ignore
+
+                        Expect.equal
+                            (search { filter with query = "queued-marker" })
+                            [ queued.message.id ]
+                            "attached without reindexing"
+
+                        use connection =
+                            new SqliteConnection(
+                                "Data Source=" + Path.Combine(directory, "agent.sqlite") + ";Pooling=False"
+                            )
+
+                        connection.Open()
+                        use command = connection.CreateCommand()
+                        let _, sql = MessageSearch.sql filter
+                        command.CommandText <- "EXPLAIN QUERY PLAN " + sql
+                        command.Parameters.AddWithValue("@sessions", "[]") |> ignore
+
+                        command.Parameters.AddWithValue("@ftsQuery", "\"socketexception (13)\"")
+                        |> ignore
+
+                        let plan =
+                            use reader = command.ExecuteReader()
+
+                            [ while reader.Read() do
+                                  reader.GetString 3 ]
+
+                        Expect.isTrue
+                            (plan
+                             |> List.exists (fun line ->
+                                 line.Contains("messages_fts VIRTUAL TABLE INDEX", StringComparison.Ordinal)))
+                            (String.concat "\n" plan)
+
+                        store.Delete root.id |> ignore
+                        command.Parameters.Clear()
+                        command.CommandText <- "SELECT count(*) FROM messages_fts;"
+                        Expect.equal (command.ExecuteScalar() :?> int64) 0L "subtree deletion removed the index rows"
+                        Expect.isEmpty (search filter) "deleted messages no longer match")
+
+                testCase "schema 4 stores selectors in SQLite across opens"
                 <| fun () ->
                     withDirectory (fun directory ->
                         let session =
@@ -944,7 +1068,7 @@ let tests =
                         connection.Open()
                         use version = connection.CreateCommand()
                         version.CommandText <- "PRAGMA user_version;"
-                        Expect.equal (version.ExecuteScalar() :?> int64) 3L "a fresh database has schema 3"
+                        Expect.equal (version.ExecuteScalar() :?> int64) 4L "a fresh database has schema 4"
 
                         Expect.equal
                             (store.Session session.id |> Option.bind _.selector)
@@ -955,7 +1079,7 @@ let tests =
                             (File.Exists(Path.Combine(store.SessionDirectory session.id, "selector")))
                             "no selector sidecar")
 
-                testCase "a version 2 store is refused without changing its database"
+                testCase "a version 3 store is refused without changing its database"
                 <| fun () ->
                     withDirectory (fun directory ->
                         Directory.CreateDirectory directory |> ignore
@@ -966,18 +1090,18 @@ let tests =
 
                             connection.Open()
                             use command = connection.CreateCommand()
-                            command.CommandText <- "PRAGMA user_version = 2; CREATE TABLE preserved(value TEXT);"
+                            command.CommandText <- "PRAGMA user_version = 3; CREATE TABLE preserved(value TEXT);"
                             command.ExecuteNonQuery() |> ignore
 
                         let before = File.ReadAllBytes database
 
                         try
                             use _store = Store.Open directory
-                            failtest "a version 2 store must be refused"
+                            failtest "a version 3 store must be refused"
                         with :? InvalidDataException as error ->
                             Expect.stringContains
                                 error.Message
-                                "version 2 does not match this build (3)"
+                                "version 3 does not match this build (4)"
                                 "version refusal"
 
                         Expect.equal

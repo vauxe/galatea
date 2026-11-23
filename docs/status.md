@@ -7,7 +7,7 @@ Update this page when a gap or qualification boundary changes.
 
 ## Compatibility
 
-The store schema uses SQLite `user_version` 3. Use a fresh application data directory for incompatible development formats.
+The store schema uses SQLite `user_version` 4. Use a fresh application data directory for incompatible development formats.
 The unpublished client protocol carries no version number.
 
 ## Agent core
@@ -70,6 +70,21 @@ Full host verification on WSL2 Linux with .NET SDK 10.0.404 passed `dotnet run -
 | H6 | Expose fact-based live host telemetry (`HostStatus`) via `galatea status [--watch] [--json]` and explicit subtree removal (`DeleteSession`) via `galatea delete <session> [--force]`. | `Protocol`, `Host.Delete`, `Store.Delete`, `AgentBackend`, and `Program`. | `HostTests`, `AgentBackendTests`, and `HostProcessTests` verify live JSON/text status telemetry, refusal on active Sessions without `--force`, forced cancellation and subtree cleanup, and CLI argument handling. |
 
 The Wave H working tree (H1–H6) was reviewed against its pre-change state at base `36a6cba` on WSL2 Linux with .NET SDK 10.0.404. Full host `dotnet run --project tools/Build -- --target check` passed: 197 source files checked, zero build warnings or errors, zero vulnerable NuGet packages across all 7 projects, 778 unit tests (63 Agent, 605 App, 22 Build, 88 Terminal), 322 integration tests (24 Agent, 233 App, 5 Build, 60 Terminal), and 67 end-to-end tests (51 Agent, 16 App), for **1,167 passing tests and zero skipped**. All 378 local Markdown links, including 123 anchors, resolved and `git diff --check` passed. Real-provider summary quality, macOS Seatbelt execution, desktop terminal visual/IME checks, and physical GPU avatar rendering remain unqualified.
+
+### Wave I history acceptance
+
+| ID | Acceptance criteria | Implementation | Acceptance evidence |
+|---|---|---|---|
+| I1 | Preserve the full transcript and index exactly its visible message bodies. Bound skeleton previews and retain drill-down IDs. | `Transcript` supplies both representations and `Loop.formatTranscript` delegates to it. | Formatter tests check every body type, omission counts, surrogate boundaries, and all 2,000 skeleton headers. |
+| I2 | Create schema 4 directly, classify all messages, index queued and attached messages atomically, and delete index rows with their subtree. Preserve startup hook behavior. | `Store` schema, insert, attach, delete, and observation queries. | Store tests check the version, byte-preserving rejection of v3, queue visibility, deletion, and the startup predicates. |
+| I3 | Search literal text newest first with a trigram index, a short-query fallback, structured filters, and one extra hit. | `Store.SearchMessages` and `SessionHistory.tryMatchMessage`. | Store and Host tests cover the actual query plan, punctuation, Chinese, Unicode casing, time bounds after rewind, exact snippets, and early stop. |
+| I4 | List root Sessions by activity interval and inspect descendants under their parents with a 100-descendant cap. | `ObserveSummaries`, `Descendants`, and Host history dispatch. | Host and formatter tests cover root selection, inclusive bounds, grandchild indentation, character limits, and truncation. |
+| I5 | Read anchored windows, skeletons, filtered messages, and active branches with bounded line continuation. | `Store.ActiveBranch`, attached-message window queries, and `SessionHistory.formatRead`. | Host tests drill into compact tool output, clamp both ends of an anchor window, and distinguish abandoned messages from active ancestors. |
+| I6 | Verify the working tree and exercise GB-scale history queries with 10,000 Sessions and a high subagent ratio. | Bundled e_sqlite3 and the managed store on Linux. | Full host `dotnet run --project tools/Build -- --target check` on WSL2 Linux passed all 1,172 tests (781 unit, 391 integration/e2e, 0 skipped, 0 warnings, clean audit) plus the 2.29 GB / 10,000-Session benchmark below. |
+
+The Wave I working tree (plus removal of legacy `openai-responses`/`openai-chatgpt` kind remapping and MCP HTTP base-exception connection retirement) was reviewed against base `6753e08` on WSL2 Linux with .NET SDK 10.0.404. The synthetic store had 10,000 Sessions, including 9,900 children, and 201,980 attached messages. One root held 2,000 messages. The database occupied 2,287,497,216 bytes. Five calls on one open store gave median search times of 73.1 ms for a literal with ten hits across all Sessions, 2.4 ms for that literal across roots, 80.1 ms for the first 20 hits on a frequent term, and 87.3 ms for the first 20 hits on a two-character term. A frequent term limited to messages after the first 100 seconds took 505.4 ms. Listing metadata for all 100 roots took 26.5 ms. Reading and formatting the 2,000-message active branch took 38.7 ms and produced 832,891 UTF-16 code units before line numbering. It requires multiple pages at the default character budget.
+
+Full host `dotnet run --project tools/Build -- --target check` passed: 198 source files checked, zero build warnings or errors, zero vulnerable NuGet packages across all 7 projects, 781 unit tests (66 Agent, 605 App, 22 Build, 88 Terminal), 323 integration tests (25 Agent, 233 App, 5 Build, 60 Terminal), and 68 end-to-end tests (52 Agent, 16 App), for **1,172 passing tests and zero skipped**. All 378 local Markdown links, including 123 anchor references, resolved and `git diff --check` passed. Real-provider summary quality, macOS Seatbelt execution, desktop terminal visual/IME checks, and physical GPU avatar rendering remain unqualified.
 
 ## Tools and providers
 

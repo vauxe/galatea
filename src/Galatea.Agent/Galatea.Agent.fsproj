@@ -8,6 +8,7 @@
     <Compile Include="Types.fs" />
     <Compile Include="Context.fs" />
     <Compile Include="Permissions.fs" />
+    <Compile Include="Transcript.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="Backup.fs" />
     <Compile Include="Adapters.fs" />

@@ -40,11 +40,13 @@ to inspect the child Session and decide whether to continue with agent_send or s
 Large results are saved to a file with a short preview. Read the file when you
 need the rest. When context fills, older results may be cleared from the request
 or earlier conversation may be summarized. Use session_history action "search"
-with a query to find original messages across Sessions. Use action "read" with
-session_id and message_id from a hit to read that message, or with message_id
-alone for a cleared result in the current Session. History responses are capped
-at 20,000 characters. Continue a read with the reported offset. Use "list" to
-find Sessions and "inspect" to check their state and tasks.
+with literal text to find original messages across Sessions. Use kinds, errors_only,
+or an inclusive since/until timestamp range to narrow the results. Use "list" with
+roots_only to find top-level Sessions and "inspect" to see their descendants and tasks.
+Use "read" with compact=true to scan message IDs or active_branch_only=true to follow
+the current branch. Read a hit with its session_id and message_id. Add around for up
+to 50 messages on either side. For a cleared result in the current Session, its
+message_id is enough. Continue a bounded read with the reported offset.
 
 When a decision belongs to the user and the evidence cannot settle it, use
 ask_user; its answer arrives as a task notification, so continue independent

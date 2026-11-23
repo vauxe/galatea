@@ -2,6 +2,7 @@ namespace Galatea.Agent
 
 open System
 open System.IO
+open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
 open Microsoft.Data.Sqlite
@@ -42,6 +43,110 @@ type SessionSummaryRecord =
       lastActivityAt: DateTimeOffset
       unfinishedTasks: TaskRecord list }
 
+type MessageSearchFilter =
+    { sessionFilter: Session -> bool
+      includeClosed: bool
+      rootsOnly: bool
+      kinds: string list option
+      errorsOnly: bool
+      since: DateTimeOffset option
+      until: DateTimeOffset option
+      query: string }
+
+module internal MessageClassification =
+    let kind =
+        function
+        | MessageBody.Input(Source.User, _) -> "user"
+        | MessageBody.Input(Source.Agent _, _) -> "agent"
+        | MessageBody.Input(Source.Task _, _) -> "task"
+        | MessageBody.Input(Source.Harness "hook:session_start", _) -> "session_start"
+        | MessageBody.Assistant _ -> "assistant"
+        | MessageBody.Summary _ -> "summary"
+        | MessageBody.Input(Source.Harness _, _) -> "harness"
+        | MessageBody.Result _ -> "result"
+        | MessageBody.Notice _ -> "notice"
+
+    let hasError =
+        function
+        | MessageBody.Result(_, TaskReply.Finished(Outcome.Failed _ | Outcome.Denied _ | Outcome.Unknown _)) -> true
+        | _ -> false
+
+module internal MessageSearch =
+    let private quote (text: string) =
+        "\"" + text.Replace("\"", "\"\"") + "\""
+
+    // FTS5 folds an older Unicode repertoire. Include every ordinal casing of a seed
+    // trigram when a literal contains non-ASCII cased text; tryMatch checks the full body.
+    let private casings =
+        lazy
+            ([ for code in 0..0x10FFFF do
+                   if Rune.IsValid code then
+                       let rune = Rune code
+                       let upper = Rune.ToUpperInvariant rune
+
+                       if rune <> upper then
+                           yield upper, rune ]
+             |> List.groupBy fst
+             |> List.map (fun (upper, forms) -> upper, upper :: List.map snd forms)
+             |> Map.ofList)
+
+    let private phrase (query: string) =
+        let seed = query.EnumerateRunes() |> Seq.truncate 3 |> Seq.toList
+
+        if seed.Length < 3 || query.Contains '\000' then
+            None
+        elif
+            query.EnumerateRunes()
+            |> Seq.exists (fun r -> not r.IsAscii && (Rune.ToUpperInvariant r <> r || Rune.ToLowerInvariant r <> r))
+        then
+            let forms rune =
+                casings.Value
+                |> Map.tryFind (Rune.ToUpperInvariant rune)
+                |> Option.defaultValue [ rune ]
+
+            let alternatives =
+                seed
+                |> List.fold
+                    (fun prefixes rune ->
+                        [ for prefix: string in prefixes do
+                              for form in forms rune -> prefix + form.ToString() ])
+                    [ "" ]
+
+            query :: alternatives
+            |> List.distinct
+            |> List.map quote
+            |> String.concat " OR "
+            |> Some
+        else
+            Some(quote query)
+
+    let sql (filter: MessageSearchFilter) =
+        let candidate = phrase filter.query
+
+        let conditions =
+            [ "m.queued = 0"
+              "m.session_id IN (SELECT value FROM json_each(@sessions))"
+              if candidate.IsSome then
+                  "messages_fts MATCH @ftsQuery"
+              if filter.kinds.IsSome then
+                  "m.kind IN (SELECT value FROM json_each(@kinds))"
+              if filter.errorsOnly then
+                  "m.has_error = 1"
+              if filter.since.IsSome then
+                  "m.created_at >= @since"
+              if filter.until.IsSome then
+                  "m.created_at <= @until" ]
+            |> String.concat " AND "
+
+        let source, sequence =
+            if candidate.IsSome then
+                "messages_fts CROSS JOIN messages m ON m.seq = messages_fts.rowid", "messages_fts.rowid"
+            else
+                "messages m NOT INDEXED", "m.seq"
+
+        candidate,
+        $"SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body FROM %s{source} WHERE %s{conditions} ORDER BY %s{sequence} DESC;"
+
 module internal Json =
     let options =
         let options = JsonSerializerOptions()
@@ -67,7 +172,7 @@ type Store
     let writeGate = obj ()
     let readGate = obj ()
 
-    static let schemaVersion = 3L
+    static let schemaVersion = 4L
 
     static let schema =
         """
@@ -90,6 +195,7 @@ type Store
         CREATE INDEX sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
         CREATE INDEX sessions_recovery ON sessions(id) WHERE needs_recovery = 1;
         CREATE INDEX sessions_activity ON sessions(closed, last_activity_at DESC);
+        CREATE INDEX sessions_roots_activity ON sessions(closed, last_activity_at DESC) WHERE parent_id IS NULL;
         CREATE TABLE messages (
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             id TEXT NOT NULL UNIQUE,
@@ -100,12 +206,18 @@ type Store
             origin_id TEXT,
             queued INTEGER NOT NULL DEFAULT 0,
             kind TEXT NOT NULL,
+            has_error INTEGER NOT NULL DEFAULT 0,
             body TEXT NOT NULL,
             created_at INTEGER NOT NULL,
             UNIQUE (session_id, client_id)
         ) STRICT;
         CREATE INDEX messages_session ON messages(session_id, seq);
         CREATE INDEX messages_session_queued ON messages(session_id, seq) WHERE queued = 1;
+        CREATE INDEX messages_kind_seq ON messages(kind, seq DESC) WHERE queued = 0;
+        CREATE INDEX messages_created_at ON messages(created_at DESC) WHERE queued = 0;
+        CREATE INDEX messages_errors ON messages(session_id, seq DESC) WHERE queued = 0 AND has_error = 1;
+        CREATE INDEX messages_session_time ON messages(session_id, created_at) WHERE queued = 0;
+        CREATE VIRTUAL TABLE messages_fts USING fts5(body_text, tokenize='trigram');
         CREATE TABLE tasks (
             id TEXT PRIMARY KEY NOT NULL,
             session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -257,16 +369,6 @@ type Store
         |> List.map (fun message -> message.id, message)
         |> Map.ofList
 
-    let messageKind =
-        function
-        | MessageBody.Input(Source.User, _) -> "user"
-        | MessageBody.Input(Source.Agent _, _) -> "agent"
-        | MessageBody.Input(Source.Task _, _) -> "task"
-        | MessageBody.Input(Source.Harness "hook:session_start", _) -> "session_start"
-        | MessageBody.Assistant _ -> "assistant"
-        | MessageBody.Summary _ -> "summary"
-        | _ -> "other"
-
     let needsRecovery =
         function
         | MessageBody.Assistant turn -> not turn.calls.IsEmpty
@@ -288,7 +390,7 @@ type Store
         let sequence =
             query
                 transaction
-                "INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, body, created_at) VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @body, @at) RETURNING seq;"
+                "INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at) VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @error, @body, @at) RETURNING seq;"
                 [ "@id", box id
                   "@session", box session
                   "@parent", optional (parent |> Option.map (fun (MessageId p) -> p))
@@ -296,11 +398,18 @@ type Store
                   "@digest", optional (client |> Option.map _.digest)
                   "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                   "@queued", box (if queued then 1L else 0L)
-                  "@kind", box (messageKind body)
+                  "@kind", box (MessageClassification.kind body)
+                  "@error", box (MessageClassification.hasError body)
                   "@body", box (Json.write body)
                   "@at", box (toUnix at) ]
                 (fun reader -> reader.GetInt64 0)
             |> List.exactlyOne
+
+        execute
+            transaction
+            "INSERT INTO messages_fts(rowid, body_text) VALUES (@seq, @bodyText);"
+            [ "@seq", box sequence; "@bodyText", box (Transcript.formatBody body) ]
+        |> ignore
 
         { sequence = sequence
           queued = queued
@@ -466,6 +575,46 @@ type Store
             (branchParameters session head throughSummary)
             readMessage
 
+    let activeBranch =
+        """WITH RECURSIVE branch(id, parent_id, depth) AS (
+            SELECT m.id, m.parent_id, 0 FROM sessions s JOIN messages m ON m.id = s.head_id
+            WHERE s.id = @session AND m.session_id = @session AND m.queued = 0
+            UNION ALL
+            SELECT m.id, m.parent_id, b.depth + 1 FROM branch b JOIN messages m ON m.id = b.parent_id
+            WHERE m.session_id = @session AND m.queued = 0
+        )"""
+
+    let activeBranchIn transaction (SessionId id) =
+        query
+            transaction
+            (activeBranch
+             + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
+                FROM branch b CROSS JOIN messages m ON m.id = b.id ORDER BY b.depth DESC;""")
+            [ "@session", box id ]
+            readMessage
+
+    let attachedIn transaction (SessionId session) anchor around =
+        let parameters = [ "@session", box session ]
+
+        match anchor with
+        | None ->
+            query
+                transaction
+                $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 0 ORDER BY seq;"
+                parameters
+                readMessage
+        | Some(MessageId id) ->
+            query
+                transaction
+                ($"""WITH anchor AS (SELECT seq FROM messages WHERE id = @id AND session_id = @session AND queued = 0),
+                     preceding AS (SELECT seq FROM messages WHERE session_id = @session AND queued = 0 AND seq < (SELECT seq FROM anchor) ORDER BY seq DESC LIMIT @around),
+                     following AS (SELECT seq FROM messages WHERE session_id = @session AND queued = 0 AND seq > (SELECT seq FROM anchor) ORDER BY seq LIMIT @around)
+                     SELECT %s{messageColumns} FROM messages WHERE seq IN
+                     (SELECT seq FROM preceding UNION ALL SELECT seq FROM anchor UNION ALL SELECT seq FROM following)
+                     ORDER BY seq;""")
+                (("@id", box id) :: ("@around", box around) :: parameters)
+                readMessage
+
     let queuedIn transaction (SessionId id) =
         query
             transaction
@@ -488,18 +637,36 @@ type Store
             (fun reader -> Json.read<Part list> (reader.GetString 0))
         |> List.tryHead
 
-    let activityRowsIn transaction includeClosed =
+    let lowerMillis (at: DateTimeOffset) =
+        let floor = toUnix at
+        if ofUnix floor < at then floor + 1L else floor
+
+    let activityRowsIn transaction includeClosed rootsOnly since until =
+        let constraints =
+            String.concat
+                ""
+                [ if rootsOnly then
+                      " AND parent_id IS NULL"
+                  if Option.isSome since then
+                      " AND last_activity_at >= @since"
+                  if Option.isSome until then
+                      " AND last_activity_at <= @until" ]
+
+        let parameters =
+            [ for at in Option.toList since -> "@since", box (lowerMillis at)
+              for at in Option.toList until -> "@until", box (toUnix at) ]
+
         let openSessions =
-            $"SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 0"
+            $"SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 0%s{constraints}"
 
         let sessions =
             if includeClosed then
                 openSessions
-                + $" UNION ALL SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 1"
+                + $" UNION ALL SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 1%s{constraints}"
             else
                 openSessions
 
-        query transaction (sessions + " ORDER BY last_activity_at DESC;") [] (fun reader ->
+        query transaction (sessions + " ORDER BY last_activity_at DESC;") parameters (fun reader ->
             readSession reader, ofUnix (reader.GetInt64 11))
 
     let metadataIn transaction (session, lastActivityAt) : SessionSummaryRecord =
@@ -946,6 +1113,13 @@ type Store
     member _.HasObservedMessages(SessionId id) =
         read (fun transaction ->
             query transaction """SELECT EXISTS(
+                    SELECT 1 FROM messages WHERE session_id = @session AND kind NOT IN ('summary', 'notice', 'session_start')
+                );""" [ "@session", box id ] (fun reader -> reader.GetBoolean 0)
+            |> List.exactlyOne)
+
+    member internal _.HasStartedSession(SessionId id) =
+        read (fun transaction ->
+            query transaction """SELECT EXISTS(
                     SELECT 1 FROM messages WHERE session_id = @session AND kind IN ('assistant', 'session_start') LIMIT 1
                 );""" [ "@session", box id ] (fun reader -> reader.GetBoolean 0)
             |> List.exactlyOne)
@@ -955,54 +1129,88 @@ type Store
         read (fun transaction -> messagesIn transaction session)
 
     member _.SearchMessages<'Hit>
-        (sessionFilter: Session -> bool, tryMatch: Message -> 'Hit option, limit: int)
+        (filter: MessageSearchFilter, tryMatch: Message -> 'Hit option, limit: int)
         : (Session * Message * 'Hit) list * bool =
+        if limit <= 0 then
+            [], false
+        else
+            read (fun transaction ->
+                let sessionConditions =
+                    [ if not filter.includeClosed then
+                          "closed = 0"
+                      if filter.rootsOnly then
+                          "parent_id IS NULL"
+                      // Rewinding or attaching older queued input can leave a newer message off the head.
+                      if filter.since.IsSome then
+                          "(last_activity_at >= @since OR EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id AND queued = 0 AND created_at >= @since))" ]
+
+                let where =
+                    if sessionConditions.IsEmpty then
+                        ""
+                    else
+                        " WHERE " + String.concat " AND " sessionConditions
+
+                let since =
+                    [ for at in Option.toList filter.since -> "@since", box (lowerMillis at) ]
+
+                let sessions =
+                    query transaction ($"SELECT %s{sessionColumns} FROM sessions" + where) since readSession
+                    |> List.filter filter.sessionFilter
+
+                if sessions.IsEmpty then
+                    [], false
+                else
+                    let byId = sessions |> List.map (fun session -> session.id, session) |> Map.ofList
+
+                    let ids =
+                        sessions |> List.map (fun session -> let (SessionId id) = session.id in id)
+
+                    let candidate, sql = MessageSearch.sql filter
+                    use command = new SqliteCommand(sql, transaction.Connection, transaction)
+                    parameter command "@sessions" (box (Json.write ids))
+
+                    for phrase in Option.toList candidate do
+                        parameter command "@ftsQuery" (box phrase)
+
+                    for name, value in since do
+                        parameter command name value
+
+                    for at in Option.toList filter.until do
+                        parameter command "@until" (box (toUnix at))
+
+                    for kinds in Option.toList filter.kinds do
+                        parameter command "@kinds" (box (Json.write kinds))
+
+                    use reader = command.ExecuteReader()
+                    let hits = ResizeArray<Session * Message * 'Hit>()
+
+                    while hits.Count <= limit && reader.Read() do
+                        let message = readMessage reader
+
+                        match tryMatch message with
+                        | Some hit -> hits.Add(byId[message.session], message, hit)
+                        | None -> ()
+
+                    hits |> Seq.truncate limit |> List.ofSeq, hits.Count > limit)
+
+    member _.ActiveBranch(id: SessionId) =
+        read (fun transaction -> activeBranchIn transaction id)
+
+    member internal _.ReadHistory(id, activeBranchOnly, anchor, around) =
         read (fun transaction ->
-            let sessions = sessionsIn transaction |> List.filter sessionFilter
-
-            if sessions.IsEmpty || limit <= 0 then
-                [], false
-            else
-                let byId = sessions |> List.map (fun session -> session.id, session) |> Map.ofList
-
-                let ids =
-                    sessions |> List.map (fun session -> let (SessionId id) = session.id in id)
-
-                // Walk the sequence directly so SQLite does not sort all rows before yielding the first one.
-                let sql =
-                    $"""SELECT %s{messageColumns}
-                        FROM messages NOT INDEXED
-                        WHERE queued = 0 AND session_id IN (SELECT value FROM json_each(@sessions))
-                        ORDER BY seq DESC;"""
-
-                use command = new SqliteCommand(sql, transaction.Connection, transaction)
-                parameter command "@sessions" (box (Json.write ids))
-
-                use reader = command.ExecuteReader()
-                let hits = ResizeArray<Session * Message * 'Hit>()
-
-                while hits.Count <= limit && reader.Read() do
-                    let message = readMessage reader
-
-                    match tryMatch message with
-                    | Some hit -> hits.Add(byId[message.session], message, hit)
-                    | None -> ()
-
-                hits |> Seq.truncate limit |> List.ofSeq, hits.Count > limit)
+            sessionIn transaction id
+            |> Option.map (fun _ ->
+                if activeBranchOnly then
+                    activeBranchIn transaction id
+                else
+                    attachedIn transaction id anchor around))
 
     /// Whether an attached message is on the Session's active head-to-root path.
     member _.IsOnBranch(SessionId session, MessageId message) : bool =
         read (fun transaction ->
             query
                 transaction
-                """WITH RECURSIVE branch(id, parent_id) AS (
-                    SELECT m.id, m.parent_id FROM sessions s JOIN messages m ON m.id = s.head_id
-                    WHERE s.id = @session AND m.session_id = @session AND m.queued = 0
-                    UNION ALL
-                    SELECT m.id, m.parent_id FROM branch b JOIN messages m ON m.id = b.parent_id
-                    WHERE m.session_id = @session AND m.queued = 0
-                )
-                SELECT 1 FROM branch WHERE id = @message LIMIT 1;"""
+                (activeBranch + " SELECT 1 FROM branch WHERE id = @message LIMIT 1;")
                 [ "@session", box session; "@message", box message ]
                 ignore
             |> List.isEmpty
@@ -1073,9 +1281,9 @@ type Store
                 pathIn transaction session.id session.head false
                 @ queuedIn transaction session.id))
 
-    member _.ObserveSummaries(?includeClosed: bool) =
+    member _.ObserveSummaries(?includeClosed: bool, ?rootsOnly: bool, ?since: DateTimeOffset, ?until: DateTimeOffset) =
         read (fun transaction ->
-            activityRowsIn transaction (defaultArg includeClosed true)
+            activityRowsIn transaction (defaultArg includeClosed true) (defaultArg rootsOnly false) since until
             |> List.map (metadataIn transaction))
 
     member _.HasUnfinishedTasks() : bool =
@@ -1177,6 +1385,13 @@ type Store
                     ()
 
             let json = Json.write removed
+
+            execute
+                transaction
+                """DELETE FROM messages_fts WHERE rowid IN
+                   (SELECT seq FROM messages WHERE session_id IN (SELECT value FROM json_each(@ids)));"""
+                [ "@ids", box json ]
+            |> ignore
 
             for table in [ "tasks"; "messages" ] do
                 execute

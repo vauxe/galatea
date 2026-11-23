@@ -55,13 +55,15 @@ let private readOptions: SessionHistory.ReadOptions =
     { target = session
       message = None
       query = None
+      around = 0
+      compact = false
+      activeBranchOnly = false
+      kinds = None
+      errorsOnly = false
+      since = None
+      until = None
       offset = 1L
       limit = 200 }
-
-let private stored message =
-    { sequence = 1L
-      queued = false
-      message = message }
 
 let private tree messages =
     messages |> List.map (fun (m: Message) -> m.id, m) |> Map.ofList
@@ -318,6 +320,9 @@ let tests =
                         { query = None
                           workdir = None
                           includeClosed = true
+                          rootsOnly = false
+                          since = None
+                          until = None
                           limit = 20 }
 
                     Expect.equal
@@ -363,6 +368,11 @@ let tests =
                         { query = "SocketException (13)"
                           workdir = None
                           includeClosed = true
+                          rootsOnly = false
+                          since = None
+                          until = None
+                          kinds = None
+                          errorsOnly = false
                           limit = 20 }
 
                     Expect.equal
@@ -401,6 +411,95 @@ let tests =
                         (Error "session_history requires 'action' to be 'list', 'search', 'inspect', or 'read'.")
                         "invalid actions list every valid action"
 
+                testCase "history rejects invalid filters and conflicting selections"
+                <| fun () ->
+                    let parse = SessionHistory.parse historySession
+
+                    for arguments, field in
+                        [ """{"action":"search","query":"x","kinds":[]}""", "kinds"
+                          """{"action":"read","kinds":["user","user"]}""", "kinds"
+                          """{"action":"read","kinds":["bogus"]}""", "kinds"
+                          """{"action":"read","kinds":[5]}""", "kinds"
+                          """{"action":"read","around":0}""", "message_id"
+                          """{"action":"read","message_id":"a","around":51}""", "around"
+                          """{"action":"read","message_id":"a","around":-1}""", "around"
+                          """{"action":"read","message_id":"a","query":"x"}""", "query"
+                          """{"action":"read","message_id":"a","errors_only":false}""", "errors_only"
+                          """{"action":"read","compact":1}""", "compact"
+                          """{"action":"read","active_branch_only":1}""", "active_branch_only"
+                          """{"action":"list","roots_only":"yes"}""", "roots_only"
+                          """{"action":"read","errors_only":0}""", "errors_only"
+                          """{"action":"list","since":"2026-01-02T00:00:00Z","until":"2026-01-01T00:00:00Z"}""", "since"
+                          """{"action":"list","since":"01/02/2026"}""", "since"
+                          """{"action":"search","query":"x","until":" "}""", "until"
+                          """{"action":"inspect","compact":true}""", "compact" ] do
+                        match parse arguments with
+                        | Ok _ -> failtest arguments
+                        | Error reason -> Expect.stringContains reason field arguments
+
+                testCase "a compact transcript preserves all 2000 headers and safe previews"
+                <| fun () ->
+                    let long = String('x', 239) + "😀" + String('y', 9)
+                    let messages = [ for i in 1..2000 -> message (string i) None (user long) ]
+                    let skeleton = Transcript.formatMessages true None messages
+                    Expect.equal (skeleton.Split("### [").Length - 1) 2000 "every header"
+
+                    Expect.stringContains
+                        skeleton
+                        "… [11 chars omitted; read message_id=2000 for full content]"
+                        "exact UTF-16 omission"
+
+                    System.Text.UTF8Encoding(false, true).GetByteCount skeleton |> ignore
+
+                    let options =
+                        match SessionHistory.parse historySession """{"action":"read","compact":true}""" with
+                        | Ok(SessionHistory.Request.Read options) -> options
+                        | other -> failtestf "Expected compact options, got %A" other
+
+                    let page =
+                        SessionHistory.formatRead 1_000_000 options messages
+                        |> Result.defaultWith failtest
+
+                    Expect.stringContains
+                        page
+                        "### [2000] user"
+                        "a sufficient character budget fits a single compact page"
+
+                    let bounded =
+                        SessionHistory.formatRead 2_000 options messages |> Result.defaultWith failtest
+
+                    Expect.isLessThanOrEqual bounded.Length 2_000 "small budgets still hold"
+                    Expect.stringContains bounded "Continue with offset" "compact pages resume"
+
+                testCase "inspection caps the tree at 100 descendants even with character space left"
+                <| fun () ->
+                    let children =
+                        [ for i in 1..101 ->
+                              1,
+                              { historySession with
+                                  id = SessionId(string i) },
+                              SessionState.Idle ]
+
+                    let inspect children =
+                        SessionHistory.formatInspect
+                            100_000
+                            historySession
+                            SessionState.Idle
+                            (0L, 0L)
+                            0L
+                            100L
+                            children
+                            []
+
+                    let full = inspect children
+                    Expect.stringContains full "  session_id=100 " "last included child"
+                    Expect.isFalse (full.Contains("  session_id=101 ", StringComparison.Ordinal)) "first omitted child"
+                    Expect.stringContains full "More descendants omitted after 100" "count cap noted"
+
+                    Expect.isFalse
+                        ((inspect children[..99]).Contains("omitted", StringComparison.Ordinal))
+                        "exactly 100 fit"
+
                 testCase "history read pages resume at the first line outside the character budget"
                 <| fun () ->
                     let maxChars = 30_000
@@ -420,7 +519,7 @@ let tests =
                                 { readOptions with
                                     query = Some "needle"
                                     offset = offset }
-                                [ stored source ]
+                                [ source ]
                             |> Result.defaultWith failtest
 
                         Expect.isLessThanOrEqual page.Length maxChars "page including header and footer"
@@ -462,7 +561,7 @@ let tests =
                         message "giant" None (user (prefix + "😀" + String('x', 500_000) + "\nlast line"))
 
                     let read offset =
-                        SessionHistory.formatRead maxChars { readOptions with offset = offset } [ stored source ]
+                        SessionHistory.formatRead maxChars { readOptions with offset = offset } [ source ]
                         |> Result.defaultWith failtest
 
                     let text = read 2L
@@ -499,12 +598,15 @@ let tests =
                             { query = None
                               workdir = None
                               includeClosed = true
+                              rootsOnly = false
+                              since = None
+                              until = None
                               limit = 100 }
                             summaries
 
                     let inspected =
                         SessionHistory.formatInspect
-                            maxChars
+                            8_000
                             historySession
                             SessionState.Idle
                             (0L, 0L)
@@ -513,7 +615,7 @@ let tests =
                             (sessions
                              |> List.replicate 4
                              |> List.concat
-                             |> List.map (fun child -> child, SessionState.Idle))
+                             |> List.map (fun child -> 1, child, SessionState.Idle))
                             []
 
                     let source = message "matching" None (user "example input")
@@ -570,7 +672,7 @@ let tests =
                 <| fun () ->
                     let body = "needle " + String('x', 500) + "\nlast line"
                     let source = message "small-budget" None (user body)
-                    let log = [ stored source ]
+                    let log = [ source ]
 
                     let summary =
                         { session = historySession
@@ -582,6 +684,9 @@ let tests =
                         { query = None
                           workdir = None
                           includeClosed = true
+                          rootsOnly = false
+                          since = None
+                          until = None
                           limit = 20 }
 
                     let read maxChars options log =

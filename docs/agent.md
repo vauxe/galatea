@@ -26,17 +26,18 @@ Session display state is derived, never stored (`Loop.sessionState`): `Closed`, 
 `Store` opens separate, unpooled read-only and read/write connections to `<data>/agent/agent.sqlite` in WAL mode. Both connections use a 10-second busy timeout and serialize their own transactions.
 Reads use deferred transactions and hold a committed snapshot while writes proceed. The writer uses immediate transactions, full synchronous writes, and foreign keys.
 Every open holds a shared lock on `store.lock`; backup and restore take it exclusively.
-The schema version is SQLite `user_version` 3. The host refuses incompatible stores before changing the database.
+The schema version is SQLite `user_version` 4. The host refuses incompatible stores before changing the database.
 
 ```sql
 sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at)
-messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, body, created_at)   -- UNIQUE(session_id, client_id)
+messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at)   -- UNIQUE(session_id, client_id)
+messages_fts(body_text)  -- FTS5 trigram, rowid = messages.seq
 tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
 ```
 
 - `Append` adds a message as the new head. `Queue` stores input with `queued = 1` and no parent while a model step runs; `AttachQueued` links queued input under the head at the step's end.
 - A client request carries an ID and a digest of its payload. Redelivery with the same ID and digest returns the stored message; the same ID with another digest is refused.
-- `Path` walks from the head through parents. `Log` returns every message of a Session in sequence order.
+- `Path` walks from the head through parents to the latest summary. `ActiveBranch` continues through summaries to the root. `Log` returns every message of a Session in sequence order.
 - `Observe` reads a Session, its log, and its tasks in one deferred transaction.
 - `ObserveSummaries` returns Session metadata in indexed activity order for client listings, the handshake, and `session_history`. The handshake and host status request open Sessions only. Listings choose whether to include closed Sessions. Each row reads indexed unfinished tasks and a single preview from the first user input on the current branch or the first queued user input. Creation time supplies activity for an empty Session.
 - `ObserveActive` reads the same metadata and one Session's active path from the latest Summary onward, including queued input. Opening a Session and publishing its live snapshot use this path for the context estimate.
@@ -44,6 +45,7 @@ tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, st
 - `DirectChildren` and `Descendants` use the parent index. Rewind updates the activity time to the new head or the Session's creation time. Fork copies the kept path into a new Session.
 - A child agent input records its initiating turn in `origin_id`. Compaction preserves it when copying trailing inputs.
 - A task records its issuing assistant message in `turn_id`. Its `done` flag tracks settlement.
+- Each message insert indexes the visible body from `Transcript.formatBody` in the same transaction. Attaching a queued message makes its existing index row searchable. Subtree deletion removes the corresponding index rows in the delete transaction.
 - A root selector lives in the Session's SQLite row. Message classification lets the store select previews, summaries, and observations without decoding entire transcripts.
 - Session files live in `<data>/agent/sessions/<id>/`. Task output streams to `tasks/<task>.out` there; saved results and attachments live beside it.
 - Nothing is deleted automatically. `Store.Delete` removes a Session tree's rows and directories, and returns all removed Session IDs.
@@ -181,12 +183,16 @@ A child's spend also charges its root, so the root's budget covers the whole tre
 
 | `action` | arguments and result |
 |---|---|
-| `list` | Lists one snapshot of Sessions in descending activity order, using creation time for empty Sessions. Optional `workdir` matches that directory and its descendants. A relative path resolves from the calling Session. Optional `query` matches ID, title, directory, or first-user preview. `include_closed` defaults to `true` and `limit` defaults to 20 with a cap of 100. |
-| `search` | Searches attached messages across Sessions in newest-first arrival order. Required `query` is a nonblank, case-insensitive substring of the formatted transcript. Optional `workdir` and `include_closed` behave as in `list`. `limit` defaults to 20 with a cap of 50. Each hit gives the Session and message IDs, timestamp, title, working directory, and a snippet. Use both IDs with `read` to retrieve the original message. |
-| `inspect` | Shows state, binding, spend and budget, estimated context, stored-message and summary counts, and direct children. Shows up to 50 tasks with unfinished tasks first, then the most recently finished. Tasks include state, arguments, timestamps where available, and an absolute output path when the file exists. |
-| `read` | Reads attached messages in storage order, including messages from before compaction or from a rewound branch. Optional `message_id` selects one exact message from the target. Otherwise, `query` filters whole formatted messages. The result numbers lines from 1. `offset` starts at 1 and `limit` defaults to 200 with a cap of 500. The last line gives the next offset when more lines follow. |
+| `list` | Lists Sessions in descending activity order. `roots_only` selects Sessions without a parent. `since` and `until` bound the last activity time, which defaults to creation for an empty Session. `workdir` includes its descendants and resolves relative to the caller. `query` matches the ID, title, directory, or first-user preview. `include_closed` defaults to true. The default limit is 20 Sessions and the maximum is 100. |
+| `search` | Finds a required nonblank literal substring in visible message bodies across Sessions. It accepts the same Session scope as `list`. Message filters narrow the hits. Each hit gives the Session and message IDs, timestamp, title, directory, and a centered snippet. Newer arrivals come first. The default limit is 20 hits and the maximum is 50. |
+| `inspect` | Shows state, binding, spend, budget, context estimate, and message and summary counts. The indented tree shows up to 100 descendants in parent order. Up to 50 tasks follow, with unfinished tasks first and completed tasks in reverse finish order. Each task shows its state, arguments, available timestamps, and its absolute output path when the file exists. |
+| `read` | Reads attached messages in arrival order. `active_branch_only` follows the current head back through compaction and returns that branch in conversation order. `compact` flattens each preview and retains up to 240 UTF-16 code units per part, argument, or outcome, with an exact-read hint for omitted text. `message_id` marks an anchor. Optional `around` includes 0 to 50 messages on either side, clamped to the selected history. |
 
-`inspect` and `read` take an optional `session_id` that defaults to the calling Session. The optional `list` and `read` queries match case-insensitive substrings and treat blank queries as absent. Invalid arguments and missing Session or message IDs produce tool failures.
+`inspect` and `read` default to the calling Session. Supply `session_id` to select another. In a read without an anchor, `query` selects whole messages by visible body. Both search and read compare literal text with `OrdinalIgnoreCase`. The trigram index supplies candidates for queries of at least three Unicode scalars. Shorter literals and literals containing NUL use a filtered sequence scan. Every candidate passes the same comparison before it counts as a hit.
+
+`search` and `read` accept the following message filters. `kinds` takes a nonempty array of distinct names from `user`, `assistant`, `result`, `summary`, `notice`, `agent`, `task`, `harness`, and `session_start`. `errors_only` selects failed, denied, and unknown tool results. `since` and `until` bound message creation time inclusively. All time filters take ISO-8601 timestamps with an explicit offset or `Z`. Read an anchor with its context by omitting all message filters, including `query`. The optional `list` and `read` queries treat blank text as absent. Invalid arguments and missing IDs produce tool failures.
+
+Reads number lines from 1. `offset` starts at 1. Full reads default to 200 lines with a maximum of 500. Compact reads use the available character budget unless a smaller line limit is supplied. Use the reported offset to continue with the same selection and view.
 Search and read include messages from before compaction and original stored tool results cleared from model context. Saved outputs and images appear as file references with their stored previews where available.
 
 Every response uses `HostConfig.inlineChars` (default 30,000 characters) and stays inline without creating saved result files. `list` and `inspect` report truncation when the limit omits entries or lines. `search` reports when more matches exist. `read` reserves space for the next offset and can stop before its requested line limit. If the first line on a page is too long to fit, `read` truncates it and advances to the following line. A small configured limit can also shorten the truncation notice or continuation text.

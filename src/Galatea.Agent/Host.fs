@@ -243,7 +243,7 @@ type Host(store: Store, config: HostConfig) =
                 false
             else
                 state <- HostState.markSessionStarted current.id state
-                not (store.HasObservedMessages current.id))
+                not (store.HasStartedSession current.id))
 
     let postToolFeedback outcome hook =
         let feedback =
@@ -260,11 +260,6 @@ type Host(store: Store, config: HostConfig) =
         lock gate (fun () -> state.stepping.Contains id)
 
     let sessionHistory current arguments =
-        let observe target =
-            match store.Observe target with
-            | Some snapshot -> Ok snapshot
-            | None -> Error "No Session with that ID exists."
-
         let inspect target (session: Session, counts, path, tasks) =
             let stepping = lock gate (fun () -> state.stepping)
 
@@ -272,8 +267,19 @@ type Host(store: Store, config: HostConfig) =
                 Loop.sessionState session tasks (stepping.Contains session.id)
 
             let children =
-                store.DirectChildren target
-                |> List.map (fun child -> child, stateOf child (store.UnfinishedTasks child.id))
+                let byParent = store.Descendants target |> List.groupBy _.parent |> Map.ofList
+
+                let rec walk parent depth =
+                    seq {
+                        for child in Map.tryFind (Some parent) byParent |> Option.defaultValue [] do
+                            yield depth, child
+                            yield! walk child.id (depth + 1)
+                    }
+
+                walk target 1
+                |> Seq.truncate (SessionHistory.descendantLimit + 1)
+                |> Seq.map (fun (depth, child) -> depth, child, stateOf child (store.UnfinishedTasks child.id))
+                |> List.ofSeq
 
             let output task =
                 let (FileRef relative) = task.output
@@ -293,17 +299,32 @@ type Host(store: Store, config: HostConfig) =
         SessionHistory.parse current arguments
         |> Result.bind (function
             | SessionHistory.Request.List options ->
-                let summaries = store.ObserveSummaries(includeClosed = options.includeClosed)
+                let summaries =
+                    store.ObserveSummaries(
+                        includeClosed = options.includeClosed,
+                        rootsOnly = options.rootsOnly,
+                        ?since = options.since,
+                        ?until = options.until
+                    )
+
                 let stepping = lock gate (fun () -> state.stepping)
                 Ok(SessionHistory.formatList config.inlineChars current.id stepping options summaries)
             | SessionHistory.Request.Search options ->
-                let sessionFilter (session: Session) =
-                    (options.includeClosed || not session.closed)
-                    && (options.workdir
-                        |> Option.forall (fun directory -> Permissions.within directory session.settings.directory))
+                let filter =
+                    { sessionFilter =
+                        fun session ->
+                            options.workdir
+                            |> Option.forall (fun directory -> Permissions.within directory session.settings.directory)
+                      includeClosed = options.includeClosed
+                      rootsOnly = options.rootsOnly
+                      kinds = options.kinds
+                      errorsOnly = options.errorsOnly
+                      since = options.since
+                      until = options.until
+                      query = options.query }
 
                 let hits, hasMore =
-                    store.SearchMessages(sessionFilter, SessionHistory.tryMatchMessage options.query, options.limit)
+                    store.SearchMessages(filter, SessionHistory.tryMatchMessage options.query, options.limit)
 
                 Ok(SessionHistory.formatSearch config.inlineChars current.id hits hasMore)
             | SessionHistory.Request.Inspect target ->
@@ -311,8 +332,9 @@ type Host(store: Store, config: HostConfig) =
                 | Some inspection -> Ok(inspect target inspection)
                 | None -> Error "No Session with that ID exists."
             | SessionHistory.Request.Read options ->
-                observe options.target
-                |> Result.bind (fun (_, log, _) -> SessionHistory.formatRead config.inlineChars options log))
+                match store.ReadHistory(options.target, options.activeBranchOnly, options.message, options.around) with
+                | None -> Error "No Session with that ID exists."
+                | Some messages -> SessionHistory.formatRead config.inlineChars options messages)
         |> function
             | Ok text -> Outcome.Returned [ Part.Text text ]
             | Error reason -> Outcome.Failed reason

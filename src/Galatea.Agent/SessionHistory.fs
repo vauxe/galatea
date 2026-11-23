@@ -2,29 +2,46 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
+open System.Globalization
 open System.IO
 open System.Text
 open System.Text.Json
 
 module internal SessionHistory =
     let private snippetChars = 240
+    let descendantLimit = 100
 
     type ListOptions =
         { query: string option
           workdir: string option
           includeClosed: bool
+          rootsOnly: bool
+          since: DateTimeOffset option
+          until: DateTimeOffset option
           limit: int }
 
     type SearchOptions =
         { query: string
           workdir: string option
           includeClosed: bool
+          rootsOnly: bool
+          since: DateTimeOffset option
+          until: DateTimeOffset option
+          kinds: string list option
+          errorsOnly: bool
           limit: int }
 
     type ReadOptions =
         { target: SessionId
           message: MessageId option
           query: string option
+          around: int
+          compact: bool
+          activeBranchOnly: bool
+          kinds: string list option
+          errorsOnly: bool
+          since: DateTimeOffset option
+          until: DateTimeOffset option
           offset: int64
           limit: int }
 
@@ -35,12 +52,24 @@ module internal SessionHistory =
         | Inspect of SessionId
         | Read of ReadOptions
 
+    let private kinds =
+        [ "user"
+          "assistant"
+          "result"
+          "summary"
+          "notice"
+          "agent"
+          "task"
+          "harness"
+          "session_start" ]
+
     let spec =
         { name = "session_history"
           description =
-            "Use list to find Sessions, search to find stored messages across Sessions, inspect for Session state and tasks, or read for stored messages with bounded 1-based line pagination. Search returns session_id and message_id for exact reads."
+            "List Sessions by activity, search literal message text by kind, error or time, inspect descendant Sessions and tasks, or read a compact or full transcript. Read a search hit by session_id and message_id with optional around context. Read pages use 1-based line offsets."
           schema =
-            """{"type":"object","properties":{"action":{"type":"string","enum":["list","search","inspect","read"]},"session_id":{"type":"string"},"message_id":{"type":"string"},"query":{"type":"string"},"workdir":{"type":"string"},"include_closed":{"type":"boolean"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["action"],"additionalProperties":false}""" }
+            """{"type":"object","properties":{"action":{"type":"string","enum":["list","search","inspect","read"]},"session_id":{"type":"string"},"message_id":{"type":"string"},"query":{"type":"string"},"workdir":{"type":"string"},"include_closed":{"type":"boolean"},"roots_only":{"type":"boolean"},"kinds":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","enum":KINDS}},"errors_only":{"type":"boolean"},"since":{"type":"string","format":"date-time"},"until":{"type":"string","format":"date-time"},"around":{"type":"integer","minimum":0,"maximum":50},"compact":{"type":"boolean"},"active_branch_only":{"type":"boolean"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["action"],"additionalProperties":false}"""
+                .Replace("KINDS", Json.write kinds) }
 
     let private nonblank (value: string) = not (String.IsNullOrWhiteSpace value)
 
@@ -91,6 +120,52 @@ module internal SessionHistory =
             | :? NotSupportedException
             | :? PathTooLongException -> Error "session_history 'workdir' must be a valid path."
 
+    type private Validation() =
+        member _.Bind(value, next) = Result.bind next value
+        member _.Return value = Ok value
+        member _.ReturnFrom value = value
+
+    let private validate = Validation()
+
+    let private timestamp (value: JsonElement) =
+        match ToolArguments.tryText value with
+        | Some text when
+            text.EndsWith('Z')
+            || (text.Length >= 6 && (text[text.Length - 6] = '+' || text[text.Length - 6] = '-'))
+            ->
+            match
+                value.TryGetDateTimeOffset(),
+                DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+            with
+            | (true, _), (true, at) -> Some at
+            | _ -> None
+        | _ -> None
+
+    let private kindArray (value: JsonElement) =
+        if value.ValueKind <> JsonValueKind.Array then
+            None
+        else
+            let values =
+                value.EnumerateArray() |> Seq.choose ToolArguments.tryText |> List.ofSeq
+
+            if
+                not values.IsEmpty
+                && values.Length = value.GetArrayLength()
+                && List.distinct values = values
+                && List.forall (fun name -> List.contains name kinds) values
+            then
+                Some values
+            else
+                None
+
+    let private radius (value: JsonElement) =
+        if value.ValueKind = JsonValueKind.Number then
+            match value.TryGetInt32() with
+            | true, n when n >= 0 && n <= 50 -> Some n
+            | _ -> None
+        else
+            None
+
     let parse (current: Session) arguments =
         let decode root =
             let nonblankText name =
@@ -108,9 +183,23 @@ module internal SessionHistory =
                 nonblankText "workdir"
                 |> Result.bind (resolveWorkdir current.settings.directory)
 
-            let includeClosed () =
-                optional root "include_closed" boolean "a boolean"
-                |> Result.map (Option.defaultValue true)
+            let flag name fallback =
+                optional root name boolean "a boolean"
+                |> Result.map (Option.defaultValue fallback)
+
+            let dates () =
+                validate {
+                    let! since = optional root "since" timestamp "an ISO-8601 timestamp with an offset"
+                    let! until = optional root "until" timestamp "an ISO-8601 timestamp with an offset"
+
+                    match since, until with
+                    | Some first, Some last when first > last ->
+                        return! Error "session_history 'since' must be at or before 'until'."
+                    | _ -> return since, until
+                }
+
+            let messageKinds () =
+                optional root "kinds" kindArray "a nonempty array of unique supported kinds"
 
             let number name defaultValue map =
                 optional root name positive "a positive integer"
@@ -119,62 +208,131 @@ module internal SessionHistory =
             let limit defaultValue maximum =
                 number "limit" defaultValue (min maximum >> int)
 
+            let scoped =
+                [ "query"
+                  "workdir"
+                  "include_closed"
+                  "roots_only"
+                  "limit"
+                  "since"
+                  "until" ]
+
+            let filters = [ "kinds"; "errors_only" ]
+
             match ToolArguments.text root "action" with
             | Some "list" ->
-                fields root "list" [ "query"; "workdir"; "include_closed"; "limit" ]
-                |> Result.bind (fun () ->
-                    match query (), workdir (), includeClosed (), limit 20L 100L with
-                    | Ok query, Ok workdir, Ok includeClosed, Ok limit ->
-                        Ok(
-                            Request.List
-                                { query = query
-                                  workdir = workdir
-                                  includeClosed = includeClosed
-                                  limit = limit }
-                        )
-                    | Error reason, _, _, _
-                    | _, Error reason, _, _
-                    | _, _, Error reason, _
-                    | _, _, _, Error reason -> Error reason)
+                validate {
+                    do! fields root "list" scoped
+                    let! query = query ()
+                    let! workdir = workdir ()
+                    let! includeClosed = flag "include_closed" true
+                    let! rootsOnly = flag "roots_only" false
+                    let! since, until = dates ()
+                    let! limit = limit 20L 100L
+
+                    return
+                        Request.List
+                            { query = query
+                              workdir = workdir
+                              includeClosed = includeClosed
+                              rootsOnly = rootsOnly
+                              since = since
+                              until = until
+                              limit = limit }
+                }
             | Some "search" ->
-                fields root "search" [ "query"; "workdir"; "include_closed"; "limit" ]
-                |> Result.bind (fun () ->
-                    match nonblankText "query", workdir (), includeClosed (), limit 20L 50L with
-                    | Ok(Some query), Ok workdir, Ok includeClosed, Ok limit ->
-                        Ok(
-                            Request.Search
-                                { query = query
-                                  workdir = workdir
-                                  includeClosed = includeClosed
-                                  limit = limit }
-                        )
-                    | Ok None, _, _, _ -> Error "session_history 'search' requires a nonblank string 'query'."
-                    | Error reason, _, _, _
-                    | _, Error reason, _, _
-                    | _, _, Error reason, _
-                    | _, _, _, Error reason -> Error reason)
+                validate {
+                    do! fields root "search" (scoped @ filters)
+
+                    let! query =
+                        nonblankText "query"
+                        |> Result.bind (function
+                            | Some q -> Ok q
+                            | None -> Error "session_history 'search' requires a nonblank string 'query'.")
+
+                    let! workdir = workdir ()
+                    let! includeClosed = flag "include_closed" true
+                    let! rootsOnly = flag "roots_only" false
+                    let! kinds = messageKinds ()
+                    let! errorsOnly = flag "errors_only" false
+                    let! since, until = dates ()
+                    let! limit = limit 20L 50L
+
+                    return
+                        Request.Search
+                            { query = query
+                              workdir = workdir
+                              includeClosed = includeClosed
+                              rootsOnly = rootsOnly
+                              kinds = kinds
+                              errorsOnly = errorsOnly
+                              since = since
+                              until = until
+                              limit = limit }
+                }
             | Some "inspect" ->
                 fields root "inspect" [ "session_id" ]
                 |> Result.bind target
                 |> Result.map Request.Inspect
             | Some "read" ->
-                fields root "read" [ "session_id"; "message_id"; "query"; "offset"; "limit" ]
-                |> Result.bind (fun () ->
-                    match target (), nonblankText "message_id", query (), number "offset" 1L id, limit 200L 500L with
-                    | Ok target, Ok message, Ok query, Ok offset, Ok limit ->
-                        Ok(
+                validate {
+                    let selection = "query" :: "since" :: "until" :: filters
+
+                    do!
+                        fields
+                            root
+                            "read"
+                            (selection
+                             @ [ "session_id"
+                                 "message_id"
+                                 "around"
+                                 "compact"
+                                 "active_branch_only"
+                                 "offset"
+                                 "limit" ])
+
+                    let! target = target ()
+                    let! message = nonblankText "message_id"
+                    let! around = optional root "around" radius "an integer between 0 and 50"
+                    let! compact = flag "compact" false
+                    let! activeBranchOnly = flag "active_branch_only" false
+                    let! query = query ()
+                    let! kinds = messageKinds ()
+                    let! errorsOnly = flag "errors_only" false
+                    let! since, until = dates ()
+                    let! offset = number "offset" 1L id
+
+                    let! limit =
+                        if compact then
+                            limit (int64 Int32.MaxValue) (int64 Int32.MaxValue)
+                        else
+                            limit 200L 500L
+
+                    if around.IsSome && message.IsNone then
+                        return! Error "session_history 'around' requires 'message_id'."
+                    elif
+                        message.IsSome
+                        && List.exists (fun (name: string) -> fst (root.TryGetProperty name)) selection
+                    then
+                        return!
+                            Error
+                                "session_history 'message_id' cannot be combined with 'query', 'kinds', 'errors_only', 'since' or 'until'."
+                    else
+                        return
                             Request.Read
                                 { target = target
                                   message = Option.map MessageId message
                                   query = query
+                                  around = defaultArg around 0
+                                  compact = compact
+                                  activeBranchOnly = activeBranchOnly
+                                  kinds = kinds
+                                  errorsOnly = errorsOnly
+                                  since = since
+                                  until = until
                                   offset = offset
                                   limit = limit }
-                        )
-                    | Error reason, _, _, _, _
-                    | _, Error reason, _, _, _
-                    | _, _, Error reason, _, _
-                    | _, _, _, Error reason, _
-                    | _, _, _, _, Error reason -> Error reason)
+                }
             | _ -> Error "session_history requires 'action' to be 'list', 'search', 'inspect', or 'read'."
 
         ToolArguments.parse spec.name decode arguments
@@ -266,7 +424,7 @@ module internal SessionHistory =
         text.Contains(query, StringComparison.OrdinalIgnoreCase)
 
     let tryMatchMessage (query: string) (message: Message) : string option =
-        let text = Loop.formatTranscript [ message ]
+        let text = Transcript.formatBody message.body
         let index = text.IndexOf(query, StringComparison.OrdinalIgnoreCase)
 
         if index < 0 then
@@ -426,7 +584,7 @@ module internal SessionHistory =
         (messageCount: int64, summaryCount: int64)
         (estimated: int64)
         (window: int64)
-        (children: (Session * SessionState) list)
+        (children: (int * Session * SessionState) seq)
         (tasks: (TaskRecord * string) list)
         =
         let settings = session.settings
@@ -452,12 +610,17 @@ module internal SessionHistory =
             yield
                 $"estimated_context=%d{estimated}/%d{window} stored_messages=%d{messageCount} compaction_summaries=%d{summaryCount}"
 
-            if not children.IsEmpty then
-                yield "Child Sessions:"
+            for index, (depth, child, state) in children |> Seq.truncate (descendantLimit + 1) |> Seq.indexed do
+                if index = 0 then
+                    yield "Child Sessions:"
 
-                for child, state in children do
+                if index = descendantLimit then
+                    yield $"  (More descendants omitted after %d{descendantLimit}.)"
+                else
+                    let indent = String(' ', 2 * depth)
+
                     yield
-                        $"  session_id=%s{sessionId child.id} state=%s{stateText state} %s{spend child} title=%s{title child}"
+                        $"%s{indent}session_id=%s{sessionId child.id} state=%s{stateText state} %s{spend child} title=%s{title child}"
 
             yield "Tasks:"
 
@@ -475,30 +638,51 @@ module internal SessionHistory =
         }
         |> boundedEntries maxChars "(Session inspection truncated to character limit.)" false
 
-    let formatRead (maxChars: int) (options: ReadOptions) (log: StoredMessage list) =
+    let formatRead (maxChars: int) (options: ReadOptions) (messages: Message list) =
         let maxChars = max 0 maxChars
-        let messages = log |> List.filter (not << _.queued) |> List.map _.message
 
         let selection =
-            match options.message, options.query with
-            | Some id, _ ->
-                match messages |> List.tryFind (fun (message: Message) -> message.id = id) with
-                | Some message -> Ok("", [ message ])
+            match options.message with
+            | Some id ->
+                match messages |> List.tryFindIndex (fun message -> message.id = id) with
+                | Some index ->
+                    let start = max 0 (index - options.around)
+
+                    Ok(
+                        "",
+                        messages
+                        |> List.skip start
+                        |> List.truncate (index - start + options.around + 1)
+                    )
                 | None -> Error "No message with that ID exists in this Session."
-            | None, Some query ->
+            | None when
+                options.query.IsSome
+                || options.kinds.IsSome
+                || options.errorsOnly
+                || options.since.IsSome
+                || options.until.IsSome
+                ->
                 let matching =
                     messages
-                    |> List.filter (fun message -> Loop.formatTranscript [ message ] |> matches query)
+                    |> List.filter (fun message ->
+                        (options.since |> Option.forall (fun at -> message.at >= at))
+                        && (options.until |> Option.forall (fun at -> message.at <= at))
+                        && (options.kinds
+                            |> Option.forall (List.contains (MessageClassification.kind message.body)))
+                        && (not options.errorsOnly || MessageClassification.hasError message.body)
+                        && (options.query
+                            |> Option.forall (fun query -> Transcript.formatBody message.body |> matches query)))
 
                 Ok($"Showing %d{matching.Length} matching messages of %d{messages.Length}:\n", matching)
-            | None, None -> Ok("", messages)
+            | None -> Ok("", messages)
 
         selection
         |> Result.map (fun (header, selected) ->
             if selected.IsEmpty then
                 header + "No messages to show."
             else
-                let lines = (Loop.formatTranscript selected).Split '\n'
+                let lines =
+                    (Transcript.formatMessages options.compact options.message selected).Split '\n'
 
                 if options.offset > int64 lines.Length then
                     header + "No lines at that offset."

@@ -718,7 +718,11 @@ let private compactionTests =
                   |> Array.map (fun line -> line.Substring(line.IndexOf '\t' + 1))
                   |> String.concat "\n"
 
-              Expect.equal unnumbered (Loop.formatTranscript [ old ]) "the exact original SQLite result is returned"
+              Expect.equal
+                  unnumbered
+                  (Transcript.formatMessages false (Some old.id) [ old ])
+                  "the exact original SQLite result is returned"
+
               Expect.stringEnds unnumbered oldToolOutput "literal multiline tool output"
 
               Expect.isFalse
@@ -1029,7 +1033,8 @@ let private historyTests =
                         """{"action":"list","query":"NEEDLE"}"""
                         """{"action":"list","query":"REFACTOR"}"""
                         """{"action":"list","query":"NESTED"}"""
-                        """{"action":"list","query":"/WORK/SRC"}""" ]
+                        """{"action":"list","query":"/WORK/SRC"}"""
+                        """{"action":"list","roots_only":true,"since":"1970-01-01T00:00:12Z","until":"1970-01-01T00:00:15Z"}""" ]
 
               let texts = List.map historyText results
               let all = texts[0]
@@ -1058,7 +1063,12 @@ let private historyTests =
               Expect.stringStarts texts[2] "session_id=outside " "limit keeps the newest Session"
               Expect.isFalse (texts[2].Contains("session_id=nested", StringComparison.Ordinal)) "limit is applied"
 
-              for matched in List.skip 3 texts do
+              Expect.stringContains texts[7] "session_id=outside" "inclusive upper activity bound"
+              Expect.stringContains texts[7] "session_id=closed" "inclusive lower activity bound"
+              Expect.isFalse (texts[7].Contains("session_id=nested", StringComparison.Ordinal)) "roots only"
+              Expect.isFalse (texts[7].Contains("session_id=caller", StringComparison.Ordinal)) "activity interval"
+
+              for matched in texts[3..6] do
                   Expect.stringStarts matched "session_id=nested " "case-insensitive ID, title, directory, and preview"
 
                   Expect.isFalse
@@ -1170,9 +1180,8 @@ let private historyTests =
                   ("session_id=" + sessionText child.id + " state=Closed spent=7")
                   "direct child"
 
-              Expect.isFalse
-                  (inspected.Contains(sessionText grandchild.id, StringComparison.Ordinal))
-                  "grandchild is omitted"
+              Expect.stringContains inspected ("\n  session_id=" + sessionText child.id) "child depth"
+              Expect.stringContains inspected ("\n    session_id=" + sessionText grandchild.id) "grandchild depth"
 
               let (TaskId runningId) = running.id
               let (TaskId waitingId) = waiting.id
@@ -1264,8 +1273,7 @@ let private historyTests =
                         Json.write
                             {| action = "read"
                                session_id = targetId
-                               message_id = messageText first.id
-                               query = "no match" |}
+                               message_id = messageText first.id |}
                         Json.write
                             {| action = "read"
                                session_id = targetId
@@ -1414,7 +1422,7 @@ let private historyTests =
               let numbered = exact |> List.exactlyOne |> historyText
 
               let expected =
-                  (Loop.formatTranscript [ deep ]).Split '\n'
+                  (Transcript.formatMessages false (Some deep.id) [ deep ]).Split '\n'
                   |> Array.mapi (fun index line -> $"%d{index + 1}\t%s{line}")
                   |> String.concat "\n"
 
@@ -1551,6 +1559,120 @@ let private historyTests =
                   "the history tool creates no saved result files"
           }
 
+      testCaseTask "history reads anchored windows, compact results and the active branch with structured filters"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let caller = createdIn f (settings PermissionMode.Plan)
+              let target = childOf f caller
+              let targetId = sessionText target.id
+              let at = DateTimeOffset.UnixEpoch
+              let long = String('a', 320) + "tail"
+
+              let append second body =
+                  f.store.Append(target.id, body, at.AddSeconds second).message
+
+              let first = append 1. (MessageBody.Input(Source.User, [ Part.Text "before" ]))
+
+              let assistant =
+                  append 2. (MessageBody.Assistant(turn "calling" [ call "read" "read" long ]))
+
+              let anchor =
+                  append 3. (MessageBody.Result("read", TaskReply.Finished(Outcome.Failed long)))
+
+              let after = append 4. (MessageBody.Summary "summary")
+              let last = append 5. (MessageBody.Notice "final")
+              let abandoned = append 6. (MessageBody.Notice "abandoned")
+              f.store.MoveHead(target.id, Some last.id)
+              let entries = [ first; assistant; anchor; after; last; abandoned ]
+
+              let window (m: Message) =
+                  Json.write
+                      {| action = "read"
+                         session_id = targetId
+                         message_id = messageText m.id
+                         around = 2 |}
+
+              let! outcomes =
+                  historyCalls
+                      f
+                      caller.id
+                      [ window first
+                        window anchor
+                        window abandoned
+                        Json.write
+                            {| action = "read"
+                               session_id = targetId
+                               compact = true |}
+                        Json.write
+                            {| action = "read"
+                               session_id = targetId
+                               compact = false
+                               message_id = messageText anchor.id |}
+                        Json.write
+                            {| action = "read"
+                               session_id = targetId
+                               active_branch_only = true |}
+                        Json.write
+                            {| action = "read"
+                               session_id = targetId
+                               active_branch_only = false |}
+                        Json.write
+                            {| action = "read"
+                               session_id = targetId
+                               kinds = [ "result" ]
+                               errors_only = true
+                               since = "1970-01-01T00:00:03Z"
+                               until = "1970-01-01T00:00:03Z" |}
+                        Json.write
+                            {| action = "search"
+                               query = "tail"
+                               kinds = [ "result" ]
+                               errors_only = true
+                               since = "1970-01-01T01:00:03+01:00"
+                               until = "1970-01-01T00:00:03Z" |}
+                        Json.write
+                            {| action = "search"
+                               query = "tail"
+                               roots_only = true
+                               kinds = [ "result" ]
+                               errors_only = true |} ]
+
+              let texts = List.map historyText outcomes
+
+              let idsIn (text: string) =
+                  entries
+                  |> List.filter (fun entry -> text.Contains(messageText entry.id, StringComparison.Ordinal))
+
+              for index, hit, expected in
+                  [ 0, first, entries[..2]; 1, anchor, entries[..4]; 2, abandoned, entries[3..] ] do
+                  Expect.equal (idsIn texts[index]) expected "exact clamped context"
+
+                  let headers =
+                      texts[index].Split('\n')
+                      |> Array.filter (fun line -> line.Contains("### [", StringComparison.Ordinal))
+
+                  Expect.equal
+                      (headers
+                       |> Array.map (fun header -> header.EndsWith(" (anchor)", StringComparison.Ordinal)))
+                      (expected |> List.map (fun m -> m.id = hit.id) |> Array.ofList)
+                      "only the requested header is marked"
+
+              for m in [ assistant; anchor ] do
+                  Expect.stringContains
+                      texts[3]
+                      ("84 chars omitted; read message_id=" + messageText m.id + " for full content]")
+                      "bounded arguments and outcomes"
+
+              Expect.isFalse (texts[3].Contains(long, StringComparison.Ordinal)) "compact bodies omit the tail"
+              Expect.stringEnds texts[4] long "drill-down returns verbatim output"
+              Expect.equal (idsIn texts[5]) entries[..4] "the branch includes inputs before compaction"
+              Expect.equal (idsIn texts[6]) entries "attached log retains the abandoned message"
+              Expect.equal (idsIn texts[7]) [ anchor ] "read applies message filters"
+              Expect.equal (idsIn texts[8]) [ anchor ] "search applies message filters"
+              Expect.equal texts[9] "No matching messages found." "root filter excludes child results"
+          }
+
       testCaseTask "session history refuses malformed inputs and missing IDs as tool failures"
       <| fun () ->
           task {
@@ -1601,7 +1723,7 @@ let private searchStoreTests =
 
           append target "hit before limit" |> ignore
           let extra = append target "hit extra"
-          let miss = append target "miss"
+          append target "miss" |> ignore
           let latest = append target "hit latest"
           append other "hit outside filter" |> ignore
 
@@ -1615,10 +1737,19 @@ let private searchStoreTests =
               visited.Add message.id
               SessionHistory.tryMatchMessage "hit" message
 
-          let hits, hasMore =
-              f.store.SearchMessages((fun session -> session.id = target.id), tryMatch, 1)
+          let filter =
+              { sessionFilter = fun session -> session.id = target.id
+                query = "hit"
+                kinds = None
+                errorsOnly = false
+                since = None
+                until = None
+                rootsOnly = false
+                includeClosed = true }
 
-          Expect.sequenceEqual visited [ latest.id; miss.id; extra.id ] "stop matching immediately after the extra hit"
+          let hits, hasMore = f.store.SearchMessages(filter, tryMatch, 1)
+
+          Expect.sequenceEqual visited [ latest.id; extra.id ] "stop matching immediately after the extra hit"
           Expect.isTrue hasMore "the extra hit is signaled"
 
           Expect.equal
@@ -1627,8 +1758,18 @@ let private searchStoreTests =
               "return only the requested number of hits"
 
           visited.Clear()
-          Expect.equal (f.store.SearchMessages((fun _ -> false), tryMatch, 1)) ([], false) "no eligible Session"
-          Expect.equal (f.store.SearchMessages((fun _ -> true), tryMatch, 0)) ([], false) "nonpositive limit"
+
+          Expect.equal
+              (f.store.SearchMessages(
+                  { filter with
+                      sessionFilter = fun _ -> false },
+                  tryMatch,
+                  1
+              ))
+              ([], false)
+              "no eligible Session"
+
+          Expect.equal (f.store.SearchMessages(filter, tryMatch, 0)) ([], false) "nonpositive limit"
           Expect.isEmpty visited "neither empty search visits messages" ]
 
 let private hookTests =
