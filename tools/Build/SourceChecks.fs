@@ -3,6 +3,7 @@ module Galatea.Build.SourceChecks
 open System
 open System.Collections
 open System.Collections.Concurrent
+open System.IO
 open System.Reflection
 open Microsoft.FSharp.Reflection
 open FSharp.Compiler.CodeAnalysis
@@ -399,3 +400,34 @@ let checkSource (relative: string) (source: string) =
       CatchAlls = catchAlls
       DocumentedBoundaries = documentedBoundaries
       RethrowingCatchAlls = rethrowingCatchAlls }
+
+let checkRepository (repo: string) =
+    let checks =
+        Directory.EnumerateFiles(Path.Combine(repo, "src"), "*.fs", SearchOption.AllDirectories)
+        |> Seq.sort
+        |> Seq.choose (fun path ->
+            let relative = Path.GetRelativePath(repo, path).Replace('\\', '/')
+
+            if
+                relative.Contains("/obj/", StringComparison.Ordinal)
+                || relative.Contains("/bin/", StringComparison.Ordinal)
+            then
+                None
+            else
+                Some(checkSource relative (File.ReadAllText path)))
+        |> Seq.toArray
+
+    let failures = checks |> Array.collect _.Failures
+
+    if failures.Length > 0 then
+        for failure in failures do
+            eprintfn "%s" failure
+
+        failwithf "Source checks failed with %d violation(s)." failures.Length
+
+    printfn
+        "Checked %d files: %d catch-all handlers (%d boundary, %d rethrow); module boundaries clean."
+        checks.Length
+        (checks |> Array.sumBy _.CatchAlls)
+        (checks |> Array.sumBy _.DocumentedBoundaries)
+        (checks |> Array.sumBy _.RethrowingCatchAlls)

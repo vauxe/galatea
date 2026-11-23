@@ -1,21 +1,23 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Galatea.App/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
     <Compile Include="../../src/Galatea.App/Terminal/TextWidth.fs" Link="TextWidth.fs" />
+    <Compile Include="TestProcess.fs" />
     <Compile Include="AvatarGlyphs.fs" />
     <Compile Include="AvatarNative.fs" />
-    <Compile Include="TestProcess.fs" />
+    <Compile Include="SourceChecks.fs" />
+    <Compile Include="DocChecks.fs" />
     <Compile Include="TestSuites.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Fake.Core.Process" />
-    <PackageReference Include="Fake.Core.Target" />
     <PackageReference Include="Wcwidth" />
+    <Reference Include="FSharp.Compiler.Service">
+      <HintPath>$(MSBuildToolsPath)/FSharp/FSharp.Compiler.Service.dll</HintPath>
+    </Reference>
   </ItemGroup>
 </Project>

@@ -7,7 +7,6 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open System.Xml.Linq
-open Fake.Core
 
 let runProcess (start: ProcessStartInfo) (timeout: TimeSpan) (log: string) =
     use file = new StreamWriter(log, false, AutoFlush = true)
@@ -62,9 +61,9 @@ let private invoke repo project arguments timeout log =
 
 let private reportFailure log =
     if File.Exists log then
-        Trace.traceError (File.ReadAllText log)
+        eprintfn "%s" (File.ReadAllText log)
 
-    Trace.traceError $"Full test log: {log}"
+    eprintfn "Full test log: %s" log
 
 let discover repo (projects: string list) =
     let directory = Path.Combine(repo, "artifacts", "test-results")
@@ -98,7 +97,7 @@ let discover repo (projects: string list) =
 let run repo (projects: (string * Set<string>) list) (kinds: string list) =
     let directory = Path.Combine(repo, "artifacts", "test-results")
     Directory.CreateDirectory directory |> ignore
-    Trace.tracefn "Test reports and logs: %s" directory
+    printfn "Test reports and logs: %s" directory
 
     for kind in kinds do
         for project, available in projects do
@@ -109,7 +108,7 @@ let run repo (projects: (string * Set<string>) list) (kinds: string list) =
             File.Delete log
 
             if Set.contains kind available then
-                Trace.tracefn "Running %s..." label
+                printfn "Running %s..." label
                 let timer = Stopwatch.StartNew()
 
                 try
@@ -137,7 +136,7 @@ let run repo (projects: (string * Set<string>) list) (kinds: string list) =
                     then
                         failwithf "%s produced an empty or failing test report." label
 
-                    Trace.tracefn
+                    printfn
                         "%s: %d passed, %d skipped (%.2fs)"
                         label
                         (cases.Length - skipped)

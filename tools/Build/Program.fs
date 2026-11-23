@@ -1,20 +1,16 @@
 open System
+open System.Collections.Generic
+open System.Diagnostics
 open System.IO
 open System.Xml.Linq
-open Fake.Core
-open Fake.Core.TargetOperators
 
-let repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
-let solution = "galatea.slnx"
+let private repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
+let private solution = "galatea.slnx"
 
-let dotnet arguments =
-    CreateProcess.fromRawCommand "dotnet" arguments
-    |> CreateProcess.withWorkingDirectory repo
-    |> CreateProcess.ensureExitCode
-    |> Proc.run
-    |> ignore
+let private dotnet arguments =
+    TestProcess.runCommand repo "dotnet" arguments
 
-let projects prefix =
+let private projects prefix =
     let paths =
         XDocument.Load(Path.Combine(repo, solution)).Descendants(XName.Get "Project")
         |> Seq.map (fun project -> (project.Attribute(XName.Get "Path") |> nonNull).Value.Replace('\\', '/'))
@@ -26,69 +22,171 @@ let projects prefix =
 
     paths
 
-let testProjects = lazy (TestSuites.discover repo (projects "tests/"))
+let private testProjects = lazy (TestSuites.discover repo (projects "tests/"))
 
-let tests kinds =
+let private tests kinds =
     TestSuites.run repo testProjects.Value kinds
 
-let private run argv =
-    Context.setExecutionContext (Context.Fake(Context.FakeExecutionContext.Create false "Build" (Array.toList argv)))
+let private audit () =
+    dotnet
+        [ "list"
+          solution
+          "package"
+          "--vulnerable"
+          "--include-transitive"
+          "--no-restore" ]
 
-    Target.create "restore" (fun _ -> dotnet [ "restore"; solution; "--locked-mode" ])
-    Target.create "tools" (fun _ -> dotnet [ "tool"; "restore" ])
-    Target.create "format" (fun _ -> dotnet [ "fantomas"; "src"; "tests"; "tools" ])
-    Target.create "format-check" (fun _ -> dotnet [ "fantomas"; "--check"; "src"; "tests"; "tools" ])
+    dotnet
+        [ "list"
+          "tools/Build/Build.fsproj"
+          "package"
+          "--vulnerable"
+          "--include-transitive"
+          "--no-restore" ]
 
-    Target.create "audit" (fun _ ->
-        dotnet
-            [ "list"
-              solution
-              "package"
-              "--vulnerable"
-              "--include-transitive"
-              "--no-restore" ]
+type private TargetSpec =
+    { Name: string
+      Description: string
+      Dependencies: string list
+      Action: unit -> unit }
 
-        dotnet
-            [ "list"
-              "tools/Build/Build.fsproj"
-              "package"
-              "--vulnerable"
-              "--include-transitive"
-              "--no-restore" ])
+let private targets =
+    [ { Name = "restore"
+        Description = "Locked NuGet restore for the solution"
+        Dependencies = []
+        Action = fun () -> dotnet [ "restore"; solution; "--locked-mode" ] }
+      { Name = "tools"
+        Description = "Restore local dotnet tools (fantomas, fsharp-analyzers)"
+        Dependencies = []
+        Action = fun () -> dotnet [ "tool"; "restore" ] }
+      { Name = "source-check"
+        Description = "Verify module boundaries and catch-all handler rules across src/"
+        Dependencies = []
+        Action = fun () -> Galatea.Build.SourceChecks.checkRepository repo }
+      { Name = "doc-check"
+        Description = "Verify local Markdown links and heading anchors"
+        Dependencies = []
+        Action = fun () -> Galatea.Build.DocChecks.checkRepository repo }
+      { Name = "format"
+        Description = "Format src, tests, and tools with Fantomas"
+        Dependencies = [ "tools" ]
+        Action = fun () -> dotnet [ "fantomas"; "src"; "tests"; "tools" ] }
+      { Name = "format-check"
+        Description = "Check Fantomas formatting for src, tests, and tools"
+        Dependencies = [ "tools" ]
+        Action = fun () -> dotnet [ "fantomas"; "--check"; "src"; "tests"; "tools" ] }
+      { Name = "audit"
+        Description = "Check solution and build project packages for vulnerabilities"
+        Dependencies = [ "restore" ]
+        Action = audit }
+      { Name = "analyze"
+        Description = "Run F# analyzers on analyzer-enabled projects"
+        Dependencies = [ "tools"; "restore" ]
+        Action = fun () -> dotnet [ "msbuild"; solution; "-t:AnalyzeFSharpProject"; "-v:quiet"; "-m:1" ] }
+      { Name = "lint"
+        Description = "Run source-check, doc-check, format-check, audit, and analyze"
+        Dependencies = [ "source-check"; "doc-check"; "format-check"; "audit"; "analyze" ]
+        Action = ignore }
+      { Name = "build"
+        Description = "Build the solution without restoring"
+        Dependencies = [ "restore" ]
+        Action = fun () -> dotnet [ "build"; solution; "--no-restore"; "-v"; "quiet"; "-graphBuild" ] }
+      { Name = "avatar-glyphs"
+        Description = "Reproduce the bundled avatar glyph atlas"
+        Dependencies = []
+        Action = fun () -> AvatarGlyphs.export repo }
+      { Name = "avatar-native"
+        Description = "Build the native wgpu avatar renderer"
+        Dependencies = []
+        Action = fun () -> AvatarNative.build repo }
+      { Name = "unit"
+        Description = "Build and run unit test suites"
+        Dependencies = [ "build" ]
+        Action = fun () -> tests [ "unit" ] }
+      { Name = "full"
+        Description = "Build and run integration and end-to-end test suites"
+        Dependencies = [ "build" ]
+        Action = fun () -> tests [ "integration"; "e2e" ] }
+      { Name = "check"
+        Description = "Run lint, unit, and full checks"
+        Dependencies = [ "lint"; "unit"; "full" ]
+        Action = ignore } ]
 
-    Target.create "analyze" (fun _ -> dotnet [ "msbuild"; solution; "-t:AnalyzeFSharpProject"; "-v:quiet"; "-m:1" ])
+let private targetsByName =
+    targets |> List.map (fun target -> target.Name, target) |> dict
 
-    Target.create "source-check" (fun _ -> dotnet [ "fsi"; "tools/Build/SourceChecks.fsx" ])
+let private printList () =
+    for target in targets do
+        let deps =
+            if target.Dependencies.IsEmpty then
+                ""
+            else
+                let names = String.concat ", " target.Dependencies
+                $" (deps: {names})"
 
-    Target.create "lint" ignore
+        printfn "%-14s %s%s" target.Name target.Description deps
 
-    Target.create "build" (fun _ -> dotnet [ "build"; solution; "--no-restore"; "-v"; "quiet"; "-graphBuild"; "-m:1" ])
+let private execute name =
+    let completed = HashSet<string>(StringComparer.Ordinal)
+    let active = HashSet<string>(StringComparer.Ordinal)
+    let timings = ResizeArray<string * TimeSpan>()
+    let total = Stopwatch.StartNew()
 
-    Target.create "avatar-glyphs" (fun _ -> AvatarGlyphs.export repo)
-    Target.create "avatar-native" (fun _ -> AvatarNative.build repo)
+    let rec run targetName =
+        if not (completed.Contains targetName) then
+            let target =
+                match targetsByName.TryGetValue targetName with
+                | true, spec -> spec
+                | false, _ -> failwithf "Unknown target '%s'. Run with --list to see available targets." targetName
 
-    Target.create "unit" (fun _ -> tests [ "unit" ])
-    Target.create "full" (fun _ -> tests [ "integration"; "e2e" ])
+            if not (active.Add targetName) then
+                failwithf "Cyclic target dependency involving '%s'." targetName
 
-    Target.create "check" ignore
+            for dependency in target.Dependencies do
+                run dependency
 
-    "source-check" ==> "lint" |> ignore
-    "tools" ==> "format" |> ignore
-    "tools" ==> "format-check" ==> "lint" |> ignore
-    "restore" ==> "audit" ==> "lint" |> ignore
-    "tools" ==> "analyze" ==> "lint" |> ignore
-    "restore" ==> "analyze" |> ignore
-    "restore" ==> "build" ==> "unit" ==> "check" |> ignore
-    "build" ==> "full" ==> "check" |> ignore
-    "lint" ==> "check" |> ignore
-    "lint" ?=> "build" |> ignore
-    "unit" ?=> "full" |> ignore
+            printfn "==> %s" target.Name
+            let timer = Stopwatch.StartNew()
+            target.Action()
+            timer.Stop()
+            timings.Add(target.Name, timer.Elapsed)
+            active.Remove targetName |> ignore
+            completed.Add targetName |> ignore
 
-    try
-        Target.runOrDefault "check"
-        0
-    with :? BuildFailedException ->
-        1
+    run name
+    total.Stop()
+    printfn ""
+    printfn "Target summary:"
+
+    for targetName, elapsed in timings do
+        printfn "  %-14s %.2fs" targetName elapsed.TotalSeconds
+
+    printfn "  %-14s %.2fs" "total" total.Elapsed.TotalSeconds
 
 [<EntryPoint>]
-let main argv = run argv
+let main argv =
+    try
+        match Array.toList argv with
+        | [] ->
+            execute "check"
+            0
+        | [ "--list" ]
+        | [ "-l" ] ->
+            printList ()
+            0
+        | [ "--help" ]
+        | [ "-h" ] ->
+            printfn "Usage: dotnet run --project tools/Build -- [--target <name> | --list]"
+            printList ()
+            0
+        | [ "--target"; name ]
+        | [ "-t"; name ]
+        | [ name ] when not (name.StartsWith("-", StringComparison.Ordinal)) ->
+            execute name
+            0
+        | _ ->
+            eprintfn "Usage: dotnet run --project tools/Build -- [--target <name> | --list]"
+            1
+    with error ->
+        eprintfn "Build failed: %s" error.Message
+        1

@@ -14,4 +14,5 @@ let main argv =
                 "Galatea.Build"
                 [ AvatarGlyphsTests.tests
                   TestInfrastructureTests.tests
-                  SourceConventionTests.tests ])
+                  SourceConventionTests.tests
+                  DocChecksTests.tests ])

@@ -48,3 +48,20 @@ let start (info: ProcessStartInfo) =
                 completion.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
             finally
                 child.Dispose() }
+
+let runCommand (workingDirectory: string) (fileName: string) (arguments: string list) =
+    let info =
+        ProcessStartInfo(fileName, WorkingDirectory = workingDirectory, UseShellExecute = false)
+
+    for argument in arguments do
+        info.ArgumentList.Add argument
+
+    use child = new Process(StartInfo = info)
+
+    if not (child.Start()) then
+        raise (IOException $"Command '{fileName}' did not start.")
+
+    child.WaitForExit()
+
+    if child.ExitCode <> 0 then
+        failwithf "Command '%s %s' failed with exit code %d." fileName (String.concat " " arguments) child.ExitCode

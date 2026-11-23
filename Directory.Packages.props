@@ -9,8 +9,6 @@
          not the F# compiler. Referenced as analyzers-only assets so it is not a runtime/compile dependency. -->
     <PackageVersion Include="G-Research.FSharp.Analyzers" Version="0.26.0" />
     <PackageVersion Include="Expecto" Version="11.1.1" />
-    <PackageVersion Include="Fake.Core.Process" Version="6.1.4" />
-    <PackageVersion Include="Fake.Core.Target" Version="6.1.4" />
     <PackageVersion Include="FsCheck" Version="3.6.0" />
     <PackageVersion Include="FSharp.Core" Version="10.1.302" />
     <PackageVersion Include="FSharp.SystemTextJson" Version="1.4.36" />

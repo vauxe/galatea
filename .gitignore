@@ -1,22 +1,13 @@
-# Galatea — local analysis artifacts (not part of the project)
-research/
-# Optional local evaluation tools and records are not part of the checkout.
-/eval/
-.DS_Store
-
-# Credential files are never committed.
-*.secrets.json
-
-# Trimmed from `dotnet new gitignore` to the tooling this repo actually uses:
-# the dotnet CLI, F#, and common editors. Run `dotnet new gitignore` if you
-# ever need the full Visual Studio / cross-ecosystem template back.
-
-# dotenv files
+# Credentials, local env, and generated SQLite stores
 .env
 .env.*
 !.env.example
+*.secrets.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
 
-# .NET build output
+# .NET build, test, and coverage output
 [Bb]in/
 [Oo]bj/
 [Dd]ebug/
@@ -24,38 +15,26 @@ research/
 [Ll]og/
 [Ll]ogs/
 artifacts/
-project.lock.json
-project.fragment.lock.json
 *.binlog
-
-# Test / coverage output
+*.nupkg
+*.snupkg
+*.pdb
 [Tt]est[Rr]esult*/
 TestResult.xml
-nunit-*.xml
 coverage*.json
 coverage*.xml
 coverage*.info
 *.coverage
 *.coveragexml
-BenchmarkDotNet.Artifacts/
 
-# NuGet
-*.nupkg
-*.snupkg
-
-# User / build cruft
-*.user
-*.suo
-*.userosscache
-*.rsp
-!Directory.Build.rsp
-*.pdb
+# Temp and backup files
 *.tmp
 *.log
-~$*
+*.swp
 *~
+*.user
 
-# Editors: Visual Studio / VS Code / Rider / Ionide (F#)
+# Editors (VS Code / Rider / Ionide / Visual Studio)
 .vs/
 .vscode/*
 !.vscode/settings.json
@@ -66,35 +45,7 @@ BenchmarkDotNet.Artifacts/
 .idea/
 *.sln.iml
 .ionide/
-.history/
-.localhistory/
 
 # macOS
-.AppleDouble
-.LSOverride
-Icon
+.DS_Store
 ._*
-.DocumentRevisions-V100
-.fseventsd
-.Spotlight-V100
-.TemporaryItems
-.Trashes
-.VolumeIcon.icns
-.com.apple.timemachine.donotpresent
-.AppleDB
-.AppleDesktop
-Network Trash Folder
-Temporary Items
-.apdisk
-
-# Windows
-Thumbs.db
-ehthumbs.db
-ehthumbs_vista.db
-*.stackdump
-[Dd]esktop.ini
-$RECYCLE.BIN/
-*.lnk
-
-# Vim
-*.swp

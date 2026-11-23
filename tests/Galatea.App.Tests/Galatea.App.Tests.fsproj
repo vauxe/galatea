@@ -1,15 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
     <OutputType>Exe</OutputType>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\TerminalSupport\VirtualTerminal.fs"><Link>VirtualTerminal.fs</Link></Compile>
-    <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
-    <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
-    <Compile Include="..\GitFixture.fs"><Link>GitFixture.fs</Link></Compile>
+    <Compile Include="../TerminalSupport/VirtualTerminal.fs" Link="VirtualTerminal.fs" />
+    <Compile Include="../TerminalSupport/TestTerminalDevice.fs" Link="TestTerminalDevice.fs" />
+    <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
+    <Compile Include="../GitFixture.fs" Link="GitFixture.fs" />
     <Compile Include="TestPaths.fs" />
     <Compile Include="Fixtures.fs" />
     <Compile Include="JsonFixture.fs" />
@@ -89,7 +88,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Galatea.App\Galatea.App.fsproj" />
+    <ProjectReference Include="../../src/Galatea.App/Galatea.App.fsproj" />
   </ItemGroup>
 
 </Project>

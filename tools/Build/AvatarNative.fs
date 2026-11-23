@@ -7,7 +7,6 @@ open System.Net.Http
 open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text.Json
-open Fake.Core
 
 let private version = "v29.0.1.1"
 
@@ -97,11 +96,7 @@ let build repo =
     )
 
     let run command arguments =
-        CreateProcess.fromRawCommand command arguments
-        |> CreateProcess.withWorkingDirectory repo
-        |> CreateProcess.ensureExitCode
-        |> Proc.run
-        |> ignore
+        TestProcess.runCommand repo command arguments
 
     if platform = "macos" then
         let library = Path.Combine(native, "lib", "libwgpu_native.dylib")

@@ -1,12 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
     <OutputType>Exe</OutputType>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
+    <Compile Include="../TestSupport.fs" Link="TestSupport.fs" />
     <Compile Include="ContextTests.fs" />
     <Compile Include="PermissionsTests.fs" />
     <Compile Include="StoreTests.fs" />
@@ -21,7 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Galatea.Agent\Galatea.Agent.fsproj" />
+    <ProjectReference Include="../../src/Galatea.Agent/Galatea.Agent.fsproj" />
   </ItemGroup>
 
 </Project>

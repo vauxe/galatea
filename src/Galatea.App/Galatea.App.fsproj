@@ -2,7 +2,6 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
   </PropertyGroup>
 
   <ItemGroup>
@@ -230,7 +229,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Galatea.Agent\Galatea.Agent.fsproj" />
+    <ProjectReference Include="../Galatea.Agent/Galatea.Agent.fsproj" />
   </ItemGroup>
 
   <ItemGroup>
