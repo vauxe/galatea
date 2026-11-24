@@ -856,7 +856,188 @@ let private withBackend (model: FakeModel) body =
 let private e2eTests =
     testList
         "agent backend/e2e"
-        [ testCaseTask "a message streams, replies, and reads back as history"
+        [ testCaseTask "TUI management requests round trip through the host"
+          <| fun () ->
+              let model = FakeModel()
+              model.Reply("hello back", [])
+
+              withBackend model (fun client workdir ->
+                  task {
+                      let mutable state = ClientState.create workdir "main"
+
+                      let act action =
+                          let next, effects = ClientTransition.update (ClientEvent.Act action) state
+                          state <- next
+
+                          effects
+                          |> List.choose (function
+                              | ClientEffect.Send request -> Some request
+                              | _ -> None)
+
+                      let detail action = act (ClientAction.Detail action)
+
+                      let receive notification =
+                          let next, _ = ClientTransition.update (ClientEvent.Received notification) state
+                          state <- next
+
+                      let roundTrip requests =
+                          task {
+                              let! reply = client.Ask(List.exactlyOne requests)
+                              receive reply
+                              return reply
+                          }
+
+                      let field key value =
+                          let effects =
+                              act (
+                                  ClientAction.UpdatePanel(
+                                      PanelOwner.Active,
+                                      PanelAction.SetFieldText(PanelField.Detail key, value)
+                                  )
+                              )
+
+                          Expect.isEmpty effects "editing stays local"
+
+                      let! loaded = act (ClientAction.OpenPanel PanelKind.Settings) |> roundTrip
+
+                      match loaded with
+                      | Notification.Settings _ -> ()
+                      | other -> failtestf "Expected settings snapshot, got %A" other
+
+                      Expect.isEmpty (detail (DetailAction.Open SettingsDetail.Shell)) "shell form opens locally"
+                      field "pass-env" "VALID_NAME\ninvalid-name"
+                      let! rejected = detail DetailAction.Save |> roundTrip
+                      let error = problemOf rejected
+                      Expect.equal state.panel.Value.notice (Some error) "host validator error remains inline"
+
+                      Expect.equal
+                          (DetailForms.read state.panel.Value "pass-env")
+                          "VALID_NAME\ninvalid-name"
+                          "host error preserves edit"
+
+                      field "pass-env" "VALID_NAME"
+                      let! saved = detail DetailAction.Save |> roundTrip
+
+                      match saved with
+                      | Notification.Settings(_, settings) ->
+                          Expect.equal
+                              (settings.config.shell |> Option.bind _.pass_env)
+                              (Some [ "VALID_NAME" ])
+                              "corrected whitelist saved by the host"
+                      | other -> failtestf "Expected versioned update success, got %A" other
+
+                      Expect.equal state.panel.Value.name PanelKind.Settings "successful update returns to Config"
+
+                      let! listed = act (ClientAction.OpenPanel PanelKind.Profiles) |> roundTrip
+
+                      match listed with
+                      | Notification.Profile(_, ProfileReply.Listed []) -> ()
+                      | other -> failtestf "Expected empty profiles, got %A" other
+
+                      Expect.isEmpty (detail DetailAction.NewProfile) "new form opens locally"
+                      field "name" "Invalid Name"
+                      Expect.isEmpty (detail DetailAction.Save) "invalid name is rejected before sending"
+
+                      Expect.stringContains
+                          state.panel.Value.notice.Value
+                          "lowercase ASCII"
+                          "inline validation explains the name rule"
+
+                      field "name" "reviewer"
+                      field "display-name" "Reviewer"
+                      field "system-prompt" "One line\nAnother line"
+                      field "tools-mode" "list"
+                      field "permission-mode" "ask"
+                      field "raw-prompt" "true"
+                      let! saved = detail DetailAction.Save |> roundTrip
+
+                      let profile =
+                          match saved with
+                          | Notification.Profile(_, ProfileReply.Saved profile) -> profile
+                          | other -> failtestf "Expected saved profile, got %A" other
+
+                      Expect.equal
+                          profile.system_prompt
+                          "One line\nAnother line"
+                          "profile preserves prompt line breaks"
+
+                      Expect.equal profile.tools (Some []) "chat-only tools round trip"
+
+                      act ClientAction.ClosePanel |> ignore
+                      let! loaded = detail (DetailAction.OpenProfile "reviewer") |> roundTrip
+
+                      match loaded with
+                      | Notification.Profile(_, ProfileReply.Found existing) ->
+                          Expect.equal existing profile "Get reloads the saved profile"
+                      | other -> failtestf "Expected profile Get, got %A" other
+
+                      field "display-name" "Updated Reviewer"
+                      let! _ = detail DetailAction.Save |> roundTrip
+                      let! _ = detail (DetailAction.StartProfile false) |> roundTrip
+                      Expect.isNone state.panel "Start Session returns to the composer"
+
+                      Expect.equal
+                          (ClientState.conversation state).setup.profile
+                          (Some "reviewer")
+                          "new draft uses the role"
+
+                      let! _ = client.Subscribe(Some state.selected)
+                      act (ClientAction.InsertComposerText "hello") |> ignore
+                      let! accepted = act ClientAction.ComposerEnter |> roundTrip
+                      let session, _, sequence = acceptedOf accepted
+                      let! idle = client.Idle(session, sequence + 1L)
+                      receive (Notification.Session idle)
+                      Expect.equal idle.profile (Some "reviewer") "host binds the role on first message"
+                      Expect.equal idle.title (Some "Updated Reviewer") "uses the edited display name"
+                      Expect.isEmpty idle.binding.tools "chat-only profile disables tools"
+
+                      Expect.equal
+                          idle.binding.permission_mode
+                          SessionPermissionMode.Ask
+                          "profile permission mode applies"
+
+                      let! status = act (ClientAction.OpenPanel PanelKind.Status) |> roundTrip
+
+                      match status with
+                      | Notification.HostStatus(_, status) ->
+                          Expect.exists
+                              status.sessions
+                              (fun row -> row.session = session)
+                              "host status shows the live Session"
+
+                          Expect.equal state.hostStatus (Some status) "TUI retains the host reply"
+                      | other -> failtestf "Expected host status, got %A" other
+
+                      let! _ = act (ClientAction.OpenPanel PanelKind.Profiles) |> roundTrip
+                      let! _ = detail (DetailAction.OpenProfile "reviewer") |> roundTrip
+                      Expect.isEmpty (detail DetailAction.ConfirmProfileDelete) "confirmation sends nothing"
+                      let! deleted = detail DetailAction.DeleteProfile |> roundTrip
+
+                      match deleted with
+                      | Notification.Profile(_, ProfileReply.Deleted "reviewer") ->
+                          Expect.equal
+                              state.panel.Value.state
+                              (PanelState.Profiles [])
+                              "profile disappears from its parent list on success"
+                      | other -> failtestf "Expected profile deletion, got %A" other
+
+                      let! _ = act (ClientAction.OpenPanel PanelKind.Sessions) |> roundTrip
+
+                      Expect.isEmpty
+                          (detail (DetailAction.ConfirmSessionDelete session))
+                          "session deletion waits for confirmation"
+
+                      let! deleted = detail DetailAction.DeleteSession |> roundTrip
+
+                      match deleted with
+                      | Notification.Deleted(_, id, 1) -> Expect.equal id session "host deleted the selected Session"
+                      | other -> failtestf "Expected Session deletion, got %A" other
+
+                      Expect.isNone (ClientState.conversation state).session "deleted selection falls back to a draft"
+                      Expect.isFalse (state.sessions.ContainsKey session) "deletion clears the cached snapshot"
+                  })
+
+          testCaseTask "a message streams, replies, and reads back as history"
           <| fun () ->
               let model = FakeModel()
               model.Reply("hello back", [])

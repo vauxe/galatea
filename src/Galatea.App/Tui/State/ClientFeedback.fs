@@ -10,6 +10,9 @@ type ClientOperation =
     | Sessions
     | Rename
     | Control
+    | Profiles
+    | HostStatus
+    | DeleteSession
     | History
     | Configuration
     | SessionMetadata
@@ -42,11 +45,11 @@ type ClientOperation =
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
-        | Request.Profile _
+        | Request.Profile _ -> ClientOperation.Profiles
+        | Request.HostStatus _ -> ClientOperation.HostStatus
+        | Request.DeleteSession _ -> ClientOperation.DeleteSession
         | Request.Channel _
         | Request.Subscribe _
-        | Request.HostStatus _
-        | Request.DeleteSession _
         | Request.QuitAgent _ -> ClientOperation.Control
 
 [<RequireQualifiedAccess>]

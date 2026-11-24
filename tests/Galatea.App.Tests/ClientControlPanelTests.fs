@@ -321,6 +321,297 @@ let tests =
                                 })
 
                     }
+                testCaseTask "Draft instructions accept standard Enter and Tab to save"
+                <| fun () ->
+                    let state =
+                        ClientState.create "/work" "draft"
+                        |> ClientPanels.openPanel (PanelState.create PanelKind.Settings)
+
+                    inspect state (fun presentation token act _ snapshot ->
+                        task {
+                            act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
+
+                            let entry =
+                                PanelControlKey.entry PanelKind.SettingsDetail (PanelField.Detail "instructions")
+
+                            let save =
+                                PanelControlKey.button PanelKind.SettingsDetail (PanelButton.Detail "save")
+
+                            do! presentation.TabToMetric(entry, token)
+                            presentation.Push("first\rsecond")
+
+                            let! edited =
+                                TestWait.Until(
+                                    (fun () ->
+                                        ClientState.pageText (PanelField.Detail "instructions") "" (fst (snapshot ())) = "first\nsecond"),
+                                    2000
+                                )
+
+                            Expect.isTrue edited "plain Enter inserts a newline"
+                            presentation.Push "\t"
+                            do! presentation.WaitForFocusedMetric(save, token)
+                            presentation.Push "\r"
+
+                            let! saved =
+                                TestWait.Until(
+                                    (fun () ->
+                                        (ClientState.conversation (fst (snapshot ()))).setup.instructions = Some
+                                            "first\nsecond"),
+                                    2000
+                                )
+
+                            Expect.isTrue saved "Enter on Save applies both lines"
+                            Expect.equal (fst (snapshot ())).panel.Value.name PanelKind.Settings "returns to Config"
+                            act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
+                            do! presentation.TabToMetric(entry, token)
+                            presentation.Push " discarded\u001b"
+
+                            let! cancelled =
+                                TestWait.Until(
+                                    (fun () -> (fst (snapshot ())).panel.Value.name = PanelKind.Settings),
+                                    2000
+                                )
+
+                            Expect.isTrue cancelled "Escape cancels the editor"
+
+                            Expect.equal
+                                (ClientState.conversation (fst (snapshot ()))).setup.instructions
+                                (Some "first\nsecond")
+                                "cancellation preserves the saved text"
+                        })
+
+                testCaseTask "detail choices render a safe default for missing or unexpected editor values"
+                <| fun () ->
+                    let start =
+                        initial PanelKind.Settings
+                        |> ClientPanels.openPanel (
+                            PanelState.SettingsDetail(SettingsDetail.PermissionsMode, Some SettingsFixtures.defaults)
+                        )
+
+                    inspect start (fun presentation token _ replace snapshot ->
+                        task {
+                            do! shown presentation token "Permission mode · auto"
+
+                            let field = PanelField.Detail "permission-mode"
+
+                            replace (
+                                ClientPanelUpdate.update
+                                    PanelOwner.Active
+                                    (PanelAction.SetFieldText(field, "unexpected"))
+                                    start
+                                |> ClientPanels.update (fun panel ->
+                                    { panel with
+                                        notice = Some "Unexpected form value." })
+                            )
+
+                            do! shown presentation token "Unexpected form value."
+
+                            let key =
+                                PanelControlKey.button PanelKind.SettingsDetail (PanelButton.Detail "permission-mode")
+
+                            do! click presentation token key
+
+                            let! changed =
+                                TestWait.Until(
+                                    (fun () -> ClientState.pageText field "" (fst (snapshot ())) = "ask"),
+                                    2000
+                                )
+
+                            Expect.isTrue changed "cycling an unknown value advances from the first choice"
+                        })
+
+                testCaseTask "Status renders host measurements and opens retained tool call details"
+                <| fun () ->
+                    let initial = initial PanelKind.Status
+
+                    let child =
+                        { session "child" (Some "root") with
+                            profile = Some "reviewer"
+                            workspace_write = Some true }
+
+                    let arguments = """{"path":"retained-arguments.txt"}"""
+
+                    let toolTask =
+                        { HistoryResponseFixtures.task "child" "one" "probe-call" "probe" TaskRunState.Running with
+                            arguments = arguments }
+
+                    let receive notification state =
+                        ClientTransition.update (ClientEvent.Received notification) state |> fst
+
+                    let state =
+                        { initial with
+                            sessions = initial.sessions.Add("child", child) }
+                        |> ClientConversations.change "draft" (fun view -> { view with session = Some "child" })
+                        |> receive (
+                            Notification.Message(
+                                HistoryResponseFixtures.assistant
+                                    "child"
+                                    "issuing-turn"
+                                    None
+                                    1L
+                                    ""
+                                    [ HistoryResponseFixtures.call "probe-call" "probe" arguments ]
+                            )
+                        )
+                        |> receive (Notification.Task toolTask)
+
+                    let opened, effects =
+                        ClientTransition.update (ClientEvent.Act(ClientAction.SwitchPanel PanelKind.Status)) state
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.HostStatus id) -> Some id
+                            | _ -> None)
+
+                    let status =
+                        { instance = "fixture"
+                          pid = 14087
+                          uptime_ms = 32123L
+                          connected_clients = 4
+                          db_bytes = 123456L
+                          wal_bytes = 98765L
+                          sessions_dir_bytes = 54321L
+                          leaf_tasks_running = 1
+                          leaf_tasks_pending = 2
+                          leaf_tasks_limit = 4
+                          sessions =
+                            [ { session = "child"
+                                selector = "child"
+                                title = Some "Child"
+                                parent = Some "root"
+                                workdir = "/report"
+                                model = "fixture"
+                                state = SessionRunState.Running
+                                stepping = true
+                                turn_steps = 19
+                                consecutive_tool_failures = 3
+                                tokens_charged = 200L
+                                budget_limit = None
+                                last_activity = 0L
+                                tasks =
+                                  [ { task_id = "one"
+                                      name = "probe"
+                                      state = "running"
+                                      elapsed_ms = Some 110L } ] } ] }
+
+                    let state, _ =
+                        ClientTransition.update (ClientEvent.Received(Notification.HostStatus(id, status))) opened
+
+                    inspectSized 110 43 state (fun presentation token _ replace snapshot ->
+                        task {
+                            for text in
+                                [ "reviewer"
+                                  "read-write"
+                                  "14087"
+                                  "32123 ms"
+                                  "123456 bytes"
+                                  "98765 bytes"
+                                  "54321 bytes"
+                                  "1 running"
+                                  "2 queued"
+                                  "19 turn steps"
+                                  "3 consecutive tool failures"
+                                  "110 ms" ] do
+                                do! shown presentation token text
+
+                            let offline =
+                                { state with
+                                    connected = false
+                                    sessions = state.sessions.Add("child", { child with workspace_write = None }) }
+
+                            replace offline
+                            do! shown presentation token "read-only"
+                            do! shown presentation token "reviewer"
+                            do! absent presentation token "14087"
+
+                            replace state
+
+                            do!
+                                presentation.TabToMetric(
+                                    PanelControlKey.list PanelKind.Status PanelListSlot.Main,
+                                    token
+                                )
+
+                            presentation.Push "\u001b[B\r"
+                            do! shown presentation token "retained-arguments.txt"
+                            do! shown presentation token "probe · running"
+
+                            let opened, _ = snapshot ()
+
+                            Expect.equal
+                                opened.panel.Value.state
+                                (PanelState.Call "task/one")
+                                "the task row opens its alias"
+
+                            let outcome =
+                                HistoryResponseFixtures.outcome OutcomeKind.Returned "retained tool output"
+
+                            replace (
+                                receive
+                                    (Notification.Task
+                                        { toolTask with
+                                            state = TaskRunState.Done outcome })
+                                    opened
+                            )
+
+                            do! shown presentation token "retained tool output"
+                            do! shown presentation token "probe · returned"
+                        })
+
+                testCaseTask "The model list crosses provider headings with the arrow keys"
+                <| fun () ->
+                    let start = initial PanelKind.ModelPicker
+                    let snapshot = SettingsFixtures.defaults
+                    let config = snapshot.config
+
+                    let other =
+                        { config.providers.Value["openai"] with
+                            kind = "openai-compat"
+                            key_env = Some "GATEWAY_KEY" }
+
+                    let state =
+                        start
+                        |> ClientConversations.change "draft" (fun view ->
+                            { view with
+                                providerChoice = BindingChoice.Inherited(Some "openai")
+                                modelChoice = BindingChoice.Inherited(Some "fixture") })
+                        |> ClientPanels.update (
+                            ClientPanel.acceptSettings
+                                { snapshot with
+                                    config =
+                                        { config with
+                                            providers = Some(config.providers.Value.Add("remote", other)) }
+                                    provider_models =
+                                        Map.ofList [ "openai", [ "fixture" ]; "remote", [ "target-model" ] ] }
+                        )
+
+                    inspect state (fun presentation token _ _ snapshot ->
+                        task {
+                            let key = PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main
+                            do! shown presentation token "remote"
+                            do! presentation.TabToMetric(key, token)
+                            presentation.Push "\u001b[B\u001b[B\u001b[C\r"
+
+                            let binding () =
+                                snd (snapshot ())
+                                |> List.tryPick (function
+                                    | ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", binding))) ->
+                                        Some binding
+                                    | _ -> None)
+
+                            let! submitted = TestWait.Until((fun () -> (binding ()).IsSome), 2000)
+                            Expect.isTrue submitted "Enter applies across a provider heading"
+
+                            Expect.equal
+                                (binding ()).Value
+                                { BindingRequest.empty with
+                                    provider = Some "remote"
+                                    model = Some "target-model"
+                                    reasoning_effort = Some(Some "low") }
+                                "the target provider, model, and effort travel together"
+                        })
+
                 testCaseTask "Settings preserves an edited global field and saves it with Enter"
                 <| fun () ->
                     let settings = SettingsFixtures.defaults

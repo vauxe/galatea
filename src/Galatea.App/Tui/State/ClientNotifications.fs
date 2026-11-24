@@ -278,7 +278,11 @@ module internal ClientNotifications =
                             v
 
                     { ConversationItems.rename ("pending:" + id) confirmedId v with
-                        session = Some session })
+                        session = Some session
+                        setup =
+                            match message.target with
+                            | MessageTarget.Selector(_, setup) -> setup
+                            | MessageTarget.Session _ -> v.setup })
                 next
 
         let next =
@@ -445,7 +449,7 @@ module internal ClientNotifications =
                     pending
                     id
                     (fun panel ->
-                        { panel with
+                        { ClientManagementReplies.deleteRefusal problem pending panel with
                             request = None
                             notice = Some problem.text })
                     state
@@ -690,7 +694,10 @@ module internal ClientNotifications =
                                     panel
 
                             { ClientPanel.acceptSettings settings panel with
-                                request = panel.request |> Option.filter (fun id -> not (retired.ContainsKey id))
+                                request =
+                                    panel.request
+                                    |> Option.filter (fun request ->
+                                        request <> id && not (retired.ContainsKey request))
                                 notice = Some ClientFeedback.defaultsSavedNotice })
                         next
 
@@ -711,11 +718,32 @@ module internal ClientNotifications =
                                 modelChoice = view.modelChoice.withDefault defaults.model
                                 effortChoice = view.effortChoice.withDefault defaults.effort })
 
-                { configured with
-                    conversations = conversations
-                    pending = remaining
-                    feedback = feedback },
-                []
+                let saved =
+                    { configured with
+                        conversations = conversations
+                        pending = remaining
+                        feedback = feedback }
+
+                match pending.context with
+                | RequestContext.DetailSettingsSave SettingsSaveDestination.Parent when
+                    state.panel |> Option.exists (ClientPanels.matchesRequest pending id)
+                    ->
+                    closePanel saved
+                | RequestContext.DetailSettingsSave(SettingsSaveDestination.Collection(Some selection)) ->
+                    ClientPanels.map
+                        (fun panel ->
+                            if pending.panelScope = Some panel.scope then
+                                let list =
+                                    { panel = panel.name
+                                      slot = PanelListSlot.Main }
+
+                                { panel with
+                                    listSelections = panel.listSelections.Add(list, selection) }
+                            else
+                                panel)
+                        saved,
+                    []
+                | _ -> saved, []
             elif not (ClientPanels.exists (ClientPanels.matchesRequest pending id) state) then
                 next, []
             else
@@ -1171,15 +1199,15 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
-        | Notification.Profile _
+        | Notification.Profile(id, reply) -> ClientManagementReplies.profileReply id reply state
+        | Notification.HostStatus(id, status) -> ClientManagementReplies.hostStatus id status state
+        | Notification.Deleted(id, session, count) -> ClientManagementReplies.deleted id session count state
         | Notification.Channel _
         | Notification.ChannelUpdated _
         | Notification.ChannelDeleted _
         | Notification.ChannelMessage _
         | Notification.ChannelDelta _
-        | Notification.Subscribed _
-        | Notification.HostStatus _
-        | Notification.Deleted _ -> state, []
+        | Notification.Subscribed _ -> state, []
         | Notification.Quitting _ ->
             { state with
                 feedback = ClientFeedback.progress "Shutting down…" state.feedback },
@@ -1429,6 +1457,7 @@ module internal ClientNotifications =
                 connected = true
                 sessionInstance = None
                 host = None
+                hostStatus = None
                 metadataRefresh =
                     state.selected :: (state.conversations |> Map.keys |> Seq.toList)
                     |> List.distinct
@@ -1438,8 +1467,18 @@ module internal ClientNotifications =
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
         match next.panel with
-        | Some({ state = PanelState.Settings _ | PanelState.ModelPicker _ } as panel) ->
+        | Some({ state = PanelState.Settings _ | PanelState.ModelPicker _ | PanelState.SettingsDetail(SettingsDetail.Collection _,
+                                                                                                      _) } as panel) ->
             querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
+        | Some { state = PanelState.Status } ->
+            let id, next = requestId next
+            sendRequest RequestContext.Default (Request.HostStatus id) next
+        | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) } ->
+            let id, next = requestId next
+            sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
+        | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading name) } ->
+            let id, next = requestId next
+            sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
         | _ -> next, []
 
     let onShellFinished target id share result (state: ClientSnapshot) =

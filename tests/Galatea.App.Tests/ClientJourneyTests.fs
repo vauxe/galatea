@@ -220,7 +220,59 @@ let tests =
         "client journeys"
         [ testList
               "integration"
-              [ testCaseTask "Shift+Tab cycles Session mode and navigates the Alt+P picker"
+              [ testCaseTask
+                    "Profiles opens from slash commands and saves a multiline prompt with standard terminal keys"
+                <| fun () ->
+                    withClient (fun presentation reader writer _ _ cancellation ->
+                        task {
+                            presentation.Push "/profiles\r"
+                            let! requested = nextUserRequest reader writer cancellation
+
+                            let id =
+                                match requested with
+                                | Request.Profile(id, ProfileRequest.List) -> id
+                                | other -> failtestf "Expected profile list, got %A" other
+
+                            do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
+
+                            do! presentation.WaitForFocusedMetric("profiles:button:new", cancellation)
+                            presentation.Push "\r"
+                            do! presentation.WaitForFocusedMetric("profile-detail:entry:name", cancellation)
+                            presentation.Push "reviewer"
+                            do! presentation.TabToMetric("profile-detail:entry:system-prompt", cancellation)
+                            presentation.Push "first line\rsecond line"
+                            do! presentation.TabToMetric("profile-detail:button:save", cancellation)
+                            presentation.Push "\r"
+
+                            let! requested = nextUserRequest reader writer cancellation
+
+                            let id, saved =
+                                match requested with
+                                | Request.Profile(id, ProfileRequest.Save profile) -> id, profile
+                                | other -> failtestf "Expected profile save, got %A" other
+
+                            Expect.equal saved.name "reviewer" "name is entered through the real terminal editor"
+
+                            Expect.equal
+                                saved.system_prompt
+                                "first line\nsecond line"
+                                "plain Enter is a newline in profile prompts"
+
+                            do! send writer (Notification.Profile(id, ProfileReply.Saved saved)) cancellation
+                            do! presentation.TabToMetric("profile-detail:button:start", cancellation)
+                            presentation.Push "\r"
+                            do! presentation.WaitForFocusedRegion("composer", cancellation)
+                            presentation.Push "hello\r"
+                            let! requested = nextUserRequest reader writer cancellation
+
+                            match requested with
+                            | Request.Message { target = MessageTarget.Selector(selector, setup) } ->
+                                Expect.notEqual selector "main" "Start Session chooses a new selector"
+                                Expect.equal setup.profile (Some "reviewer") "draft creation sends the saved profile"
+                            | other -> failtestf "Expected a new Session message, got %A" other
+                        })
+
+                testCaseTask "Shift+Tab cycles Session mode and navigates the Alt+P picker"
                 <| fun () ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         task {
@@ -1411,6 +1463,171 @@ let tests =
                                 })
 
                     }
+                testCaseTask "a populated Profiles reply moves focus from Back to the list"
+                <| fun () ->
+                    withClient (fun presentation reader writer _ _ cancellation ->
+                        task {
+                            presentation.Push "/profiles\r"
+                            let! requested = nextUserRequest reader writer cancellation
+
+                            let id =
+                                match requested with
+                                | Request.Profile(id, ProfileRequest.List) -> id
+                                | other -> failtestf "Expected profile list, got %A" other
+
+                            do! presentation.TabToMetric("profiles:button:back", cancellation)
+                            do! send writer (Notification.Profile(id, ProfileReply.Listed [ "reviewer" ])) cancellation
+                            do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
+
+                            Expect.equal
+                                presentation.FocusedListItem
+                                (Some "reviewer")
+                                "the loaded profile is selected"
+                        })
+
+                testCaseTask "opening an empty MCP collection focuses Add"
+                <| fun () ->
+                    withClient (fun presentation reader writer _ _ cancellation ->
+                        task {
+                            presentation.Push "/config\r"
+                            let! requested = read reader cancellation
+
+                            match requested with
+                            | SettingsRequest(id, _) ->
+                                do! send writer (Notification.Settings(id, SettingsFixtures.defaults)) cancellation
+                            | other -> failtestf "Expected Config query, got %A" other
+
+                            do! presentation.WaitForFocusedMetric("settings:entry:settings-filter", cancellation)
+                            presentation.Push "MCP mounts"
+                            do! presentation.TabToMetric("settings:list:settings-fields", cancellation)
+                            presentation.Push "\r"
+                            do! presentation.WaitForFocusedMetric("settings-detail:button:add", cancellation)
+                            presentation.Push "\r"
+                            do! presentation.WaitForFocusedMetric("settings-detail:entry:prefix", cancellation)
+                        })
+
+                testCaseTask "moving a hook to the last row never transfers focus to Delete"
+                <| fun () ->
+                    withClient (fun presentation reader writer _ _ cancellation ->
+                        task {
+                            let hook name =
+                                { command = name
+                                  matcher = None
+                                  timeout_ms = None }
+
+                            let hooks =
+                                { DetailForms.emptyHooks with
+                                    stop = Some [ hook "first-hook"; hook "middle-hook"; hook "last-hook" ] }
+
+                            let defaults = SettingsFixtures.defaults
+
+                            let settings =
+                                { defaults with
+                                    config =
+                                        { defaults.config with
+                                            hooks = Some hooks } }
+
+                            presentation.Push "/config\r"
+                            let! requested = read reader cancellation
+
+                            match requested with
+                            | SettingsRequest(id, _) ->
+                                do! send writer (Notification.Settings(id, settings)) cancellation
+                            | other -> failtestf "Expected Config query, got %A" other
+
+                            do! presentation.WaitForFocusedMetric("settings:entry:settings-filter", cancellation)
+                            presentation.Push "Hooks · stop"
+                            do! presentation.TabToMetric("settings:list:settings-fields", cancellation)
+                            presentation.Push "\r"
+                            do! presentation.WaitForFocusedMetric("settings-detail:list", cancellation)
+                            presentation.Push "\u001b[B"
+
+                            do!
+                                eventually presentation cancellation "the middle hook is selected" (fun () ->
+                                    presentation.FocusedListItem = Some "middle-hook")
+
+                            do! presentation.TabToMetric("settings-detail:button:down", cancellation)
+                            presentation.Push "\r"
+                            let! requested = nextUserRequest reader writer cancellation
+
+                            let id = Request.id requested
+
+                            let moved =
+                                { hooks with
+                                    stop = Some [ hook "first-hook"; hook "last-hook"; hook "middle-hook" ] }
+
+                            Expect.equal
+                                requested
+                                (Request.Settings(
+                                    id,
+                                    SettingsRequest.Update(
+                                        settings.version,
+                                        [ ConfigurationSection.Hooks(Some moved) ]
+                                    )
+                                ))
+                                "the move places the selected hook last"
+
+                            let updated =
+                                { settings with
+                                    config =
+                                        { settings.config with
+                                            hooks = Some moved }
+                                    version = "moved" }
+
+                            do! send writer (Notification.Settings(id, updated)) cancellation
+                            do! presentation.WaitForFocusedMetric("settings-detail:list", cancellation)
+
+                            Expect.equal
+                                presentation.FocusedListItem
+                                (Some "middle-hook")
+                                "selection follows the moved hook"
+
+                            presentation.Push "\r"
+                            do! presentation.WaitForFocusedMetric("settings-detail:entry:command", cancellation)
+                        })
+
+                testCaseTask "session deletion remains cancellable after filtering out all rows"
+                <| fun () ->
+                    withClient (fun presentation reader writer _ _ cancellation ->
+                        task {
+                            presentation.Push "/resume\r"
+                            let! requested = nextUserRequest reader writer cancellation
+
+                            let session =
+                                { QueryResponseFixtures.snapshot "archive" with
+                                    state = SessionRunState.Closed }
+
+                            let entry =
+                                { snapshot = session
+                                  activity = ""
+                                  priority = 0L
+                                  last_activity = 0L }
+
+                            match requested with
+                            | Request.Sessions(id, _) ->
+                                do!
+                                    send
+                                        writer
+                                        (Notification.Sessions(id, { entries = [ entry ]; cursor = None }))
+                                        cancellation
+                            | other -> failtestf "Expected Sessions query, got %A" other
+
+                            do! presentation.TabToMetric("sessions:button:delete", cancellation)
+                            presentation.Push "\r"
+                            do! presentation.WaitForFocusedMetric("sessions:button:cancel-delete", cancellation)
+                            do! presentation.TabToMetric("sessions:entry:session-query", cancellation)
+                            presentation.Push "no matching sessions"
+                            do! presentation.WaitForEditorCursor("no matching sessions".Length, cancellation)
+
+                            do! presentation.TabToMetric("sessions:button:cancel-delete", cancellation)
+                            presentation.Push "\r"
+                            do! presentation.WaitForNoBounds("sessions:button:confirm-delete", cancellation)
+
+                            Expect.isFalse
+                                (presentation.ScreenContains "Permanently delete")
+                                "the filtered confirmation was cancelled"
+                        })
+
                 testCaseTask
                     "user-mode approval rejects bare digits and confirms via Down+Enter while ordinary questions support single-hand choice"
                 <| fun () ->
@@ -1803,6 +2020,7 @@ let tests =
                                     // Top-level Status: Ctrl+C closes back to composer.
                                     presentation.Push("\u0003")
                                     do! presentation.WaitForFocusedRegion("composer", cancellation)
+                                    do! presentation.WaitForNoBounds(statusTab, cancellation)
 
                                     Expect.isNone
                                         (presentation.Bounds "status:button:tab:status")

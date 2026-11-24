@@ -36,6 +36,19 @@ let capabilities session : CapabilityPage =
       entries = []
       cursor = None }
 
+let hostStatus: HostStatusSnapshot =
+    { instance = "test-host"
+      pid = 42
+      uptime_ms = 2000L
+      connected_clients = 1
+      db_bytes = 1000L
+      wal_bytes = 0L
+      sessions_dir_bytes = 0L
+      leaf_tasks_running = 0
+      leaf_tasks_pending = 0
+      leaf_tasks_limit = 4
+      sessions = [] }
+
 // Compact UI fixtures supply only the fields relevant to their interaction.
 // Complete snapshot fixtures retain missing synchronization fields for rejection tests.
 let private entryJson (data: JsonElement) =

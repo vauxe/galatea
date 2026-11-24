@@ -28,6 +28,9 @@ module TerminalLayout =
         | PanelKind.Item
         | PanelKind.Diagnostics
         | PanelKind.Settings
+        | PanelKind.SettingsDetail
+        | PanelKind.Profiles
+        | PanelKind.ProfileDetail
         | PanelKind.ModelPicker
         | PanelKind.PathPicker
         | PanelKind.Sessions

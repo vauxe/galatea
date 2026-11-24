@@ -258,17 +258,24 @@ type HistoryTarget =
     static member recordOnly record = { record = record; entry = None }
     static member displayed record entry = { record = record; entry = Some entry }
 
+[<RequireQualifiedAccess>]
+type SessionDeletion =
+    | Confirm of session: string * force: bool
+    | ForceSubtree of session: string
+
 type SessionBrowserState =
     { page: (string * SessionPage) option
       expandedSessions: Set<string>
       focusedSessionId: string option
-      attentionOnly: bool }
+      attentionOnly: bool
+      deletion: SessionDeletion option }
 
     static member Empty =
         { page = None
           expandedSessions = Set.empty
           focusedSessionId = None
-          attentionOnly = false }
+          attentionOnly = false
+          deletion = None }
 
 type ReferenceSearch =
     { id: string
@@ -293,13 +300,76 @@ module ItemInspectionState =
 [<RequireQualifiedAccess>]
 type ModelPickerAction =
     | StepEffort of int
-    | EditCustom
-    | Apply of string
+    | EditCustom of provider: string option
+    | ApplyProvider of provider: string option * model: string
+
+[<RequireQualifiedAccess>]
+type RuleGroup =
+    | Allow
+    | Ask
+    | Deny
+
+[<RequireQualifiedAccess>]
+type HookGroup =
+    | PreToolUse
+    | PostToolUse
+    | Stop
+
+[<RequireQualifiedAccess>]
+type SettingsCollection =
+    | Providers
+    | Mcp
+    | Hooks of HookGroup
+
+[<RequireQualifiedAccess>]
+type SettingsDetail =
+    | Collection of SettingsCollection
+    | Provider of original: string option
+    | Mount of index: int option
+    | Hook of group: HookGroup * index: int option
+    | Model of classifier: bool
+    | PermissionsMode
+    | Rules of RuleGroup
+    | Shell
+    | SessionProfile of names: string list
+    | Instructions
+    | SessionTools
+
+[<RequireQualifiedAccess>]
+type DetailAction =
+    | Open of SettingsDetail
+    | Save
+    | ClearModel
+    | RemoveProvider of string
+    | RemoveMount of int
+    | RemoveHook of HookGroup * int
+    | MoveHook of HookGroup * int * int
+    | SetSessionProfile of string option
+    | SetSessionPermission of SessionPermissionMode
+    | ToggleRawPrompt
+    | NewProfile
+    | OpenProfile of string
+    | ConfirmProfileDelete
+    | DeleteProfile
+    | StartProfile of browse: bool
+    | ConfirmSessionDelete of string
+    | DeleteSession
+    | CancelSessionDelete
+
+[<RequireQualifiedAccess>]
+type ProfileDetail =
+    | New
+    | Loading of name: string
+    | Edit of name: string
+    | ConfirmDelete of name: string
 
 [<RequireQualifiedAccess>]
 type PanelState =
     | Settings of SettingsSnapshot option * editing: (PanelField * string) option * refused: bool
-    | ModelPicker of SettingsSnapshot option * effort: string option
+    | ModelPicker of SettingsSnapshot option * effort: string option * customProvider: string option
+    | SettingsDetail of SettingsDetail * SettingsSnapshot option
+    | Profiles of string list
+    | ProfileDetail of ProfileDetail
     | PathPicker of PathPickerState
     | Reference of ReferenceSearch option
     | Search of HistoryPage option
@@ -321,6 +391,9 @@ type PanelState =
     member this.kind =
         match this with
         | PanelState.Settings _ -> PanelKind.Settings
+        | PanelState.SettingsDetail _ -> PanelKind.SettingsDetail
+        | PanelState.Profiles _ -> PanelKind.Profiles
+        | PanelState.ProfileDetail _ -> PanelKind.ProfileDetail
         | PanelState.ModelPicker _ -> PanelKind.ModelPicker
         | PanelState.PathPicker _ -> PanelKind.PathPicker
         | PanelState.Reference _ -> PanelKind.Reference
@@ -344,7 +417,10 @@ module PanelState =
     let create =
         function
         | PanelKind.Settings -> PanelState.Settings(None, None, false)
-        | PanelKind.ModelPicker -> PanelState.ModelPicker(None, None)
+        | PanelKind.Profiles -> PanelState.Profiles []
+        | PanelKind.SettingsDetail
+        | PanelKind.ProfileDetail -> invalidArg "kind" "A detail page requires a target."
+        | PanelKind.ModelPicker -> PanelState.ModelPicker(None, None, None)
         | PanelKind.PathPicker -> invalidArg "kind" "A path picker requires a setting target."
         | PanelKind.Reference -> PanelState.Reference None
         | PanelKind.Search -> PanelState.Search None
@@ -391,7 +467,8 @@ type ClientPanel =
     member this.settings =
         match this.state with
         | PanelState.Settings(settings, _, _)
-        | PanelState.ModelPicker(settings, _) -> settings
+        | PanelState.ModelPicker(settings, _, _)
+        | PanelState.SettingsDetail(_, settings) -> settings
         | _ -> None
 
     member this.settingField =
@@ -438,9 +515,12 @@ module ClientPanel =
         | PanelState.Settings(_, editing, refused) ->
             { panel with
                 state = PanelState.Settings(Some settings, editing, refused) }
-        | PanelState.ModelPicker(_, effort) ->
+        | PanelState.SettingsDetail(SettingsDetail.Collection _ as detail, _) ->
             { panel with
-                state = PanelState.ModelPicker(Some settings, effort) }
+                state = PanelState.SettingsDetail(detail, Some settings) }
+        | PanelState.ModelPicker(_, effort, customProvider) ->
+            { panel with
+                state = PanelState.ModelPicker(Some settings, effort, customProvider) }
         | _ -> panel
 
     let clearSettingEdit panel =
@@ -787,12 +867,18 @@ type QueuedMessage =
       origin: MessageOrigin }
 
 [<RequireQualifiedAccess>]
+type SettingsSaveDestination =
+    | Parent
+    | Collection of selection: string option
+
+[<RequireQualifiedAccess>]
 type RequestContext =
     | Message of MessageOrigin
     | PrepareRewind of editorVersion: int64 * text: string
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
     | SettingsRead of panel: PanelKind
+    | DetailSettingsSave of SettingsSaveDestination
     | InlineDefaultSave of scope: obj * field: PanelField * editorVersion: int64
     | Configuration
     | SessionMetadata
@@ -853,6 +939,7 @@ type Conversation =
       workdir: string
       gitBranchCache: (string * string option * string option) option
       gitBranchRequest: (string * string * string option) option
+      setup: SessionSetup
       providerChoice: BindingChoice
       modelChoice: BindingChoice
       effortChoice: BindingChoice
@@ -1061,6 +1148,7 @@ type ClientAction =
     | OpenModelSettings
     | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
+    | Detail of DetailAction
     | BrowseTools
     | SubmitInlineSetting
     | BrowseSetting of PanelField
@@ -1212,6 +1300,7 @@ type ClientSnapshot =
         presentationUpdates: Set<string>
         sessionInstance: string option
         host: HostSnapshot option
+        hostStatus: HostStatusSnapshot option
         sessions: Map<string, SessionSnapshot>
         /// Messages and tasks read for each Session ID; display items derive from them.
         records: Map<string, SessionRecords>
@@ -1425,7 +1514,8 @@ module internal ClientPanels =
             (fun panel ->
                 match panel.state with
                 | PanelState.Settings _
-                | PanelState.ModelPicker _ -> transform panel
+                | PanelState.ModelPicker _
+                | PanelState.SettingsDetail _ -> transform panel
                 | _ -> panel)
             state
 
@@ -1434,7 +1524,9 @@ module internal ClientPanels =
         || List.exists (fst >> predicate) state.coveredPanels
 
     let matchesRequest (pending: PendingRequest) id (panel: ClientPanel) =
-        panel.owner = pending.target && panel.request = Some id
+        pending.panelScope = Some panel.scope
+        && panel.owner = pending.target
+        && panel.request = Some id
 
     let reply pending id transform state =
         map
@@ -1467,6 +1559,9 @@ module ClientCommands =
           { name = "config"
             purpose = "Edit settings"
             action = ClientAction.OpenPanel PanelKind.Settings }
+          { name = "profiles"
+            purpose = "Manage session profiles"
+            action = ClientAction.OpenPanel PanelKind.Profiles }
           { name = "tools"
             purpose = "Manage allowed tools"
             action = ClientAction.OpenPanel PanelKind.Tools }

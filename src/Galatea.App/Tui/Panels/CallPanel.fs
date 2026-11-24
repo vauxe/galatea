@@ -17,11 +17,13 @@ module internal CallPanel =
             view.session
             |> Option.bind (fun session -> ClientState.call session selectedCall state)
 
+        let resolvedCall = call |> Option.map _.call
+
         let retained =
             view.items
             |> Map.toList
             |> List.map snd
-            |> List.filter (fun item -> item.call = Some selectedCall)
+            |> List.filter (fun item -> item.call = Some selectedCall || (item.call.IsSome && item.call = resolvedCall))
 
         let blocked = call |> Option.exists _.awaitingApproval
 
@@ -63,7 +65,14 @@ module internal CallPanel =
           yield (renderSectionHeader frame "Details")
 
           let facts =
-              [ match call |> Option.bind _.problem with
+              [ match
+                    call
+                    |> Option.bind _.arguments
+                    |> Option.orElseWith (fun () -> retained |> List.tryPick _.arguments)
+                with
+                | Some arguments -> yield "Arguments: " + arguments
+                | None -> ()
+                match call |> Option.bind _.problem with
                 | Some problem -> yield "Problem: " + problem
                 | None -> ()
                 yield "Result: " + (call |> Option.bind _.result |> Option.defaultValue "Unavailable") ]

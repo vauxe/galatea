@@ -583,8 +583,10 @@ let private unitTests =
 
                   let ready, _ = act (ClientAction.ModelPicker(ModelPickerAction.StepEffort 1)) picker
 
+                  let provider = ClientState.modelPickerProvider ready.panel.Value ready
+
                   let applied, effects =
-                      act (ClientAction.ModelPicker(ModelPickerAction.Apply " custom ")) ready
+                      act (ClientAction.ModelPicker(ModelPickerAction.ApplyProvider(provider, " custom "))) ready
 
                   let draft = ClientState.conversation applied
 
@@ -607,7 +609,7 @@ let private unitTests =
           <| fun () ->
               task {
                   let state = configurationTab None
-                  let width, height = 100, 35
+                  let width, height = 100, 47
                   let device = TestTerminalDevice(width, height)
                   let actions = Channel.CreateUnbounded<ClientAction>()
 
@@ -697,9 +699,17 @@ let private unitTests =
                                   device.Push(click + down + down)
                                   do! expectSelection (PanelField.Session SettingField.ReasoningEffort)
 
-                                  device.Push(String.replicate 3 down + "\u001b[C")
+                                  device.Push(String.replicate 7 down + "\u001b[C")
                                   do! expectSelection (PanelField.Session SettingField.Workdir)
                                   do! expectSelection lastSession
+
+                                  for key in
+                                      [ "session-permission-mode"
+                                        "session-profile"
+                                        "session-raw-prompt"
+                                        "session-instructions" ] do
+                                      do! expectSelection (PanelField.Detail key)
+
                                   do! expectSelection provider
                                   do! expectAction (ClientAction.StepSetting(provider, 1))
 
@@ -722,13 +732,31 @@ let private unitTests =
 
                                   do! activate "Provider" provider
 
-                                  device.Push(up + String.replicate 7 down + "\u001b[D")
-                                  do! expectSelection lastSession
+                                  let details =
+                                      [ "providers"
+                                        "default-model"
+                                        "classifier-model"
+                                        "global-permission-mode"
+                                        "permissions-allow"
+                                        "permissions-ask"
+                                        "permissions-deny"
+                                        "shell-pass-env"
+                                        "mcp"
+                                        "hooks-pre_tool_use"
+                                        "hooks-post_tool_use"
+                                        "hooks-stop" ]
+
+                                  device.Push(up + String.replicate (7 + details.Length) down + "\u001b[D")
+                                  do! expectSelection (PanelField.Detail "session-instructions")
                                   do! expectSelection provider
                                   do! expectSelection (PanelField.Default SettingField.Model)
                                   do! expectSelection (PanelField.Default SettingField.ReasoningEffort)
                                   do! expectSelection (PanelField.Default SettingField.KeyEnvironment)
                                   do! expectSelection (PanelField.Default SettingField.BaseUrl)
+
+                                  for key in details do
+                                      do! expectSelection (PanelField.Detail key)
+
                                   do! expectSelection (PanelField.Avatar AvatarSettingField.Model)
                                   do! expectSelection display
                                   do! expectAction (ClientAction.StepSetting(display, -1))

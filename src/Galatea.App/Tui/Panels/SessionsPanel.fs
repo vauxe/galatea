@@ -147,6 +147,12 @@ module internal SessionsPanel =
                                 ClientAction.AppendToComposer(parent, "Regarding child Session " + child + ": ") ])
               | _ -> ()
 
+              for id in Option.toList focusedSessionId do
+                  if values |> List.exists (fun row -> row.id = id) then
+                      yield
+                          button (PanelButton.Detail "delete") "Delete" (fun () ->
+                              dispatch (ClientAction.Detail(DetailAction.ConfirmSessionDelete id)))
+
               for cursor in Option.toList cursor do
                   yield
                       button PanelButton.MoreSessions "Load more" (fun () ->
@@ -198,7 +204,37 @@ module internal SessionsPanel =
                   focusedSessionId
                   (ClientState.sessionSearchCursor panel browser)
 
-          let actions = buttons footerButtons
+          let actions =
+              match browser.deletion with
+              | None -> buttons footerButtons
+              | Some deletion ->
+                  let id, label, warning =
+                      match deletion with
+                      | SessionDeletion.Confirm(id, false) ->
+                          id, "Delete session", "Permanently delete this session, its history, and its descendants?"
+                      | SessionDeletion.Confirm(id, true) ->
+                          id,
+                          "Force delete",
+                          "Stop this open session and permanently delete it, its history, and its descendants?"
+                      | SessionDeletion.ForceSubtree id ->
+                          id,
+                          "Force delete subtree",
+                          "Stop the active descendants and permanently delete this entire subtree?"
+
+                  let name =
+                      state.sessions.TryFind id
+                      |> Option.orElseWith (fun () -> panel.sessionRows.TryFind id |> Option.map _.snapshot)
+                      |> Option.map SessionDisplay.snapshot
+                      |> Option.defaultValue id
+
+                  Ui.vertical
+                      [ mutedNote frame (name + " · " + warning)
+                        buttons
+                            [ renderButton frame (PanelButton.Detail "confirm-delete") label (fun () ->
+                                  dispatch (ClientAction.Detail DetailAction.DeleteSession))
+                              renderButton frame (PanelButton.Detail "cancel-delete") "Cancel" (fun () ->
+                                  dispatch (ClientAction.Detail DetailAction.CancelSessionDelete)) ] ]
+
           let hint = renderMenuHint frame "↑↓ chats · Enter search or open · Esc back"
 
           let usedRows =
@@ -229,7 +265,7 @@ module internal SessionsPanel =
 
           yield renderSessionList frame displayedValues focusedIndex sessionListHeight focusedSessionId
 
-          if not footerButtons.IsEmpty then
+          if browser.deletion.IsSome || not footerButtons.IsEmpty then
               yield actions
 
           yield hint ]

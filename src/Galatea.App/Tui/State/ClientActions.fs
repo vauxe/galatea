@@ -72,8 +72,9 @@ module internal ClientActions =
     let actSearchSessions cursor (state: ClientSnapshot) =
         match state.panel with
         | Some({ state = PanelState.Sessions browser } as panel) when
-            cursor
-            |> Option.forall (fun value -> sessionSearchCursor panel browser = Some value)
+            browser.deletion.IsNone
+            && (cursor
+                |> Option.forall (fun value -> sessionSearchCursor panel browser = Some value))
             ->
             actQuerySessions
                 { sessionQuery panel with
@@ -231,6 +232,12 @@ module internal ClientActions =
             | PanelKind.ModelPicker when next.connected ->
                 let request = SettingsRequest.Get None
                 querySettings (RequestContext.SettingsRead panel.name) request next
+            | PanelKind.Status when next.connected ->
+                let id, next = requestId next
+                sendRequest RequestContext.Default (Request.HostStatus id) next
+            | PanelKind.Profiles when next.connected ->
+                let id, next = requestId next
+                sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
             | PanelKind.Rewind -> history false next.selected None None next
             | PanelKind.Tools ->
                 let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
@@ -239,7 +246,7 @@ module internal ClientActions =
             | _ -> next, []
 
     let actOpenPanel name state =
-        if name = PanelKind.PathPicker then
+        if List.contains name [ PanelKind.PathPicker; PanelKind.SettingsDetail; PanelKind.ProfileDetail ] then
             state, []
         else
             let state =
@@ -251,7 +258,7 @@ module internal ClientActions =
             openPanel ClientPanels.openPanel name state
 
     let actSwitchPanel name state =
-        if name = PanelKind.PathPicker then
+        if List.contains name [ PanelKind.PathPicker; PanelKind.SettingsDetail; PanelKind.ProfileDetail ] then
             state, []
         else
             openPanel ClientPanels.switch name state
@@ -825,21 +832,15 @@ module internal ClientActions =
 
     let actCyclePermissionMode (state: ClientSnapshot) =
         // Bypass is never reached by cycling; only configuration or an explicit bind selects it.
-        let next =
-            match ClientState.selectedSession state |> Option.map _.binding.permission_mode with
-            | Some SessionPermissionMode.Auto
-            | None -> SessionPermissionMode.Ask
-            | Some SessionPermissionMode.Ask
-            | Some SessionPermissionMode.Bypass -> SessionPermissionMode.Auto
+        let mode = permissionMode None state
 
-        actSessionControl
-            (fun session ->
-                ControlRequest.Bind(
-                    session,
-                    { BindingRequest.empty with
-                        permission_mode = Some next }
-                ))
-            state
+        let next =
+            if mode = "auto" then
+                SessionPermissionMode.Ask
+            else
+                SessionPermissionMode.Auto
+
+        ClientDetails.sessionPermission next state
 
     let actStopAgent (state: ClientSnapshot) =
         if (conversation state).session.IsSome && hasPendingCancel state.selected state then
@@ -867,6 +868,21 @@ module internal ClientActions =
                     interaction =
                         { state.interaction with
                             omniPalette = None } },
+                []
+            )
+        | None,
+          Some { state = PanelState.Sessions { deletion = Some _ }
+                 request = None } -> Some(ClientDetails.act DetailAction.CancelSessionDelete state)
+        | None,
+          Some { state = PanelState.ProfileDetail(ProfileDetail.ConfirmDelete name)
+                 request = None } ->
+            Some(
+                ClientPanels.update
+                    (fun panel ->
+                        { panel with
+                            state = PanelState.ProfileDetail(ProfileDetail.Edit name)
+                            notice = None })
+                    state,
                 []
             )
         | None, Some currentPanel ->

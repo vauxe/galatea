@@ -113,7 +113,11 @@ let tests =
 
                     Expect.equal accepted.selected draft.selected "the highlighted New session command did not run"
                     Expect.equal (ClientState.composerEditor accepted).Text "" "acceptance clears the slash"
-                    Expect.isEmpty effects "Status sends no request"
+
+                    match effects with
+                    | [ ClientEffect.Send(Request.HostStatus id) ] ->
+                        Expect.equal (accepted.panel |> Option.bind _.request) (Some id) "Status owns its host query"
+                    | other -> failtestf "Expected a host status query, got %A" other
 
                 testCase "composer Enter accepts a slash command using a repeatable conversation identity"
                 <| fun () ->

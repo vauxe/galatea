@@ -42,6 +42,7 @@
     <Compile Include="MockProviderServer.fs" />
     <Compile Include="HostProcessTests.fs" />
     <Compile Include="ClientSettingsTests.fs" />
+    <Compile Include="ClientDetailTests.fs" />
     <Compile Include="ClientPreferencesTests.fs" />
     <Compile Include="TerminalInputTests.fs" />
     <Compile Include="TerminalKeysTests.fs" />

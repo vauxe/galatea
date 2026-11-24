@@ -178,6 +178,93 @@ module internal SettingsPanel =
 
           yield renderMenuHint frame hint ]
 
+    let private actionRow key label value activate =
+        { field = PanelField.Detail key
+          label = label
+          value = plain value
+          display = value
+          activate = activate
+          canStep = false }
+
+    let private detailRow frame key label value detail =
+        actionRow key label value (fun () -> renderDispatch frame (ClientAction.Detail(DetailAction.Open detail)))
+
+    let private globalDetails frame (settings: SettingsSnapshot option) =
+        let config = settings |> Option.map _.config
+
+        let count collection =
+            collection
+            |> Option.map (List.length >> sprintf "%d")
+            |> Option.defaultValue "0"
+
+        let modelSummary missing (model: ModelDto option) =
+            model
+            |> Option.map (fun dto -> dto.provider + "/" + dto.model)
+            |> Option.defaultValue missing
+
+        [ detailRow
+              frame
+              "providers"
+              "Providers"
+              (config
+               |> Option.map (DetailForms.providers >> Map.count >> string<int>)
+               |> Option.defaultValue "0")
+              (SettingsDetail.Collection SettingsCollection.Providers)
+          detailRow
+              frame
+              "default-model"
+              "Default model details"
+              (config |> Option.bind _.model |> modelSummary "Unset")
+              (SettingsDetail.Model false)
+          detailRow
+              frame
+              "classifier-model"
+              "Classifier model"
+              (config |> Option.bind _.classifier_model |> modelSummary "Same as Session")
+              (SettingsDetail.Model true)
+          let permissions = config |> Option.bind _.permissions
+
+          detailRow
+              frame
+              "global-permission-mode"
+              "Default permission mode"
+              (permissions |> Option.bind _.mode |> Option.defaultValue "auto")
+              SettingsDetail.PermissionsMode
+
+          for group in [ RuleGroup.Allow; RuleGroup.Ask; RuleGroup.Deny ] do
+              let key = DetailForms.ruleKey group
+
+              detailRow
+                  frame
+                  ("permissions-" + key)
+                  ("Permissions · " + key)
+                  (permissions |> Option.bind (DetailForms.rules group) |> count)
+                  (SettingsDetail.Rules group)
+
+          detailRow
+              frame
+              "shell-pass-env"
+              "Shell · pass_env"
+              (config |> Option.bind _.shell |> Option.bind _.pass_env |> count)
+              SettingsDetail.Shell
+
+          detailRow
+              frame
+              "mcp"
+              "MCP mounts"
+              (config |> Option.bind _.mcp |> count)
+              (SettingsDetail.Collection SettingsCollection.Mcp)
+
+          for group in [ HookGroup.PreToolUse; HookGroup.PostToolUse; HookGroup.Stop ] do
+              let key = DetailForms.hookKey group
+
+              detailRow
+                  frame
+                  ("hooks-" + key)
+                  ("Hooks · " + key)
+                  (config |> Option.bind _.hooks |> Option.bind (DetailForms.hooks group) |> count)
+                  (SettingsDetail.Collection(SettingsCollection.Hooks group)) ]
+
     let private conversationGroups (frame: PanelRenderFrame) (settings: SettingsSnapshot option) =
         let state = frame.state
         let view = ClientState.conversation state
@@ -226,7 +313,17 @@ module internal SettingsPanel =
                       | [ first; second ] -> first + ", " + second
                       | tools -> sprintf "%d selected" tools.Length
 
-              yield row (PanelField.Session SettingField.Tools) "Allowed tools" "" tools false
+              match current with
+              | None when view.session.IsNone ->
+                  yield
+                      { detailRow
+                            frame
+                            "draft-tools"
+                            "Allowed tools"
+                            (DetailForms.toolsLabel view.setup.tools)
+                            SettingsDetail.SessionTools with
+                          field = PanelField.Session SettingField.Tools }
+              | _ -> yield row (PanelField.Session SettingField.Tools) "Allowed tools" "" tools false
 
               if not (SettingFields.providerChoices settings).IsEmpty then
                   let provider = defaultArg view.provider ""
@@ -271,7 +368,68 @@ module internal SettingsPanel =
                                       (ClientAction.VisitSession(
                                           session.root,
                                           SessionDestination.Panel PanelKind.Settings
-                                      )) } ]
+                                      )) }
+
+              let modeKey = ClientState.permissionMode settings state
+
+              let next =
+                  match modeKey with
+                  | "auto" -> SessionPermissionMode.Ask
+                  | "ask" -> SessionPermissionMode.Bypass
+                  | _ -> SessionPermissionMode.Auto
+
+              yield
+                  actionRow "session-permission-mode" "Permission mode" modeKey (fun () ->
+                      renderDispatch frame (ClientAction.Detail(DetailAction.SetSessionPermission next)))
+
+              if view.session.IsNone then
+                  yield
+                      detailRow
+                          frame
+                          "session-profile"
+                          "Profile"
+                          (defaultArg view.setup.profile "None")
+                          (SettingsDetail.SessionProfile [])
+
+                  let raw =
+                      view.setup.raw_prompt
+                      |> Option.map (fun enabled -> if enabled then "true" else "false")
+                      |> Option.defaultValue (
+                          if view.setup.profile.IsSome then
+                              "From profile"
+                          else
+                              "false"
+                      )
+
+                  yield
+                      actionRow "session-raw-prompt" "Raw prompt" raw (fun () ->
+                          renderDispatch frame (ClientAction.Detail DetailAction.ToggleRawPrompt))
+
+                  let instructions =
+                      view.setup.instructions
+                      |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
+                      |> Option.defaultValue "None"
+
+                  yield detailRow frame "session-instructions" "Instructions" instructions SettingsDetail.Instructions
+              else
+                  yield
+                      actionRow
+                          "session-profile"
+                          "Profile"
+                          (current |> Option.bind _.profile |> Option.defaultValue "None")
+                          ignore
+
+                  let raw =
+                      view.setup.raw_prompt
+                      |> Option.map (fun enabled -> if enabled then "true" else "false")
+
+                  let instructions =
+                      view.setup.instructions |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
+
+                  yield actionRow "session-raw-prompt" "Raw prompt" (defaultArg raw "Set at creation") ignore
+
+                  yield
+                      actionRow "session-instructions" "Instructions" (defaultArg instructions "Set at creation") ignore ]
 
         let globalRows =
             let saved = settings |> Option.bind _.saved
@@ -299,7 +457,7 @@ module internal SettingsPanel =
                   let key = PanelField.Default field
                   yield row key field.label raw display (not (SettingFields.choices settings key).IsEmpty) ]
 
-        [ "Session", sessionRows; "Global", globalRows ]
+        [ "Session", sessionRows; "Global", globalRows @ globalDetails frame settings ]
 
     let private avatarGroup (frame: PanelRenderFrame) =
         let options = frame.state.preferences.avatar

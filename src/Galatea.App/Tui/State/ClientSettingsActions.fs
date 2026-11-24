@@ -369,10 +369,90 @@ module internal ClientSettingsActions =
 
     let actModelPicker action (state: ClientSnapshot) =
         match state.panel with
-        | Some({ state = PanelState.ModelPicker(settings, selection) } as panel) ->
+        | Some({ state = PanelState.ModelPicker(settings, selection, customProvider) } as panel) ->
             let activeModel, activeEffort = modelPickerBinding panel state
+            let activeProvider = modelPickerProvider panel state
             let effort = selection |> Option.defaultValue (defaultArg activeEffort "")
             let optional value = if value = "" then None else Some value
+
+            let apply provider (model: string) =
+                let model = model.Trim()
+                let view = conversation state
+
+                if model = "" then
+                    reportValidation ClientOperation.Binding "Enter a model ID." state
+                else
+                    let changedEffort =
+                        if provider <> activeProvider || selection.IsSome then
+                            Some(optional effort)
+                        else
+                            None
+
+                    let next, effects =
+                        match view.session with
+                        | Some _ ->
+                            let binding =
+                                { BindingRequest.empty with
+                                    provider = if provider <> activeProvider then provider else None
+                                    model = Some model
+                                    reasoning_effort = changedEffort }
+
+                            sendControl (fun session -> ControlRequest.Bind(session, binding)) state
+                        | None ->
+                            change
+                                state.selected
+                                (fun view ->
+                                    { view with
+                                        providerChoice = view.providerChoice.choose provider
+                                        modelChoice = BindingChoice.Explicit model
+                                        effortChoice =
+                                            match changedEffort with
+                                            | Some(Some value) -> BindingChoice.Explicit value
+                                            | Some None -> BindingChoice.Inherited None
+                                            | None -> view.effortChoice })
+                                state,
+                            []
+
+                    if view.session.IsSome && effects.IsEmpty then
+                        next, effects
+                    else
+                        let next, saveEffects =
+                            match modelPickerSettings panel state, provider with
+                            | Some snapshot, Some provider when
+                                next.connected && snapshot.version <> "" && not (savingDefaults next)
+                                ->
+                                let initial = snapshot.config.model
+
+                                let saved =
+                                    initial
+                                    |> Option.filter (fun model -> model.provider = provider)
+                                    |> Option.defaultValue
+                                        { provider = provider
+                                          model = model
+                                          reasoning_effort = None
+                                          max_tokens = None
+                                          context_window = None }
+
+                                let replacement =
+                                    Some
+                                        { saved with
+                                            model = model
+                                            reasoning_effort = optional effort }
+
+                                if initial = replacement then
+                                    next, []
+                                else
+                                    querySettings
+                                        RequestContext.Default
+                                        (SettingsRequest.Update(
+                                            snapshot.version,
+                                            [ ConfigurationSection.Model replacement ]
+                                        ))
+                                        next
+                            | _ -> next, []
+
+                        let closed, closeEffects = closePanel next
+                        closed, effects @ saveEffects @ closeEffects
 
             match action with
             | ModelPickerAction.StepEffort delta ->
@@ -383,55 +463,29 @@ module internal ClientSettingsActions =
                     ClientPanels.update
                         (fun panel ->
                             { panel with
-                                state = PanelState.ModelPicker(settings, Some value) })
+                                state = PanelState.ModelPicker(settings, Some value, customProvider) })
                         state,
                     []
                 | None -> state, []
-            | ModelPickerAction.EditCustom ->
-                let editor =
-                    ClientEditors.pageEditor panel PanelField.CustomModel (defaultArg activeModel "")
-
-                ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetField(PanelField.CustomModel, editor)) state,
-                []
-            | ModelPickerAction.Apply model ->
-                let model = model.Trim()
-
-                if model = "" then
-                    reportValidation ClientOperation.Binding "Enter a model ID." state
-                else
-                    let changedEffort =
-                        selection
-                        |> Option.filter ((<>) (defaultArg activeEffort ""))
-                        |> Option.map optional
-
-                    let next, effects = setBinding None (Some model) changedEffort state
-
-                    if (conversation state).session.IsSome && effects.IsEmpty then
-                        next, effects
+            | ModelPickerAction.EditCustom provider ->
+                let value =
+                    if provider = activeProvider then
+                        defaultArg activeModel ""
                     else
-                        let next, saveEffects =
-                            match modelPickerSettings panel state with
-                            | Some snapshot when next.connected && snapshot.version <> "" && not (savingDefaults next) ->
-                                let effectiveProvider = (conversation state).provider
-                                let currentProvider = snapshot.saved |> Option.map _.provider
+                        ""
 
-                                let edits =
-                                    [ if effectiveProvider.IsSome && effectiveProvider <> currentProvider then
-                                          SettingEdit.Provider effectiveProvider
-                                      SettingEdit.Model(Some model)
-                                      SettingEdit.ReasoningEffort(optional effort) ]
+                let editor = Galatea.Terminal.TextEditor value
 
-                                match SettingFields.patch snapshot edits with
-                                | Ok(_ :: _ as sections) ->
-                                    querySettings
-                                        RequestContext.Default
-                                        (SettingsRequest.Update(snapshot.version, sections))
-                                        next
-                                | _ -> next, []
-                            | _ -> next, []
+                let next =
+                    ClientPanels.update
+                        (fun panel ->
+                            { panel with
+                                state = PanelState.ModelPicker(settings, selection, provider) })
+                        state
 
-                        let closed, closeEffects = closePanel next
-                        closed, effects @ saveEffects @ closeEffects
+                ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetField(PanelField.CustomModel, editor)) next,
+                []
+            | ModelPickerAction.ApplyProvider(provider, model) -> apply provider model
         | _ -> state, []
 
     let actToggleTool tool (state: ClientSnapshot) =

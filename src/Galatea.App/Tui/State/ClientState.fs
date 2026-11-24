@@ -99,6 +99,7 @@ module internal ClientState =
           presentationUpdates = Set.singleton selector
           sessionInstance = None
           host = None
+          hostStatus = None
           sessions = Map.empty
           records = Map.empty
           pending = Map.empty
@@ -136,6 +137,21 @@ module internal ClientState =
             effortChoice = BindingChoice.Inherited effort }
 
     let conversation state = state.conversations[state.selected]
+
+    let permissionMode settings (state: ClientSnapshot) =
+        let defaults = settings |> Option.orElse state.conversationDefaults
+        let view = conversation state
+
+        let current =
+            view.session
+            |> Option.bind state.sessions.TryFind
+            |> Option.map _.binding.permission_mode
+            |> Option.orElse view.setup.permission_mode
+
+        current
+        |> Option.map _.key
+        |> Option.orElseWith (fun () -> defaults |> Option.bind _.config.permissions |> Option.bind _.mode)
+        |> Option.defaultValue "auto"
 
     let desiredSubscription state =
         (conversation state).session
@@ -177,6 +193,10 @@ module internal ClientState =
     let modelPickerSettings (panel: ClientPanel) (state: ClientSnapshot) =
         panel.settings |> Option.orElse state.conversationDefaults
 
+    let modelPickerProvider panel state =
+        (conversation state).provider
+        |> Option.orElseWith (fun () -> modelPickerSettings panel state |> Option.bind _.saved |> Option.map _.provider)
+
     let modelPickerBinding (panel: ClientPanel) (state: ClientSnapshot) =
         let view = conversation state
         let settings = modelPickerSettings panel state
@@ -216,11 +236,18 @@ module internal ClientState =
         |> Option.orElseWith (fun () ->
             state.records.TryFind session
             |> Option.bind (fun records ->
-                records.tasks
-                |> Map.values
-                |> Seq.filter (fun task -> task.state.settled)
-                |> Seq.map (SessionRecords.call records)
-                |> Seq.tryFind (fun call -> call.call = id)
+                let task =
+                    if id.StartsWith("task/", StringComparison.Ordinal) then
+                        records.tasks.TryFind(id.Substring 5)
+                        |> Option.map (SessionRecords.call records)
+                    else
+                        records.tasks
+                        |> Map.values
+                        |> Seq.filter (fun task -> task.state.settled)
+                        |> Seq.map (SessionRecords.call records)
+                        |> Seq.tryFind (fun call -> call.call = id)
+
+                task
                 |> Option.orElseWith (fun () ->
                     SessionRecords.chain records
                     |> List.tryPick (fun message ->
@@ -446,6 +473,8 @@ module internal ClientState =
     let sendRequest context request (state: ClientSnapshot) =
         let view =
             match request, context with
+            | Request.Settings(_, SettingsRequest.Update _), RequestContext.DetailSettingsSave _ ->
+                state.panel |> Option.map _.scope
             | Request.Settings(_, SettingsRequest.Update _), _
             | _, RequestContext.Configuration -> None
             | _ -> (state.panel |> Option.map _.scope)
@@ -720,6 +749,9 @@ module internal ClientState =
             | ClientEvent.Received(Notification.History(id, _))
             | ClientEvent.Received(Notification.Sessions(id, _))
             | ClientEvent.Received(Notification.Capabilities(id, _))
+            | ClientEvent.Received(Notification.Profile(id, _))
+            | ClientEvent.Received(Notification.HostStatus(id, _))
+            | ClientEvent.Received(Notification.Deleted(id, _, _))
             | ClientEvent.Received(Notification.Renamed(id, _)) ->
                 match state.pending.TryFind id with
                 | Some pending when pending.current ->
@@ -779,6 +811,27 @@ module internal ClientState =
 
         let id, next = requestId state
         sendRequest RequestContext.Configuration (Request.Settings(id, SettingsRequest.Get directory)) next
+
+    let startProfile profile workdir (state: ClientSnapshot) =
+        let id, next = requestId state
+
+        { next with
+            selected = id
+            feedback =
+                { next.feedback with
+                    transient = None
+                    actionOwner = None }
+            conversations =
+                next.conversations.Add(
+                    id,
+                    { draft next workdir with
+                        setup =
+                            { SessionSetup.empty with
+                                profile = Some profile } }
+                )
+            presentationUpdates = Set.add id next.presentationUpdates }
+        |> ClientPanels.showConversation
+        |> queryConfiguration
 
     let sendControlRequest control (state: ClientSnapshot) =
         let operation =

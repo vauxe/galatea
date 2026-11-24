@@ -161,7 +161,7 @@ Each model section requires a configured `provider` name and a nonblank `model` 
 
 `model` supplies the default main binding for new Sessions. `classifier_model` supplies the review model for subsequent [Auto permission decisions](agent.md#decision-order-and-modes). Omitting it uses the Session's main model and the provider's default reasoning effort. The host stores each Session's resolved main binding and permission mode. Explicitly binding a provider resolves its current definition. Changing other Session fields keeps the stored provider definition.
 
-`/config` lets you select a named provider for the Session or for Global defaults. The four stock choices can create provider definitions as needed. Edit context limits and the classifier in `config.json` or through the [settings protocol](client.md#settings).
+`/config` lets you select a named provider for the Session or for Global defaults. Its provider details edit named definitions, and its model and classifier details set context and output limits. These forms use the [settings protocol](client.md#settings).
 
 The host publishes provider, model, classifier, permission, shell, and hook changes after validating a settings write. Manual file edits are reloaded on a settings read or write, new Session creation, or an explicit provider bind. An invalid file refuses that operation. The running host keeps its last valid snapshot. MCP mounts and installed Skills initialize at startup.
 

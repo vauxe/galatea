@@ -5,24 +5,25 @@ open Galatea.Terminal
 open PanelControls
 
 module internal ModelPickerPanel =
-    let view (frame: PanelRenderFrame) selection =
+    let view (frame: PanelRenderFrame) selection customProvider =
         let panel = frame.panel
         let activeModel, activeEffort = ClientState.modelPickerBinding panel frame.state
         let settings = ClientState.modelPickerSettings panel frame.state
-
-        let provider =
-            (ClientState.conversation frame.state).provider
-            |> Option.orElseWith (fun () -> settings |> Option.bind _.saved |> Option.map _.provider)
-
-        let models = SettingFields.modelChoicesFor provider settings
+        let activeProvider = ClientState.modelPickerProvider panel frame.state
         let effort = selection |> Option.defaultValue (defaultArg activeEffort "")
         let editing = panel.settingField = Some PanelField.CustomModel
 
         let act action =
             renderDispatch frame (ClientAction.ModelPicker action)
 
-        let customKey = "custom"
-        let modelKey model = "model:" + model
+        let providers =
+            match SettingFields.providerChoices settings with
+            | [] -> [ activeProvider ]
+            | names -> List.map Some names
+
+        let identity provider suffix = defaultArg provider "" + ":" + suffix
+        let customKey provider = identity provider "custom"
+        let modelKey provider model = identity provider ("model:" + model)
 
         let listKey =
             { panel = panel.name
@@ -35,10 +36,10 @@ module internal ModelPickerPanel =
                 let selected =
                     activeModel
                     |> Option.map (fun model ->
-                        if List.contains model models then
-                            modelKey model
+                        if SettingFields.modelChoicesFor activeProvider settings |> List.contains model then
+                            modelKey activeProvider model
                         else
-                            customKey)
+                            customKey activeProvider)
 
                 { frame with
                     panel =
@@ -48,18 +49,29 @@ module internal ModelPickerPanel =
                                 |> Option.map (fun key -> panel.listSelections.Add(listKey, key))
                                 |> Option.defaultValue panel.listSelections } }
 
-        let rows =
-            [ for index, model in List.indexed models do
-                  let marker = if Some model = activeModel then " · ✓" else ""
+        let groups =
+            [ for provider in providers do
+                  let models = SettingFields.modelChoicesFor provider settings
 
-                  yield
-                      modelKey model,
-                      sprintf "%d. %s%s" (index + 1) model marker,
-                      fun () -> act (ModelPickerAction.Apply model)
-              yield customKey, "Custom model…", fun () -> act ModelPickerAction.EditCustom ]
+                  defaultArg provider "Current provider",
+                  [ for index, model in List.indexed models do
+                        let marker =
+                            if provider = activeProvider && Some model = activeModel then
+                                " · ✓"
+                            else
+                                ""
+
+                        modelKey provider model,
+                        (sprintf "%d. %s%s" (index + 1) model marker, plain ""),
+                        fun () -> act (ModelPickerAction.ApplyProvider(provider, model))
+                    customKey provider,
+                    ("Custom model…", plain ""),
+                    fun () -> act (ModelPickerAction.EditCustom provider) ] ]
 
         let modelList =
-            renderList frame rows
+            groups
+            |> flattenMenuGroups
+            |> renderGroupedMenuList frame PanelListSlot.Main id
             |> Ui.bind (fun bindings ->
                 TerminalKeys.bindPress bindings (KeyPress.Of Key.Left) (fun () ->
                     act (ModelPickerAction.StepEffort -1))
@@ -77,6 +89,6 @@ module internal ModelPickerPanel =
 
               yield
                   renderPageEntryAccept frame "Custom model ID" PanelField.CustomModel "" (fun () ->
-                      act (ModelPickerAction.Apply custom))
+                      act (ModelPickerAction.ApplyProvider(customProvider, custom)))
 
           yield renderMenuHint frame "↑↓ model · ←→ effort · Enter apply · Esc cancel" ]

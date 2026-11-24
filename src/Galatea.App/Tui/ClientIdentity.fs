@@ -4,6 +4,9 @@ namespace Galatea.Tui
 [<RequireQualifiedAccess>]
 type PanelKind =
     | Settings
+    | SettingsDetail
+    | Profiles
+    | ProfileDetail
     | ModelPicker
     | PathPicker
     | Reference
@@ -26,6 +29,9 @@ type PanelKind =
     member this.key =
         match this with
         | PanelKind.Settings -> "settings"
+        | PanelKind.SettingsDetail -> "settings-detail"
+        | PanelKind.Profiles -> "profiles"
+        | PanelKind.ProfileDetail -> "profile-detail"
         | PanelKind.ModelPicker -> "model-picker"
         | PanelKind.PathPicker -> "path-picker"
         | PanelKind.Reference -> "reference"
@@ -169,6 +175,8 @@ type PanelField =
     | CapabilityQuery
     | CustomModel
     | SessionTitle
+    | Detail of string
+    | ProfileDirectory
     | TokenBudget
 
     | Query
@@ -186,6 +194,8 @@ type PanelField =
         | PanelField.CapabilityQuery -> "capability-query"
         | PanelField.CustomModel -> "custom-model"
         | PanelField.SessionTitle -> "title"
+        | PanelField.Detail key -> key
+        | PanelField.ProfileDirectory -> "profile-directory"
         | PanelField.TokenBudget -> "budget"
         | PanelField.Query -> "query"
         | PanelField.PromptHistoryQuery -> "prompt-history-query"
@@ -324,6 +334,7 @@ type OmniControl =
 
 [<RequireQualifiedAccess>]
 type PanelButton =
+    | Detail of string
     | Back
     | RefreshMetadata
     | CloseSession
@@ -365,6 +376,7 @@ type PanelButton =
 
     member this.key =
         match this with
+        | PanelButton.Detail key -> key
         | PanelButton.Back -> "back"
         | PanelButton.RefreshMetadata -> "refresh-metadata"
         | PanelButton.CloseSession -> "close-session"

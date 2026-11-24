@@ -1,0 +1,278 @@
+namespace Galatea.Tui
+
+open Galatea.Protocol
+
+module internal ClientManagementReplies =
+    open ClientState
+    open ClientRequests
+
+    let private finish id apply (state: ClientSnapshot) =
+        match state.pending.TryFind id with
+        | Some pending ->
+            let next =
+                { state with
+                    pending = state.pending.Remove id }
+
+            if pending.current then apply pending next else next, []
+        | None -> state, []
+
+    let profileReply id reply =
+        finish id (fun pending next ->
+            let complete update =
+                ClientPanels.reply pending id (fun panel ->
+                    { update panel with
+                        request = None
+                        notice = None })
+
+            let updateList update =
+                ClientPanels.map (fun panel ->
+                    match panel.state with
+                    | PanelState.Profiles names ->
+                        { panel with
+                            state = PanelState.Profiles(update names) }
+                    | _ -> panel)
+
+            match reply with
+            | ProfileReply.Listed names ->
+                complete
+                    (fun panel ->
+                        match panel.state with
+                        | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) ->
+                            { panel with
+                                state = PanelState.SettingsDetail(SettingsDetail.SessionProfile names, None) }
+                        | _ ->
+                            { panel with
+                                state = PanelState.Profiles names })
+                    next,
+                []
+            | ProfileReply.Found profile ->
+                complete
+                    (fun panel ->
+                        { panel with
+                            state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
+                        |> DetailForms.seed (DetailForms.profileFields (Some profile)))
+                    next,
+                []
+            | ProfileReply.Saved profile ->
+                let changed =
+                    complete
+                        (fun panel ->
+                            { panel with
+                                state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
+                            |> DetailForms.seed (DetailForms.profileFields (Some profile)))
+                        next
+                    |> updateList (fun names -> profile.name :: names |> List.distinct |> List.sort)
+
+                changed, []
+            | ProfileReply.Deleted name ->
+                let closing = next.panel |> Option.exists (ClientPanels.matchesRequest pending id)
+
+                let changed =
+                    complete
+                        (fun panel ->
+                            { panel with
+                                state = PanelState.ProfileDetail ProfileDetail.New }
+                            |> DetailForms.seed (DetailForms.profileFields None))
+                        next
+                    |> updateList (List.filter ((<>) name))
+
+                if closing then closePanel changed else changed, [])
+
+    let hostStatus id status =
+        finish id (fun pending next ->
+            let active = next.panel |> Option.exists (ClientPanels.matchesRequest pending id)
+            let next = ClientPanels.complete pending id next
+
+            if active then
+                { next with hostStatus = Some status }, []
+            else
+                next, [])
+
+    let deleteRefusal (problem: ProtocolProblem) (pending: PendingRequest) panel =
+        match pending.request with
+        | Request.DeleteSession(_, session, false) when
+            problem.code = ProblemCode.Refused
+            && problem.text.Contains("descendant is still open or active", System.StringComparison.Ordinal)
+            ->
+            ClientPanel.updateSessions
+                (fun browser ->
+                    { browser with
+                        deletion = Some(SessionDeletion.ForceSubtree session) })
+                panel
+        | _ -> panel
+
+    let private subtree root (state: ClientSnapshot) =
+        let snapshots =
+            seq {
+                yield! state.sessions.Values
+
+                for panel in Seq.append (Option.toList state.panel) (Seq.map fst state.coveredPanels) do
+                    for page in Option.toList panel.sessionPage do
+                        yield! page.entries |> Seq.map _.snapshot
+            }
+
+        let children =
+            seq {
+                for snapshot in snapshots do
+                    for parent in Option.toList snapshot.parent do
+                        yield parent, snapshot.session
+
+                    if snapshot.root = root && snapshot.session <> root then
+                        yield root, snapshot.session
+
+                for status in Option.toList state.hostStatus do
+                    for session in status.sessions do
+                        for parent in Option.toList session.parent do
+                            yield parent, session.session
+            }
+            |> Seq.groupBy fst
+            |> Seq.map (fun (parent, links) -> parent, Seq.map snd links |> Seq.toList)
+            |> Map.ofSeq
+
+        let rec visit remaining seen =
+            match remaining with
+            | [] -> seen
+            | id :: rest when Set.contains id seen -> visit rest seen
+            | id :: rest ->
+                let branch = children.TryFind id |> Option.defaultValue []
+                visit (branch @ rest) (Set.add id seen)
+
+        visit [ root ] Set.empty
+
+    let private removeSessions session (state: ClientSnapshot) =
+        let ids = subtree session state
+
+        let targets =
+            (ids, state.conversations)
+            ||> Map.fold (fun targets key view ->
+                if Option.exists ids.Contains view.session then
+                    Set.add key targets
+                else
+                    targets)
+
+        let keep target = not (targets.Contains target)
+        let keepSession id = not (ids.Contains id)
+        let filter map = Map.filter (fun key _ -> keep key) map
+
+        let panelUpdate =
+            ClientPanel.updateSessions (fun browser ->
+                { browser with
+                    page =
+                        browser.page
+                        |> Option.map (fun (query, page) ->
+                            query,
+                            { page with
+                                entries = List.filter (fun entry -> keepSession entry.snapshot.session) page.entries })
+                    expandedSessions = Set.difference browser.expandedSessions ids
+                    focusedSessionId = Option.filter keepSession browser.focusedSessionId
+                    deletion =
+                        browser.deletion
+                        |> Option.filter (function
+                            | SessionDeletion.Confirm(id, _)
+                            | SessionDeletion.ForceSubtree id -> keepSession id) })
+
+        let pending, retired =
+            state.pending |> Map.partition (fun _ request -> keep request.target)
+
+        let keepEditor key _ =
+            match key with
+            | EditorKey.Message target
+            | EditorKey.Shell target
+            | EditorKey.Panel(target, _) -> keep target
+
+        let interaction = state.interaction
+        let feedback = state.feedback
+        let selectedDeleted = not (keep state.selected)
+
+        let next =
+            { state with
+                conversations = filter state.conversations
+                sessions = state.sessions |> Map.filter (fun id _ -> keepSession id)
+                records = state.records |> Map.filter (fun id _ -> keepSession id)
+                attention = Set.difference state.attention ids
+                presentationUpdates = Set.difference state.presentationUpdates targets
+                pending = pending
+                messageOrder = state.messageOrder |> List.filter (retired.ContainsKey >> not)
+                drafts =
+                    state.drafts
+                    |> Map.filter (fun id draft ->
+                        not (retired.ContainsKey id)
+                        && (match draft with
+                            | PromptDraft.Recovered recovered -> keep recovered.target
+                            | PromptDraft.Submitted _ -> true))
+                pendingCopy = state.pendingCopy |> Option.filter (fun copy -> keep copy.target)
+                metadataRefresh = List.filter keep state.metadataRefresh
+                recordProgress = state.recordProgress |> Map.filter (fun (target, _, _) _ -> keep target)
+                hostStatus =
+                    state.hostStatus
+                    |> Option.map (fun status ->
+                        { status with
+                            sessions = List.filter (fun row -> keepSession row.session) status.sessions })
+                coveredPanels = state.coveredPanels |> List.filter (fun (panel, _) -> keep panel.owner)
+                interaction =
+                    { interaction with
+                        editors = Map.filter keepEditor interaction.editors
+                        readers =
+                            interaction.readers
+                            |> Map.filter (fun key _ ->
+                                match key with
+                                | ReaderKey.Conversation target
+                                | ReaderKey.Panel(target, _, _) -> keep target)
+                        clipboardPending = interaction.clipboardPending |> Option.filter (fun data -> keep data.target)
+                        referenceOrigin = interaction.referenceOrigin |> Option.filter (fst >> keep)
+                        historyPositions = Map.filter keepEditor interaction.historyPositions }
+                feedback =
+                    { feedback with
+                        conditions =
+                            feedback.conditions
+                            |> Map.filter (fun _ condition -> Option.forall keep condition.target)
+                        actionOwner = if selectedDeleted then None else feedback.actionOwner } }
+            |> ClientPanels.map panelUpdate
+
+        let next =
+            if selectedDeleted then
+                let id, next = requestId next
+                let workdir = (conversation state).workdir
+
+                { next with
+                    selected = id
+                    conversations = next.conversations.Add(id, draft next workdir)
+                    presentationUpdates = next.presentationUpdates.Add id }
+                |> ClientPanels.showConversation
+            else
+                next
+
+        next,
+        [ for KeyValue(target, view) in state.conversations do
+              if not (keep target) then
+                  for shell in Option.toList view.shellRunning do
+                      ClientEffect.InterruptShell shell ]
+
+    let deleted id session count (state: ClientSnapshot) =
+        let next =
+            match state.pending.TryFind id with
+            | Some pending ->
+                ClientPanels.complete
+                    pending
+                    id
+                    { state with
+                        pending = state.pending.Remove id }
+            | None -> state
+
+        let next, interrupted = removeSessions session next
+
+        let next =
+            { next with
+                feedback = ClientFeedback.progress (sprintf "Deleted %d session(s)." count) next.feedback }
+
+        match next.panel with
+        | Some { state = PanelState.Sessions _
+                 request = None } when next.connected ->
+            let query = sessionQuery next.panel.Value
+            let id, next = requestId next
+
+            let next, refreshed =
+                sendRequest RequestContext.Default (Request.Sessions(id, query)) next
+
+            next, interrupted @ refreshed
+        | _ -> next, interrupted

@@ -45,12 +45,15 @@ module internal TerminalPanels =
             | PanelState.Search page -> HistorySearchPanel.view frame page
             | PanelState.PromptHistory -> PromptHistoryPanel.view frame
             | PanelState.Settings(settings, _, _) -> SettingsPanel.view frame settings
+            | PanelState.SettingsDetail(detail, settings) -> DetailPanels.settings frame detail settings
+            | PanelState.Profiles names -> DetailPanels.profiles frame names
+            | PanelState.ProfileDetail detail -> DetailPanels.profile frame detail
             | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
             | PanelState.Rewind -> RewindPanel.view frame
             | PanelState.Close -> ClosePanel.view frame
             | PanelState.Leave -> LeavePanel.view frame
             | PanelState.Call id -> CallPanel.view frame id
-            | PanelState.ModelPicker(_, effort) -> ModelPickerPanel.view frame effort
+            | PanelState.ModelPicker(_, effort, customProvider) -> ModelPickerPanel.view frame effort customProvider
             | PanelState.Tools -> ToolsPanel.view frame
 
         let cycleDeck delta =

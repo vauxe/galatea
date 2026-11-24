@@ -44,6 +44,12 @@ module internal ClientPathPicker =
             request (PathTravel.Open None) read picker next
 
         match state.panel, PathPickerTarget.tryCreate field, field with
+        | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) }, Some target, PanelField.ProfileDirectory ->
+            openPicker target workdir "" state
+        | Some({ state = PanelState.SettingsDetail _
+                 request = None } as origin),
+          Some target,
+          PanelField.Detail _ -> openPicker target (ClientEditors.pageText origin field "") "" state
         | None, Some target, PanelField.Session SettingField.Workdir -> openPicker target workdir "" state
         | Some { state = PanelState.Settings(settings, _, _) }, Some _, PanelField.Default _ when
             settings |> Option.forall (fun settings -> settings.version = "")
@@ -81,10 +87,18 @@ module internal ClientPathPicker =
     let private apply (picker: PathPickerState) value state =
         let next, effects = ClientState.closePanel state
 
-        let next, save =
-            ClientSettingsActions.applyPickedPath picker.target.field picker.settingsVersion value next
+        match picker.target.field, next.panel with
+        | PanelField.ProfileDirectory, Some { state = PanelState.ProfileDetail(ProfileDetail.Edit name) } ->
+            let next, configured = ClientState.startProfile name value next
+            next, effects @ configured
+        | PanelField.Detail _, Some { state = PanelState.SettingsDetail _ } ->
+            ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(picker.target.field, value)) next,
+            effects
+        | field, _ ->
+            let next, save =
+                ClientSettingsActions.applyPickedPath field picker.settingsVersion value next
 
-        next, effects @ save
+            next, effects @ save
 
     let private openDirectory intent path picker =
         request intent (PathPickerRead.List path) picker

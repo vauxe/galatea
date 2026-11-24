@@ -663,7 +663,7 @@ let tests =
                                             "Model"
                                             "clicking a heading leaves the selected row alone"
 
-                                        presentation.Push "\u001b[B\u001b[B\u001b[B\u001b[B"
+                                        presentation.Push(String.replicate 8 "\u001b[B")
 
                                         let! moved =
                                             Galatea.TestSupport.TestWait.Until(
@@ -685,13 +685,28 @@ let tests =
                                                 (fun () ->
                                                     presentation.FocusedListItem
                                                     |> Option.exists (fun row ->
-                                                        row.StartsWith("Allowed tools", StringComparison.Ordinal))),
+                                                        row.StartsWith("Instructions", StringComparison.Ordinal))),
                                                 TimeSpan.FromSeconds 3.
                                             )
 
                                         Expect.isTrue
                                             movedBack
                                             ("Up skips Global header. Screen:\n" + presentation.Screen)
+
+                                        presentation.Push(String.replicate 4 "\u001b[A")
+
+                                        let! reachedTools =
+                                            Galatea.TestSupport.TestWait.Until(
+                                                (fun () ->
+                                                    presentation.FocusedListItem
+                                                    |> Option.exists (fun row ->
+                                                        row.StartsWith("Allowed tools", StringComparison.Ordinal))),
+                                                TimeSpan.FromSeconds 3.
+                                            )
+
+                                        Expect.isTrue
+                                            reachedTools
+                                            "Up reaches Allowed tools through the draft creation fields"
 
                                         presentation.Push "\u001b[A\r"
                                         do! shown "Choose Working directory"

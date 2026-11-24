@@ -78,6 +78,9 @@ module internal CollaborationChecks =
             return profile
         }
 
+module Profile =
+    let validate = CollaborationChecks.profile
+
 module ProfileWire =
     type List =
         { kind: string

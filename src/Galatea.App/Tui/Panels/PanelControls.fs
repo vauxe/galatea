@@ -212,6 +212,33 @@ module internal PanelControls =
     let renderPageEntryAccept frame label field value onAccept =
         renderPanelEntry frame label field value (Some onAccept)
 
+    let renderMultilineEditor (frame: PanelRenderFrame) label field value =
+        let editor = ClientEditors.pageEditor frame.panel field value
+
+        let change next =
+            renderChangePage frame (PanelAction.SetField(field, next))
+
+        let editorElement =
+            Ui.editor
+                { Editor = editor
+                  OnChange = change
+                  Prompt = " "
+                  PromptStyle = TerminalTheme.foreground frame.palette.Accent
+                  Placeholder = ""
+                  Wrap = true
+                  Multiline = true
+                  MaximumRows = max 2 (min 8 (frame.height - 6)) }
+            |> Ui.key (PanelControlKey.entry frame.panel.name field)
+            |> Ui.bind (fun bindings ->
+                renderConfigurePanelEditor frame editor change bindings
+                TerminalKeys.bindPress bindings (KeyPress.Of Key.Enter) (fun () -> change (editor.Insert "\n")))
+
+        Ui.border
+            { Style = TerminalTheme.foreground frame.palette.Muted
+              FocusedStyle = Some(TerminalTheme.foreground frame.palette.Accent)
+              Title = safeDisplay label }
+            editorElement
+
     let private renderRows (frame: PanelRenderFrame) slot describe (values: PanelListRow<'item> list) =
         let panel = frame.panel
         let height = frame.height
@@ -476,6 +503,32 @@ module internal PanelControls =
               let title =
                   match panel.name with
                   | PanelKind.Settings -> "Config"
+                  | PanelKind.SettingsDetail ->
+                      match panel.state with
+                      | PanelState.SettingsDetail(detail, _) ->
+                          match detail with
+                          | SettingsDetail.Collection SettingsCollection.Providers -> "Providers"
+                          | SettingsDetail.Collection SettingsCollection.Mcp -> "MCP mounts"
+                          | SettingsDetail.Collection(SettingsCollection.Hooks group)
+                          | SettingsDetail.Hook(group, _) -> DetailForms.hookKey group + " hooks"
+                          | SettingsDetail.Provider name -> defaultArg name "New provider"
+                          | SettingsDetail.Mount _ -> "MCP mount"
+                          | SettingsDetail.Model false -> "Default model"
+                          | SettingsDetail.Model true -> "Classifier model"
+                          | SettingsDetail.PermissionsMode -> "Default permission mode"
+                          | SettingsDetail.Rules group -> DetailForms.ruleKey group + " rules"
+                          | SettingsDetail.Shell -> "Shell pass_env"
+                          | SettingsDetail.SessionProfile _ -> "Choose a profile"
+                          | SettingsDetail.Instructions -> "Draft instructions"
+                          | SettingsDetail.SessionTools -> "Draft allowed tools"
+                      | _ -> "Config"
+                  | PanelKind.Profiles -> "Profiles"
+                  | PanelKind.ProfileDetail ->
+                      match panel.state with
+                      | PanelState.ProfileDetail ProfileDetail.New -> "New profile"
+                      | PanelState.ProfileDetail(ProfileDetail.Loading name | ProfileDetail.Edit name | ProfileDetail.ConfirmDelete name) ->
+                          name
+                      | _ -> "Profile"
                   | PanelKind.Sessions -> "Resume chat"
                   | PanelKind.Tools ->
                       let count =

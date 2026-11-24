@@ -32,6 +32,17 @@ module internal StatusPanel =
 
                   for parent in Option.toList snapshot.parent do
                       "Parent", plain parent
+
+                      "Workspace",
+                      plain (
+                          if snapshot.workspace_write = Some true then
+                              "read-write"
+                          else
+                              "read-only"
+                      )
+
+                  for profile in Option.toList snapshot.profile do
+                      "Profile", emphasized profile
               | None, Some id -> "Session", emphasized id
               | None, None -> ()
               "Directory",
@@ -154,6 +165,55 @@ module internal StatusPanel =
           "Tasks", calls ]
         |> List.filter (fun (_, rows) -> not rows.IsEmpty)
 
+    let private host frame (status: HostStatusSnapshot) =
+        let jump id destination () =
+            renderDispatch frame (ClientAction.VisitSession(id, destination))
+
+        let rows =
+            [ for session in status.sessions do
+                  session.session,
+                  (SessionDisplay.name session.title session.selector,
+                   plain (
+                       sprintf
+                           "%s · %d turn steps · %d consecutive tool failures"
+                           session.state.key
+                           session.turn_steps
+                           session.consecutive_tool_failures
+                   )),
+                  jump session.session (SessionDestination.Panel PanelKind.Status)
+
+                  for task in session.tasks do
+                      let elapsed =
+                          task.elapsed_ms |> Option.map (sprintf " · %d ms") |> Option.defaultValue ""
+
+                      session.session + ":" + task.task_id,
+                      ("  " + task.name, plain (task.state + elapsed)),
+                      jump session.session (SessionDestination.Call("task/" + task.task_id)) ]
+
+        [ yield renderSectionHeader frame "Host"
+          yield
+              renderKvGrid
+                  frame
+                  [ "PID", plain (string<int> status.pid)
+                    "Uptime", plain (sprintf "%d ms" status.uptime_ms)
+                    "Connected clients", plain (string<int> status.connected_clients)
+                    "Database", plain (sprintf "%d bytes" status.db_bytes)
+                    "WAL", plain (sprintf "%d bytes" status.wal_bytes)
+                    "Session files", plain (sprintf "%d bytes" status.sessions_dir_bytes)
+                    "Leaf task slots",
+                    plain (
+                        sprintf
+                            "%d running · %d queued · %d limit"
+                            status.leaf_tasks_running
+                            status.leaf_tasks_pending
+                            status.leaf_tasks_limit
+                    ) ]
+          yield renderSectionHeader frame "Active sessions and unfinished tasks"
+          if rows.IsEmpty then
+              yield mutedNote frame "No active sessions."
+          else
+              yield renderMenuList frame PanelListSlot.Main rows ]
+
     let view (frame: PanelRenderFrame) =
         let state = frame.state
         let dispatch = renderDispatch frame
@@ -179,6 +239,10 @@ module internal StatusPanel =
           for heading, rows in sections state do
               yield renderSectionHeader frame heading
               yield renderKvGrid frame rows
+
+          if state.connected then
+              for status in Option.toList state.hostStatus do
+                  yield! host frame status
 
           if not blocked.IsEmpty then
               yield renderSectionHeader frame "Blocked calls"

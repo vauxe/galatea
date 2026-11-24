@@ -100,6 +100,7 @@ module internal PathPickerPanel =
             else
                 match picker.target.kind with
                 | PathPickerKind.Folder -> "Files marked · are previews. Use Select this folder to confirm."
+                | PathPickerKind.File [] -> "Files"
                 | PathPickerKind.File extensions -> "Files · " + String.concat ", " extensions
 
         [ yield

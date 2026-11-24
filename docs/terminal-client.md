@@ -81,14 +81,22 @@ When enabled at 20×8 cells or larger, the [avatar](avatar.md#interaction) fills
 
 ### Panels and drawers
 
-Inspector, Tools, Model, path pickers, and browsers open as full-width bottom drawers replacing the composer, keeping focus and pointer input trapped until dismissed. Covering a panel preserves its filters and focus; reopening a dismissed browser starts fresh.
+Inspector, Tools, Model, Profiles, path pickers, and browsers open as full-width bottom drawers replacing the composer, keeping focus and pointer input trapped until dismissed. Covering a panel preserves its filters and focus; reopening a dismissed browser starts fresh.
 
-- **Status** (`Status · Config` deck): Opens on the tab bar. Displays Session ID, directory, Git branch, connection state, model, effort, context estimate, active work, alerts, and token charges (separating child and root spend), plus **Open parent** or **Reconnect** when applicable.
-- **Config**: Opens directly on **Filter**, searching visible rows across **Session** (applies next turn), **Global** (selects saved model defaults and edits named provider definitions), and **Avatar** (writes `tui.json`, applies live). The Session provider row switches the current binding or the provider for a new draft. Use `Left`/`Right` to cycle options (`Enter`/`Space`/click also advances **Provider** and **Display**); activate other rows to edit or open a picker.
+- **Status** (`Status · Config` deck). Opening Status or selecting its tab refreshes the live host metrics and the list of active Sessions and unfinished tasks. Select a Session or task to jump to it. Session facts include its profile, child workspace access, model, context estimate, and token use. The drawer shows cached Session facts when disconnected.
+- **Config**. **Filter** searches Session, Global, and Avatar rows. Session rows edit the binding or prepare a new Session. Activate **Permission mode** to cycle Auto, Ask, and Bypass. The composer shortcut `Shift+Tab` cycles Auto and Ask. A draft can select a profile, set raw prompt and instructions, and choose default tools or an explicit list. An empty explicit list creates a chat-only Session. Profile, raw prompt, and instructions apply at creation. After creation the rows are read-only and allowed tools are edited through **Tools**.
 - **Tools (`/tools`)**: Searchable checklist over the host tool catalog. `Enter`/`Space` toggles a tool for the current Session, `Enter` in **Search tools…** queries the host, and **Load more** pages results.
-- **Select model (`/model`)**: `Up`/`Down` selects a model for the current provider (or **Custom model…**), `Left`/`Right` sets reasoning effort, and `Enter` applies to the current chat. When connected with a versioned snapshot and no pending write, it also saves the provider, model, and effort as defaults. Drafts can still change model/effort offline.
-- **Resume chat (`/resume`)**: Opens on **Search…** to filter loaded chats by title, excerpt, ID, or directory (`Enter` queries the host). Includes **Show children**, **View alert**, **Load more**, and **Follow up in parent** (from a closed child).
+- **Select model (`/model`)**. `Up`/`Down` moves across named provider groups. Each group includes **Custom model…**. `Left`/`Right` sets reasoning effort and `Enter` applies the selection to the current Session or draft. A connected client with a versioned snapshot also saves the selection as defaults when no settings write is pending.
+- **Resume chat (`/resume`)**. **Search…** filters loaded chats by title, excerpt, ID, or directory. Press `Enter` in the search field to query the host. **Delete** asks for confirmation before removing the focused Session and its descendants. Open Sessions require **Force delete**. A refusal due to an active descendant offers **Force delete subtree** as a second confirmation.
 - **Alerts**: Select text inside Alerts to copy it; use `/copy` or code-block copy buttons for conversation text.
+
+### Configuration and profile forms
+
+Global Config rows open details for providers, the default model, the classifier model, permissions, the shell environment, MCP mounts, and lifecycle hooks. Provider changes update references from both model sections in the same save. The model forms support context and output limits and a **Clear model** action. Edit each permission rule list and the environment whitelist one entry per line. MCP forms show fields for the chosen transport and authentication. The restart banner appears when saved mounts differ from the running host. Hook entries run in the displayed order. Move them up or down in their group. Stop hooks have command and timeout fields.
+
+`/profiles` lists saved [profiles](configuration.md#profiles). Open a profile to view or edit it, choose **New profile** to create one, or confirm **Delete** to remove it. **Start Session** opens a fresh draft in the current working directory using that profile. **Choose directory…** lets you start the draft in another folder.
+
+In multiline fields, `Enter` inserts a line break, `Tab` and `Shift+Tab` move focus between fields and buttons, and `Esc` cancels the drawer. Instructions and profile prompts accept up to 64 KiB of UTF-8. List fields use one entry per line. MCP arguments can use JSON string notation for an empty argument or an argument with embedded line breaks. A rejected save leaves the form open with the entered values and the error.
 
 ### Settings path picker
 
@@ -115,6 +123,7 @@ Type `/` at composer start or press `Ctrl+P` to open the two-column command menu
 | `/resume` (`/sessions`) | Resume a previous chat |
 | `/model` | Switch model and reasoning effort |
 | `/config` (`/settings`) | Edit Session, Global, and Avatar settings |
+| `/profiles` | Manage role templates and start a draft from one |
 | `/tools` (`/permissions`, `/access`) | Manage allowed tools for the Session |
 | `/avatar` | Open Avatar settings in Config |
 | `/status` | Inspect Session, connection, model, and usage |

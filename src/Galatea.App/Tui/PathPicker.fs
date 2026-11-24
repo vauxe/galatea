@@ -27,6 +27,9 @@ module internal PathPickerTarget =
                   clearable = clearable }
 
         match field with
+        | PanelField.ProfileDirectory -> target "Session directory" folder false
+        | PanelField.Detail "auth-file" -> target "Auth file" (file [ ".json" ]) true
+        | PanelField.Detail "token-file" -> target "Token file" (file []) true
         | PanelField.Session SettingField.Workdir -> target SettingField.Workdir.label folder false
         | PanelField.Default SettingField.AuthFile -> target SettingField.AuthFile.label (file [ ".json" ]) true
         | PanelField.Avatar AvatarSettingField.Model -> target AvatarSettingField.Model.label (file [ ".pmx" ]) true
@@ -38,8 +41,10 @@ module internal PathPickerTarget =
         | PathPickerKind.File extensions ->
             let extension = Path.GetExtension(path: string)
 
-            extensions
-            |> List.exists (fun valid -> valid.Equals(extension, StringComparison.OrdinalIgnoreCase))
+            List.isEmpty extensions
+            || List.exists
+                (fun (valid: string) -> valid.Equals(extension, StringComparison.OrdinalIgnoreCase))
+                extensions
 
 [<RequireQualifiedAccess>]
 type PathEntryKind =

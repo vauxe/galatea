@@ -486,6 +486,7 @@ let private completionTests =
                     "resume"
                     "model"
                     "config"
+                    "profiles"
                     "tools"
                     "avatar"
                     "status"
@@ -1003,6 +1004,26 @@ let tests =
 
                                             presentation.Push "\u0010status\r"
                                             do! presentation.WaitFor("◂Status▸", cancellation.Token)
+
+                                            let! statusRequest =
+                                                expectRequest
+                                                    peer
+                                                    peer
+                                                    presentation
+                                                    cancellation.Token
+                                                    "host status"
+                                                    (function
+                                                     | Request.HostStatus _ -> true
+                                                     | _ -> false)
+
+                                            do!
+                                                peer.Notify(
+                                                    Notification.HostStatus(
+                                                        Request.id statusRequest,
+                                                        QueryResponseFixtures.hostStatus
+                                                    ),
+                                                    cancellation.Token
+                                                )
 
                                             Expect.isFalse
                                                 (presentation.ScreenContains "Launch mode")

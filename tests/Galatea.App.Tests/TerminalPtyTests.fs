@@ -1411,6 +1411,11 @@ let private runKeyboardWorkflow () =
             settle ()
             until (fun () -> screen.Contains "[Status]") "Config inspector tabs"
             clickTextButton 0 "Status"
+
+            let! status =
+                expectRequest "host status on tab selection" (fun request -> text "kind" request = "host_status")
+
+            do! send (Notification.HostStatus(text "id" status, QueryResponseFixtures.hostStatus))
             until (fun () -> screen.Contains "◂Status▸" && screen.Contains "Connection") "status inspector"
             Expect.isFalse (screen.Contains "Launch mode") "Status omits internal launch mode"
             Expect.isFalse (screen.Contains "Copy full status") "Status omits redundant copy"
@@ -1418,6 +1423,12 @@ let private runKeyboardWorkflow () =
             until (fun () -> screen.Contains "◂Config▸") "Right switches to Config"
             write "\u001b[D"
             until (fun () -> screen.Contains "◂Status▸") "Left switches directly back to Status"
+
+            let! status =
+                expectRequest "host status after returning to the tab" (fun request ->
+                    text "kind" request = "host_status")
+
+            do! send (Notification.HostStatus(text "id" status, QueryResponseFixtures.hostStatus))
             write "\u001b"
             settle ()
             until (fun () -> not (screen.Contains "◂Status▸")) "Status returns to the conversation"

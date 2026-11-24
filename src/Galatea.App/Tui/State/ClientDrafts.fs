@@ -114,7 +114,7 @@ module internal ClientDrafts =
                     | None ->
                         MessageTarget.Selector(
                             target,
-                            { SessionSetup.empty with
+                            { view.setup with
                                 workdir = Some view.workdir
                                 provider = view.providerChoice.explicitValue
                                 model = view.modelChoice.explicitValue

@@ -30,6 +30,7 @@ module CommandAvailability =
         | ClientAction.OpenPanel PanelKind.Help
         | ClientAction.OpenPanel PanelKind.Status
         | ClientAction.OpenPanel PanelKind.Notice -> None
+        | ClientAction.CyclePermissionMode when view.session.IsNone -> None
         | ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir) when view.session.IsNone -> None
         | ClientAction.ForkConversation when view.session.IsNone -> Some "Send a message before creating a fork."
         | ClientAction.CopyLatest ->

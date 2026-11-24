@@ -441,6 +441,7 @@ module ClientTransition =
             |> thenAct ClientAction.OpenModelSettings
         | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
         | ClientEvent.Act(ClientAction.OpenAvatarSettings field) -> finish (actOpenAvatarSettings field)
+        | ClientEvent.Act(ClientAction.Detail action) -> finish (ClientDetails.act action)
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act ClientAction.SubmitInlineSetting -> finish actSubmitInline
@@ -521,10 +522,18 @@ module ClientTransition =
         | ClientEvent.Reconnected -> finish onReconnected
         | ClientEvent.ShellOutput(target, id, text) ->
             finish (fun state ->
-                match state.conversations[target].items.TryFind("shell:" + id) with
+                match
+                    state.conversations.TryFind target
+                    |> Option.bind (fun view -> view.items.TryFind("shell:" + id))
+                with
                 | Some previous -> add target (ClientShell.append text previous) state, []
                 | None -> state, [])
-        | ClientEvent.ShellFinished(target, id, share, result) -> finish (onShellFinished target id share result)
+        | ClientEvent.ShellFinished(target, id, share, result) ->
+            finish (fun state ->
+                if state.conversations.ContainsKey target then
+                    onShellFinished target id share result state
+                else
+                    state, [])
         | ClientEvent.PathPickerRead(id, result) -> finish (ClientPathPicker.received id result)
         | ClientEvent.PreferencesLoaded result -> finish (onPreferencesLoaded result)
         | ClientEvent.PreferencesSaved(operation, result) -> finish (onPreferencesSaved operation result)

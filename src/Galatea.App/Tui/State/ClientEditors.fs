@@ -86,6 +86,8 @@ module ClientPanelUpdate =
                             editors = editors.Add(field, TextEditor value) }
                     | _ -> panel
                 | PanelAction.ClearSelectedField -> ClientPanel.clearSettingEdit panel
+                | PanelAction.SetField(PanelField.Detail _, _)
+                | PanelAction.SetFieldText(PanelField.Detail _, _) when panel.request.IsSome -> panel
                 | PanelAction.SetField(field, editor) -> setEditor field editor panel
                 | PanelAction.SetFieldText(field, value) ->
                     let editor = ClientEditors.pageEditor panel field value

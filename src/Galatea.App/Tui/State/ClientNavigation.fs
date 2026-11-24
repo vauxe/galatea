@@ -70,6 +70,35 @@ module ClientNavigation =
     let private initialPanelKey (state: ClientSnapshot) =
         function
         | PanelKind.Settings -> Some(PanelControlKey.entry PanelKind.Settings PanelField.SettingsFilter)
+        | PanelKind.SettingsDetail ->
+            state.panel
+            |> Option.bind (fun panel ->
+                let entry key =
+                    PanelControlKey.entry panel.name (PanelField.Detail key)
+
+                match panel.state with
+                | PanelState.SettingsDetail(SettingsDetail.Instructions, _) -> Some(entry "instructions")
+                | PanelState.SettingsDetail(SettingsDetail.Rules _, _) -> Some(entry "rules")
+                | PanelState.SettingsDetail(SettingsDetail.Shell, _) -> Some(entry "pass-env")
+                | PanelState.SettingsDetail(SettingsDetail.PermissionsMode, _) ->
+                    Some(PanelControlKey.button panel.name (PanelButton.Detail "permission-mode"))
+                | PanelState.SettingsDetail(SettingsDetail.SessionTools, _) ->
+                    Some(PanelControlKey.button panel.name (PanelButton.Detail "tools-mode"))
+                | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) ->
+                    Some(PanelControlKey.list panel.name PanelListSlot.Main)
+                | PanelState.SettingsDetail(detail, _) ->
+                    DetailForms.settingsFields detail panel.settings (ClientState.conversation state).setup
+                    |> List.tryHead
+                    |> Option.map (fun field -> entry field.key)
+                | _ -> None)
+        | PanelKind.Profiles -> Some(PanelControlKey.list PanelKind.Profiles PanelListSlot.Main)
+        | PanelKind.ProfileDetail ->
+            match state.panel |> Option.map _.state with
+            | Some(PanelState.ProfileDetail ProfileDetail.New) ->
+                Some(PanelControlKey.entry PanelKind.ProfileDetail (PanelField.Detail "name"))
+            | Some(PanelState.ProfileDetail(ProfileDetail.Edit _)) ->
+                Some(PanelControlKey.entry PanelKind.ProfileDetail (PanelField.Detail "display-name"))
+            | _ -> None
         | PanelKind.Status -> Some(PanelControlKey.button PanelKind.Status (PanelButton.Tab PanelKind.Status))
         | PanelKind.ModelPicker -> Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main)
         | PanelKind.Rewind -> Some(PanelControlKey.list PanelKind.Rewind PanelListSlot.Main)
@@ -253,6 +282,25 @@ module ClientNavigation =
                 match (ClientState.conversation next).capabilities with
                 | Some view when view.query = query && not view.entries.IsEmpty -> panelFocus toolsListKey result
                 | _ -> result
+            | ClientEvent.Received(Galatea.Protocol.Notification.Settings(id, _)), Some previous, Some panel when
+                previous.scope = panel.scope
+                && previous.request = Some id
+                && panel.request.IsNone
+                && (origin result).region = FocusRegion.Panel
+                ->
+                match before.pending.TryFind id with
+                | Some { current = true
+                         context = RequestContext.DetailSettingsSave(SettingsSaveDestination.Collection(Some _)) } ->
+                    setFocus true (origin result) result
+                | _ -> result
+            | ClientEvent.Received(Galatea.Protocol.Notification.Profile(id, _)),
+              Some({ state = PanelState.Profiles [] } as previous),
+              Some({ state = PanelState.Profiles(_ :: _) } as panel) when
+                previous.scope = panel.scope
+                && previous.request = Some id
+                && (origin before).key = Some(PanelControlKey.button PanelKind.Profiles PanelButton.Back)
+                ->
+                panelFocus (PanelControlKey.list PanelKind.Profiles PanelListSlot.Main) result
             | _ -> result
 
         let wasHidden = before.interaction.avatar |> Option.exists _.uiHidden
@@ -288,6 +336,24 @@ module ClientNavigation =
                 match FocusReturns.avatarOverlay before.interaction.focusReturns with
                 | Some focus -> setFocus true focus result
                 | None -> region FocusRegion.Composer result
+            | _ when
+                (match before.panel, next.panel with
+                 | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading _) },
+                   Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) } -> true
+                 | _ -> false)
+                ->
+                focusOpenedPanel PanelKind.ProfileDetail result
+            | _ when
+                (match before.panel |> Option.bind _.sessions, next.panel |> Option.bind _.sessions with
+                 | Some { deletion = Some(SessionDeletion.Confirm(_, false)) },
+                   Some { deletion = Some(SessionDeletion.ForceSubtree _) } -> true
+                 | _ -> false)
+                ->
+                panelFocus (PanelControlKey.button PanelKind.Sessions (PanelButton.Detail "cancel-delete")) result
+            | Some(ClientAction.Detail(DetailAction.ConfirmSessionDelete _)) ->
+                panelFocus (PanelControlKey.button PanelKind.Sessions (PanelButton.Detail "cancel-delete")) result
+            | Some(ClientAction.Detail DetailAction.ConfirmProfileDelete) ->
+                panelFocus (PanelControlKey.button PanelKind.ProfileDetail (PanelButton.Detail "cancel-delete")) result
             | Some(ClientAction.SwitchPanel(PanelKind.Status | PanelKind.Settings as name)) when newPanel = Some name ->
                 panelFocus (PanelControlKey.button name (PanelButton.Tab name)) result
             | Some(ClientAction.OpenPanel name | ClientAction.SwitchPanel name) when
@@ -355,6 +421,28 @@ module ClientNavigation =
                  targets
                  |> List.tryFind (fun target -> target.Key = toolsListKey)
                  |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = toolsSearchKey))
+             | Some PanelKind.Profiles ->
+                 let listKey = PanelControlKey.list PanelKind.Profiles PanelListSlot.Main
+                 let newKey = PanelControlKey.button PanelKind.Profiles (PanelButton.Detail "new")
+
+                 targets
+                 |> List.tryFind (fun target -> target.Key = listKey)
+                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = newKey))
+             | Some PanelKind.SettingsDetail ->
+                 let listKey = PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
+
+                 let addKey =
+                     PanelControlKey.button PanelKind.SettingsDetail (PanelButton.Detail "add")
+
+                 let backKey = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Back
+
+                 targets
+                 |> List.tryFind (fun target -> target.Key = listKey)
+                 |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = addKey))
+                 |> Option.orElseWith (fun () ->
+                     targets
+                     |> List.tryFind (fun target ->
+                         FocusTarget.inRegion FocusRegion.Panel target && target.Key <> backKey))
              | Some PanelKind.Sessions ->
                  let hasSessions =
                      state.panel
