@@ -43,7 +43,7 @@ Bindings are fixed (standard terminal aliases like `Ctrl+I`/`Tab` and `Ctrl+M`/`
 | `Ctrl+P` | Open the command palette while preserving the draft |
 | `Ctrl+R` | Search previous prompts for the active input mode (chat or shell) |
 | `Alt+P` | Open the model and reasoning effort picker |
-| `Shift+Tab` | Cycle Session permission mode (`default`, `acceptEdits`, `plan`, `auto`) from composer/conversation; move to previous control inside panels |
+| `Shift+Tab` | Switch between `auto` and `ask` from composer/conversation; move to previous control inside panels |
 | `Alt+V` | Hide or show the UI over an active avatar |
 | `Shift+M` | Cycle avatar display modes while the UI is hidden |
 | `Esc` | Dismiss menus, cancel inline edits, clear filters, dismiss `/` completion, interrupt running work, leave idle Shell mode, or (double-press when empty and idle) rewind/edit a prior prompt |
@@ -84,7 +84,7 @@ When enabled at 20×8 cells or larger, the [avatar](avatar.md#interaction) fills
 Inspector, Tools, Model, path pickers, and browsers open as full-width bottom drawers replacing the composer, keeping focus and pointer input trapped until dismissed. Covering a panel preserves its filters and focus; reopening a dismissed browser starts fresh.
 
 - **Status** (`Status · Config` deck): Opens on the tab bar. Displays Session ID, directory, Git branch, connection state, model, effort, context estimate, active work, alerts, and token charges (separating child and root spend), plus **Open parent** or **Reconnect** when applicable.
-- **Config**: Opens directly on **Filter**, searching visible rows across **Session** (applies next turn), **Global** (writes `config.json`, applies after restart), and **Avatar** (writes `tui.json`, applies live). Use `Left`/`Right` to cycle options (`Enter`/`Space`/click also advances **Provider** and **Display**); activate other rows to edit or open a picker.
+- **Config**: Opens directly on **Filter**, searching visible rows across **Session** (applies next turn), **Global** (writes `config.json` for new Sessions), and **Avatar** (writes `tui.json`, applies live). Use `Left`/`Right` to cycle options (`Enter`/`Space`/click also advances **Provider** and **Display**); activate other rows to edit or open a picker.
 - **Tools (`/tools`)**: Searchable checklist over the host tool catalog. `Enter`/`Space` toggles a tool for the current Session, `Enter` in **Search tools…** queries the host, and **Load more** pages results.
 - **Select model (`/model`)**: `Up`/`Down` selects a model (or **Custom model…**), `Left`/`Right` sets reasoning effort, and `Enter` applies to the current chat—also saving both defaults to `config.json` when connected with a versioned snapshot and no pending write. Drafts can still change model/effort offline.
 - **Resume chat (`/resume`)**: Opens on **Search…** to filter loaded chats by title, excerpt, ID, or directory (`Enter` queries the host). Includes **Show children**, **View alert**, **Load more**, and **Follow up in parent** (from a closed child).

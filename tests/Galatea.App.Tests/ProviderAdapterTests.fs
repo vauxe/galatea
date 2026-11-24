@@ -28,11 +28,12 @@ let private configuration kind baseUrl : ProviderConfiguration =
       maxResponseBytes = 4_194_304 }
 
 let private settings model : Settings =
-    { model = model
+    { providerProfile = None
+      model = model
       effort = None
       directory = "/tmp"
       tools = Set.empty
-      mode = PermissionMode.Default }
+      mode = PermissionMode.Ask }
 
 let private session = SessionId "fixture-session"
 

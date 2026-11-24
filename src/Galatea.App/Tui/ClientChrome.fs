@@ -288,12 +288,10 @@ module ClientChrome =
 
     let permissionLabel state =
         match selected state |> Option.map _.binding.permission_mode with
-        | Some SessionPermissionMode.AcceptEdits -> "accept edits"
-        | Some SessionPermissionMode.Plan -> "plan"
         | Some SessionPermissionMode.Auto -> "auto"
         | Some SessionPermissionMode.Bypass -> "bypass permissions"
-        | Some SessionPermissionMode.Default
-        | None -> "default"
+        | Some SessionPermissionMode.Ask -> "ask"
+        | None -> "auto"
 
     let horizonSpans (palette: TerminalPalette) columns (pulseFrame: int) (showActivity: bool) (state: ClientSnapshot) =
         let columns = max 0 columns

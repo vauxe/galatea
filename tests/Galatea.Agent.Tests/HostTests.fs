@@ -14,7 +14,8 @@ open Galatea.TestSupport
 let private within = TimeSpan.FromSeconds 10.
 
 let private settings mode =
-    { model = "fake"
+    { providerProfile = None
+      model = "fake"
       effort = None
       directory = "/work"
       tools =
@@ -115,7 +116,7 @@ let private tool name kind inlineWait (run: string -> CancellationToken -> Task<
       target =
         fun _ arguments ->
             match kind with
-            | ToolKind.Execute -> Ok(Target.Command arguments)
+            | ToolKind.External -> Ok(Target.Command arguments)
             | _ -> Ok(Target.Path "/work/file")
       run =
         fun context arguments cancellation ->
@@ -164,7 +165,7 @@ let private fixture (change: HostConfig -> HostConfig) =
                   do! release.Task.WaitAsync cancellation
                   return Outcome.Returned [ Part.Text "slow done" ]
               })
-          tool "run" ToolKind.Execute (TimeSpan.FromSeconds 5.) (fun arguments _ -> returned ("ran " + arguments))
+          tool "run" ToolKind.External (TimeSpan.FromSeconds 5.) (fun arguments _ -> returned ("ran " + arguments))
           tool "big" ToolKind.Read (TimeSpan.FromSeconds 5.) (fun _ _ -> returned (String('x', 50_000))) ]
 
     let config =
@@ -501,7 +502,7 @@ let private crashRecoveryTest =
                     new Host(store, HostConfig.defaults (fun _ -> { stream = adapter }) [ effect ])
 
                 let guidance =
-                    "The host stopped before this child agent finished. Its state and any side effects are unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
+                    "The host stopped before this child agent finished. Its final answer is unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
 
                 Expect.equal
                     (store.Task parentTask.id).Value.state
@@ -626,12 +627,12 @@ let private compactionTests =
                   fixture (fun c ->
                       { c with
                           contextWindow = fun _ -> window
-                          reservedOutput = 100L })
+                          reservedOutput = fun _ -> 100L })
 
               let s =
                   createdIn
                       f
-                      { settings PermissionMode.Default with
+                      { settings PermissionMode.Ask with
                           tools = Set.empty }
 
               let old, recent, head = seedCompaction f s.id 1_200
@@ -685,7 +686,7 @@ let private compactionTests =
               let reader =
                   createdIn
                       f
-                      { settings PermissionMode.Plan with
+                      { settings PermissionMode.Ask with
                           directory = "/reader" }
 
               let! matches =
@@ -746,12 +747,12 @@ let private compactionTests =
                   fixture (fun c ->
                       { c with
                           contextWindow = fun _ -> 1_000L
-                          reservedOutput = 100L })
+                          reservedOutput = fun _ -> 100L })
 
               let s =
                   createdIn
                       f
-                      { settings PermissionMode.Default with
+                      { settings PermissionMode.Ask with
                           tools = Set.empty }
 
               let old, _, _ = seedCompaction f s.id 2_500
@@ -811,7 +812,7 @@ let private compactionTests =
                                   reads <- reads + 1
                                   prefix + " " + current.settings.directory })
 
-              let s = createdIn f (settings PermissionMode.Default)
+              let s = createdIn f (settings PermissionMode.Ask)
               let other = createdIn f s.settings
 
               let reply id =
@@ -882,7 +883,7 @@ let private compactionFallbackTests =
       <| fun () ->
           task {
               use f = fixture id
-              let s = createdIn f (settings PermissionMode.Default)
+              let s = createdIn f (settings PermissionMode.Ask)
               let old, _, _ = seedCompaction f s.id 1_200
 
               f.model.Fail(contextLimit false)
@@ -930,7 +931,7 @@ let private compactionFallbackTests =
               let reader =
                   createdIn
                       f
-                      { settings PermissionMode.Plan with
+                      { settings PermissionMode.Ask with
                           directory = "/reader" }
 
               let! results =
@@ -962,7 +963,7 @@ let private compactionFallbackTests =
           task {
               for started, expected in [ false, 3; true, 1 ] do
                   use f = fixture id
-                  let s = createdIn f (settings PermissionMode.Default)
+                  let s = createdIn f (settings PermissionMode.Ask)
 
                   for index in 1..8 do
                       f.store.Append(s.id, MessageBody.Notice(string index), DateTimeOffset.UnixEpoch)
@@ -993,7 +994,7 @@ let private historyTests =
           task {
               let at = DateTimeOffset.UnixEpoch.AddSeconds 10.
               use f = fixture (fun c -> { c with clock = fun () -> at })
-              let rootSettings = settings PermissionMode.Plan
+              let rootSettings = settings PermissionMode.Ask
 
               let create id parent directory title seconds =
                   f.store.CreateSession(
@@ -1041,7 +1042,7 @@ let private historyTests =
               Expect.stringStarts all "session_id=outside " "creation time sorts an empty Session"
               Expect.stringContains all "session_id=closed state=Closed" "closed Sessions are included by default"
               Expect.stringContains all "session_id=caller (current) state=Running" "the caller is marked and running"
-              Expect.stringContains all "workdir=/work/src model=fake mode=Plan" "child settings"
+              Expect.stringContains all "workdir=/work/src model=fake mode=Ask" "child settings"
               Expect.stringContains all "spent=0 unfinished=1" "child task count and spend"
               Expect.stringContains all "last_activity=1970-01-01T00:00:15" "empty Session uses creation time"
               Expect.stringContains all ("preview=Needle second " + String('x', 125) + "…") "single-line capped preview"
@@ -1081,7 +1082,7 @@ let private historyTests =
           task {
               let at = DateTimeOffset.UnixEpoch.AddSeconds 10.
               use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Plan)
+              let caller = createdIn f (settings PermissionMode.Ask)
 
               let target =
                   createdIn
@@ -1160,7 +1161,7 @@ let private historyTests =
               Expect.stringStarts inspected ("session_id=" + sessionText target.id) "the requested Session"
               Expect.stringContains inspected ("root=" + sessionText target.id) "the root ID"
               Expect.stringContains inspected "title=Research state=WaitingForUser" "derived state and title"
-              Expect.stringContains inspected "model=fake effort=high mode=Plan directory=/work" "binding"
+              Expect.stringContains inspected "model=fake effort=high mode=Ask directory=/work" "binding"
 
               Expect.stringContains
                   inspected
@@ -1233,7 +1234,7 @@ let private historyTests =
       <| fun () ->
           task {
               use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Plan)
+              let caller = createdIn f (settings PermissionMode.Ask)
               let target = createdIn f caller.settings
               let at = DateTimeOffset.UnixEpoch
 
@@ -1319,7 +1320,7 @@ let private historyTests =
       <| fun () ->
           task {
               use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Plan)
+              let caller = createdIn f (settings PermissionMode.Ask)
               let at = DateTimeOffset.UnixEpoch
 
               let create directory =
@@ -1429,22 +1430,14 @@ let private historyTests =
               Expect.equal numbered expected "exact read using search IDs recovers the original multiline message"
           }
 
-      testCaseTask "session history keeps a huge read and its hook feedback inline within the character limit"
+      testCaseTask "session history keeps a huge read inline within the character limit"
       <| fun () ->
           task {
               let huge = String('x', 500_000)
 
-              use f =
-                  fixture (fun config ->
-                      { config with
-                          hooks =
-                              fun event _ ->
-                                  match event with
-                                  | HookEvent.PostToolUse(_, _, call, _) when call.name = "session_history" ->
-                                      Task.FromResult(HookOutcome.Continue(Some huge))
-                                  | _ -> Task.FromResult(HookOutcome.Continue None) })
+              use f = fixture id
 
-              let caller = createdIn f (settings PermissionMode.Plan)
+              let caller = createdIn f (settings PermissionMode.Ask)
               let target = createdIn f caller.settings
 
               let source =
@@ -1467,30 +1460,23 @@ let private historyTests =
 
               for outcome in results do
                   match outcome with
-                  | Outcome.Returned(Part.Text page :: feedback) ->
-                      let count = (page.Length + (Loop.textOf feedback).Length)
-                      Expect.isLessThanOrEqual count f.config.inlineChars "page and hook feedback stay bounded"
+                  | Outcome.Returned [ Part.Text page ] ->
+                      Expect.isLessThanOrEqual page.Length f.config.inlineChars "the page stays bounded"
                   | other -> failtestf "Expected an inline history page, got %A." other
 
               match results with
-              | [ Outcome.Returned [ Part.Text first; Part.Text firstFeedback ]
+              | [ Outcome.Returned [ Part.Text first ]
                   Outcome.Returned [ Part.Text large ]
-                  Outcome.Returned [ Part.Text last; Part.Text lastFeedback ] ] ->
+                  Outcome.Returned [ Part.Text last ] ] ->
                   Expect.stringEnds first "(More lines follow. Continue with offset 2.)" "stop at the oversized line"
                   Expect.equal large.Length f.config.inlineChars "the large page uses the available inline budget"
                   Expect.stringContains large "… [line truncated to character limit]" "truncate a single line"
 
-                  Expect.stringEnds
-                      large
-                      "(More lines follow. Continue with offset 3.)"
-                      "keep continuation despite the hook"
+                  Expect.stringEnds large "(More lines follow. Continue with offset 3.)" "keep the continuation"
 
                   Expect.equal last "3\tlast line" "resume after the oversized line"
 
-                  for feedback in [ firstFeedback; lastFeedback ] do
-                      Expect.stringStarts feedback "\n[Hook feedback]\n" "leave room for hook feedback when possible"
-                      Expect.stringEnds feedback "…" "clip the feedback to the available space"
-              | _ -> failtest "Expected hook feedback on the two shorter pages."
+              | _ -> failtest "Expected three inline pages."
 
               Expect.isFalse
                   (Directory.Exists(Path.Combine(f.store.SessionDirectory caller.id, "results")))
@@ -1501,7 +1487,7 @@ let private historyTests =
       <| fun () ->
           task {
               use f = fixture (fun config -> { config with inlineChars = 1_500 })
-              let caller = createdIn f (settings PermissionMode.Plan)
+              let caller = createdIn f (settings PermissionMode.Ask)
               let target = createdIn f caller.settings
               let at = DateTimeOffset.UnixEpoch
               let huge = "history-needle " + String('x', 50_000)
@@ -1563,7 +1549,7 @@ let private historyTests =
       <| fun () ->
           task {
               use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Plan)
+              let caller = createdIn f (settings PermissionMode.Ask)
               let target = childOf f caller
               let targetId = sessionText target.id
               let at = DateTimeOffset.UnixEpoch
@@ -1677,7 +1663,7 @@ let private historyTests =
       <| fun () ->
           task {
               use f = fixture id
-              let caller = createdIn f (settings PermissionMode.Plan)
+              let caller = createdIn f (settings PermissionMode.Ask)
 
               let cases =
                   [ "[]", "JSON object"
@@ -1714,7 +1700,7 @@ let private searchStoreTests =
     [ testCase "message search visits only eligible rows through one extra hit"
       <| fun () ->
           use f = fixture id
-          let target = createdIn f (settings PermissionMode.Plan)
+          let target = createdIn f (settings PermissionMode.Ask)
           let other = createdIn f target.settings
           let at = DateTimeOffset.UnixEpoch
 
@@ -1773,110 +1759,15 @@ let private searchStoreTests =
           Expect.isEmpty visited "neither empty search visits messages" ]
 
 let private hookTests =
-    [ testCaseTask "session start feedback is sent once and tool hooks surround permission and execution"
-      <| fun () ->
-          task {
-              let observed = ConcurrentQueue<HookEvent>()
-              let mutable permissionChecks = 0
-
-              use f =
-                  fixture (fun c ->
-                      { c with
-                          permissionScope =
-                              fun scope ->
-                                  Interlocked.Increment(&permissionChecks) |> ignore
-                                  Ok scope
-                          hooks =
-                              fun event _ ->
-                                  observed.Enqueue event
-
-                                  match event with
-                                  | HookEvent.SessionStart _ -> HookOutcome.Continue(Some "workspace context")
-                                  | HookEvent.PreToolUse(_, _, call) when call.name = "run" ->
-                                      HookOutcome.Block "hook denied"
-                                  | HookEvent.PostToolUse(_, _, _, Outcome.Returned _) ->
-                                      HookOutcome.Continue(Some "verified")
-                                  | HookEvent.PostToolUse(_, _, _, Outcome.Failed _) ->
-                                      HookOutcome.Block "fix the input"
-                                  | _ -> HookOutcome.Continue None
-                                  |> Task.FromResult
-                          tools =
-                              tool "failure" ToolKind.Read within (fun _ _ ->
-                                  Task.FromResult(Outcome.Failed "invalid"))
-                              :: c.tools })
-
-              let s =
-                  createdIn
-                      f
-                      { settings PermissionMode.Default with
-                          tools = Set.ofList [ "probe"; "run"; "failure" ] }
-
-              let blocked = call "blocked" "run" "side effect"
-              let allowed = call "allowed" "probe" "argument"
-              let failure = call "failed" "failure" ""
-              f.model.Reply(fun _ -> turn "calling hooks" [ blocked; allowed; failure ])
-              f.model.Reply(fun _ -> turn "done" [])
-              send f s.id "first input"
-              do! settle f
-
-              let first = List.head f.model.Requests
-
-              Expect.equal
-                  (first.messages |> List.last |> _.body)
-                  (MessageBody.Input(Source.Harness "hook:session_start", [ Part.Text "workspace context" ]))
-                  "session feedback precedes the first model request"
-
-              Expect.equal permissionChecks 2 "blocked tool never reaches permission evaluation"
-
-              Expect.isFalse
-                  (observed
-                   |> Seq.exists (function
-                       | HookEvent.PostToolUse(_, _, call, _) -> call = blocked
-                       | _ -> false))
-                  "blocked tool never executes"
-
-              let body = f.Bodies s.id
-
-              let expect id outcome =
-                  Expect.isTrue (hasResult id ((=) (TaskReply.Finished outcome)) body) id
-
-              expect blocked.id (Outcome.Denied "hook denied")
-
-              expect
-                  allowed.id
-                  (Outcome.Returned [ Part.Text "probed argument"; Part.Text "\n[Hook feedback]\nverified" ])
-
-              expect failure.id (Outcome.Failed "invalid\n[Hook feedback]\nfix the input")
-
-              Expect.equal (f.host.Rewind(s.id, None)) (Ok()) "rewind to an empty path"
-              f.model.Reply(fun _ -> turn "new branch" [])
-              send f s.id "again"
-              do! settle f
-
-              Expect.equal
-                  (observed
-                   |> Seq.filter (function
-                       | HookEvent.SessionStart _ -> true
-                       | _ -> false)
-                   |> Seq.length)
-                  1
-                  "rewinding does not repeat SessionStart"
-          }
-
-      testCaseTask "Stop hooks pause completion up to three times and a tool turn resets the count"
+    [ testCaseTask "Stop hooks pause completion up to three times and a tool turn resets the count"
       <| fun () ->
           task {
               use f =
                   fixture (fun c ->
                       { c with
-                          hooks =
-                              fun event _ ->
-                                  match event with
-                                  | HookEvent.Stop(_, _, text) -> HookOutcome.Block("revise " + text)
-                                  | _ -> HookOutcome.Continue None
-                                  |> Task.FromResult })
+                          stop = fun _ text _ -> Task.FromResult(Error("revise " + text)) })
 
-              let s = createdIn f (settings PermissionMode.Default)
+              let s = createdIn f (settings PermissionMode.Ask)
               f.model.Reply(fun _ -> turn "before tools" [])
               f.model.Reply(fun _ -> turn "" [ call "probe" "probe" "read" ])
 
@@ -1912,19 +1803,18 @@ let private hookTests =
               use f =
                   fixture (fun c ->
                       { c with
-                          hooks =
-                              fun event cancellation ->
+                          stop =
+                              fun _ text cancellation ->
                                   task {
-                                      match event with
-                                      | HookEvent.Stop(_, _, "pause") ->
+                                      match text with
+                                      | "pause" ->
                                           entered.TrySetResult() |> ignore
                                           do! resume.Task.WaitAsync cancellation
-                                          return HookOutcome.Block "last block on the old input"
-                                      | HookEvent.Stop _ -> return HookOutcome.Block "revise"
-                                      | _ -> return HookOutcome.Continue None
+                                          return Error "last block on the old input"
+                                      | _ -> return Error "revise"
                                   } })
 
-              let s = createdIn f (settings PermissionMode.Default)
+              let s = createdIn f (settings PermissionMode.Ask)
               f.model.Reply(fun _ -> turn "first" [])
               f.model.Reply(fun _ -> turn "pause" [])
 
@@ -1954,19 +1844,18 @@ let private hookTests =
               use f =
                   fixture (fun c ->
                       { c with
-                          hooks =
-                              fun event cancellation ->
+                          stop =
+                              fun _ text cancellation ->
                                   task {
-                                      match event with
-                                      | HookEvent.Stop(_, _, "wait") ->
+                                      match text with
+                                      | "wait" ->
                                           entered.TrySetResult() |> ignore
                                           do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
-                                          return HookOutcome.Block "too late"
-                                      | HookEvent.Stop _ -> return HookOutcome.Block "revise"
-                                      | _ -> return HookOutcome.Continue None
+                                          return Error "too late"
+                                      | _ -> return Error "revise"
                                   } })
 
-              let s = createdIn f (settings PermissionMode.Default)
+              let s = createdIn f (settings PermissionMode.Ask)
               f.model.Reply(fun _ -> turn "first" [])
               f.model.Reply(fun _ -> turn "wait" [])
               send f s.id "work"
@@ -2001,7 +1890,7 @@ let tests =
                             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                         let shell =
-                            { tool "shell" ToolKind.Sandboxed within (fun _ cancellation ->
+                            { tool "shell" ToolKind.Shell within (fun _ cancellation ->
                                   task {
                                       do! release.Task.WaitAsync cancellation
                                       return Outcome.Returned [ Part.Text "shell finished" ]
@@ -2069,7 +1958,7 @@ let tests =
                 batchCase "two edits run in order" [ [ "first", ToolKind.Edit ]; [ "second", ToolKind.Edit ] ]
                 batchCase
                     "an edit finishes before an execute starts"
-                    [ [ "first", ToolKind.Edit ]; [ "second", ToolKind.Execute ] ]
+                    [ [ "first", ToolKind.Edit ]; [ "second", ToolKind.External ] ]
                 batchCase
                     "read, read, edit, read uses three batches"
                     [ [ "first", ToolKind.Read; "second", ToolKind.Read ]
@@ -2140,7 +2029,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         Expect.isFalse (f.host.Busy()) "an empty host is idle"
                         f.model.Block()
                         send f s.id "block a step"
@@ -2164,7 +2053,7 @@ let tests =
                                 { config with
                                     instructions = fun _ -> instructions.Value })
 
-                        let defaults = settings PermissionMode.Default
+                        let defaults = settings PermissionMode.Ask
                         let first = createdIn f defaults
 
                         let sendAndWait id =
@@ -2197,7 +2086,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "hello back" [])
                         send f s.id "hello"
                         do! settle f
@@ -2222,7 +2111,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "probing" [ call "c1" "probe" "a" ])
                         f.model.Reply(fun _ -> turn "done" [])
                         send f s.id "go"
@@ -2247,7 +2136,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "starting" [ call "c1" "slow" "" ])
                         f.model.Reply(fun _ -> turn "waiting for it" [])
                         f.model.Reply(fun _ -> turn "it finished" [])
@@ -2285,7 +2174,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "starting" [ call "c1" "slow" "" ])
                         f.model.Reply(fun _ -> turn "running" [])
                         f.model.Reply(fun _ -> turn "noted the stop" [])
@@ -2308,13 +2197,12 @@ let tests =
                             "stopped task outcome"
                     }
 
-                testCaseTask "an undecided command waits for the user and approval runs it in the background"
+                testCaseTask "an undecided command parks and returns its approved outcome as the original result"
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "running" [ call "c1" "run" "make" ])
-                        f.model.Reply(fun _ -> turn "asked" [])
                         f.model.Reply(fun _ -> turn "after approval" [])
                         send f s.id "build it"
                         do! settle f
@@ -2328,6 +2216,9 @@ let tests =
 
                         let waiting = TaskState.WaitingForPermission s.settings.directory
                         Expect.equal prompt.state waiting "task waits in the reviewed directory"
+                        Expect.equal f.model.Requests.Length 1 "the permission prompt parks the model loop"
+                        Expect.isFalse (f.host.IsStepping s.id) "the host released the model step"
+                        Expect.isEmpty (notifications (f.Bodies s.id)) "no background notification while parked"
 
                         let failure =
                             f.host.Answer(prompt.id, true, beforeApprove = (fun () -> Error "Could not save the rule."))
@@ -2344,23 +2235,26 @@ let tests =
                         do!
                             eventually
                                 (fun () -> lastText (List.rev (f.Bodies s.id)) = Some "after approval")
-                                "approved task notifies"
+                                "settlement wakes the model"
 
                         do! settle f
 
-                        Expect.stringContains
-                            (partsText (snd (notifications (f.Bodies s.id)).Head))
-                            "ran make"
-                            "command ran"
+                        Expect.isTrue
+                            (hasResult
+                                "c1"
+                                ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text "ran make" ])))
+                                (f.Bodies s.id))
+                            "the approved command returned to its original call"
+
+                        Expect.isEmpty (notifications (f.Bodies s.id)) "approval sends no background notification"
                     }
 
                 testCaseTask "approval refuses a working directory changed outside the host"
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "running" [ call "c1" "run" "make" ])
-                        f.model.Reply(fun _ -> turn "asked" [])
                         f.model.Reply(fun _ -> turn "denied" [])
                         send f s.id "build it"
                         do! settle f
@@ -2395,9 +2289,8 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "running" [ call "c1" "run" "rm -rf x" ])
-                        f.model.Reply(fun _ -> turn "asked" [])
                         f.model.Reply(fun _ -> turn "understood" [])
                         send f s.id "clean"
                         do! settle f
@@ -2413,7 +2306,7 @@ let tests =
                         do!
                             eventually
                                 (fun () -> lastText (List.rev (f.Bodies s.id)) = Some "understood")
-                                "denial notifies"
+                                "denial wakes the model"
 
                         do! settle f
 
@@ -2448,56 +2341,79 @@ let tests =
                         send f s.id "go"
                         do! settle f
 
-                        let bodies = f.Bodies s.id
+                        let accepted, refused =
+                            let tasks =
+                                f.store.Tasks s.id |> List.map (fun task -> task.callId, task) |> Map.ofList
 
-                        Expect.isTrue
-                            (hasResult "ok" ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text "ran make" ]))) bodies)
-                            "allowed call ran"
+                            tasks["ok"], tasks["no"]
 
-                        Expect.isTrue
-                            (hasResult
-                                "no"
-                                (function
-                                | TaskReply.Started _ -> true
-                                | _ -> false)
-                                bodies)
-                            "blocked call waits"
+                        Expect.equal
+                            accepted.state
+                            (TaskState.Done(Outcome.Returned [ Part.Text "ran make" ]))
+                            "the independent allowed command ran"
 
-                        Expect.isTrue
-                            (f.events
-                             |> Seq.exists (function
-                                 | Event.PermissionRequested task -> task.callId = "no"
-                                 | _ -> false))
+                        Expect.equal
+                            refused.state
+                            (TaskState.WaitingForPermission s.settings.directory)
                             "blocked call prompts"
+
+                        Expect.equal f.model.Requests.Length 1 "no request while blocked"
+                        send f s.id "queued while blocked"
+                        do! settle f
+                        Expect.equal f.model.Requests.Length 1 "queued input does not bypass the wait"
+                        Expect.isOk (f.host.Answer(refused.id, false)) "settle the blocked call"
+                        do! settle f
+
+                        let next = f.model.Requests[1].messages |> List.map _.body
+                        let tail = next |> List.skip (next.Length - 3)
+
+                        Expect.equal
+                            tail
+                            [ MessageBody.Result("ok", TaskReply.Finished(Outcome.Returned [ Part.Text "ran make" ]))
+                              MessageBody.Result("no", TaskReply.Finished(Outcome.Denied "The user denied this call."))
+                              MessageBody.Input(Source.User, [ Part.Text "queued while blocked" ]) ]
+                            "results commit in order before queued user input"
 
                         Expect.equal (f.store.Session s.id).Value.spent.input 210L "classifier usage counts"
                     }
 
-                testCaseTask "Plan mode denies commands"
+                testCaseTask "a fault or classifier deadline leaves the call parked for the user"
                 <| fun () ->
                     task {
-                        use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Plan)
-                        f.model.Reply(fun _ -> turn "running" [ call "c1" "run" "make" ])
-                        f.model.Reply(fun _ -> turn "planned instead" [])
-                        send f s.id "go"
-                        do! settle f
+                        for classify in
+                            [ (fun (_: ClassifyRequest) (_: CancellationToken) ->
+                                  Task.FromException<Result<Verdict * Usage, string>>(IOException "classifier failed"))
+                              (fun _ _ ->
+                                  TaskCompletionSource<Result<Verdict * Usage, string>>(
+                                      TaskCreationOptions.RunContinuationsAsynchronously
+                                  )
+                                      .Task) ] do
+                            use f =
+                                fixture (fun config ->
+                                    { config with
+                                        classifier = Some classify
+                                        classifierTimeout = TimeSpan.FromMilliseconds 25. })
 
-                        Expect.isTrue
-                            (hasResult
-                                "c1"
-                                (function
-                                | TaskReply.Finished(Outcome.Denied _) -> true
-                                | _ -> false)
-                                (f.Bodies s.id))
-                            "denied in Plan mode"
+                            let session = createdIn f (settings PermissionMode.Auto)
+                            f.model.Reply(fun _ -> turn "" [ call "guarded" "run" "make" ])
+                            send f session.id "build"
+                            do! settle f
+
+                            let pending = List.exactlyOne (f.store.Tasks session.id)
+
+                            Expect.equal
+                                pending.state
+                                (TaskState.WaitingForPermission session.settings.directory)
+                                "the user receives the call"
+
+                            Expect.equal f.model.Requests.Length 1 "the model stays parked"
                     }
 
                 testCaseTask "an interrupt stops the model step and keeps later input queued"
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Block()
                         send f s.id "long question"
                         do! eventually (fun () -> f.model.Requests.Length = 1) "request started"
@@ -2522,7 +2438,7 @@ let tests =
                         use f = fixture id
 
                         let s =
-                            match f.host.CreateSession(settings PermissionMode.Default, id = SessionId "picked") with
+                            match f.host.CreateSession(settings PermissionMode.Ask, id = SessionId "picked") with
                             | Ok session -> session
                             | Error message -> failtest message
 
@@ -2535,7 +2451,6 @@ let tests =
                         f.host.Interrupt s.id
                         do! settle f
                         f.model.Reply(fun _ -> turn "run it" [ call "c1" "run" "make" ])
-                        f.model.Reply(fun _ -> turn "asked" [])
                         send f s.id "build"
                         do! settle f
                         let waiting = f.store.Tasks s.id |> List.exactlyOne
@@ -2554,7 +2469,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "answer" [])
                         send f s.id "question"
                         do! settle f
@@ -2602,7 +2517,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let root = createdIn f (settings PermissionMode.Default)
+                        let root = createdIn f (settings PermissionMode.Ask)
                         let child = childOf f root
                         let grandchild = childOf f child
                         let tree = [ root; child; grandchild ]
@@ -2678,7 +2593,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let root = createdIn f (settings PermissionMode.Default)
+                        let root = createdIn f (settings PermissionMode.Ask)
                         let caller = childOf f root
                         let descendant = childOf f caller
                         let sibling = childOf f root
@@ -2766,28 +2681,28 @@ let tests =
                                 { current with
                                     settings =
                                         { current.settings with
-                                            mode = PermissionMode.Plan } }
+                                            mode = PermissionMode.Ask } }
                         )
                         |> ignore
 
                         release.SetResult()
                         do! settle f
 
-                        Expect.isTrue
-                            (f.Bodies s.id
-                             |> hasResult "execute" (function
-                                 | TaskReply.Finished(Outcome.Denied _) -> true
-                                 | _ -> false))
-                            "the new permission mode denies the call"
+                        let pending = f.store.Tasks s.id |> List.exactlyOne
 
-                        Expect.isNone (f.store.Tasks s.id |> List.exactlyOne |> _.startedAt) "the adapter did not start"
+                        Expect.equal
+                            pending.state
+                            (TaskState.WaitingForPermission s.settings.directory)
+                            "the new permission mode asks"
+
+                        Expect.isNone pending.startedAt "the adapter did not start"
                     }
 
                 testCaseTask "rate limits that did not start are retried with notice"
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         f.model.Fail
                             { kind = ProviderErrorKind.RateLimit
@@ -2813,7 +2728,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         f.model.Fail
                             { kind = ProviderErrorKind.Unavailable
@@ -2839,9 +2754,9 @@ let tests =
                             fixture (fun c ->
                                 { c with
                                     contextWindow = (fun _ -> 960L)
-                                    reservedOutput = 0L })
+                                    reservedOutput = fun _ -> 0L })
 
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         f.model.Reply(fun _ ->
                             { turn "first answer" [] with
@@ -2920,11 +2835,12 @@ let tests =
                             fixture (fun config ->
                                 { config with
                                     tools = [ adapter ]
+                                    childTools = [ adapter ]
                                     onSessionCleared = cleared.Enqueue })
 
-                        let root = createdIn f (settings PermissionMode.Default)
+                        let root = createdIn f (settings PermissionMode.Ask)
                         let child = childOf f root
-                        let unrelated = createdIn f (settings PermissionMode.Default)
+                        let unrelated = createdIn f (settings PermissionMode.Ask)
                         let missing = SessionId "missing"
 
                         Expect.equal
@@ -2999,9 +2915,10 @@ let tests =
                                 { config with
                                     model = fun _ -> model
                                     maxTasks = 2
-                                    tools = [ leaf ] })
+                                    tools = [ leaf ]
+                                    childTools = [ leaf ] })
 
-                        let root = createdIn f (settings PermissionMode.Default)
+                        let root = createdIn f (settings PermissionMode.Ask)
                         let startedAt, _, _, capacity = f.host.RuntimeMetrics()
                         Expect.equal capacity 2 "two slots are configured"
                         send f root.id "delegate in parallel"
@@ -3057,7 +2974,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         f.model.Reply(fun request ->
                             if request.messages.Length = 1 then
@@ -3108,12 +3025,11 @@ let tests =
                                                     [ { tool = "*"; pattern = None }
                                                       { tool = "ask_user"; pattern = None } ] } })
 
-                        let s = createdIn f (settings PermissionMode.Plan)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         f.model.Reply(fun _ ->
                             turn "asking" [ call "q1" "ask_user" """{"question":"Which file?","options":["a","b"]}""" ])
 
-                        f.model.Reply(fun _ -> turn "waiting for the answer" [])
                         f.model.Reply(fun _ -> turn "using b" [])
                         send f s.id "pick one"
 
@@ -3123,7 +3039,7 @@ let tests =
                                     match f.host.State s.id with
                                     | Some(SessionState.WaitingForUser _) -> true
                                     | _ -> false)
-                                "the Session waits for the user, even in Plan mode"
+                                "the Session waits for the user"
 
                         let question = f.store.Tasks s.id |> List.find (fun task -> task.name = "ask_user")
 
@@ -3135,10 +3051,14 @@ let tests =
                                 (fun () -> lastText (List.rev (f.Bodies s.id)) = Some "using b")
                                 "the model continues with the answer"
 
-                        Expect.stringContains
-                            (partsText (snd (notifications (f.Bodies s.id)).Head))
-                            "The user answered: b"
-                            "the answer arrives as the task notification"
+                        Expect.isTrue
+                            (hasResult
+                                "q1"
+                                ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text "The user answered: b" ])))
+                                (f.Bodies s.id))
+                            "the answer pairs with the original call"
+
+                        Expect.isEmpty (notifications (f.Bodies s.id)) "the answer needs no task notification"
                     }
 
                 testCaseTask "rewind closes children spawned or woken on the abandoned branch"
@@ -3152,7 +3072,7 @@ let tests =
                                     { config with
                                         onSessionCleared = cleared.Enqueue })
 
-                            let root = createdIn f (settings PermissionMode.Default)
+                            let root = createdIn f (settings PermissionMode.Ask)
                             f.model.Reply(fun _ -> turn "kept" [])
                             send f root.id "keep this"
                             do! settle f
@@ -3251,11 +3171,11 @@ let tests =
                                 "close clears the root and remaining child"
                     }
 
-                testCaseTask "rewind refuses an active step and cancels abandoned tasks across a summary"
+                testCaseTask "rewind refuses a suspended turn and cancels abandoned tasks across a summary"
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         let slow = call "reused" "slow" ""
                         let question = call "q1" "ask_user" """{"question":"Which file?"}"""
 
@@ -3275,11 +3195,11 @@ let tests =
                         let head = (f.store.Session s.id).Value.head
 
                         f.model.Reply(fun _ -> turn "abandon these tasks" [ slow; question ])
-                        f.model.Block()
                         send f s.id "rewind this input"
-                        do! eventually (fun () -> f.model.Requests.Length = 5) "the follow-up step starts"
-
-                        Expect.isTrue (f.host.IsStepping s.id) "the prompt coexists with an active step"
+                        let! parked = f.host.WhenStepsIdle within
+                        Expect.isTrue parked "the tool turn parks with background tasks running"
+                        Expect.equal f.model.Requests.Length 4 "the question parks the fourth request"
+                        Expect.isFalse (f.host.IsStepping s.id) "the turn is parked"
 
                         Expect.equal
                             (f.host.Rewind(s.id, head))
@@ -3296,7 +3216,7 @@ let tests =
 
                         let waiting = f.store.Tasks s.id |> List.find (fun task -> task.name = "ask_user")
                         Expect.equal abandoned.state TaskState.Running "interrupt leaves the background task running"
-                        Expect.equal waiting.state TaskState.WaitingForAnswer "interrupt leaves the question open"
+                        Expect.equal waiting.state (TaskState.Done Outcome.Cancelled) "interrupt settles the question"
 
                         Expect.isOk (f.host.Rewind(s.id, head)) "rewind is allowed while tasks are unfinished"
 
@@ -3383,7 +3303,7 @@ let tests =
                                     maxTasks = 1
                                     tools = [ observed ] })
 
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "running" [ call "first" "probe" "hold slot" ])
                         f.model.Reply(fun _ -> turn "slot held" [])
                         send f s.id "hold the slot"
@@ -3442,7 +3362,7 @@ let tests =
                             fun _ _ -> failtest "oversized actions must never reach the classifier"
 
                         let run =
-                            { tool "run" ToolKind.Execute TimeSpan.Zero (fun _ _ ->
+                            { tool "run" ToolKind.External TimeSpan.Zero (fun _ _ ->
                                   failtest "oversized actions require approval") with
                                 target =
                                     fun _ arguments -> Ok(Target.Command(if arguments = "short" then long else "short")) }
@@ -3471,7 +3391,7 @@ let tests =
                                   userMessages = []
                                   call = call "a" "run" long
                                   subject =
-                                    { kind = ToolKind.Execute
+                                    { kind = ToolKind.External
                                       tool = "run"
                                       target = Target.Command "short" } }
                                 CancellationToken.None
@@ -3496,7 +3416,11 @@ let tests =
                                     | MessageBody.Input(_, [ Part.Text text ]) ->
                                         Expect.isLessThan text.Length 10_000 "bounded prompt"
                                         Expect.stringContains text "request truncated" "user text marker"
-                                        Expect.stringContains text ("Command: " + requestCommand) "complete command"
+
+                                        Expect.stringContains
+                                            text
+                                            ("Network-enabled command: " + requestCommand)
+                                            "complete command"
 
                                         Expect.stringContains
                                             text
@@ -3515,9 +3439,9 @@ let tests =
                                   userMessages = [ String('x', 200_000) ]
                                   call = call "call" "shell" requestArguments
                                   subject =
-                                    { kind = ToolKind.Execute
+                                    { kind = ToolKind.External
                                       tool = "shell"
-                                      target = Target.Command requestCommand } }
+                                      target = Target.NetworkCommand requestCommand } }
                                 CancellationToken.None
 
                         Expect.equal answer (Ok(Verdict.Allow, (turn "ALLOW" []).usage)) "classifier verdict and usage"
@@ -3554,7 +3478,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "asking" [ call "q1" "ask_user" """{"options":["a"]}""" ])
                         f.model.Reply(fun _ -> turn "done" [])
                         send f s.id "go"
@@ -3572,7 +3496,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         let invalidUtf16 = "{\"prompt\":\"" + string (char 0xD800) + "\"}"
 
@@ -3624,7 +3548,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.model.Reply(fun _ -> turn "reading" [ call "c1" "big" "" ])
                         f.model.Reply(fun _ -> turn "done" [])
                         send f s.id "go"
@@ -3655,7 +3579,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         f.store.UpdateSession(s.id, fun x -> { x with budget = Some 50L }) |> ignore
                         f.model.Reply(fun _ -> turn "first" [])
                         send f s.id "one"
@@ -3675,7 +3599,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         let respond (request: ModelRequest) =
                             match request.messages |> List.map _.body with
@@ -3706,7 +3630,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
 
                         f.store.UpdateSession(
                             s.id,
@@ -3740,7 +3664,7 @@ let tests =
                 <| fun () ->
                     task {
                         use f = fixture id
-                        let s = createdIn f (settings PermissionMode.Default)
+                        let s = createdIn f (settings PermissionMode.Ask)
                         let! idleBefore = f.host.WhenIdle TimeSpan.Zero
                         Expect.isTrue idleBefore "a zero timeout checks an idle host"
 
@@ -3789,12 +3713,7 @@ let tests =
                                 use store = Store.Open directory
 
                                 let create () =
-                                    store.CreateSession(
-                                        settings PermissionMode.Default,
-                                        None,
-                                        None,
-                                        DateTimeOffset.UtcNow
-                                    )
+                                    store.CreateSession(settings PermissionMode.Ask, None, None, DateTimeOffset.UtcNow)
                                     |> Result.defaultWith failtest
 
                                 let first, second = create (), create ()
@@ -3820,7 +3739,7 @@ let tests =
                             let fake = FakeModel()
 
                             let adapter =
-                                tool "shell" ToolKind.Execute within (fun _ _ -> failtest "recovery replayed a tool")
+                                tool "shell" ToolKind.External within (fun _ _ -> failtest "recovery replayed a tool")
 
                             let config = HostConfig.defaults (fun _ -> fake.Adapter) [ adapter ]
 

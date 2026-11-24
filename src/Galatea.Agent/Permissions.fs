@@ -9,9 +9,7 @@ open System.Text.RegularExpressions
 type ToolKind =
     | Read
     | Edit
-    | Execute
-    /// Commands confined by an operating-system or container sandbox, which bounds their effects.
-    | Sandboxed
+    | Shell
     | Agent
     /// Harness operations such as asking the user or stopping a task.
     | Harness
@@ -23,6 +21,7 @@ type ToolKind =
 type Target =
     | Path of string
     | Command of string
+    | NetworkCommand of string
     | Nothing
 
 type Subject =
@@ -394,7 +393,8 @@ module Permissions =
            | Some pattern, Target.Path path ->
                glob true (resolvePattern scope pattern) (normalize (Path.GetFullPath path))
            // An unresolved command could contain a match, even in Bypass or Auto.
-           | Some pattern, Target.Command _ -> opaque || List.exists (glob false pattern) parts
+           | Some pattern, (Target.Command _ | Target.NetworkCommand _) ->
+               opaque || List.exists (glob false pattern) parts
            | Some _, Target.Nothing -> false
 
     let private modeDefault (mode: PermissionMode) (scope: Scope) (subject: Subject) =
@@ -402,6 +402,7 @@ module Permissions =
             match subject.target with
             | Target.Path path -> within directory path
             | Target.Command _
+            | Target.NetworkCommand _
             | Target.Nothing -> false
 
         let readable =
@@ -415,10 +416,12 @@ module Permissions =
         | _, ToolKind.Harness
         | _, ToolKind.Agent -> Decision.Allow
         | _, ToolKind.Read when readable -> Decision.Allow
-        | (PermissionMode.Default | PermissionMode.AcceptEdits | PermissionMode.Auto), ToolKind.Edit when editable ->
-            Decision.Allow
-        // The sandbox enforces the boundary, so confined commands run without a prompt (deny and ask rules still apply).
-        | (PermissionMode.Default | PermissionMode.AcceptEdits | PermissionMode.Auto), ToolKind.Sandboxed ->
+        | _, ToolKind.Edit when editable -> Decision.Allow
+        | _, ToolKind.Shell when
+            (match subject.target with
+             | Target.Command _ -> true
+             | _ -> false)
+            ->
             Decision.Allow
         | PermissionMode.Bypass, _ -> Decision.Allow
         | PermissionMode.Auto, _ -> Decision.Classify
@@ -441,7 +444,8 @@ module Permissions =
                 Some [ rule (Some("/" + full)) ]
             else
                 None
-        | Target.Command command ->
+        | Target.Command command
+        | Target.NetworkCommand command ->
             match shellParts command with
             | parts, true, _, _ when
                 not parts.IsEmpty
@@ -450,12 +454,11 @@ module Permissions =
                 Some(parts |> List.distinct |> List.map (Some >> rule))
             | _ -> None
 
-    /// Deny rules, then the Plan restriction, then ask rules, then allow rules, then the mode default.
-    /// Deny applies in every mode; Plan never permits edits or commands.
     let decide (mode: PermissionMode) (rules: Rules) (scope: Scope) (subject: Subject) =
         let parts, permitsAllow, opaque, restricted =
             match subject.target with
-            | Target.Command command -> shellParts command
+            | Target.Command command
+            | Target.NetworkCommand command -> shellParts command
             | _ -> [], true, false, []
 
         let any list =
@@ -464,7 +467,8 @@ module Permissions =
         // Each part of a compound command must be covered by some allow rule; other targets need one rule.
         let allowed (list: Rule list) =
             match subject.target with
-            | Target.Command _ ->
+            | Target.Command _
+            | Target.NetworkCommand _ ->
                 permitsAllow
                 && not parts.IsEmpty
                 && parts
@@ -478,13 +482,8 @@ module Permissions =
 
         if any rules.deny then
             Decision.Deny $"A deny rule blocks %s{subject.tool}."
-        elif
-            mode = PermissionMode.Plan
-            && (subject.kind = ToolKind.Edit
-                || subject.kind = ToolKind.Execute
-                || subject.kind = ToolKind.Sandboxed)
-        then
-            Decision.Deny "Plan mode does not permit edits or commands."
+        elif mode = PermissionMode.Bypass then
+            Decision.Allow
         elif subject.tool <> "ask_user" && any rules.ask then
             Decision.Ask
         elif allowed rules.allow then

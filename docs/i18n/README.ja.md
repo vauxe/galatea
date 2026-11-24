@@ -20,7 +20,7 @@
 
 - **端末を閉じても継続** — ローカルのバックグラウンドホストがタスクとサブエージェントを実行し続け、`galatea attach` で複数ウィンドウからいつでも再接続できます。
 - **巻き戻し・分岐・誠実な復旧** — すべての会話とツール出力をローカルに保存し、検索・巻き戻し・フォークが可能です。中断された操作は暗黙に再実行せず、未確認（unknown）として扱います。
-- **厳格なローカル境界** — シェルコマンドは既定で [OS ワークスペースサンドボックス](../execution.md#workspace-write-sandbox) 内で動作し、範囲外の編集は [承認を求めます](../configuration.md#permissions)。信頼できないテキストが権限を付与することはありません。
+- **厳格なローカル境界** — シェルコマンドは既定で [ネットワークを遮断した OS ワークスペースサンドボックス](../execution.md#workspace-write-sandbox) 内で動作し、範囲外の操作には [権限ポリシー](../configuration.md#permissions)が適用されます。信頼できないテキストが権限を付与することはありません。
 - **オプションの 3D アバター** — ローカルの PMX モデルを読み込み、ターミナル UI の背後にインタラクティブなキャラクターを描画できます（既定では無効。詳細は [Terminal avatar](../avatar.md)）。
 
 ## クイックスタート
@@ -34,7 +34,7 @@ dotnet run --project src/Galatea.App --no-build
 ```
 
 1. 初回起動時に [アプリケーションデータディレクトリ](../configuration.md#application-data) へ `config.json` が作成されます。`/config` でプロバイダー（`anthropic`、`openai`、`openai-compat`、`chatgpt`）とモデルを選択してください。
-2. 認証情報を設定し、`/stop-host` でホストを停止したあと再起動します。手順は [Model providers](../configuration.md#model-providers) を参照してください。
+2. 認証情報を設定して、新しいセッションを開始します。ホストの起動後に環境変数を設定した場合は、ホストを再起動してください。手順は [Model providers](../configuration.md#model-providers) を参照してください。
 3. チャットを開始します。`Ctrl+P` でコマンド検索、`/exit` で切断または終了、`galatea attach` で再接続できます（コマンド一覧は [commands](../configuration.md#commands) を参照）。
 
 ## ドキュメント

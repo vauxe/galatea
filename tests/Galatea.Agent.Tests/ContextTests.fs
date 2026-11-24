@@ -32,11 +32,12 @@ let private assistant input text =
           stop = StopReason.Natural }
 
 let private settings =
-    { model = "m"
+    { providerProfile = None
+      model = "m"
       effort = None
       directory = "/work"
       tools = Set.empty
-      mode = PermissionMode.Default }
+      mode = PermissionMode.Ask }
 
 let private historySession =
     { id = session

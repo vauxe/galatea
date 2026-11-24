@@ -14,7 +14,8 @@ type internal Services =
     {
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
-        hooks: HookEvent -> CancellationToken -> Task<HookOutcome>
+        childTools: ToolAdapter list
+        stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         onSessionCleared: SessionId -> unit
         /// Optional components that did not start, reported when clients attach.
         notices: string list
@@ -69,19 +70,39 @@ module internal Composition =
                     Error
                         { kind = ProviderErrorKind.Authentication
                           message =
-                            "No model is configured. Open /config or edit config.json to choose a provider and model, then restart Galatea."
+                            "No model is configured. Open /config or edit config.json to choose a provider and model, then open a new Session."
                           started = false
                           retryAfter = None }
                 ) }
 
     let services: ServiceFactory =
         fun directory config cancellation ->
+            let initialSecrets = Config.secretEnvironment config
+            let registrations = RegistrationSources ChatGptAuth.createSource
+
+            let excludedEnvironment settings =
+                let current =
+                    Config.load directory
+                    |> Result.map Config.secretEnvironment
+                    |> Result.defaultValue Set.empty
+
+                let profile =
+                    Config.sessionModel settings
+                    |> Option.bind _.keyEnvironment
+                    |> Option.map (fun name -> name.ToUpperInvariant())
+                    |> Option.toList
+                    |> Set.ofList
+
+                Set.unionMany [ initialSecrets; current; profile ]
+
+
             task {
                 match Sandbox.require directory with
                 | Error message -> return Error message
                 | Ok shell ->
                     let options =
                         { shell = shell
+                          shellExcludedEnvironment = excludedEnvironment
                           fileRead = readFile
                           prepareImage =
                             ImagePreparation.tryPrepareHigh
@@ -94,14 +115,16 @@ module internal Composition =
                     return
                         toolSet
                         |> Result.map (fun toolSet ->
-                            let model =
-                                match config.model with
-                                | Some configured -> ProviderScope(configured, sessionFiles directory).Adapter
-                                | None -> unconfigured
+                            let model settings =
+                                match Config.sessionModel settings with
+                                | Some configured ->
+                                    ProviderScope(configured, sessionFiles directory, registrations).Adapter settings
+                                | None -> unconfigured settings
 
                             { model = model
-                              tools = toolSet.tools
-                              hooks = HookRunner.create config.hooks
+                              tools = List.map (HookRunner.decorate config.hooks) toolSet.tools
+                              childTools = toolSet.childTools
+                              stop = HookRunner.stop config.hooks
                               onSessionCleared = toolSet.onSessionCleared
                               notices = toolSet.notices
                               close = toolSet.close })

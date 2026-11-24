@@ -106,7 +106,7 @@ The host refuses excess connections and disconnects slow clients that exceed the
 {}
 ```
 
-With no `model` configured, the terminal client opens with a setup hint. Edit defaults in `/config` or `config.json`, then restart the host.
+With no `model` configured, the terminal client opens with a setup hint. Edit defaults in `/config` or `config.json` and open a new Session.
 
 ### Model providers
 
@@ -129,12 +129,14 @@ Automatic [compaction](agent.md#context) triggers when estimated input plus `max
 
 In `/config`, **Global** edits provider, model, reasoning effort, credential source, and base URL (`context_window` and `max_tokens` are edited in `config.json`). Picking a provider fills in a default model and credential variable when missing (`chatgpt` clears `key_env` and uses default `chatgpt/default.json` unless `auth_file` is set). See [Terminal client](terminal-client.md#panels-and-drawers) for `/model` and `/config` interaction.
 
+The host validates the current `config.json` when creating a new root Session. It saves the provider profile and limits, the final model and reasoning effort, and the permission mode with that Session. Existing Sessions keep these values across application restarts. Credentials are resolved by source when the provider makes a request. MCP mounts, installed Skills, hook commands, and the host's static rules initialize at host startup.
+
 ### Permissions
 
 ```json
 {
   "permissions": {
-    "mode": "acceptEdits",
+    "mode": "auto",
     "allow": ["shell(git status)", "shell(dotnet build*)"],
     "ask": ["shell(git push*)"],
     "deny": ["read(~/.ssh/**)", "edit(//etc/**)"]
@@ -142,7 +144,7 @@ In `/config`, **Global** edits provider, model, reasoning effort, credential sou
 }
 ```
 
-`mode` accepts `default`, `acceptEdits`, `plan`, `auto`, or `bypass`. New Sessions inherit it at creation and can switch later via a `bind` control or `Shift+Tab`. Rules come strictly from this file—project config cannot grant permissions. See [Agent core](agent.md#permissions) for rule matching, decision order, and mode defaults.
+`mode` accepts `auto` (the default), `ask`, or `bypass`. New Sessions inherit the latest saved mode. `Shift+Tab` switches between Auto and Ask. An explicit `bind` control or user configuration selects Bypass. Rules come strictly from this file—project config cannot grant permissions. See [Agent core](agent.md#permissions) for rule matching, decision order, and mode defaults.
 
 Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` (refusing if `config.json` changed concurrently) and applies them immediately without restarting the host.
 
@@ -171,12 +173,11 @@ See [Execution](execution.md#mcp) for discovery limits, reconnection, and media 
 
 ### Lifecycle hooks
 
-Declare hooks in user `config.json` under `session_start`, `pre_tool_use`, `post_tool_use`, or `stop`. Hooks within each list run in order:
+Declare hooks in user `config.json` under `pre_tool_use`, `post_tool_use`, or `stop`. Hooks within each list run in order:
 
 ```json
 {
   "hooks": {
-    "session_start": [{"command": "printf '%s' 'Run the fast checks before the full suite.'"}],
     "pre_tool_use": [{"matcher": "edit|write", "command": "/absolute/path/to/check-write", "timeout_ms": 5000}]
   }
 }
@@ -209,7 +210,7 @@ galatea auth login
 galatea auth models
 ```
 
-`auth login` opens a browser when available (or prints manual instructions over SSH), listens on `127.0.0.1` for up to 5 minutes, and verifies the signed OIDC identity token against OpenAI's JWKS before saving. Then set `{"model":{"kind":"chatgpt","model":"your-model-id"}}` in `config.json` and restart. See [Providers](providers.md#chatgpt-oauth-and-credentials) for verification details.
+`auth login` opens a browser when available (or prints manual instructions over SSH), listens on `127.0.0.1` for up to 5 minutes, and verifies the signed OIDC identity token against OpenAI's JWKS before saving. Then set `{"model":{"kind":"chatgpt","model":"your-model-id"}}` in `config.json` and open a new Session. See [Providers](providers.md#chatgpt-oauth-and-credentials) for verification details.
 
 Other auth actions: `auth status` (account, plan consent, and expiry state), `auth consent` (request plan permission), and `auth logout` (revokes the session and clears local tokens, reporting unconfirmed remote revocation). Pass an absolute registration path to manage another account (default `chatgpt/default.json`, configured via `model.auth_file`). Codex credential files are rejected.
 
@@ -222,7 +223,7 @@ For a remote server without a browser:
 
 ## Store and backup
 
-The store uses SQLite WAL schema version 4 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Copying `agent.sqlite` alone is not a consistent backup.
+The store uses SQLite WAL schema version 5 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Copying `agent.sqlite` alone is not a consistent backup.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Copies the database via the SQLite backup API plus all Session directories into an empty or absent destination, excluding workspace files, config, credentials, Skills, `AGENTS.md`, and memory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.

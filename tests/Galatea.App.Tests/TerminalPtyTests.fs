@@ -534,7 +534,7 @@ let private run () =
 
             Expect.isFalse (screen.Contains "Describe what you want to do.") "PTY startup has no introduction"
             Expect.isFalse (initialRows[0].Contains "New conversation") "row zero has no draft ribbon"
-            Expect.stringContains initialFooter "default" "the idle footer shows the permission mode"
+            Expect.stringContains initialFooter "auto" "the idle footer shows the permission mode"
 
             Expect.equal (screen.Cell(0, 0)).Background (Nullable()) "empty space leaves background to the host"
             Expect.isFalse (screen.Contains "/sessions to resume") "PTY startup omits the old history hint"
@@ -1174,7 +1174,7 @@ let private runKeyboardWorkflow () =
                       reasoning_effort = None
                       workdir = workspace
                       tools = []
-                      permission_mode = SessionPermissionMode.Default }
+                      permission_mode = SessionPermissionMode.Ask }
                   question = None
                   root = "workflow-session"
                   head = None
@@ -1360,7 +1360,7 @@ let private runKeyboardWorkflow () =
                     text "kind" request = "control"
                     && text "control" request = "bind"
                     && text "session" request = "child-id"
-                    && text "permission_mode" request = "acceptEdits")
+                    && text "permission_mode" request = "auto")
 
             let permissionCycleId = text "id" permissionCycle
 
@@ -1371,7 +1371,7 @@ let private runKeyboardWorkflow () =
                             head = Some "a1"
                             binding =
                                 { child.binding with
-                                    permission_mode = SessionPermissionMode.AcceptEdits } }
+                                    permission_mode = SessionPermissionMode.Auto } }
                 )
 
             do! send (Notification.Accepted(permissionCycleId, child.session, "control-" + permissionCycleId, 4L))
@@ -1379,7 +1379,7 @@ let private runKeyboardWorkflow () =
             untilStable
                 (fun () ->
                     let rows = screen.Rows
-                    rows[rows.Length - 2].Contains "accept edits" && screen.Contains "demo.inspect")
+                    rows[rows.Length - 2].Contains "auto" && screen.Contains "demo.inspect")
                 (TimeSpan.FromMilliseconds 250.)
                 "accepted permission mode and child tool stay visible"
 

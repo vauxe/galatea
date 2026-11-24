@@ -331,6 +331,6 @@ module internal SettingsPanel =
           yield renderPanelEntry frame "Filter" PanelField.SettingsFilter "" None
 
           if frame.panel.notice.IsNone && (settings |> Option.exists _.restart_required) then
-              yield renderBlastRadiusBanner frame "Restart to apply saved defaults." ""
+              yield renderBlastRadiusBanner frame "Host resources require a restart." ""
 
           yield! renderRows frame hasSession groups ]

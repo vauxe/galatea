@@ -21,12 +21,12 @@ Do not put exploits, affected paths, or secrets in a public issue. In the privat
 The host operating-system account and configured adapters define Galatea's authority. [Execution boundaries](docs/execution.md#boundaries) list what each adapter can reach and what enforces its boundary.
 
 - File tools run on the host under the backend account, gated by [permission modes and rules](docs/agent.md#permissions).
-- The agent `shell` tool always runs inside the [workspace write sandbox](docs/execution.md#workspace-write-sandbox).
+- The agent `shell` tool runs offline by default inside an [OS sandbox](docs/execution.md#workspace-write-sandbox).
 - User-configured lifecycle hooks and stdio MCP servers run unsandboxed under the backend account, and lifecycle hooks are not gated by permission rules.
 
 Treat provider responses, user input, Skill files, local files, command output, and MCP schemas and results as untrusted data. Type checks and byte limits bound shape and size, and source labels record where content came from, but none of these prevent prompt injection.
 
-In `Auto` mode, a model classifier evaluates undecided tool calls; it can make mistakes and is not a security boundary. `Bypass` mode runs every call without asking; use it only inside an isolated environment.
+In the default `Auto` mode, a model classifier evaluates undecided calls outside the automatic scope; it can make mistakes and is not a security boundary. `Bypass` mode runs calls that pass static deny rules without asking; use it only inside an isolated environment.
 
 See [User and workspace instructions](docs/configuration.md#user-and-workspace-instructions) for workspace instruction loading and precedence.
 

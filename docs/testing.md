@@ -17,7 +17,7 @@ Test projects live under `tests/` and are discovered from `galatea.slnx`. Every 
 - **Async bodies**: Use native `task` or `async` test bodies for task-returning code so thread-pool workers stay available (the runner does not isolate synchronous cases on dedicated threads, and CI checks terminal lifecycle under one shared worker). Only `tests/Galatea.App.Tests/Program.fs` bridges the async avatar worker entrypoint to its integer exit code.
 - **Timeouts and logs**: Discovery times out at 30 seconds; each suite times out at 10 minutes. Results write to `artifacts/test-results/<project>-<kind>.xml` and streamed output to `<project>-<kind>.log`. On timeout or disposal, the runner kills the live process tree and preserves logs.
 - **Property tests**: Use bounded FsCheck properties via Expecto for core invariants, preserving shrinking and replay diagnostics. Keep concrete interruption and recovery scenarios as example tests.
-- **Fixtures and prerequisites**: Use `tests/GitFixture.fs` to isolate Git environment and config without mutating the parent process. Shared virtual terminals live in `tests/TerminalSupport`. Linux shell integration tests require `bubblewrap`, and full App tests require local Unix socket and loopback binding.
+- **Fixtures and prerequisites**: Use `tests/GitFixture.fs` to isolate Git environment and config without mutating the parent process. Shared virtual terminals live in `tests/TerminalSupport`. Linux shell integration tests require `bubblewrap` with PID and network namespace support. App integration tests use `curl`, local Unix sockets, and loopback binding to exercise shell isolation.
 
 ## Client acceptance
 

@@ -23,7 +23,7 @@ type TaskRecord =
 /// What recovery does for one Session.
 type RecoveryPlan =
     { settle: (TaskId * Outcome) list
-      results: (string * Outcome) list
+      results: (string * TaskReply) list
       notices: (TaskId * Part list) list }
 
 /// A client's request identity and a digest of its content. Redelivering the same identity with the
@@ -59,7 +59,6 @@ module internal MessageClassification =
         | MessageBody.Input(Source.User, _) -> "user"
         | MessageBody.Input(Source.Agent _, _) -> "agent"
         | MessageBody.Input(Source.Task _, _) -> "task"
-        | MessageBody.Input(Source.Harness "hook:session_start", _) -> "session_start"
         | MessageBody.Assistant _ -> "assistant"
         | MessageBody.Summary _ -> "summary"
         | MessageBody.Input(Source.Harness _, _) -> "harness"
@@ -172,7 +171,7 @@ type Store
     let writeGate = obj ()
     let readGate = obj ()
 
-    static let schemaVersion = 4L
+    static let schemaVersion = 5L
 
     static let schema =
         """
@@ -700,8 +699,8 @@ type Store
             setTaskState transaction task (TaskState.Done outcome) now
 
         let messages =
-            [ for callId, outcome in plan.results do
-                  MessageBody.Result(callId, TaskReply.Finished outcome), None, now
+            [ for callId, reply in plan.results do
+                  MessageBody.Result(callId, reply), None, now
 
               if not current.closed then
                   for task, parts in plan.notices do
@@ -963,7 +962,8 @@ type Store
                     && (unfinishedTasksIn transaction session
                         |> List.exists (fun task ->
                             match task.state with
-                            | TaskState.WaitingForPermission _ -> true
+                            | TaskState.WaitingForPermission _
+                            | TaskState.Approved -> true
                             | _ -> false))
                 then
                     Error "Resolve the open permission prompts before changing the working directory."
@@ -998,6 +998,17 @@ type Store
 
             appendAfter transaction session current.head [ body, None, now ]
             |> List.exactlyOne)
+
+    member internal _.AppendTurnResults(session, replies, now) =
+        write (fun transaction ->
+            let current = sessionIn transaction session |> Option.get
+
+            appendAfter
+                transaction
+                session
+                current.head
+                (replies
+                 |> List.map (fun (call, reply) -> MessageBody.Result(call, reply), None, now)))
 
     /// Appends a fork's message prefix and advances its head in one transaction.
     member _.AppendBatch(session, messages: Message list) =
@@ -1113,14 +1124,7 @@ type Store
     member _.HasObservedMessages(SessionId id) =
         read (fun transaction ->
             query transaction """SELECT EXISTS(
-                    SELECT 1 FROM messages WHERE session_id = @session AND kind NOT IN ('summary', 'notice', 'session_start')
-                );""" [ "@session", box id ] (fun reader -> reader.GetBoolean 0)
-            |> List.exactlyOne)
-
-    member internal _.HasStartedSession(SessionId id) =
-        read (fun transaction ->
-            query transaction """SELECT EXISTS(
-                    SELECT 1 FROM messages WHERE session_id = @session AND kind IN ('assistant', 'session_start') LIMIT 1
+                    SELECT 1 FROM messages WHERE session_id = @session AND kind NOT IN ('summary', 'notice')
                 );""" [ "@session", box id ] (fun reader -> reader.GetBoolean 0)
             |> List.exactlyOne)
 
@@ -1326,7 +1330,12 @@ type Store
     member _.SetTaskState(id, state, now) =
         write (fun transaction ->
             let previous = taskStateIn transaction id
-            setTaskState transaction id state now
+
+            match previous with
+            | Some(TaskState.Done _)
+            | None -> ()
+            | Some _ -> setTaskState transaction id state now
+
             previous)
 
     member internal _.ApplyRecovery(session, plan, now) =

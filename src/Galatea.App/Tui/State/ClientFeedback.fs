@@ -89,7 +89,7 @@ module ClientFeedback =
     [<Literal>]
     let unconfiguredModelHint = "No model configured · press Ctrl+P or type /config"
 
-    let defaultsSavedNotice = "Saved · restart to apply"
+    let defaultsSavedNotice = "Saved · applies to new Sessions"
 
     let actionTransient (feedback: ClientFeedback) =
         feedback.transient

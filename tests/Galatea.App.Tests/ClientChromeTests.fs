@@ -24,7 +24,7 @@ let private session id title =
           reasoning_effort = None
           workdir = "/project"
           tools = []
-          permission_mode = SessionPermissionMode.Default }
+          permission_mode = SessionPermissionMode.Ask }
       question = None
       root = id
       head = None
@@ -626,9 +626,7 @@ let tests =
                                 ) }
 
                     for mode, label in
-                        [ SessionPermissionMode.Default, "default"
-                          SessionPermissionMode.AcceptEdits, "accept edits"
-                          SessionPermissionMode.Plan, "plan"
+                        [ SessionPermissionMode.Ask, "ask"
                           SessionPermissionMode.Auto, "auto"
                           SessionPermissionMode.Bypass, "bypass permissions" ] do
                         let footer = ClientBottomPane.supporting 120 (withMode mode)

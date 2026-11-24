@@ -87,7 +87,7 @@ let private requests: (string * Request) list =
           ControlRequest.Bind(
               "s",
               { BindingRequest.empty with
-                  permission_mode = Some SessionPermissionMode.AcceptEdits }
+                  permission_mode = Some SessionPermissionMode.Ask }
           )
       )
       "history draft", history (HistoryReadView.InputDraft(RecordId.create "input"))

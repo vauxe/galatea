@@ -5,6 +5,7 @@ open System.Diagnostics
 open System.IO
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Agent
 open Galatea.App.Tools
@@ -54,9 +55,6 @@ let tests =
                         Expect.equal (value "session_id") "session" "session key"
                         Expect.equal (value "workdir") "/work" "directory"
                         action root
-
-                    inspect (HookEvent.SessionStart(session, "/work")) "session_start" (fun root ->
-                        Expect.equal (root.EnumerateObject() |> Seq.length) 3 "common fields only")
 
                     inspect (HookEvent.PreToolUse(session, "/work", call)) "pre_tool_use" (fun root ->
                         Expect.equal (root.GetProperty("tool_name").GetString()) "edit" "tool name"
@@ -118,6 +116,61 @@ let tests =
                                 "working"
                                 "the command runs in the Session working directory"
                         })
+                integration "the adapter decorator blocks execution and attaches post-tool feedback" (fun directory ->
+                    task {
+                        let mutable executions = 0
+
+                        let context: ToolContext =
+                            { session = session
+                              settings =
+                                { providerProfile = None
+                                  model = ""
+                                  effort = None
+                                  directory = directory
+                                  tools = Set.empty
+                                  mode = PermissionMode.Auto }
+                              directory = directory
+                              sessionDirectory = directory
+                              reviewedPath = None
+                              commitObservation = fun commit -> commit ()
+                              write = ignore
+                              save = fun _ _ -> failtest "the fixture does not save files" }
+
+                        let adapter: ToolAdapter =
+                            { spec =
+                                { name = call.name
+                                  description = ""
+                                  schema = "{}" }
+                              source = "fixture"
+                              kind = ToolKind.Edit
+                              inlineWait = fun _ -> TimeSpan.Zero
+                              target = fun _ _ -> Ok Target.Nothing
+                              run =
+                                fun _ _ _ ->
+                                    executions <- executions + 1
+                                    Task.FromResult(Outcome.Returned [ Part.Text "edited" ]) }
+
+                        let config =
+                            { HooksConfiguration.empty with
+                                preToolUse = [ write "printf blocked; exit 2" 5_000 ]
+                                postToolUse = [ write "printf verified" 5_000 ] }
+
+                        let! blocked =
+                            (HookRunner.decorate config adapter).run context call.arguments CancellationToken.None
+
+                        Expect.equal blocked (Outcome.Denied "blocked") "pre-tool denial"
+                        Expect.equal executions 0 "the underlying tool did not run"
+
+                        let allowed = HookRunner.decorate { config with preToolUse = [] } adapter
+                        let! finished = allowed.run context call.arguments CancellationToken.None
+
+                        Expect.equal
+                            finished
+                            (Outcome.Returned [ Part.Text "edited"; Part.Text "\n[Hook feedback]\nverified" ])
+                            "post-tool feedback"
+
+                        Expect.equal executions 1 "the underlying tool ran once"
+                    })
                 integration "exit two blocks remaining hooks and other errors continue" (fun directory ->
                     task {
                         let scripts =
@@ -146,9 +199,9 @@ let tests =
                         let runner =
                             HookRunner.create
                                 { HooksConfiguration.empty with
-                                    sessionStart = scripts }
+                                    stop = scripts }
 
-                        let! result = runner (HookEvent.SessionStart(session, directory)) CancellationToken.None
+                        let! result = runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
                         Expect.equal result (HookOutcome.Continue(Some "after timeout")) "timeout is nonblocking"
                         let pid = Int32.Parse(File.ReadAllText(Path.Combine(directory, "descendant")))
 
@@ -166,10 +219,10 @@ let tests =
                         let runner =
                             HookRunner.create
                                 { HooksConfiguration.empty with
-                                    sessionStart =
+                                    stop =
                                         [ write "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\000' x" 5_000 ] }
 
-                        let! result = runner (HookEvent.SessionStart(session, directory)) CancellationToken.None
+                        let! result = runner (HookEvent.Stop(session, directory, "answer")) CancellationToken.None
 
                         Expect.equal
                             result

@@ -109,8 +109,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         | ToolKind.Agent
         | ToolKind.Harness -> true
         | ToolKind.Edit
-        | ToolKind.Execute
-        | ToolKind.Sandboxed
+        | ToolKind.Shell
         | ToolKind.External -> false
 
     let toolBatches (isSafe: 'a -> bool) (calls: 'a list) : ('a list * bool) list =
@@ -236,7 +235,10 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
 
         let active =
             tasks
-            |> List.exists (fun task -> task.state = TaskState.Running || task.state = TaskState.Pending)
+            |> List.exists (fun task ->
+                task.state = TaskState.Running
+                || task.state = TaskState.Pending
+                || task.state = TaskState.Approved)
 
         if session.closed then
             SessionState.Closed
@@ -254,6 +256,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
             match task.state with
             | TaskState.Done _ -> false
             | TaskState.Pending
+            | TaskState.Approved
             | TaskState.WaitingForPermission _
             | TaskState.WaitingForAnswer
             | TaskState.Running -> true)

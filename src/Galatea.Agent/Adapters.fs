@@ -41,6 +41,7 @@ type ToolScope =
 type ToolContext =
     {
         session: SessionId
+        settings: Settings
         /// The Session working directory; relative paths resolve against it.
         directory: string
         /// The Session's storage directory, where task outputs and saved files live.
@@ -82,18 +83,6 @@ type ClassifyRequest =
 type Classifier = ClassifyRequest -> CancellationToken -> Task<Result<Verdict * Usage, string>>
 
 [<RequireQualifiedAccess>]
-type HookEvent =
-    | SessionStart of session: SessionId * workdir: string
-    | PreToolUse of session: SessionId * workdir: string * call: ToolCall
-    | PostToolUse of session: SessionId * workdir: string * call: ToolCall * outcome: Outcome
-    | Stop of session: SessionId * workdir: string * text: string
-
-[<RequireQualifiedAccess>]
-type HookOutcome =
-    | Continue of feedback: string option
-    | Block of reason: string
-
-[<RequireQualifiedAccess>]
 type Event =
     | MessageAppended of StoredMessage
     | Delta of SessionId * reasoning: bool * text: string
@@ -106,13 +95,14 @@ type HostConfig =
     {
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
+        childTools: ToolAdapter list
         instructions: Session -> string
-        hooks: HookEvent -> CancellationToken -> Task<HookOutcome>
+        stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         permissionScope: Scope -> Result<Scope, string>
         rules: unit -> Rules
         classifier: Classifier option
         contextWindow: Settings -> int64
-        reservedOutput: int64
+        reservedOutput: Settings -> int64
         /// Concurrent leaf tool tasks in this host; further leaf tasks wait as Pending.
         maxTasks: int
         /// Child agent depth below a root Session.
@@ -132,13 +122,14 @@ module HostConfig =
     let defaults model tools =
         { model = model
           tools = tools
+          childTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
           instructions = fun _ -> ""
-          hooks = fun _ _ -> Task.FromResult(HookOutcome.Continue None)
+          stop = fun _ _ _ -> Task.FromResult(Ok())
           permissionScope = Ok
           rules = fun () -> Permissions.empty
           classifier = None
           contextWindow = fun _ -> 200_000L
-          reservedOutput = 32_000L
+          reservedOutput = fun _ -> 32_000L
           maxTasks = 16
           maxDepth = 3
           inlineChars = 30_000

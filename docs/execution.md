@@ -11,7 +11,7 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `read` | `Read` | 30 s | `path` (absolute, workspace-relative, or Session file like `tasks/<id>.out`), optional `offset` and `limit`. Strict UTF-8 text up to 20 MiB (default 2,000 numbered lines, 2,000 chars/line), or PNG/JPEG/GIF/WebP images up to 20 MiB prepared and saved as Session files. |
 | `edit` | `Edit` | 30 s | `path`, `old_string`, `new_string`, optional `replace_all`. Strict UTF-8 up to 20 MiB; `old_string` must match once unless `replace_all` is true. |
 | `write` | `Edit` | 30 s | `path`, `content`. Creates or atomically replaces a file. |
-| `shell` | `Sandboxed` | 3 s | `command`, optional `background`, `timeout_ms`, `description`. See [Shell](#shell). |
+| `shell` | `Shell` | 3 s | `command`, optional `background`, `timeout_ms`, `description`, and root-only `network`. See [Shell](#shell). |
 | `skill` | `Harness` | 30 s | Optional `name`. Lists installed Skills or loads one Skill's instructions (omitted if no valid Skills exist). |
 | `mcp__<prefix>__<server_tool>` | `External` | 30 s | Mounted MCP server tool. See [MCP](#mcp). |
 | `agent` | `Agent` | none | Spawns a child Session in the background. See [Delegation](agent.md#delegation). |
@@ -19,13 +19,13 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `session_history` | `Harness` | 10 s | Read-only inspection and search across stored Sessions. See [Session history](agent.md#session-history). |
 | `ask_user` | `Harness` | none | Opens a user prompt with `question` and up to 6 `options`. See [Questions](agent.md#questions). |
 
-The final tool batch of a model turn uses the inline waits above; earlier batches wait for inline adapters to finish before starting the next batch. Any call that outlives its inline wait continues in the background, streaming output to `tasks/<task>.out` in the Session directory where `read` can inspect it live.
+The final tool batch of a model turn uses the inline waits above; earlier batches wait for inline adapters to finish before starting the next batch. An already admitted call that outlives its inline wait continues in the background, streaming output to `tasks/<task>.out` in the Session directory where `read` can inspect it live.
 
 ### File tools
 
 File tools run on the host under the backend account and resolve paths relative to the Session's working directory (use `shell` with tools like `rg` or `grep` for search).
 
-- **Symlink and path safety**: Permission checks resolve symlinks, including existing ancestors of new files. A call admitted without prompting fails if its resolved target changes before execution. See [Permissions](agent.md#permissions) for default scopes and protected paths.
+- **Symlink and path safety**: Permission checks resolve symlinks, including existing ancestors of new files. An admitted call fails if its resolved target changes before execution. See [Permissions](agent.md#permissions) for default scopes and protected paths.
 - **Stale-file protection**: Each text `read`, `edit`, or `write` records a SHA-256 content fingerprint for that Session. Subsequent `edit` or `write` calls refuse if the file's bytes changed or the path disappeared (timestamp-only updates are allowed; re-read to refresh). First edits to unobserved files proceed normally; close, rewind, and delete clear a Session's fingerprints.
 - **Atomic writes and serialization**: Writes to the same resolved path are serialized within a host, flushed to a temporary file in the target directory, and atomically renamed while preserving Unix mode bits (saved outputs in `results/` use the same pattern). External processes can still race between the digest check and rename.
 - **Image reads**: Read from one open file handle up to 20 MiB before sRGB decoding and preparation.
@@ -36,20 +36,20 @@ File tools run on the host under the backend account and resolve paths relative 
 
 - **Backgrounding**: `background` defaults to `false`. With `background: true`, the call returns a task handle immediately even when later batches follow in the same turn. In the final batch, any command still running after 3 seconds moves to the background and delivers a task notification on exit.
 - **Output and timeouts**: Every byte streams to `tasks/<task>.out`; the settled task outcome retains up to 1,000,000 characters plus exit code. Without `timeout_ms`, commands run until completion, `task_stop`, Session close, or host exit. With `timeout_ms`, the process tree is terminated and the result reports the timeout.
-- **Interruption and cancellation**: Interrupting the Session stops only the model step and leaves running shell tasks alive. Stopping an already running task via `task_stop`, Session close, or host shutdown terminates its process tree and settles the task as `Unknown` (tasks stopped before starting settle as `Cancelled`).
+- **Interruption and cancellation**: Interrupting the Session stops its active step or suspended turn. Background shell tasks continue. Stopping an already running task via `task_stop`, Session close, or host shutdown terminates its process tree and settles the task as `Unknown` (tasks stopped before starting settle as `Cancelled`).
 
-The agent shell is sandboxed on every supported platform and allowed without prompting except under `Plan` mode or an explicit rule. On Linux and WSL2, each command runs in a fresh PID namespace so killing `bwrap` stops every descendant. On macOS, Galatea terminates the process tree directly; a descendant holding stdout open past the capture deadline produces a note.
+Root commands run offline by default. A root call can set `network: true` and retains the workspace write sandbox. This is an explicit permission boundary. Child Sessions can run the read-only offline shell. On Linux and WSL2, each command runs in a fresh PID namespace so killing `bwrap` stops every descendant. On macOS, Galatea terminates the process tree directly; a descendant holding stdout open past the capture deadline produces a note.
 
 ## Workspace write sandbox
 
 The host requires `bwrap` on Linux/WSL2 and `/usr/bin/sandbox-exec` on macOS, failing at startup if missing.
 
-| platform | write policy |
+| platform | kernel policy |
 |---|---|
-| Linux and WSL2 | Bubblewrap creates a PID namespace with `--die-with-parent`, mounts the host filesystem read-only, provides `/dev` and `/proc`, binds the working directory and system temp directory writable, and overlays existing protected paths read-only. |
-| macOS | A Seatbelt profile allows writes under the working directory, system temp directory, `/tmp`, `/private/tmp`, and `/dev/null`, and denies writes to protected paths. |
+| Linux and WSL2 | Bubblewrap creates a PID namespace with `--die-with-parent`, mounts the host filesystem read-only, provides `/dev` and `/proc`, binds the working directory and system temp directory writable, and overlays existing protected paths read-only. Offline commands also get private network and IPC namespaces and a seccomp filter that prevents creating or connecting sockets, including host Unix-domain sockets. The read-only shell omits writable bindings. |
+| macOS | A Seatbelt profile allows writes under the working directory, system temp directory, `/tmp`, `/private/tmp`, and `/dev/null`, and denies writes to protected paths. Offline commands use `(deny network*)`. The read-only shell denies all writes. |
 
-Protected paths are `<GALATEA_HOME>` and `<workdir>/.git/hooks` (after resolving symlinks; on Linux the read-only overlay applies when the path exists at launch). Commands inherit the host environment and network access; enforce resource limits and egress controls at the OS level.
+Protected paths are `<GALATEA_HOME>` and `<workdir>/.git/hooks` (after resolving symlinks; on Linux the read-only overlay applies when the path exists at launch). Shell commands receive a basic development environment such as `PATH`, locale, and SDK paths. Galatea removes configured provider and MCP credential environment names, and omits variables outside its development allowlist. The filesystem remains readable where the host account has read access.
 
 ## MCP
 
@@ -65,7 +65,7 @@ Skills stay in `<GALATEA_HOME>/skills/`. Loading a Skill returns its instruction
 
 ## Lifecycle hooks
 
-Hooks configured in `config.json` execute via `/bin/sh -c` in the Session working directory with the host account's permissions and environment (outside the workspace write sandbox).
+Hooks configured in `config.json` run for root Sessions via `/bin/sh -c` in the Session working directory with the host account's permissions and environment. App wraps each built-in file, shell, Skill, or MCP adapter with `pre_tool_use` and `post_tool_use`. The pre-hook runs after permission admission and can deny execution. The post-hook appends feedback to a successful or failed result. The `stop` hook can request another model step after a natural root turn.
 
 Each hook receives one UTF-8 JSON object on stdin followed by EOF:
 
@@ -76,7 +76,7 @@ Each hook receives one UTF-8 JSON object on stdin followed by EOF:
 
 Galatea captures up to 64 KiB of combined output per hook:
 
-- **Exit 0**: Trimmed nonempty output becomes feedback (joined with newlines across hooks).
+- **Exit 0**: Post-tool hooks return trimmed nonempty feedback, joined with newlines across hooks.
 - **Exit 2**: Supplies a block reason (defaulting to `Blocked by hook.`) and stops further hooks for that event.
 - **Other exits, launch errors, or timeouts**: Allow the event to proceed; timeout or cancellation terminates the owned process tree.
 
@@ -103,7 +103,7 @@ The optional avatar runs in a helper process under the client account, owning PM
 | adapter | effective boundary |
 |---|---|
 | `read`, `edit`, `write` | Backend account permissions, gated by permission mode and rules |
-| sandboxed `shell` | OS workspace write sandbox |
+| `shell` | OS offline workspace write or child read-only sandbox. Roots may request network access. |
 | lifecycle hooks | User-configured commands under the backend account (unsandboxed) |
 | stdio MCP | Configured server command under the backend account (unsandboxed) |
 | HTTP MCP | Configured endpoint, TLS, and host egress policy |

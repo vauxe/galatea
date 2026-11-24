@@ -9,13 +9,13 @@ See [Architecture](../ARCHITECTURE.md) for the design rationale behind these con
 | type | meaning |
 |---|---|
 | `Session` | ID, parent and root IDs, title, optional root `selector` (a client-facing name for a root Session), `head` message ID, `Settings`, recorded spend, optional budget, `closed` flag, and `createdAt`. |
-| `Settings` | Model, reasoning effort, working directory, selected tool names, and `PermissionMode`. |
+| `Settings` | An App provider profile, model, reasoning effort, working directory, selected tool names, and `PermissionMode`. |
 | `Message` | ID, Session ID, parent message ID, timestamp, and `MessageBody`. |
 | `MessageBody` | `Input` (source and parts), `Assistant` (one model turn), `Result` (reply to one tool call), `Summary` (compaction boundary), or `Notice` (harness notice). |
 | `Source` | `User`, `Agent` (child Session), `Task` (task notification), or `Harness` (named harness hook/function). The model sees the source. |
 | `Part` | `Text`, `Image` (a Session file), or `Saved` (a Session file with an inline preview). |
 | `TaskRecord` | One tool call or child agent: call details, `TaskState`, output file path, and timestamps. |
-| `TaskState` | `Pending`, `WaitingForPermission` (with reviewed working directory), `WaitingForAnswer`, `Running`, or `Done` with an `Outcome`. |
+| `TaskState` | `Pending`, `Approved` (queued after approval), `WaitingForPermission` (with reviewed working directory), `WaitingForAnswer`, `Running`, or `Done` with an `Outcome`. |
 | `Outcome` | `Returned` parts, `Failed`, `Denied`, `Cancelled` (never started or stopped before start), or `Unknown` (started, result not observed). |
 | `TaskReply` | `Finished` outcome, or `Started` with task ID and output file when a task outlives its inline wait. |
 
@@ -25,7 +25,7 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 
 `Store` opens two unpooled SQLite connections to `<data>/agent/agent.sqlite` in WAL mode: one read-only and one read/write. Both use a 10-second busy timeout and serialize their own transactions. Reads run in deferred transactions against a committed snapshot while writes proceed. Writes use immediate transactions with `synchronous = FULL` and foreign keys enabled.
 
-Opening the store takes a shared lock on `store.lock`; backup and restore require an exclusive lock. The schema is SQLite `user_version` 4, and startup refuses incompatible stores without modifying them.
+Opening the store takes a shared lock on `store.lock`; backup and restore require an exclusive lock. The schema is SQLite `user_version` 5, and startup refuses incompatible stores without modifying them.
 
 ```sql
 sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at)
@@ -57,7 +57,7 @@ At startup, `Host` queries the partial index on `needs_recovery` to inspect only
 For each flagged Session, recovery loads its active branch, queued notifications, and tasks, then applies these rules atomically:
 
 - `Running` tasks become `Unknown`. Interrupted child-agent tasks also tell the parent to inspect the child with [`session_history`](#session-history) before calling `agent_send` or spawning another child.
-- `Pending`, `WaitingForPermission`, and `WaitingForAnswer` tasks become `Cancelled`.
+- `Pending`, `Approved` (queued after approval), `WaitingForPermission`, and `WaitingForAnswer` tasks become `Cancelled`.
 - Unanswered tool calls on the latest assistant turn receive results from their recorded tasks, or a `Cancelled` result if no task was recorded.
 - Any task previously answered with a handle emits a completion notification if the active branch lacks one (preserving notifications already queued).
 
@@ -90,21 +90,23 @@ If a normal step hits `ContextLimit` before generation starts, the host compacts
 
 Each Session runs at most one model step at a time. Pure loop decisions live in `Loop` and `HostState`; `Host` executes the effects.
 
-1. **Wake**: New input, a task notification, a question answer (`Host.Respond`), or a permission denial wakes the Session. (Approving a permission launches its background task, whose completion wakes the Session.) Wakes arriving mid-step are recorded and handled when the step ends.
-2. **Attach**: Queued input attaches under `head`. If the head does not need a model reply, the Session goes idle.
+1. **Wake**: New input, a task notification, a question answer (`Host.Respond`), or a permission decision wakes the Session. Wakes arriving mid-step are recorded and handled when the step ends.
+2. **Attach**: The host first checks for a suspended tool turn. Queued input attaches under `head` after its results commit. If the head does not need a model reply, the Session goes idle.
 3. **Budget check**: If the Session's or its root's spend has reached its budget, the host appends `Notice "The Session budget is spent."` and stops.
 4. **Model step**: The host compacts if needed, streams the assistant turn, and publishes deltas.
 5. **Retry**: Unstarted `RateLimit` or `Unavailable` errors retry after 1, 2, 4, 8, and 16 seconds (honoring `retryAfter`), publishing `Event.Retry`. Other errors append a notice and stop.
 6. **Commit turn**: The host appends the assistant turn and charges token usage to the Session (and to its root for child Sessions).
 7. **Permissions and task slots**: Each tool call evaluates permissions against the settings active when streaming finished and records its task. Leaf adapters (file, shell, Skill, MCP) share `maxTasks` host slots, queueing excess tasks as `Pending`. Built-in coordination and history tools bypass leaf slots so waiting parents cannot deadlock their children.
-8. **Batch execution**: Consecutive `Read`, `Agent`, and `Harness` calls run in a parallel batch; every other call gets its own batch. Earlier batches wait for inline adapters to finish before the next batch starts, while adapters with zero wait (`agent`, `ask_user`, or `shell` with `background: true`) return handles immediately. The final batch applies each adapter's inline wait before moving long tasks to the background. The host appends one `Result` per call in the assistant's original order; an interrupt stops waiting and records `Cancelled` for skipped calls.
-9. **Continue or stop**: Any turn with tool calls starts another step. A turn without calls ends the loop once any `Stop` hook passes (or reaches its revision limit).
+8. **Batch execution**: Consecutive `Read`, `Agent`, and `Harness` calls run in a parallel batch; every other call gets its own batch. Earlier batches wait for inline adapters to finish before the next batch starts, while adapters with zero wait (`agent` or `shell` with `background: true`) return handles immediately. The final batch applies each adapter's inline wait before moving long tasks to the background. The host commits one `Result` per call in the assistant's original order. An interrupt records `Cancelled` for skipped calls.
+9. **Continue or stop**: A complete tool turn starts another step. A root turn without calls ends the loop once its `Stop` hook passes or reaches its revision limit.
+
+If a call needs user input, the other admissible calls complete their normal batches first. The turn parks with the prompts open. An approved call enters `Approved` and executes after those batches. Approved calls run one at a time and return their finished results. Once all waits settle, the host commits the results together before attaching queued input or making another model request.
 
 Tool text results exceeding 30,000 characters are saved to a Session file with a 2,000-character inline preview (`Loop.saveLarge`). When a background task finishes, the host queues `Input(Task id, …)` with the task ID and outcome (the output path was already given in `TaskReply.Started`) and wakes the Session.
 
 ### Controls and deletion
 
-- **Interrupt**: Cancels the active model step and appends `Notice "Interrupted."`; background tasks continue.
+- **Interrupt**: Cancels the active step or open prompts and approved calls in the suspended turn. The host appends `Notice "Interrupted."` after pairing any issued calls. Background tasks continue.
 - **StopTask / StopAll**: `StopTask` cancels one task. `StopAll` cancels the Session's active model step and every unfinished task.
 - **Close**: Marks the Session and all descendants closed before cancelling their steps and tasks; closed Sessions refuse new input and drop late wakes.
 - **Rewind**: Moves `head` back, detaches queued input, cancels unfinished tasks from abandoned turns, and closes children spawned or woken by those turns. Later messages remain in the log. Before starting any task, the host checks that its issuing turn is still on the active branch. Close and rewind both invoke `onSessionCleared`.
@@ -113,12 +115,9 @@ Tool text results exceeding 30,000 characters are saved to a Session file with a
 
 ### Lifecycle hooks
 
-- `SessionStart`: Runs before a Session's first model step; nonempty output becomes `hook:session_start` harness input. Checked lazily before the first step after restart against saved assistant turns and prior `SessionStart` feedback.
-- `PreToolUse`: Runs before permission evaluation; a block records a `Denied` result.
-- `PostToolUse`: Runs after tool execution; nonempty output appends feedback to a returned or failed result before storage.
-- `Stop`: Runs after a turn with no tool calls; a block adds `hook:stop` harness input and requests another turn, up to 3 consecutive blocks (reset by new user input, a tool call, or an interrupt).
+`Stop` runs after a root turn with no tool calls. A block adds `hook:stop` harness input and requests another turn, up to three consecutive blocks. New user input, a tool call, or an interrupt resets the count.
 
-See [Execution](execution.md#lifecycle-hooks) for hook command execution and exit codes.
+App wraps the root tool adapters with tool hooks. See [Execution](execution.md#lifecycle-hooks).
 
 ## Permissions
 
@@ -128,8 +127,7 @@ Each tool adapter declares a `ToolKind` and extracts a `Target` (path, command, 
 |---|---|
 | `Read` | `read` |
 | `Edit` | `edit`, `write` |
-| `Execute` | Reserved for unsandboxed command adapters (none registered by default) |
-| `Sandboxed` | `shell` in the [workspace write sandbox](execution.md#workspace-write-sandbox) |
+| `Shell` | `shell` in the [OS sandbox](execution.md#workspace-write-sandbox), with an offline or network-enabled command target |
 | `Agent` | `agent`, `agent_send` |
 | `Harness` | `task_stop`, `ask_user`, [`session_history`](#session-history), `skill` |
 | `External` | MCP tools |
@@ -147,29 +145,29 @@ Rules live only in user and host configuration—never in project files—and ta
 
 `Permissions.decide` checks in order:
 
-1. Matching deny rule -> deny.
-2. `Plan` mode -> deny `Edit`, `Execute`, and `Sandboxed` calls.
-3. Matching ask rule -> ask (except `ask_user`).
-4. Matching allow rule -> allow.
-5. Mode default:
+1. Matching deny rule denies the call in every mode.
+2. `Bypass` allows the call.
+3. Matching ask rule prompts the user, except for `ask_user`.
+4. Matching allow rule allows the call.
+5. The mode default decides:
 
 | mode | default |
 |---|---|
-| `Default` | Allow `Agent`, `Harness`, and `Sandboxed`. Allow reads in the working directory, Session directory, and workspace memory directory. Allow edits in the working directory outside application data and `.git/hooks`. Ask otherwise. |
-| `AcceptEdits` | Same decisions as `Default`. |
-| `Plan` | Allow `Agent`, `Harness`, and in-scope reads. Ask otherwise. |
-| `Auto` | Same as `Default` for allowed kinds; classify everything else. |
-| `Bypass` | Allow all calls. |
+| `Auto` (default) | Allow harness and agent calls, offline sandboxed shell, in-scope reads, and workspace edits. Classify other calls. |
+| `Ask` | Allow the same in-scope calls. Prompt directly for other calls. |
+| `Bypass` | Allow all calls that pass deny rules and the tool's own boundary. |
 
-Denied calls settle as `Denied` immediately. Asked calls record their reviewed working directory in `WaitingForPermission`, publish `Event.PermissionRequested`, and reply `Started`. Approval requires the working directory to match and executes in that directory; denial settles even if the directory changed.
+In-scope reads include the workspace, Session storage, and workspace memory. Workspace edits exclude application data and Git hooks. Network-enabled shell commands and MCP calls are outside the automatic scope.
 
-In `Auto` mode, `AutoClassifier` sends one model request with the working directory, recent user messages, and the proposed call, expecting `ALLOW` or `BLOCK: <reason>`. Calls whose command or serialized arguments exceed 4,096 UTF-16 code units skip the classifier and ask directly. Any block, unexpected reply, failure, or timeout (30 seconds) falls back to asking. Classifier usage charges Session spend.
+Asked calls record the reviewed working directory in `WaitingForPermission` and publish `Event.PermissionRequested`. Approval requires that directory to match. The resumed turn receives the settled outcome as the original call's result.
+
+In `Auto` mode, the classifier reviews the working directory, recent user requests, and the proposed action, including whether a command can use the network. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
 
 For "always allow" answers, `Permissions.suggest` generates an absolute path rule (`tool(//path)`), one rule per command part, or the bare tool name. It suggests nothing for ineligible commands or targets containing `*`.
 
 ## Delegation
 
-`agent` spawns a child Session with the prompt as its first input. Its optional `tools` list can only narrow the parent's selected tools; other settings and permission rules are inherited. Children receive `agent` only below depth 3.
+`agent` spawns a child Session with the prompt as its first input. Children receive the selected intersection of the parent’s tool names and the read-only tool set. That set includes `read`, offline read-only `shell`, installed Skill instructions, and built-in coordination. Children inherit the parent’s model settings and permission mode. Children receive `agent` only below depth 3.
 
 The child runs in the background. When its initial loop finishes, its final assistant text completes the spawning `agent` task, and the parent receives `Input(Task taskId, …)` (prefixed with the child Session ID). Follow-up completions after that task has settled—such as replies to `agent_send` or completions after a host restart—arrive as `Input(Agent child, …)`.
 
@@ -188,7 +186,7 @@ The child runs in the background. When its initial loop finishes, its final assi
 
 Both `search` and `read` match literal text with `OrdinalIgnoreCase`, using the FTS5 trigram index for queries of at least 3 Unicode scalars and a filtered sequence scan for shorter queries or NUL characters. Message filters for `search` and `read` are:
 
-- `kinds`: nonempty array of distinct kinds from `user`, `assistant`, `result`, `summary`, `notice`, `agent`, `task`, `harness`, `session_start`.
+- `kinds`: nonempty array of distinct kinds from `user`, `assistant`, `result`, `summary`, `notice`, `agent`, `task`, `harness`.
 - `errors_only`: failed, denied, and unknown tool results.
 - `since`, `until`: inclusive ISO-8601 timestamps with explicit offset or `Z` on message creation time.
 
@@ -200,7 +198,7 @@ All responses stay inline within `HostConfig.inlineChars` (default 30,000 charac
 
 `ask_user` accepts a `question` (up to 8,000 characters) and up to 6 `options` (up to 60 characters each); users can always answer freely. A matching deny rule blocks the call, while ask rules are bypassed so the question opens directly.
 
-The task enters `WaitingForAnswer` and replies `Started` immediately, showing `WaitingForUser` without blocking the model. `Host.Respond` settles it as `Returned "The user answered: …"` and wakes the Session with the task notification. `Host.Answer` rejects questions; crash recovery cancels open questions like other waiting tasks.
+The task enters `WaitingForAnswer`, and the Session parks once the other calls finish their normal batches. `Host.Respond` settles the call as `Returned "The user answered: …"`. The next request receives the answer as the original tool result. Crash recovery cancels open questions.
 
 ## Events
 
@@ -213,7 +211,8 @@ The task enters `WaitingForAnswer` and replies `Started` immediately, showing `W
 | `model` | — | Resolves a `ModelAdapter` for a Session's settings. |
 | `tools` | — | External tool adapters. Core automatically adds `agent`, `agent_send`, `task_stop`, `ask_user`, and `session_history`. |
 | `instructions` | empty | Builds the instruction prefix for a Session. |
-| `hooks` | no-op | Runs lifecycle hooks. |
+| `childTools` | Read adapters | Supplies the child Session’s read-only adapter variants. |
+| `stop` | no-op | Accepts a completed root turn or returns feedback for another step. |
 | `rules` | none | Supplies current permission rules on each decision. |
 | `permissionScope` | app data + memory paths | Defines protected and readable default-mode scopes. |
 | `classifier` | none | `Auto` mode classifier; without one, `Auto` asks. |

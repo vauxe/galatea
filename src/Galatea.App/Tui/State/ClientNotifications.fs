@@ -645,7 +645,7 @@ module internal ClientNotifications =
                     { next with
                         feedback =
                             if
-                                settings.effective.IsNone
+                                settings.saved.IsNone
                                 && pending.target = next.selected
                                 && next.feedback.transient.IsNone
                             then
@@ -687,7 +687,24 @@ module internal ClientNotifications =
                                 notice = Some ClientFeedback.defaultsSavedNotice })
                         next
 
-                { next with
+                let configured =
+                    { next with
+                        conversationDefaults = Some settings }
+
+                let conversations =
+                    configured.conversations
+                    |> Map.map (fun _ view ->
+                        if view.session.IsSome then
+                            view
+                        else
+                            let defaults = draft configured view.workdir
+
+                            { view with
+                                modelChoice = view.modelChoice.withDefault defaults.model
+                                effortChoice = view.effortChoice.withDefault defaults.effort })
+
+                { configured with
+                    conversations = conversations
                     pending = remaining
                     feedback = feedback },
                 []

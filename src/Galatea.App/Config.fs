@@ -3,6 +3,8 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text
+open System.Text.Json
+open System.Text.Json.Serialization
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.App.Providers
@@ -10,10 +12,8 @@ open Galatea.App.Tools
 
 module internal PermissionModes =
     let private modes =
-        [ Galatea.Agent.PermissionMode.Default, SessionPermissionMode.Default
-          Galatea.Agent.PermissionMode.AcceptEdits, SessionPermissionMode.AcceptEdits
-          Galatea.Agent.PermissionMode.Plan, SessionPermissionMode.Plan
-          Galatea.Agent.PermissionMode.Auto, SessionPermissionMode.Auto
+        [ Galatea.Agent.PermissionMode.Auto, SessionPermissionMode.Auto
+          Galatea.Agent.PermissionMode.Ask, SessionPermissionMode.Ask
           Galatea.Agent.PermissionMode.Bypass, SessionPermissionMode.Bypass ]
 
     let ofCore mode =
@@ -33,7 +33,7 @@ type PermissionPolicy =
 
 module PermissionPolicy =
     let defaults =
-        { mode = Galatea.Agent.PermissionMode.Default
+        { mode = Galatea.Agent.PermissionMode.Auto
           rules = Galatea.Agent.Permissions.empty }
 
 type HostConfiguration =
@@ -92,8 +92,7 @@ type HookCommandDto =
 type HooksDto =
     { pre_tool_use: HookCommandDto list option
       post_tool_use: HookCommandDto list option
-      stop: HookCommandDto list option
-      session_start: HookCommandDto list option }
+      stop: HookCommandDto list option }
 
 type ConfigDto =
     { model: ModelDto option
@@ -197,6 +196,39 @@ module Config =
                   maxResponseBytes = HostLimits.providerResponseBytes }
         }
 
+    let private profileJson =
+        JsonSerializerOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
+
+    let snapshotModel =
+        Option.map (fun (model: ProviderConfiguration) ->
+            let dto =
+                { kind = model.kind.key
+                  model = Some model.model
+                  base_url = Some model.baseUrl
+                  key_env = model.keyEnvironment
+                  auth_file = model.authFile
+                  max_tokens = Some model.maxOutputTokens
+                  context_window = Some model.contextWindow
+                  reasoning_effort = model.reasoningEffort }
+
+            JsonSerializer.Serialize(dto, profileJson))
+
+    let sessionModel (settings: Galatea.Agent.Settings) =
+        settings.providerProfile
+        |> Option.map (fun profile ->
+            StrictJson.decode<ModelDto> profile
+            |> Result.bind validateModel
+            |> Result.defaultWith invalidOp)
+
+    let secretEnvironment (config: HostConfiguration) =
+        [ yield! config.model |> Option.bind _.keyEnvironment |> Option.toList
+          for mount in config.mcp do
+              match mount.auth with
+              | Some(McpAuth.Environment name) -> name
+              | _ -> () ]
+        |> List.map (fun name -> name.ToUpperInvariant())
+        |> Set.ofList
+
     let private validateMount (index: int) (mount: McpMountDto) =
         let path = $"$.mcp[%d{index}]"
 
@@ -258,11 +290,11 @@ module Config =
         result {
             let! mode =
                 match dto |> Option.bind _.mode with
-                | None -> Ok Galatea.Agent.PermissionMode.Default
+                | None -> Ok Galatea.Agent.PermissionMode.Auto
                 | Some key ->
                     match PermissionModes.tryParse key with
                     | Some mode -> Ok mode
-                    | None -> fail "$.permissions.mode" "must be default, acceptEdits, plan, auto, or bypass."
+                    | None -> fail "$.permissions.mode" "must be auto, ask, or bypass."
 
             let! allow = rules "allow" (dto |> Option.bind _.allow)
             let! ask = rules "ask" (dto |> Option.bind _.ask)
@@ -318,13 +350,11 @@ module Config =
                 let! pre = commands "pre_tool_use" true hooks.pre_tool_use
                 let! post = commands "post_tool_use" true hooks.post_tool_use
                 let! stop = commands "stop" false hooks.stop
-                let! start = commands "session_start" false hooks.session_start
 
                 return
                     { preToolUse = pre
                       postToolUse = post
-                      stop = stop
-                      sessionStart = start }
+                      stop = stop }
             }
 
     let private validate (dto: ConfigDto) : Result<HostConfiguration, string> =
@@ -371,8 +401,7 @@ module Config =
 
         readText (fun () -> BoundedIO.readFile 1_048_576 "configuration" path)
         |> Result.bind parse
-        |> Result.mapError (fun detail ->
-            $"Cannot load configuration at %s{path}: %s{detail} Fix this file, then restart Galatea.")
+        |> Result.mapError (fun detail -> $"Cannot load configuration at %s{path}: %s{detail} Fix this file and retry.")
 
     let private validateSetting name =
         function

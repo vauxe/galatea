@@ -43,6 +43,7 @@ type Outcome =
 [<RequireQualifiedAccess>]
 type TaskState =
     | Pending
+    | Approved
     | WaitingForPermission of directory: string
     | WaitingForAnswer
     | Running
@@ -125,14 +126,13 @@ type Message =
 
 [<RequireQualifiedAccess>]
 type PermissionMode =
-    | Default
-    | AcceptEdits
-    | Plan
     | Auto
+    | Ask
     | Bypass
 
 type Settings =
-    { model: string
+    { providerProfile: string option
+      model: string
       effort: string option
       directory: string
       tools: Set<string>

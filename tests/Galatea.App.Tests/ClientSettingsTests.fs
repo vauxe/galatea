@@ -77,7 +77,7 @@ let private temporary action =
 let private integrationTests =
     testList
         "integration"
-        [ testCase "validated default edit is atomic, versioned and requires restart"
+        [ testCase "validated default edit is atomic and versioned"
           <| fun () ->
               temporary (fun root ->
                   let path = Path.Combine(root, "config.json")
@@ -108,9 +108,9 @@ let private integrationTests =
 
                   let updated = handle root effective (request edit) |> ok
 
-                  Expect.isTrue
+                  Expect.isFalse
                       (updated.GetProperty("restart_required").GetBoolean())
-                      "running configuration distinguished"
+                      "new defaults take effect without restarting the host"
 
                   Expect.equal (updated.GetProperty("saved").GetProperty("model").GetString()) "second" "saved value"
 
@@ -217,7 +217,9 @@ let private integrationTests =
                       (Some "MY_API_KEY")
                       "credential source saved"
 
-                  Expect.isTrue (updated.GetProperty("restart_required").GetBoolean()) "restart required")
+                  Expect.isFalse
+                      (updated.GetProperty("restart_required").GetBoolean())
+                      "new Sessions use the saved provider")
           testCase "each provider kind configures an empty host in one edit and can be cleared"
           <| fun () ->
               temporary (fun root ->
@@ -241,8 +243,8 @@ let private integrationTests =
                       Expect.equal provider.model model "default model"
                       Expect.equal provider.key_env keyEnvironment "default API key environment"
                       Expect.equal provider.auth_file.IsSome (kind = ProviderKind.ChatGpt) "subscription credentials"
-                      Expect.isNone saved.effective "the running provider changes on restart"
-                      Expect.isTrue saved.restart_required "provider change requires restart"
+                      Expect.isNone saved.effective "the host startup snapshot remains empty"
+                      Expect.isFalse saved.restart_required "the provider takes effect for new Sessions"
 
                       let cleared =
                           ClientSettings.setDefaults
@@ -427,7 +429,7 @@ let private integrationTests =
 
                   Expect.equal
                       accepted.panel.Value.notice
-                      (Some "Saved · restart to apply")
+                      (Some "Saved · applies to new Sessions")
                       "the successful receipt stays visible")
           testCase "saved configuration reaches returning editors despite an overlapping failed refresh"
           <| fun () ->
@@ -510,7 +512,7 @@ let private integrationTests =
 
                       Expect.equal
                           returned.panel.Value.notice
-                          (Some "Saved · restart to apply")
+                          (Some "Saved · applies to new Sessions")
                           "confirmation survives refresh and navigation") ]
 
 let private filter text =
@@ -1310,8 +1312,8 @@ let private unitTests =
 
               Expect.equal
                   reloaded.conversationDefaults
-                  (Some first)
-                  "running defaults remain distinct from saved editor settings"
+                  (Some { latest with version = "v3" })
+                  "a committed global write updates the defaults for new conversations"
 
           testCase "covered settings panels receive successful and failed reads once"
           <| fun () ->

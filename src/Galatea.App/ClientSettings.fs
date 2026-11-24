@@ -10,7 +10,7 @@ open Galatea.App.Providers
 open ResultWorkflow
 
 /// Reads and edits the persisted defaults. Session bindings remain controlled
-/// by the existing bind operation; a saved default takes effect after restart.
+/// by the existing bind operation. New Sessions read the saved defaults.
 module internal ClientSettings =
     let private gate = obj ()
 
@@ -73,7 +73,10 @@ module internal ClientSettings =
                   reasoning_effort = model.reasoningEffort })
           model_choices = choices
           reasoning_choices = reasoningChoices
-          restart_required = (saved <> effective) }
+          restart_required =
+            (saved.mcp <> effective.mcp
+             || saved.hooks <> effective.hooks
+             || saved.permissions.rules <> effective.permissions.rules) }
 
     let private ensureObject (parent: JsonObject) (name: string) =
         match parent[name] with
@@ -148,7 +151,7 @@ module internal ClientSettings =
                     workdir
                     |> traverseOption (fun workdir ->
                         result {
-                            let! model = Config.projectModel directory workdir effective.model
+                            let! model = Config.projectModel directory workdir saved.model
                             let! fullPath = HostFilePath.fullPath workdir
                             return model |> Option.map (fun configured -> fullPath, configured)
                         })

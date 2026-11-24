@@ -11,6 +11,7 @@ open Galatea.App.Common
 type internal ToolSetOptions =
     {
         shell: Sandbox
+        shellExcludedEnvironment: Settings -> Set<string>
         /// The `read` adapter with the host's image support.
         fileRead: FileTracker -> ToolAdapter
         prepareImage: byte array -> Result<string * byte array, string>
@@ -23,6 +24,7 @@ type internal ToolSetOptions =
 type internal ToolSet =
     {
         tools: ToolAdapter list
+        childTools: ToolAdapter list
         /// Optional MCP servers that did not start, and skipped Skills.
         notices: string list
         onSessionCleared: SessionId -> unit
@@ -86,11 +88,13 @@ module internal ToolSet =
                 | Ok(mounts, mcpNotices) ->
                     let tracker = FileTracker()
 
+                    let read = options.fileRead tracker
+
                     let tools =
-                        [ options.fileRead tracker
+                        [ read
                           FileTools.edit tracker
                           FileTools.write tracker
-                          ShellTool.create options.shell ]
+                          ShellTool.create options.shell options.shellExcludedEnvironment false ]
                         @ Option.toList skill
                         @ (mounts |> List.collect _.tools)
 
@@ -102,6 +106,9 @@ module internal ToolSet =
                         return
                             Ok
                                 { tools = tools
+                                  childTools =
+                                    [ read; ShellTool.create options.shell options.shellExcludedEnvironment true ]
+                                    @ Option.toList skill
                                   notices = skillNotices @ mcpNotices
                                   onSessionCleared = tracker.ClearSession
                                   close = closeAll mounts }

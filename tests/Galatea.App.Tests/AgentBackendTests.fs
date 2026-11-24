@@ -26,11 +26,12 @@ let private properties =
 let private at = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
-    { model = "fake"
+    { providerProfile = None
+      model = "fake"
       effort = None
       directory = "/work"
       tools = Set.ofList [ "probe"; "run" ]
-      mode = PermissionMode.Default }
+      mode = PermissionMode.Ask }
 
 let private session =
     { id = SessionId "s1"
@@ -50,7 +51,7 @@ let private context: ProjectionContext =
       subject = fun _ arguments -> Some arguments
       suggest = fun _ _ _ -> None
       estimateContext = fun session path -> Context.estimate (Context.build session.settings "" [] path)
-      contextWindow = 1000L }
+      contextWindow = fun _ -> 1000L }
 
 let private turn text calls =
     MessageBody.Assistant
@@ -500,13 +501,13 @@ let private projectionTests =
                   Controls.bind
                       settings.tools
                       { BindingRequest.empty with
-                          permission_mode = Some SessionPermissionMode.Plan }
+                          permission_mode = Some SessionPermissionMode.Ask }
                       None
                   |> Result.defaultWith failtest
 
               let latest = { settings with model = "new model" }
               let changed = applyBinding latest
-              Expect.equal changed.mode PermissionMode.Plan "the mode changes"
+              Expect.equal changed.mode PermissionMode.Ask "the mode changes"
               Expect.equal changed.model latest.model "the bind preserves the latest value of fields it does not change"
 
               let view = linear [ user "hi" ]
@@ -517,7 +518,7 @@ let private projectionTests =
 
               let snapshot = (observe SessionState.Idle bound).Snapshot context
 
-              Expect.equal snapshot.binding.permission_mode SessionPermissionMode.Plan "snapshot mode"
+              Expect.equal snapshot.binding.permission_mode SessionPermissionMode.Ask "snapshot mode"
 
           testCase "a history cursor survives appending messages but expires after a rewind"
           <| fun () ->
@@ -808,13 +809,14 @@ let private backendWith configure directory (model: FakeModel) (body: Client -> 
 
         let tools =
             [ tool "probe" ToolKind.Read (fun arguments -> Target.Path(Path.Combine(workdir, arguments)))
-              tool "run" ToolKind.Execute Target.Command ]
+              tool "run" ToolKind.External Target.Command ]
 
         let factory: ServiceFactory =
             fun _ config _ ->
                 { model = fun _ -> model.Adapter
                   tools = tools
-                  hooks = HookRunner.create config.hooks
+                  childTools = []
+                  stop = HookRunner.stop config.hooks
                   onSessionCleared = ignore
                   notices = []
                   close = fun () -> Task.CompletedTask }
@@ -889,6 +891,74 @@ let private e2eTests =
                           "history"
 
                       Expect.equal entries[0].id ("input:" + input) "the accepted input and its record share an item"
+                  })
+
+          testCaseTask "one host freezes existing profiles and reads the latest configuration for new sessions"
+          <| fun () ->
+              Fixtures.withDirectory "agent-backend-snapshot" (fun directory ->
+                  task {
+                      Galatea.App.Common.AgentDirectory.initialize directory
+                      let path = Path.Combine(directory, "config.json")
+
+                      let initial =
+                          """{"model":{"kind":"openai","model":"first","key_env":"OLD_KEY","reasoning_effort":"low","context_window":32000,"max_tokens":2000}}"""
+
+                      let updated =
+                          """{"model":{"kind":"openai-compat","model":"second","key_env":"NEW_KEY","reasoning_effort":"high","context_window":64000,"max_tokens":4000},"permissions":{"mode":"ask"}}"""
+
+                      File.WriteAllText(path, initial)
+                      let model = FakeModel()
+                      model.Reply("old session", [])
+                      model.Reply("new session", [])
+                      model.Reply("still usable", [])
+                      let mutable subjects = None
+
+                      do!
+                          backend directory model (fun client workdir ->
+                              task {
+                                  let! first = client.Ask(message "m1" "old" workdir "initial")
+                                  let old, _, _ = acceptedOf first
+                                  File.WriteAllText(path, updated)
+                                  let! second = client.Ask(message "m2" "new" workdir "new")
+                                  let fresh, _, _ = acceptedOf second
+                                  File.WriteAllText(path, "{")
+                                  let! invalid = client.Ask(message "m3" "invalid" workdir "invalid")
+
+                                  Expect.stringContains
+                                      (problemOf invalid)
+                                      "Cannot load configuration"
+                                      "invalid latest config refuses new sessions"
+
+                                  let! existing = client.Ask(toSession "m4" old "existing")
+                                  acceptedOf existing |> ignore
+                                  subjects <- Some(old, fresh)
+                              })
+
+                      let old, fresh = subjects.Value
+                      use store = Store.Open(Config.storeDirectory directory)
+                      let previous = (store.Session(SessionId old)).Value.settings
+                      let next = (store.Session(SessionId fresh)).Value.settings
+                      let profile settings = (Config.sessionModel settings).Value
+
+                      Expect.equal
+                          (previous.model, previous.effort, previous.mode)
+                          ("first", Some "low", PermissionMode.Auto)
+                          "the old binding is persisted"
+
+                      Expect.equal
+                          (next.model, next.effort, next.mode)
+                          ("second", Some "high", PermissionMode.Ask)
+                          "the new binding uses current defaults"
+
+                      Expect.equal
+                          ((profile previous).contextWindow, (profile previous).keyEnvironment)
+                          (32000L, Some "OLD_KEY")
+                          "the old provider profile is frozen"
+
+                      Expect.equal
+                          ((profile next).contextWindow, (profile next).keyEnvironment)
+                          (64000L, Some "NEW_KEY")
+                          "the new provider profile persists across reopening"
                   })
 
           testCaseTask "plain script input receives the first stored message and streamed delta"
@@ -1062,7 +1132,6 @@ let private e2eTests =
                       arguments = "make" } ]
               )
 
-              model.Reply("waiting", [])
               model.Reply("built", [])
 
               withBackend model (fun client workdir ->
@@ -1136,7 +1205,6 @@ let private e2eTests =
                       arguments = """{"question":"Which target?","options":["debug","release"]}""" } ]
               )
 
-              model.Reply("waiting for the answer", [])
               model.Reply("building release", [])
 
               withBackend model (fun client workdir ->
@@ -1182,7 +1250,6 @@ let private e2eTests =
                       arguments = "make" } ]
 
               model.Reply("running", make)
-              model.Reply("waiting", [])
               model.Reply("built", [])
               model.Reply("running again", [ { make.Head with id = "c2" } ])
               model.Reply("built again", [])
@@ -1244,14 +1311,13 @@ let private e2eTests =
                       arguments = "make" } ]
               )
 
-              model.Reply("waiting", [])
               model.Reply("built", [])
 
               let executedIn =
                   TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
 
               let run =
-                  { tool "run" ToolKind.Execute Target.Command with
+                  { tool "run" ToolKind.External Target.Command with
                       target =
                           fun scope arguments -> Ok(Target.Command(arguments + " " + Path.GetFileName scope.directory))
                       run =
@@ -1294,7 +1360,11 @@ let private e2eTests =
                                   )
 
                               let! refused = bind "b1"
-                              Expect.stringContains (problemOf refused) "open permission prompts" "rebind is refused"
+
+                              Expect.stringContains
+                                  (problemOf refused)
+                                  "before changing the working directory"
+                                  "rebind is refused"
 
                               let! answered = client.Ask(Request.Answer("a1", session, prompt.id, "Always allow"))
                               acceptedOf answered |> ignore
@@ -1307,6 +1377,21 @@ let private e2eTests =
                                   config
                                   ("run(make " + Path.GetFileName workdir + ")")
                                   "only the reviewed rule is saved"
+
+                              let! _ =
+                                  client.WaitFor(
+                                      (function
+                                      | Notification.Message m when
+                                          m.session = session
+                                          && m.sequence > 0L
+                                          && (match m.body with
+                                              | MessageContent.Result("c1", ToolReply.Finished _) -> true
+                                              | _ -> false)
+                                          ->
+                                          Some m
+                                      | _ -> None),
+                                      "the approved turn result is stored"
+                                  )
 
                               let! rebound = bind "b2"
                               acceptedOf rebound |> ignore
@@ -1386,7 +1471,7 @@ let private e2eTests =
                       Expect.equal (problemOf refused) "The Session is closed." "a closed Session refuses input"
                   })
 
-          testCaseTask "cancel interrupts the model while rewind stops abandoned background and waiting tasks"
+          testCaseTask "cancel interrupts the active or parked turn and rewind stops abandoned background work"
           <| fun () ->
               task {
                   for withQuestion in [ false; true ] do
@@ -1449,11 +1534,28 @@ let private e2eTests =
                                               "a background task is running"
                                           )
 
-                                      do!
-                                          waitUntil
-                                              within
-                                              (fun () -> Task.FromResult(model.Requests.Length = 2))
-                                              "the follow-up model step starts"
+                                      if withQuestion then
+                                          let! _ =
+                                              client.WaitFor(
+                                                  (function
+                                                  | Notification.Session s when
+                                                      s.session = session && s.question.IsSome && not s.stepping
+                                                      ->
+                                                      Some s
+                                                  | _ -> None),
+                                                  "the question parks the model loop"
+                                              )
+
+                                          Expect.equal
+                                              model.Requests.Length
+                                              1
+                                              "a parked question makes no model request"
+                                      else
+                                          do!
+                                              waitUntil
+                                                  within
+                                                  (fun () -> Task.FromResult(model.Requests.Length = 2))
+                                                  "the follow-up model step starts"
 
                                       let rewind id =
                                           client.Ask(Request.Control(id, ControlRequest.Rewind(session, input)))
@@ -1490,12 +1592,9 @@ let private e2eTests =
                                               (function
                                               | Notification.Session snapshot when
                                                   snapshot.session = session
-                                                  && snapshot.state = (if withQuestion then
-                                                                           SessionRunState.Waiting
-                                                                       else
-                                                                           SessionRunState.Running)
+                                                  && snapshot.state = SessionRunState.Running
                                                   && not snapshot.stepping
-                                                  && snapshot.question.IsSome = withQuestion
+                                                  && snapshot.question.IsNone
                                                   ->
                                                   Some snapshot
                                               | _ -> None),
@@ -1845,8 +1944,9 @@ let private summaryTests =
 
                   let services: Services =
                       { model = fun _ -> FakeModel().Adapter
-                        tools = [ tool "run" ToolKind.Execute Target.Command ]
-                        hooks = HookRunner.create config.hooks
+                        tools = [ tool "run" ToolKind.External Target.Command ]
+                        childTools = []
+                        stop = HookRunner.stop config.hooks
                         onSessionCleared = ignore
                         notices = []
                         close = fun () -> Task.CompletedTask }
@@ -1963,7 +2063,7 @@ let private configTests =
                           TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                       let run =
-                          tool "run" ToolKind.Execute (fun arguments ->
+                          tool "run" ToolKind.External (fun arguments ->
                               suggesting.SetResult()
 
                               if not (resume.Wait within) then
@@ -1974,7 +2074,8 @@ let private configTests =
                       let services: Services =
                           { model = fun _ -> FakeModel().Adapter
                             tools = [ run ]
-                            hooks = HookRunner.create config.hooks
+                            childTools = []
+                            stop = HookRunner.stop config.hooks
                             onSessionCleared = ignore
                             notices = []
                             close = fun () -> Task.CompletedTask }
@@ -2104,11 +2205,13 @@ let private configTests =
                   (Error "Attachment preview.gif exceeds the 20971520-byte image limit.")
                   "size checked before decoding"
 
-          testCase "permissions default to the default mode without rules"
+          testCase "permissions default to Auto without rules"
           <| fun () ->
               match Config.parse """{}""" with
               | Error reason -> failtest reason
-              | Ok config -> Expect.equal config.permissions PermissionPolicy.defaults "defaults"
+              | Ok config ->
+                  Expect.equal config.permissions.mode PermissionMode.Auto "Auto is the default"
+                  Expect.equal config.permissions.rules Permissions.empty "rules start empty"
 
           testCase "an unknown mode or malformed rule is refused"
           <| fun () ->
@@ -2274,7 +2377,7 @@ let private instructionTests =
 
                   let decide scope tool kind =
                       Permissions.decide
-                          PermissionMode.Default
+                          PermissionMode.Ask
                           Permissions.empty
                           scope
                           { tool = tool
@@ -2391,25 +2494,28 @@ let private hostStatusTests =
                       let configure (services: Services) =
                           let probe = services.tools |> List.find (fun tool -> tool.spec.name = "probe")
 
+                          let probe =
+                              { probe with
+                                  run =
+                                      fun context arguments cancellation ->
+                                          task {
+                                              if arguments = "fail" then
+                                                  return Outcome.Failed "probe failed"
+                                              else
+                                                  try
+                                                      context.write "payload"
+                                                      entered.SetResult()
+                                                      do! Task.Delay(Timeout.Infinite, cancellation)
+                                                      return Outcome.Cancelled
+                                                  finally
+                                                      stopped.SetResult()
+                                          } }
+
                           { services with
                               model = fun _ -> model
-                              onSessionCleared = tracker.ClearSession
-                              tools =
-                                  [ { probe with
-                                        run =
-                                            fun context arguments cancellation ->
-                                                task {
-                                                    if arguments = "fail" then
-                                                        return Outcome.Failed "probe failed"
-                                                    else
-                                                        try
-                                                            context.write "payload"
-                                                            entered.SetResult()
-                                                            do! Task.Delay(Timeout.Infinite, cancellation)
-                                                            return Outcome.Cancelled
-                                                        finally
-                                                            stopped.SetResult()
-                                                } } ] }
+                              tools = [ probe ]
+                              childTools = [ probe ]
+                              onSessionCleared = tracker.ClearSession }
 
                       do!
                           backendWith configure directory (FakeModel()) (fun client workdir ->
@@ -2575,7 +2681,8 @@ let private subscriptionTests =
                                   { model = fun _ -> model.Adapter
                                     tools =
                                       [ tool "probe" ToolKind.Read (fun _ -> Target.Path(Path.Combine(root, "file"))) ]
-                                    hooks = HookRunner.create config.hooks
+                                    childTools = []
+                                    stop = HookRunner.stop config.hooks
                                     onSessionCleared = ignore
                                     notices = []
                                     close = fun () -> Task.CompletedTask }

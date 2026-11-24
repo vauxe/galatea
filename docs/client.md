@@ -150,12 +150,14 @@ Problem codes (`problem.code`):
 | `session`, `selector`, `title`, `parent`, `preview` | Canonical ID, client selector, display title, optional parent ID, and first user message excerpt (capped at 256 bytes). |
 | `state` | `idle`, `running`, `waiting` (open prompt), or `closed`. |
 | `stepping` | Whether a model step is currently active (`state` can still be `running` for background tasks alone). |
-| `binding` | Model, reasoning effort, working directory, selected tools, and `permission_mode`. |
+| `binding` | Model, reasoning effort, working directory, selected tools, and `permission_mode` (`auto`, `ask`, or `bypass`). |
 | `question` | Oldest open permission prompt or `ask_user` question, if any. |
 | `root`, `budget_limit`, `tokens_charged` | Root Session ID (budget owner), optional limit, and recorded spend (root spend includes descendants). |
 | `head` | Newest message ID on the active path (omitted before the first message). |
 | `context` | `window_tokens` (`contextWindow - reservedOutput`) and optional `estimated_tokens` (included on live snapshots and single-Session queries, omitted on handshake and list pages). |
 | `instance` | Publishing host instance ID. |
+
+A parked turn reports `state: waiting` with its open question and no active model step. A prompt uses a waiting task snapshot. After settlement, the host publishes the matched result for the original call. A background reply carries a live task handle and is followed by its task notification.
 
 Each `sessions` list item pairs `snapshot` with `activity`, `priority` (`0` attention, `1` running, `2` idle), and `last_activity`.
 
@@ -186,9 +188,9 @@ The protocol has no file-browsing endpoints; local clients complete `@path` dire
 
 ## Settings
 
-A settings read returns `version`, `model_choices`, `reasoning_choices`, `restart_required`, and optional `saved`, `effective`, and `project` (for `workdir`) objects.
+A settings read returns `version`, `model_choices`, `reasoning_choices`, `restart_required`, and optional `saved`, `effective`, and `project` (for `workdir`) objects. `saved` supplies defaults for new root Sessions. `effective` reports the host startup profile. `restart_required` tracks changed host-level resources.
 
-Settings edits pass the expected `version`: omitted fields stay unchanged, `null` removes a saved value, and the complete candidate is validated before atomic replacement (saved defaults apply after host restart). Setting `values.kind` (`anthropic`, `openai`, `openai-compat`, `chatgpt`) creates the `model` object with provider defaults; setting `kind` to `null` clears `model` when no other non-null values are present.
+Settings edits pass the expected `version`: omitted fields stay unchanged, `null` removes a saved value, and the complete candidate is validated before atomic replacement (saved model defaults apply to new Sessions). Setting `values.kind` (`anthropic`, `openai`, `openai-compat`, `chatgpt`) creates the `model` object with provider defaults; setting `kind` to `null` clears `model` when no other non-null values are present.
 
 Capability queries list selectable tools (`name`, `description` capped at 1,024 UTF-8 bytes, `source`, and `selected`) without invoking tools, models, or credentials.
 

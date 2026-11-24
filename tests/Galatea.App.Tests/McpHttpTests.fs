@@ -26,6 +26,13 @@ let private mountOptions transport =
 
 let private context: ToolContext =
     { session = SessionId "test"
+      settings =
+        { providerProfile = None
+          model = ""
+          effort = None
+          directory = Path.GetTempPath()
+          tools = Set.empty
+          mode = PermissionMode.Auto }
       directory = "/"
       sessionDirectory = "/"
       reviewedPath = None

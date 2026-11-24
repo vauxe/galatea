@@ -18,7 +18,14 @@ module internal ShellProcess =
 
         info.FileName <- "/bin/sh"
         info.ArgumentList.Add "-c"
-        info.ArgumentList.Add "exec \"$@\" 2>&1"
+
+        info.ArgumentList.Add(
+            if plan.seccomp.IsSome then
+                "exec \"$@\" 3<&0 </dev/null 2>&1"
+            else
+                "exec \"$@\" 2>&1"
+        )
+
         info.ArgumentList.Add "galatea-shell"
         info.ArgumentList.Add plan.program
 
@@ -28,6 +35,13 @@ module internal ShellProcess =
         info.CreateNoWindow <- true
         info.RedirectStandardInput <- true
         info.RedirectStandardOutput <- true
+
+        plan.omitEnvironment
+        |> Option.iter (fun excluded ->
+            for name in info.Environment.Keys |> Seq.toArray do
+                if not (ExecutionEnvironment.keepEnvironment excluded name) then
+                    info.Environment.Remove name |> ignore)
+
         info
 
     let launch (plan: CommandPlan) : LaunchedCommand =

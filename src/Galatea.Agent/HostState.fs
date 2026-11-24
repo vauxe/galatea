@@ -15,7 +15,6 @@ type internal HostState =
     { stepping: Set<SessionId>
       rerun: Set<SessionId>
       microcompactCutoff: Map<SessionId, MessageId>
-      sessionStarted: Set<SessionId>
       stopBlocks: Map<SessionId, int>
       turnSteps: Map<SessionId, int>
       consecutiveToolFailures: Map<SessionId, int>
@@ -38,7 +37,6 @@ module internal HostState =
         { stepping = Set.empty
           rerun = Set.empty
           microcompactCutoff = Map.empty
-          sessionStarted = Set.empty
           stopBlocks = Map.empty
           turnSteps = Map.empty
           consecutiveToolFailures = Map.empty
@@ -51,10 +49,6 @@ module internal HostState =
     let clearMicrocompactCutoff id state =
         { state with
             microcompactCutoff = state.microcompactCutoff.Remove id }
-
-    let markSessionStarted id state =
-        { state with
-            sessionStarted = state.sessionStarted.Add id }
 
     let stopBlockCount id state =
         state.stopBlocks |> Map.tryFind id |> Option.defaultValue 0
@@ -94,11 +88,7 @@ module internal HostState =
         |> resetTurnSteps id
 
     let clearSession id state =
-        { state with
-            sessionStarted = state.sessionStarted.Remove id }
-        |> clearMicrocompactCutoff id
-        |> resetStopBlocks id
-        |> resetSessionMetrics id
+        clearMicrocompactCutoff id state |> resetStopBlocks id |> resetSessionMetrics id
 
     /// Starts a loop unless one runs; a wake during a loop asks it to run once more.
     let wake id state =
@@ -133,7 +123,6 @@ module internal HostState =
             rerun = state.rerun.Remove id }
         |> resetStopBlocks id
 
-    /// Registers a started task. A task started after the step answered (an approved prompt) is background from the start.
     let taskStarted id background state =
         { state with
             tasks =

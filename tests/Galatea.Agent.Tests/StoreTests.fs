@@ -10,11 +10,12 @@ open Galatea.Agent
 let private now = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
-    { model = "m"
+    { providerProfile = None
+      model = "m"
       effort = None
       directory = "/work"
       tools = Set.ofList [ "read"; "shell" ]
-      mode = PermissionMode.Default }
+      mode = PermissionMode.Ask }
 
 let private temporaryDirectory () =
     Path.Combine(Path.GetTempPath(), "galatea-agent-" + Guid.NewGuid().ToString("N"))
@@ -666,7 +667,7 @@ let tests =
 
                         let plan =
                             { settle = [ running.id, Outcome.Unknown Recovery.interrupted ]
-                              results = [ "running", Outcome.Unknown Recovery.interrupted ]
+                              results = [ "running", TaskReply.Finished(Outcome.Unknown Recovery.interrupted) ]
                               notices = [ running.id, [ Part.Text "recovery notice" ] ] }
 
                         Expect.throwsT<SqliteException>
@@ -686,6 +687,40 @@ let tests =
                             (store.Task running.id).Value.state
                             (TaskState.Done(Outcome.Unknown Recovery.interrupted))
                             "retry settles task")
+
+                testCase "recovery pairs a queued background report with its original handle"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+
+                        let issued =
+                            store.Append(session.id, assistant [ call "work"; call "prompt" ], now).message
+
+                        let background =
+                            store.CreateTask(session.id, call "work", TaskState.Done(Outcome.Returned []), issued.id)
+
+                        let waiting =
+                            store.CreateTask(session.id, call "prompt", TaskState.WaitingForAnswer, issued.id)
+
+                        let report = MessageBody.Input(Source.Task background.id, [ Part.Text "completed" ])
+                        store.Queue(session.id, report, now) |> Result.defaultWith failtest |> ignore
+
+                        Recovery.recover store (store.RecoveryCandidates()) now
+                        store.AttachQueued session.id |> ignore
+
+                        Expect.equal
+                            (store.Path session.id |> List.map _.body)
+                            [ issued.body
+                              MessageBody.Result("work", TaskReply.Started(background.id, background.output))
+                              MessageBody.Result("prompt", TaskReply.Finished Outcome.Cancelled)
+                              report ]
+                            "the handle and its single report are preserved in order"
+
+                        Expect.equal
+                            (store.Task waiting.id).Value.state
+                            (TaskState.Done Outcome.Cancelled)
+                            "open prompt is cancelled")
 
                 testCase "backup rejects overlapping paths and restores only into absent or empty targets"
                 <| fun () ->
@@ -861,7 +896,6 @@ let tests =
                         Expect.equal (row root.id).lastActivityAt now "creation stamps empty Sessions"
                         let first = append root 1. (user "original preview")
                         Expect.isTrue (store.HasObservedMessages root.id) "user input counts as observed"
-                        Expect.isFalse (store.HasStartedSession root.id) "user input does not suppress the start hook"
                         let answer = append root 2. (assistant [])
                         Expect.isTrue (store.HasObservedMessages root.id) "assistant messages count"
 
@@ -889,11 +923,6 @@ let tests =
                         Expect.isTrue (store.HasObservedMessages root.id) "rewound assistant messages still count"
                         Expect.equal (row root.id).lastActivityAt now "empty rewind restores creation time"
                         Expect.isNone (row root.id).firstUserParts "abandoned input cannot supply a preview"
-
-                        let hook = MessageBody.Input(Source.Harness "hook:session_start", [])
-                        append other 1. hook |> ignore
-                        Expect.isFalse (store.HasObservedMessages other.id) "the hook is excluded from observations"
-                        Expect.isTrue (store.HasStartedSession other.id) "stored start hook counts"
 
                         store.Queue(root.id, user "queued preview", now.AddSeconds 5.)
                         |> Result.defaultWith failtest
@@ -1050,7 +1079,7 @@ let tests =
                         Expect.equal (command.ExecuteScalar() :?> int64) 0L "subtree deletion removed the index rows"
                         Expect.isEmpty (search filter) "deleted messages no longer match")
 
-                testCase "schema 4 stores selectors in SQLite across opens"
+                testCase "schema 5 stores selectors in SQLite across opens"
                 <| fun () ->
                     withDirectory (fun directory ->
                         let session =
@@ -1068,7 +1097,7 @@ let tests =
                         connection.Open()
                         use version = connection.CreateCommand()
                         version.CommandText <- "PRAGMA user_version;"
-                        Expect.equal (version.ExecuteScalar() :?> int64) 4L "a fresh database has schema 4"
+                        Expect.equal (version.ExecuteScalar() :?> int64) 5L "a fresh database has schema 5"
 
                         Expect.equal
                             (store.Session session.id |> Option.bind _.selector)
@@ -1101,7 +1130,7 @@ let tests =
                         with :? InvalidDataException as error ->
                             Expect.stringContains
                                 error.Message
-                                "version 3 does not match this build (4)"
+                                "version 3 does not match this build (5)"
                                 "version refusal"
 
                         Expect.equal

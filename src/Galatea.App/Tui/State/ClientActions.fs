@@ -827,12 +827,10 @@ module internal ClientActions =
         // Bypass is never reached by cycling; only configuration or an explicit bind selects it.
         let next =
             match ClientState.selectedSession state |> Option.map _.binding.permission_mode with
-            | Some SessionPermissionMode.Default -> SessionPermissionMode.AcceptEdits
-            | Some SessionPermissionMode.AcceptEdits -> SessionPermissionMode.Plan
-            | Some SessionPermissionMode.Plan -> SessionPermissionMode.Auto
             | Some SessionPermissionMode.Auto
-            | Some SessionPermissionMode.Bypass
-            | None -> SessionPermissionMode.Default
+            | None -> SessionPermissionMode.Ask
+            | Some SessionPermissionMode.Ask
+            | Some SessionPermissionMode.Bypass -> SessionPermissionMode.Auto
 
         actSessionControl
             (fun session ->

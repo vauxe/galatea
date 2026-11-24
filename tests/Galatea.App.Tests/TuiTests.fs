@@ -76,7 +76,7 @@ let private session =
           reasoning_effort = Some "high"
           workdir = "/tmp"
           tools = []
-          permission_mode = SessionPermissionMode.Default }
+          permission_mode = SessionPermissionMode.Ask }
       question = None
       root = "s"
       head = None
@@ -640,14 +640,12 @@ let tests =
 
                     let _, effects = act (ClientAction.LoadHistory(None, None)) bound
                     Expect.equal (ClientJson.text "session_id" (sentHistoryRead effects)) "s" "detail uses ID"
-                testCase "permission mode cycles default, accept edits, plan, auto without reaching bypass"
+                testCase "permission mode switches Auto and Ask without entering Bypass"
                 <| fun () ->
                     for current, expected in
-                        [ SessionPermissionMode.Default, SessionPermissionMode.AcceptEdits
-                          SessionPermissionMode.AcceptEdits, SessionPermissionMode.Plan
-                          SessionPermissionMode.Plan, SessionPermissionMode.Auto
-                          SessionPermissionMode.Auto, SessionPermissionMode.Default
-                          SessionPermissionMode.Bypass, SessionPermissionMode.Default ] do
+                        [ SessionPermissionMode.Ask, SessionPermissionMode.Auto
+                          SessionPermissionMode.Auto, SessionPermissionMode.Ask
+                          SessionPermissionMode.Bypass, SessionPermissionMode.Auto ] do
                         let snapshot =
                             { session with
                                 binding =
@@ -693,7 +691,7 @@ let tests =
                         { session with
                             binding =
                                 { session.binding with
-                                    permission_mode = SessionPermissionMode.AcceptEdits } }
+                                    permission_mode = SessionPermissionMode.Ask } }
 
                     let observed = requesting |> receive (Notification.Session snapshot)
                     Expect.isTrue (observed.pending.ContainsKey id) "binding awaits acceptance"
@@ -705,7 +703,7 @@ let tests =
                     Expect.isFalse (accepted.pending.ContainsKey id) "acceptance removes the pending binding"
                     Expect.isNone accepted.feedback.transient "binding receipt leaves transient feedback empty"
                     Expect.isNone accepted.notice "binding receipt leaves the notice empty"
-                    Expect.stringContains (ClientBottomPane.supporting 120 accepted).text "accept edits" "idle footer"
+                    Expect.stringContains (ClientBottomPane.supporting 120 accepted).text "ask" "idle footer"
 
                 testCase "typed binding controls preserve omitted set and cleared effort"
                 <| fun () ->
@@ -785,7 +783,7 @@ let tests =
                         accepted.sessions["s"].binding
                         session.binding
                         "receipt does not invent a resulting binding"
-                testCase "effective settings seed only unbound choices"
+                testCase "saved settings seed only unbound choices"
                 <| fun _ ->
                     let state = ClientState.create "/tmp" "main"
                     let chosen, _ = act (ClientAction.SetBinding(None, Some "personal", None)) state
@@ -800,7 +798,7 @@ let tests =
 
                     use response =
                         JsonDocument.Parse
-                            "{\"effective\":{\"kind\":\"openai\",\"model\":\"default\",\"reasoning_effort\":\"high\"},\"saved\":{\"model\":\"later\"}}"
+                            "{\"effective\":{\"kind\":\"openai\",\"model\":\"default\",\"reasoning_effort\":\"high\"},\"saved\":{\"model\":\"later\",\"reasoning_effort\":\"medium\"}}"
 
                     let learned, _ =
                         (ClientTransition.update)
@@ -810,10 +808,19 @@ let tests =
                             awaiting
 
                     Expect.equal (ClientState.conversation learned).model (Some "personal") "user choice remains"
-                    Expect.equal (ClientState.conversation learned).effort (Some "high") "missing choice uses effective"
+
+                    Expect.equal
+                        (ClientState.conversation learned).effort
+                        (Some "medium")
+                        "missing choice uses saved defaults"
+
                     let fresh, _ = act (ClientAction.NewSession "another") learned
-                    Expect.equal (ClientState.conversation fresh).model (Some "default") "new draft uses effective"
-                    Expect.equal (ClientState.conversation fresh).effort (Some "high") "new effort uses effective"
+                    Expect.equal (ClientState.conversation fresh).model (Some "later") "new draft uses the saved model"
+
+                    Expect.equal
+                        (ClientState.conversation fresh).effort
+                        (Some "medium")
+                        "new effort uses the saved default"
                 testCase "project defaults are displayed without becoming explicit first-message overrides"
                 <| fun _ ->
                     let initial = ClientState.create "/project" "main"

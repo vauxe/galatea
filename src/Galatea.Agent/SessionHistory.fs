@@ -60,8 +60,7 @@ module internal SessionHistory =
           "notice"
           "agent"
           "task"
-          "harness"
-          "session_start" ]
+          "harness" ]
 
     let spec =
         { name = "session_history"
@@ -568,6 +567,7 @@ module internal SessionHistory =
     let private taskState =
         function
         | TaskState.Pending -> "Pending"
+        | TaskState.Approved -> "Approved"
         | TaskState.WaitingForPermission _ -> "WaitingForPermission"
         | TaskState.WaitingForAnswer -> "WaitingForAnswer"
         | TaskState.Running -> "Running"

@@ -2,6 +2,7 @@ namespace Galatea.App.Providers
 
 open Galatea.App.Common
 open System
+open System.Collections.Generic
 open System.IO
 open System.Text.Json
 open System.Threading
@@ -102,33 +103,33 @@ module internal ImageFiles =
             (session, file), loaded)
         |> Map.ofList
 
-/// Adapters for one provider share its ChatGPT credential source.
-type ProviderScope
-    internal
-    (
-        configuration: ProviderConfiguration,
-        files: SessionId -> FileRef -> byte array,
-        createSource: string -> Result<ChatGptAuth.Source option, ProviderError * string option>
-    ) =
+/// Shares each account binding across Sessions that use the same registration file.
+type internal RegistrationSources
+    (createSource: string -> Result<ChatGptAuth.Source option, ProviderError * string option>) =
     let gate = obj ()
-    let mutable source: ChatGptAuth.Source option = None
+    let sources = Dictionary<string, ChatGptAuth.Source>(StringComparer.Ordinal)
 
-    let subscriptionSource path =
+    member _.Get(path: string) =
+        let path = Path.GetFullPath path
+
         lock gate (fun () ->
-            match source with
-            | Some value -> Ok value
-            | None ->
+            match sources.TryGetValue path with
+            | true, value -> Ok value
+            | false, _ ->
                 match createSource path with
                 | Error(error, _) -> Error { error with started = false }
                 | Ok None -> Error(Credentials.missingRegistration path)
                 | Ok(Some value) ->
-                    source <- Some value
+                    sources.Add(path, value)
                     Ok value)
 
+type ProviderScope
+    internal
+    (configuration: ProviderConfiguration, files: SessionId -> FileRef -> byte array, sources: RegistrationSources) =
     let authorize (cancellation: CancellationToken) : Task<Result<(string * string) list, ProviderError>> =
         match configuration.auth with
         | ProviderAuth.ChatGptAuthFile path ->
-            match subscriptionSource (Path.GetFullPath path) with
+            match sources.Get path with
             | Error error -> Task.FromResult(Error error)
             | Ok source ->
                 task {
@@ -212,7 +213,10 @@ type ProviderScope
 
         native (ProviderKinds.dialect configuration.kind) model request onDelta cancellation
 
-    new(configuration, files) = ProviderScope(configuration, files, ChatGptAuth.createSource)
+    internal new(configuration, files, createSource) =
+        ProviderScope(configuration, files, RegistrationSources createSource)
+
+    new(configuration, files) = ProviderScope(configuration, files, RegistrationSources ChatGptAuth.createSource)
 
     /// The adapter for one Session's settings; `settings.model` and `settings.effort` select the model.
     member _.Adapter(settings: Settings) : ModelAdapter = { stream = stream settings }

@@ -649,7 +649,7 @@ let tests =
                                                       reasoning_effort = None
                                                       workdir = Path.GetTempPath()
                                                       tools = []
-                                                      permission_mode = SessionPermissionMode.Default }
+                                                      permission_mode = SessionPermissionMode.Ask }
                                                   question = None
                                                   root = "session-id"
                                                   head = Some "2"
@@ -1262,7 +1262,7 @@ let tests =
                             Expect.isFalse (horizon.Contains "echo") "the unconfigured horizon has no model label"
 
                             let titleCell =
-                                presentation.Cell(footer.IndexOf("default", StringComparison.Ordinal), footerY)
+                                presentation.Cell(footer.IndexOf("auto", StringComparison.Ordinal), footerY)
                                 |> Option.get
 
                             Expect.equal
@@ -1314,7 +1314,7 @@ let tests =
                                 (Some(2, inputY))
                                 "the terminal cursor sits at the insertion point"
 
-                            Expect.stringContains footer "default" "idle footer shows the permission mode"
+                            Expect.stringContains footer "auto" "idle footer shows the permission mode"
                             Expect.isFalse (horizon.Contains "Menu") "horizon has no menu labels"
                             presentation.Push("draft")
                             do! presentation.WaitFor("draft", cancellation.Token)
@@ -1806,7 +1806,7 @@ let tests =
                                           reasoning_effort = None
                                           workdir = directory
                                           tools = []
-                                          permission_mode = SessionPermissionMode.Default }
+                                          permission_mode = SessionPermissionMode.Ask }
                                       question = None
                                       root = "session-id"
                                       head = None

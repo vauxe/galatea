@@ -75,7 +75,7 @@ let private sessionNotice id selector title state _runningCalls =
               reasoning_effort = None
               workdir = Path.GetTempPath()
               tools = []
-              permission_mode = SessionPermissionMode.Default }
+              permission_mode = SessionPermissionMode.Ask }
           question = None
           root = id
           head = None
@@ -235,8 +235,8 @@ let tests =
                             | Request.Control(_, ControlRequest.Bind("keys", change)) ->
                                 Expect.equal
                                     change.permission_mode
-                                    (Some SessionPermissionMode.AcceptEdits)
-                                    "Shift+Tab selects accept edits"
+                                    (Some SessionPermissionMode.Auto)
+                                    "Shift+Tab selects Auto"
                             | other -> failtestf "Expected permission binding, got %A" other
 
                             do!
@@ -246,10 +246,10 @@ let tests =
                                         { session with
                                             binding =
                                                 { session.binding with
-                                                    permission_mode = SessionPermissionMode.AcceptEdits } })
+                                                    permission_mode = SessionPermissionMode.Auto } })
                                     cancellation
 
-                            do! presentation.WaitFor("accept edits", cancellation) |> waitUnit
+                            do! presentation.WaitFor("auto", cancellation) |> waitUnit
                             presentation.Push("\u001bp")
 
                             let! model = read reader cancellation
@@ -996,7 +996,7 @@ let tests =
                                         Expect.isFalse (horizonLine.Contains "Idle") "idle state is omitted"
                                         Expect.stringContains horizonLine "echo" "configured model remains visible"
 
-                                        let directory = cellIn (footerLine, footerY) "default"
+                                        let directory = cellIn (footerLine, footerY) "auto"
                                         let model = cellIn (horizonLine, horizonY) "echo"
                                         let divider = cellIn (horizonLine, horizonY) "─"
 
@@ -1428,7 +1428,7 @@ let tests =
                                               reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = []
-                                              permission_mode = SessionPermissionMode.Default }
+                                              permission_mode = SessionPermissionMode.Ask }
                                           question =
                                             Some
                                                 { id = "a1/call-approve"
@@ -1564,7 +1564,7 @@ let tests =
                                               reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = []
-                                              permission_mode = SessionPermissionMode.Default }
+                                              permission_mode = SessionPermissionMode.Ask }
                                           question = None
                                           root = "sess-root"
                                           head = None
@@ -1819,7 +1819,7 @@ let tests =
                                               reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = []
-                                              permission_mode = SessionPermissionMode.Default }
+                                              permission_mode = SessionPermissionMode.Ask }
                                           question = None
                                           root = "sess-rewind"
                                           head = Some "rec-2"

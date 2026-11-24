@@ -124,7 +124,7 @@ module internal ClientState =
                 match settings.project with
                 | Some project when project.workdir = workdir -> Some project.model, project.reasoning_effort
                 | _ ->
-                    match settings.effective with
+                    match settings.saved with
                     | Some provider -> Some provider.model, provider.reasoning_effort
                     | None -> None, None
             | None -> None, None
@@ -181,13 +181,13 @@ module internal ClientState =
 
         let model =
             view.model
-            |> Option.orElseWith (fun () -> settings |> Option.bind _.effective |> Option.map _.model)
+            |> Option.orElseWith (fun () -> settings |> Option.bind _.saved |> Option.map _.model)
 
         let effort =
             if view.session.IsSome || view.model.IsSome then
                 view.effort
             else
-                settings |> Option.bind _.effective |> Option.bind _.reasoning_effort
+                settings |> Option.bind _.saved |> Option.bind _.reasoning_effort
 
         model, effort
 

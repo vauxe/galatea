@@ -5,7 +5,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 ## Compatibility
 
-- The SQLite store uses `user_version` 4. Open incompatible development stores in a fresh `GALATEA_HOME`.
+- The SQLite store uses `user_version` 5. Open incompatible development stores in a fresh `GALATEA_HOME`.
 - The unpublished client protocol carries no version number. The host and terminal client ship together and decode JSON strictly on both sides.
 
 ## Agent core
@@ -13,7 +13,6 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 - Sessions are never deleted automatically; use `galatea delete <session> [--force]` or the `delete_session` request to remove a Session subtree.
 - The background host inherits the environment, including provider credentials, of the process that started it. Run `galatea stop` before relaunching to pick up changes.
 - A Session waiting for user input keeps the background host alive indefinitely.
-- A restart can repeat a `session_start` hook if the first run left no saved feedback and the Session has no assistant turn yet.
 - Budget enforcement is post-hoc: one model step can exceed the configured limit, and usage omitted by a provider is not charged.
 - Compaction quality and cost depend on the model's summary; real-model handoff quality is not yet qualified.
 - Interrupted external effects are reported as `Unknown` rather than inspected or replayed automatically.
@@ -21,7 +20,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 ## Tools and providers
 
 - File tools run on the host under the backend account and permission rules.
-- Linux sandbox mounts and process termination are tested with bubblewrap; macOS Seatbelt execution still needs a host run.
+- Linux sandbox mounts and network isolation are tested with bubblewrap. The offline seccomp filter supports x86-64 and arm64. macOS Seatbelt execution still needs a host run.
 - Background shell commands end when the host exits. Recovery marks them `Unknown`, while their output files remain readable.
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
 - ChatGPT account selection, consent, model discovery, and sign-out are CLI-only (`galatea auth`); the terminal client has no account controls.

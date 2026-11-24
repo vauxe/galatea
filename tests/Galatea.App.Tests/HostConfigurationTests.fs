@@ -24,7 +24,7 @@ let tests =
 
                     let parsed =
                         Config.parse
-                            """{"hooks":{"pre_tool_use":[{"matcher":"edit | write","command":"true","timeout_ms":1}],"post_tool_use":[{"command":"true"}],"stop":[{"command":"test","timeout_ms":300000}],"session_start":[{"command":"echo start"}]}}"""
+                            """{"hooks":{"pre_tool_use":[{"matcher":"edit | write","command":"true","timeout_ms":1}],"post_tool_use":[{"command":"true"}],"stop":[{"command":"test","timeout_ms":300000}]}}"""
                         |> ok
                         |> _.hooks
 
@@ -37,7 +37,6 @@ let tests =
 
                     Expect.equal parsed.postToolUse.Head.timeoutMs 15_000 "omitted timeout"
                     Expect.equal parsed.stop.Head.timeoutMs 300_000 "maximum timeout"
-                    Expect.equal parsed.sessionStart.Head.command "echo start" "session start command"
 
                 testCase "invalid hook values fail strictly with the JSON path"
                 <| fun () ->
@@ -49,7 +48,6 @@ let tests =
                           "post_tool_use", """{"command":"true","timeout_ms":300001}""", "timeout_ms"
                           "post_tool_use", """{"command":"true","timeout_ms":1.5}""", "timeout_ms"
                           "stop", """{"command":"true","matcher":"*"}""", "matcher"
-                          "session_start", """{"command":"true","matcher":"*"}""", "matcher"
                           "pre_tool_use", """{"command":"true","shell":"/bin/bash"}""", "shell" ] do
                         let raw = $"""{{"hooks":{{"%s{event}":[%s{hook}]}}}}"""
 

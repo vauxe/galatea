@@ -49,14 +49,16 @@ type internal AgentService
                       target = target }))
         |> Option.map (List.map Permissions.format)
 
-    let toolCatalog =
-        [ for tool in tools do
+    let catalog adapters =
+        [ for tool in adapters do
               tool.spec.name, (tool.spec, tool.source)
           for spec in Host.BuiltInTools do
               spec.name, (spec, "Galatea") ]
         |> Map.ofList
 
-    let toolNames = toolCatalog |> Map.keys |> Set.ofSeq
+    let rootCatalog = catalog tools
+    let childCatalog = catalog services.childTools
+    let toolNames catalog = catalog |> Map.keys |> Set.ofSeq
 
     let stateOf (agent: Host) id =
         agent.State id |> Option.defaultValue SessionState.Idle
@@ -85,16 +87,31 @@ type internal AgentService
     let publishAll notifications =
         notifications |> List.iter transport.Publish
 
-    let contextWindow =
-        config.model |> Option.map _.contextWindow |> Option.defaultValue 128_000L
+    let modelProfile = Config.sessionModel
 
-    let reservedOutput =
-        config.model |> Option.map _.maxOutputTokens |> Option.defaultValue 8_192L
+    let contextWindow settings =
+        modelProfile settings
+        |> Option.map _.contextWindow
+        |> Option.defaultValue 128_000L
+
+    let reservedOutput settings =
+        modelProfile settings
+        |> Option.map _.maxOutputTokens
+        |> Option.defaultValue 8_192L
+
+    let classify =
+        let review = AutoClassifier.ofModel model
+
+        fun (request: ClassifyRequest) cancellation ->
+            match request.settings.providerProfile with
+            | Some _ -> review request cancellation
+            | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
     let hostConfig =
         { HostConfig.defaults model tools with
             instructions = fun session -> AgentInstructions.build directory session.settings.directory
-            hooks = services.hooks
+            childTools = services.childTools
+            stop = services.stop
             onSessionCleared = services.onSessionCleared
             permissionScope =
                 fun scope ->
@@ -117,8 +134,8 @@ type internal AgentService
                               protectedPaths = protectedPaths }
                     }
             rules = fun () -> Volatile.Read(&rules)
-            classifier = config.model |> Option.map (fun _ -> AutoClassifier.ofModel model)
-            contextWindow = fun _ -> contextWindow
+            classifier = Some classify
+            contextWindow = contextWindow
             reservedOutput = reservedOutput
             publish = fun event -> this.OnEvent event }
 
@@ -133,7 +150,7 @@ type internal AgentService
           estimateContext = fun session path -> agent.EstimateContext(session, path)
           // Compaction runs when the request plus the reserved output reaches the window, so clients
           // measure context against the input budget that remains.
-          contextWindow = contextWindow - reservedOutput }
+          contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings }
 
     let publishSession id =
         lock gate (fun () ->
@@ -157,7 +174,11 @@ type internal AgentService
 
     member _.Store = store
 
-    member _.Config = config
+    member _.Config =
+        { config with
+            permissions =
+                { config.permissions with
+                    rules = Volatile.Read(&rules) } }
 
     member _.Directory = directory
 
@@ -170,12 +191,17 @@ type internal AgentService
             |> Result.map (fun saved -> Volatile.Write(&rules, saved)))
 
 
-    member _.ToolNames = toolNames
+    member _.RootToolNames = toolNames rootCatalog
 
-    member _.ToolCatalog = toolCatalog
+    member _.ToolCatalog(session: Session) =
+        if session.parent.IsSome then childCatalog else rootCatalog
 
     member _.Notices =
-        [ if config.model.IsNone then
+        [ if
+              Config.load directory
+              |> Result.toOption
+              |> Option.exists (fun latest -> latest.model.IsNone)
+          then
               SettingsSnapshot.noModelNotice
           yield! services.notices ]
 
@@ -252,7 +278,7 @@ type internal AgentService
                           |> List.map (fun task ->
                               let state =
                                   match task.state with
-                                  | TaskState.Pending -> "pending"
+                                  | (TaskState.Pending | TaskState.Approved) -> "pending"
                                   | TaskState.Running -> "running"
                                   | TaskState.WaitingForPermission _ -> "waiting_for_permission"
                                   | TaskState.WaitingForAnswer -> "waiting_for_answer"
@@ -355,11 +381,13 @@ module internal AgentRequests =
         result {
             let! workdir = workdir |> ofOption "New Sessions require an explicit workdir."
             let! full = existingDirectory workdir
-            let! defaults = Config.projectModel service.Directory full service.Config.model
+            let! config = Config.load service.Directory
+            let! defaults = Config.projectModel service.Directory full config.model
             let id = Selectors.session selector
 
             let settings =
-                { model =
+                { providerProfile = Config.snapshotModel defaults
+                  model =
                     model
                     |> Option.orElseWith (fun () -> defaults |> Option.map _.model)
                     |> Option.defaultValue ""
@@ -367,8 +395,8 @@ module internal AgentRequests =
                     effort
                     |> Option.orElseWith (fun () -> defaults |> Option.bind _.reasoningEffort)
                   directory = full
-                  tools = service.ToolNames
-                  mode = service.Config.permissions.mode }
+                  tools = service.RootToolNames
+                  mode = config.permissions.mode }
 
             return! service.FindOrCreateSession(settings, id, selector)
         }
@@ -534,7 +562,10 @@ module internal AgentRequests =
             | ControlAction.Bind change ->
                 do! usable session
                 let! directory = change.workdir |> traverseOption existingDirectory
-                let! applyBinding = Controls.bind service.ToolNames change directory
+
+                let! applyBinding =
+                    Controls.bind (service.ToolCatalog session |> Map.keys |> Set.ofSeq) change directory
+
                 do! agent.Bind(session.id, applyBinding)
                 return acknowledge session
         }
@@ -634,7 +665,7 @@ module internal AgentRequests =
                 let! session = service.Resolve query.session_id
 
                 return!
-                    Capabilities.page service.ToolCatalog session query
+                    Capabilities.page (service.ToolCatalog session) session query
                     |> Result.map (fun page -> Notification.Capabilities(id, page))
             | Request.Settings(id, SettingsRequest.Get workdir) ->
                 return!

@@ -98,8 +98,8 @@ let tests =
                           ToolKind.Agent
                           ToolKind.Harness
                           ToolKind.Edit
-                          ToolKind.Execute
-                          ToolKind.Sandboxed
+                          ToolKind.External
+                          ToolKind.Shell
                           ToolKind.External
                           ToolKind.Read ]
 
@@ -107,8 +107,8 @@ let tests =
                         (Loop.toolBatches Loop.isConcurrencySafe calls)
                         [ [ ToolKind.Read; ToolKind.Agent; ToolKind.Harness ], true
                           [ ToolKind.Edit ], false
-                          [ ToolKind.Execute ], false
-                          [ ToolKind.Sandboxed ], false
+                          [ ToolKind.External ], false
+                          [ ToolKind.Shell ], false
                           [ ToolKind.External ], false
                           [ ToolKind.Read ], true ]
                         "safe runs and serial singletons follow the order of the turn"
@@ -266,7 +266,8 @@ let tests =
                                 List.zip tasks specs
                                 |> List.choose (fun (task, (state, answered, _)) ->
                                     match state with
-                                    | TaskState.Done outcome when not answered -> Some(task.callId, outcome)
+                                    | TaskState.Done outcome when not answered ->
+                                        Some(task.callId, TaskReply.Finished outcome)
                                     | _ -> None)
 
                             Set.ofList (List.map fst plan.settle) = unfinished

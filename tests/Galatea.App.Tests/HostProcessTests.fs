@@ -1198,11 +1198,12 @@ let tests =
                                     use store = Store.Open(Config.storeDirectory data)
 
                                     let settings =
-                                        { model = "echo"
+                                        { providerProfile = None
+                                          model = "echo"
                                           effort = None
                                           directory = root
                                           tools = Set.empty
-                                          mode = PermissionMode.Default }
+                                          mode = PermissionMode.Ask }
 
                                     for selector in selectors do
                                         store.CreateSession(
@@ -1345,11 +1346,12 @@ let tests =
                                 use store = agentStore data
 
                                 let settings =
-                                    { model = "stored-model"
+                                    { providerProfile = None
+                                      model = "stored-model"
                                       effort = None
                                       directory = root
                                       tools = Set.empty
-                                      mode = PermissionMode.Default }
+                                      mode = PermissionMode.Ask }
 
                                 let create (selector: string) parent =
                                     store.CreateSession(

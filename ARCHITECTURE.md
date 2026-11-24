@@ -42,7 +42,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |  +---------------+-------------------+-------------------+---------------+  |
 |                  |                   |                   |                  |
 |  +---------------v---------------+   |   +---------------v---------------+  |
-|  | App.Providers (ModelAdapter)  |   |   | App.Tools & Lifecycle Hooks   |  |
+|  | App.Providers (ModelAdapter)  |   |   | App.Tools & Hook Decorators   |  |
 |  |  anthropic / openai /         |   |   |  read, edit, write (SHA-256)  |  |
 |  |  openai-compat / chatgpt      |   |   |  shell (Sandbox), MCP, Skills |  |
 |  +---------------+---------------+   |   +---------------+---------------+  |
@@ -56,7 +56,7 @@ Product features that build on these facts—the terminal client, avatar, shared
                                        v
 +=============================================================================+
 |  STORAGE  (Single Source of Truth, survives host crash or exit)             |
-|   - agent/agent.sqlite (WAL, split R/W conns, schema v4):                   |
+|   - agent/agent.sqlite (WAL, split R/W conns, schema v5):                   |
 |       sessions, messages, tasks, trigram search index                       |
 |   - agent/sessions/<id>/: attachments, saved results, task output files     |
 +=============================================================================+
@@ -92,77 +92,45 @@ A **task** represents one tool invocation or child agent, recording its call, pe
 Each Session has at most one model step in flight while tasks run asynchronously in the background.
 
 ```text
-      Wake (user input / task notification / permission answer)
-                            |
-                            v
-                 +---------------------+   spend >= budget
-                 |  1. Budget Check    | ------------------> [Notice, Idle]
-                 +----------+----------+
-                            | ok
-                            v
-                 +---------------------+
-                 |  2. Build Request   |  Active branch (head -> summary)
-                 |     (Context)       |  Microcompact old results / summarize
-                 +----------+----------+
-                            |
-                            v
-                 +---------------------+
-                 |  3. Model Stream    |  1 step in flight; retry if unstarted
-                 +----------+----------+  New user input queues until step end
-                            |
-                            v
-                 +---------------------+
-                 |  4. Persist Turn    |
-                 +----------+----------+
-                            |
-              +-------------+-------------+
-              | has tool calls            | no tool calls
-              v                           v
-  +-----------------------+   +-----------------------+
-  | 5. Permission Gate    |   | 6. Stop Hook (if set) |
-  |  Deny -> Plan -> Ask  |   +-----+-----------+-----+
-  |  -> Allow -> Mode/Auto|  revise |           | pass
-  +--+--------+--------+--+         |           v
-     |        |        |            |         [Idle]
-   deny      ask     allow          |
-     |        |        |            |
-     v        v        v            |
- [Refuse] [Handle] [Batch /         |
-     |        |     Async*]         |
-     +--------+--------+            |
-              |                     |
-              v                     |
-   [Record results/handles          |
-    + attach queued input]          |
-              |                     |
-              +----------+----------+
-                         |
-                         v
-                  (Loop to Step 1)
-
-* Async tasks finish independently and wake the Session; slots gate leaf tools only.
+Wake
+  |
+  v
+Finish any suspended tool turn
+  |                       |
+  | ready                 | still awaiting user or approved tool
+  v                       v
+Attach queued input      Park
+  |
+  v
+Check budget -> Build context -> Stream and persist assistant turn
+  |
+  +-- no calls --> Stop hook may request another turn
+  |
+  +-- calls --> Check authority and run admissible batches
+                  |
+                  +-- user decision needed --> Park until settlement
+                  |
+                  +-- all answers available --> Commit paired results and continue
 ```
 
-1. New input, a task notification, or a prompt answer wakes the Session.
-2. If recorded spend has reached the budget, the host appends a notice and stops.
-3. The step builds a request from the active branch, a frozen instruction snapshot, and ordered tool specs. Near the context window, it first microcompacts old tool results from the request, then asks the model for a summary if more room is needed.
-4. The provider streams the turn. Unstarted rate-limit and overload failures retry with bounded backoff.
-5. The host persists the assistant turn, then decides each tool call: deny, ask the user, classify (`Auto`), or allow.
-6. Allowed calls become tasks executed in batches, recording either a finished outcome or a handle naming the task and its output file.
-7. Input received during the step queues and attaches at the end so tool-call pairing stays intact. Turns with tool calls start another step; turns without calls check any configured `Stop` hook before going idle.
-8. Tasks that finish after returning a handle append a notification and wake the Session.
+1. New input, a background task notification, or a prompt answer wakes the Session.
+2. The loop first settles any suspended tool turn. An approval queues its call for execution. The loop commits one paired result per call in the original order once every answer is available, then attaches queued input.
+3. The loop checks the token budget and builds a model request from the active branch, frozen Session settings and instructions, and ordered tool specs. It compacts history near the context limit.
+4. The provider streams one turn. Unstarted rate-limit and overload failures retry with bounded backoff.
+5. The host persists the assistant turn before executing anything. It checks each call and runs the admissible calls in batches. Commands and agents admitted for background work may return a handle and publish a later notification.
+6. A suspended turn releases the model loop while its task records remain visible to clients. An interrupt cancels its open prompts and approved calls. Tasks that returned a background handle keep running. A natural root turn can trigger the Stop hook before going idle.
 
-Interrupt stops only the active model step; background tasks keep running until stopped, the Session closes, or the host exits. Permission prompts do not block the loop: the call returns a handle and approval starts the task. Shell calls return a handle immediately with `background: true` and wait up to three seconds in the final batch before moving to the background. Child agents run as tasks backed by child Sessions whose final answer becomes the task outcome.
+Child agents are persistent read-only Sessions. Their shell has a separate OS policy that prohibits workspace writes and network access. Clients can follow their live output and send further input.
 
 Microcompaction pins its cutoff in memory to preserve the model request prefix across steps, leaving placeholders that point to original SQLite message IDs for read-only inspection via [`session_history`](docs/agent.md#session-history). [Agent core](docs/agent.md) defines the exact contracts.
 
 ## Permissions
 
-Tools declare a kind (`read`, `edit`, `execute`, `sandboxed`, `agent`, `harness`, or `external`). Rules in user configuration allow, ask, or deny a tool or a tool with a path or command pattern.
+Tools describe the action and its target. A shell command declares whether it needs network access. Deny rules apply in all modes. In `Auto` and `Ask`, explicit ask and allow rules apply before the mode default. `Bypass` allows every call that passes deny rules and the tool's own boundary.
 
-Decision order is: deny rules, `Plan` restrictions, ask rules, allow rules, then the mode's default. Deny applies in every mode. `Plan` never allows edits or commands. `Auto` sends undecided calls to one classifier request and falls back to asking on a block or error. Project files cannot grant authority, and tool or file output is always evidence rather than permission.
+`Auto` and `Ask` admit in-scope file operations and offline sandboxed shell calls by default. `Auto` sends calls outside those defaults to the classifier and falls back to the user on a block or failure. `Ask` sends them directly to the user. Project files cannot grant authority.
 
-The agent shell requires the [OS workspace write sandbox](docs/execution.md#workspace-write-sandbox) and runs without prompting except under `Plan` or an explicit rule. By default, file tools can edit inside the working directory after resolving links and excluding protected paths.
+The App snapshots model provider settings, context limits, model, reasoning effort, and permission mode when creating a new root Session. Existing Sessions keep their stored bindings unless explicitly changed. Forks and children inherit their source settings. The App also owns tool hooks and mounts the host's external services.
 
 ## Clients
 

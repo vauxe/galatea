@@ -118,17 +118,13 @@ type SessionRunState =
 /// How a Session's tool calls are permitted: the same modes as the agent core and `permissions.mode`.
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type SessionPermissionMode =
-    | Default
-    | AcceptEdits
-    | Plan
     | Auto
+    | Ask
     | Bypass
 
     member this.key =
         match this with
-        | SessionPermissionMode.Default -> "default"
-        | SessionPermissionMode.AcceptEdits -> "acceptEdits"
-        | SessionPermissionMode.Plan -> "plan"
+        | SessionPermissionMode.Ask -> "ask"
         | SessionPermissionMode.Auto -> "auto"
         | SessionPermissionMode.Bypass -> "bypass"
 
@@ -137,9 +133,7 @@ type SessionPermissionMode =
 
         static member parse value =
             match value with
-            | "default" -> Ok SessionPermissionMode.Default
-            | "acceptEdits" -> Ok SessionPermissionMode.AcceptEdits
-            | "plan" -> Ok SessionPermissionMode.Plan
+            | "ask" -> Ok SessionPermissionMode.Ask
             | "auto" -> Ok SessionPermissionMode.Auto
             | "bypass" -> Ok SessionPermissionMode.Bypass
             | _ -> Error "is not a known permission mode."

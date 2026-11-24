@@ -7,7 +7,7 @@ module Recovery =
 
     let internal interruptionFor (task: TaskRecord) =
         if task.name = "agent" then
-            "The host stopped before this child agent finished. Its state and any side effects are unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
+            "The host stopped before this child agent finished. Its final answer is unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
         else
             interrupted
 
@@ -16,6 +16,7 @@ module Recovery =
             match task.state with
             | TaskState.Running -> Outcome.Unknown(interruptionFor task)
             | TaskState.Pending
+            | TaskState.Approved
             | TaskState.WaitingForPermission _
             | TaskState.WaitingForAnswer -> Outcome.Cancelled
             | TaskState.Done result -> result
@@ -48,13 +49,13 @@ module Recovery =
         let paired = pairedCalls latest
         let earlierCalls = pairedCalls before
 
-        let outcomes =
+        let issuedTasks =
             tasks
             |> List.filter (fun task ->
                 match task.turn with
                 | Some _ -> task.turn = turnId
                 | None -> not (earlierCalls.Contains task.callId))
-            |> List.map (fun task -> (task.callId, task.name, task.arguments), outcome task)
+            |> List.map (fun task -> (task.callId, task.name, task.arguments), task)
             |> Map.ofList
 
         let started =
@@ -83,8 +84,13 @@ module Recovery =
             latestCalls
             |> List.filter (fun call -> not (paired.Contains call.id))
             |> List.map (fun call ->
-                let result = Map.tryFind (call.id, call.name, call.arguments) outcomes
-                call.id, Option.defaultValue Outcome.Cancelled result)
+                let reply =
+                    match Map.tryFind (call.id, call.name, call.arguments) issuedTasks with
+                    | Some task when reported.Contains task.id -> TaskReply.Started(task.id, task.output)
+                    | Some task -> TaskReply.Finished(outcome task)
+                    | None -> TaskReply.Finished Outcome.Cancelled
+
+                call.id, reply)
           notices =
             tasks
             |> List.choose (fun task ->
@@ -94,6 +100,7 @@ module Recovery =
                         | TaskState.Done result -> Loop.describeOutcome task result
                         | TaskState.Running -> [ Part.Text(interruptionFor task) ]
                         | TaskState.Pending
+                        | TaskState.Approved
                         | TaskState.WaitingForPermission _
                         | TaskState.WaitingForAnswer -> [ Part.Text "The task was cancelled before it started." ]
 

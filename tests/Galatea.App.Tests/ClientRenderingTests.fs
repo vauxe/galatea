@@ -32,7 +32,7 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
           reasoning_effort = Some "high"
           workdir = absolutePath "/project"
           tools = []
-          permission_mode = SessionPermissionMode.Default }
+          permission_mode = SessionPermissionMode.Ask }
       question = None
       root = "sess-01"
       head = None

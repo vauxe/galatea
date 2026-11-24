@@ -78,7 +78,7 @@ let tests =
 
                     Expect.stringContains
                         (footer 80 (active empty)).text
-                        "default · project · / commands · ? shortcuts · Alt+V Hide UI"
+                        "auto · project · / commands · ? shortcuts · Alt+V Hide UI"
                         "hint follows commands"
 
                     Expect.isFalse

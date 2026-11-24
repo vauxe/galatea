@@ -66,22 +66,32 @@ module ShellTool =
     type internal Request =
         { command: string
           timeoutMs: int option
-          background: bool }
+          background: bool
+          access: ShellAccess }
 
     // ---- pure core ----
 
-    let internal parse arguments =
+    let internal parse readOnly arguments =
         result {
-            let! root = ToolJson.parseObject [ "command"; "timeout_ms"; "description"; "background" ] arguments
+            let fields = [ "command"; "timeout_ms"; "description"; "background" ]
+            let! root = ToolJson.parseObject (if readOnly then fields else "network" :: fields) arguments
             let! command = ToolJson.requiredString root "command"
             let! _ = ToolJson.optionalString root "description"
 
-            let! background =
-                match root.TryGetProperty "background" with
+            let flag name =
+                match root.TryGetProperty(name: string) with
                 | false, _ -> Ok false
                 | true, value when value.ValueKind = JsonValueKind.True -> Ok true
                 | true, value when value.ValueKind = JsonValueKind.False -> Ok false
-                | _ -> Error "'background' must be a boolean."
+                | _ -> Error $"'%s{name}' must be a boolean."
+
+            let! background = flag "background"
+            let! network = flag "network"
+
+            let access =
+                if readOnly then ShellAccess.ReadOnly
+                elif network then ShellAccess.Workspace NetworkAccess.Online
+                else ShellAccess.Workspace NetworkAccess.Offline
 
             let! timeout = ToolJson.optionalInt root "timeout_ms" 1 Int32.MaxValue
             do! check (not (String.IsNullOrWhiteSpace command)) "'command' must not be blank."
@@ -90,11 +100,16 @@ module ShellTool =
             return
                 { command = command
                   timeoutMs = timeout
-                  background = background }
+                  background = background
+                  access = access }
         }
 
-    let internal target arguments =
-        parse arguments |> Result.map (fun request -> Target.Command request.command)
+    let internal target readOnly arguments =
+        parse readOnly arguments
+        |> Result.map (fun request ->
+            match request.access with
+            | ShellAccess.Workspace NetworkAccess.Online -> Target.NetworkCommand request.command
+            | _ -> Target.Command request.command)
 
     let private captureNote capture =
         match capture with
@@ -125,15 +140,17 @@ module ShellTool =
 
         try
             // Commands read end of file; the core offers no interactive input.
-            launched.stdin.Dispose()
+            use input = launched.stdin
+            plan.seccomp |> Option.iter (fun filter -> input.Write filter)
         with _ ->
             launched.release ()
             reraise ()
 
         launched
 
-    let internal start sandbox directory command =
-        ExecutionEnvironment.plan sandbox directory command |> Result.map fromPlan
+    let internal start sandbox access excluded directory command =
+        ExecutionEnvironment.plan sandbox access excluded directory command
+        |> Result.map fromPlan
 
     /// Decodes one pipe as UTF-8 and passes each chunk on as it arrives. The loop state is local to this task.
     let private pump (stream: Stream) (sink: string -> unit) =
@@ -175,11 +192,11 @@ module ShellTool =
 
     /// Runs one command, streaming combined output to `context.write`.
     /// Cancellation and timeout stop the process tree; cancellation then propagates to the core.
-    let internal execute backend (context: ToolContext) (request: Request) (cancellation: CancellationToken) =
+    let internal execute backend excluded (context: ToolContext) (request: Request) (cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            match start backend context.directory request.command with
+            match start backend request.access excluded context.directory request.command with
             | Error reason -> return Outcome.Failed reason
             | Ok child ->
                 let release =
@@ -258,27 +275,42 @@ module ShellTool =
                     release.Value |> ignore
         }
 
-    let create sandbox : ToolAdapter =
+    let create sandbox excluded readOnly : ToolAdapter =
+        let sandboxDescription =
+            if readOnly then
+                "Run a shell command in a read-only, offline OS sandbox."
+            else
+                "Run a shell command in the offline workspace write sandbox. Set network: true only when needed. Network access requires separate authorization."
+
+        let properties =
+            if readOnly then
+                ""
+            else
+                ""","network":{"type":"boolean","description":"Enable network access while keeping the workspace write sandbox."}"""
+
         { spec =
             { name = "shell"
               description =
-                "Run a shell command in the workspace write sandbox. stdout and stderr are combined. "
+                sandboxDescription
+                + " stdout and stderr are combined. "
                 + "Input is closed. Use background: true to return a task handle immediately. In the final tool batch, commands still running after 3 seconds continue in the background. "
                 + "Read the task output file with `read` and stop it with `task_stop`. "
                 + "Without `timeout_ms` the command runs until it ends or is stopped; "
                 + "with it, the process tree is terminated at the timeout."
               schema =
-                """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."},"background":{"type":"boolean","description":"Run in the background immediately and report completion as a notification."}},"required":["command"],"additionalProperties":false}""" }
+                """{"type":"object","properties":{"command":{"type":"string","description":"The command to run."},"timeout_ms":{"type":"integer","minimum":1,"description":"Optional hard timeout in milliseconds."},"description":{"type":"string","description":"What the command does, in a few words."},"background":{"type":"boolean","description":"Run in the background immediately and report completion as a notification."}"""
+                + properties
+                + """},"required":["command"],"additionalProperties":false}""" }
           source = "Galatea"
-          kind = ToolKind.Sandboxed
+          kind = ToolKind.Shell
           inlineWait =
             fun arguments ->
-                match parse arguments with
+                match parse readOnly arguments with
                 | Ok request when request.background -> TimeSpan.Zero
                 | _ -> TimeSpan.FromSeconds 3.
-          target = fun _ arguments -> target arguments
+          target = fun _ arguments -> target readOnly arguments
           run =
             fun context arguments cancellation ->
-                match parse arguments with
+                match parse readOnly arguments with
                 | Error reason -> Task.FromResult(Outcome.Failed reason)
-                | Ok request -> execute sandbox context request cancellation }
+                | Ok request -> execute sandbox (excluded context.settings) context request cancellation }

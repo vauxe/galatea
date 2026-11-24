@@ -41,10 +41,8 @@
         "permission_mode": {
           "type": "string",
           "enum": [
-            "default",
-            "acceptEdits",
-            "plan",
             "auto",
+            "ask",
             "bypass"
           ]
         }
@@ -1879,10 +1877,8 @@
         "permission_mode": {
           "type": "string",
           "enum": [
-            "default",
-            "acceptEdits",
-            "plan",
             "auto",
+            "ask",
             "bypass"
           ]
         }

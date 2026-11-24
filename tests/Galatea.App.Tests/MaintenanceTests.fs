@@ -8,11 +8,12 @@ open Galatea.App.Common
 open Galatea.App.Providers
 
 let private settings: Galatea.Agent.Settings =
-    { model = "fixture"
+    { providerProfile = None
+      model = "fixture"
       effort = None
       directory = "/work"
       tools = Set.empty
-      mode = Galatea.Agent.PermissionMode.Default }
+      mode = Galatea.Agent.PermissionMode.Ask }
 
 /// A store with one Session, one message, and one Session file.
 let private seed (source: string) =

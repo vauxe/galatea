@@ -18,15 +18,24 @@ type HookCommand =
 type HooksConfiguration =
     { preToolUse: HookCommand list
       postToolUse: HookCommand list
-      stop: HookCommand list
-      sessionStart: HookCommand list }
+      stop: HookCommand list }
+
+[<RequireQualifiedAccess>]
+type internal HookEvent =
+    | PreToolUse of session: SessionId * workdir: string * call: ToolCall
+    | PostToolUse of session: SessionId * workdir: string * call: ToolCall * outcome: Outcome
+    | Stop of session: SessionId * workdir: string * text: string
+
+[<RequireQualifiedAccess>]
+type internal HookOutcome =
+    | Continue of string option
+    | Block of string
 
 module HooksConfiguration =
     let empty =
         { preToolUse = []
           postToolUse = []
-          stop = []
-          sessionStart = [] }
+          stop = [] }
 
 module internal HookMatcher =
     let matches (matcher: string option) toolName =
@@ -71,7 +80,6 @@ module internal HookRunner =
 
         let name, SessionId session, workdir, fields =
             match event with
-            | HookEvent.SessionStart(session, workdir) -> "session_start", session, workdir, []
             | HookEvent.PreToolUse(session, workdir, call) -> "pre_tool_use", session, workdir, tool call
             | HookEvent.PostToolUse(session, workdir, call, outcome) ->
                 "post_tool_use", session, workdir, tool call @ [ "outcome", box (outcomeFields outcome) ]
@@ -131,7 +139,9 @@ module internal HookRunner =
                     ShellProcess.launch
                         { program = "/bin/sh"
                           arguments = [ "-c"; hook.command ]
-                          hostWorkingDirectory = workdir }
+                          hostWorkingDirectory = workdir
+                          omitEnvironment = None
+                          seccomp = None }
 
                 try
                     let output = capture launched.stdout deadline.Token
@@ -169,7 +179,6 @@ module internal HookRunner =
     let create config event (cancellation: CancellationToken) =
         let workdir, selected =
             match event with
-            | HookEvent.SessionStart(_, workdir) -> workdir, config.sessionStart
             | HookEvent.PreToolUse(_, workdir, call) ->
                 workdir,
                 config.preToolUse
@@ -206,3 +215,45 @@ module internal HookRunner =
         match selected with
         | [] -> Task.FromResult(HookOutcome.Continue None)
         | _ -> runHooks (Encoding.UTF8.GetBytes(payload event)) [] selected
+
+
+    let stop config (session: Session) text cancellation =
+        task {
+            match! create config (HookEvent.Stop(session.id, session.settings.directory, text)) cancellation with
+            | HookOutcome.Continue _ -> return Ok()
+            | HookOutcome.Block reason -> return Error reason
+        }
+
+    let decorate config (adapter: ToolAdapter) =
+        { adapter with
+            run =
+                fun context arguments cancellation ->
+                    task {
+                        let call =
+                            { id = ""
+                              name = adapter.spec.name
+                              arguments = arguments }
+
+                        let run event = create config event cancellation
+
+                        match! run (HookEvent.PreToolUse(context.session, context.directory, call)) with
+                        | HookOutcome.Block reason -> return Outcome.Denied reason
+                        | HookOutcome.Continue _ ->
+                            cancellation.ThrowIfCancellationRequested()
+                            let! outcome = adapter.run context arguments cancellation
+                            let! post = run (HookEvent.PostToolUse(context.session, context.directory, call, outcome))
+                            cancellation.ThrowIfCancellationRequested()
+
+                            let text =
+                                match post with
+                                | HookOutcome.Continue text -> text
+                                | HookOutcome.Block reason -> Some reason
+
+                            return
+                                match text, outcome with
+                                | Some text, Outcome.Returned parts ->
+                                    Outcome.Returned(parts @ [ Part.Text("\n[Hook feedback]\n" + text) ])
+                                | Some text, Outcome.Failed reason ->
+                                    Outcome.Failed(reason + "\n[Hook feedback]\n" + text)
+                                | _ -> outcome
+                    } }

@@ -33,7 +33,7 @@ type internal ProjectionContext =
         /// The allow rules for a call in the reviewed Session and working directory.
         suggest: SessionId * string -> string -> string -> string list option
         estimateContext: Session -> Message list -> int64
-        contextWindow: int64
+        contextWindow: Session -> int64
     }
 
 module internal CallArguments =
@@ -256,7 +256,7 @@ module internal BackendProjection =
     let taskRecord (context: ProjectionContext) (task: TaskRecord) : TaskSnapshot =
         let state, outcome =
             match task.state with
-            | TaskState.Pending -> TaskRunState.Pending, None
+            | (TaskState.Pending | TaskState.Approved) -> TaskRunState.Pending, None
             | TaskState.WaitingForPermission _
             | TaskState.WaitingForAnswer -> TaskRunState.Waiting, None
             | TaskState.Running -> TaskRunState.Running, None
@@ -346,7 +346,7 @@ module internal BackendProjection =
           tokens_charged = Usage.spent session.spent
           context =
             { estimated_tokens = None
-              window_tokens = context.contextWindow } }
+              window_tokens = context.contextWindow session } }
 
     let snapshot context state stepping summary activePath =
         let row = snapshotSummary context state stepping summary
