@@ -171,10 +171,13 @@ type Store
     let writeGate = obj ()
     let readGate = obj ()
 
-    static let schemaVersion = 5L
+    static let schemaVersion = 6L
+
+    static let workspaceWriteColumn =
+        "workspace_write INTEGER NOT NULL DEFAULT 0 CHECK (workspace_write IN (0, 1) AND (workspace_write = 0 OR parent_id IS NOT NULL))"
 
     static let schema =
-        """
+        $"""
         CREATE TABLE sessions (
             id TEXT PRIMARY KEY NOT NULL,
             parent_id TEXT REFERENCES sessions(id),
@@ -188,7 +191,8 @@ type Store
             closed INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL,
             needs_recovery INTEGER NOT NULL DEFAULT 0,
-            last_activity_at INTEGER NOT NULL
+            last_activity_at INTEGER NOT NULL,
+            %s{workspaceWriteColumn}
         ) STRICT;
         CREATE INDEX sessions_root ON sessions(root_id);
         CREATE INDEX sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
@@ -309,10 +313,11 @@ type Store
           budget = integer reader 7
           closed = reader.GetInt64 8 <> 0L
           createdAt = ofUnix (reader.GetInt64 9)
-          selector = text reader 10 }
+          selector = text reader 10
+          workspaceWrite = reader.GetInt64 11 = 1L }
 
     let sessionColumns =
-        "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector"
+        "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector, workspace_write"
 
     let readMessage (reader: SqliteDataReader) : Message =
         { id = MessageId(reader.GetString 0)
@@ -666,7 +671,7 @@ type Store
                 openSessions
 
         query transaction (sessions + " ORDER BY last_activity_at DESC;") parameters (fun reader ->
-            readSession reader, ofUnix (reader.GetInt64 11))
+            readSession reader, ofUnix (reader.GetInt64 12))
 
     let metadataIn transaction (session, lastActivityAt) : SessionSummaryRecord =
         { session = session
@@ -709,7 +714,7 @@ type Store
         if not messages.IsEmpty then
             appendAfter transaction current.id current.head messages |> ignore
 
-    let createSession transaction settings parent title now chosenId selector =
+    let createSession transaction settings parent title now chosenId selector workspaceWrite =
         let root =
             match parent with
             | None -> Ok None
@@ -738,7 +743,7 @@ type Store
 
             execute
                 transaction
-                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, created_at, last_activity_at) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @at, @at);"
+                "INSERT INTO sessions(id, parent_id, root_id, title, selector, settings, spent, created_at, last_activity_at, workspace_write) VALUES (@id, @parent, @root, @title, @selector, @settings, @spent, @at, @at, @workspaceWrite);"
                 [ "@id", box id
                   "@parent", optional (parent |> Option.map (fun (SessionId p) -> p))
                   "@root", box (root |> Option.map (fun (SessionId r) -> r) |> Option.defaultValue id)
@@ -746,6 +751,7 @@ type Store
                   "@selector", optional selector
                   "@settings", box (Json.write settings)
                   "@spent", box (Json.write Usage.zero)
+                  "@workspaceWrite", box (if workspaceWrite then 1L else 0L)
                   "@at", box (toUnix now) ]
             |> ignore
 
@@ -829,7 +835,7 @@ type Store
             writeConnection.Open()
 
             let checkVersion found =
-                if found <> 0L && found <> schemaVersion then
+                if found <> 0L && found <> 5L && found <> schemaVersion then
                     raise (
                         InvalidDataException
                             $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
@@ -852,10 +858,17 @@ type Store
                 let found = version.ExecuteScalar() :?> int64
                 checkVersion found
 
-                if found = 0L then
+                if found <> schemaVersion then
                     use create = writeConnection.CreateCommand()
                     create.Transaction <- transaction
-                    create.CommandText <- schema + $"PRAGMA user_version = %d{schemaVersion};"
+
+                    let update =
+                        if found = 0L then
+                            schema
+                        else
+                            $"ALTER TABLE sessions ADD COLUMN %s{workspaceWriteColumn};"
+
+                    create.CommandText <- update + $"PRAGMA user_version = %d{schemaVersion};"
                     create.ExecuteNonQuery() |> ignore
 
                 transaction.Commit()
@@ -890,11 +903,11 @@ type Store
             ?id: SessionId,
             ?selector: string
         ) =
-        write (fun transaction -> createSession transaction settings parent title now id selector)
+        write (fun transaction -> createSession transaction settings parent title now id selector false)
 
-    member internal _.CreateAgentSession(settings, parent, origin, prompt, now) =
+    member internal _.CreateAgentSession(settings, parent, origin, prompt, now, workspaceWrite) =
         write (fun transaction ->
-            createSession transaction settings (Some parent) None now None None
+            createSession transaction settings (Some parent) None now None None workspaceWrite
             |> Result.map (fun child ->
                 queueFromAgent transaction child.id origin parent prompt now |> ignore
                 child))
@@ -957,7 +970,9 @@ type Store
             | Some current ->
                 let next = change current.settings
 
-                if
+                if current.workspaceWrite && next.directory <> current.settings.directory then
+                    Error "A writable child Session is bound to its original workdir."
+                elif
                     next.directory <> current.settings.directory
                     && (unfinishedTasksIn transaction session
                         |> List.exists (fun task ->
@@ -1278,7 +1293,7 @@ type Store
                 transaction
                 $"SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE id = @id;"
                 [ "@id", box id ]
-                (fun reader -> readSession reader, ofUnix (reader.GetInt64 11))
+                (fun reader -> readSession reader, ofUnix (reader.GetInt64 12))
             |> List.tryHead
             |> Option.map (fun ((session, _) as row) ->
                 metadataIn transaction row,

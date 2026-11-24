@@ -32,13 +32,13 @@ File tools run on the host under the backend account and resolve paths relative 
 
 ## Shell
 
-`shell` runs one command with stdout and stderr combined and stdin closed. It inherits a fixed set of development variables such as `PATH`, locale, and toolchain paths. Galatea removes configured credential variable names from that set. An explicit [`shell.pass_env`](configuration.md#shell-environment) entry passes the current host value inside the OS sandbox. Missing host variables stay absent.
+`shell` runs one command with stdout and stderr combined and stdin closed. It inherits a fixed set of development variables such as `PATH`, locale, and toolchain paths. Galatea removes configured credential variable names from that set. An explicit [`shell.pass_env`](configuration.md#shell-environment) entry passes the current host value inside the OS sandbox. Galatea sets `TMPDIR`, `TMP`, and `TEMP` for the command. Other missing host variables stay absent.
 
 - **Backgrounding**: `background` defaults to `false`. With `background: true`, the call returns a task handle immediately even when later batches follow in the same turn. In the final batch, any command still running after 3 seconds moves to the background and delivers a task notification on exit.
 - **Output and timeouts**: Every byte streams to `tasks/<task>.out`; the settled task outcome retains up to 1,000,000 characters plus exit code. Without `timeout_ms`, commands run until completion, `task_stop`, Session close, or host exit. With `timeout_ms`, the process tree is terminated and the result reports the timeout.
 - **Interruption and cancellation**: Interrupting the Session stops its active step or suspended turn. Background shell tasks continue. Stopping an already running task via `task_stop`, Session close, or host shutdown terminates its process tree and settles the task as `Unknown` (tasks stopped before starting settle as `Cancelled`).
 
-Root commands run offline by default. A root call can set `network: true` and retains the workspace write sandbox. This is an explicit permission boundary. Child Sessions can run the read-only offline shell. On Linux and WSL2, each command runs in a fresh PID namespace so killing `bwrap` stops every descendant. On macOS, Galatea terminates the process tree directly; a descendant holding stdout open past the capture deadline produces a note.
+Root commands run offline by default. A root call can set `network: true` and retains the workspace write sandbox. This is an explicit permission boundary. Child Sessions use the offline sandbox with read-only or workspace-write access according to their [delegated binding](agent.md#delegation). On Linux and WSL2, each command runs in a fresh PID namespace so killing `bwrap` stops every descendant. On macOS, Galatea terminates the process tree directly. A descendant holding stdout open past the capture deadline produces a note.
 
 ## Workspace write sandbox
 
@@ -46,10 +46,10 @@ The host requires `bwrap` on Linux/WSL2 and `/usr/bin/sandbox-exec` on macOS, fa
 
 | platform | kernel policy |
 |---|---|
-| Linux and WSL2 | Bubblewrap creates a PID namespace with `--die-with-parent`, mounts the host filesystem read-only, provides `/dev` and `/proc`, binds the working directory and system temp directory writable, and overlays existing protected paths read-only. Offline commands also get private network and IPC namespaces and a seccomp filter that prevents creating or connecting sockets, including host Unix-domain sockets. The read-only shell omits writable bindings. |
-| macOS | A Seatbelt profile allows writes under the working directory, system temp directory, `/tmp`, `/private/tmp`, and `/dev/null`, and denies writes to protected paths. Offline commands use `(deny network*)`. The read-only shell denies all writes. |
+| Linux and WSL2 | Bubblewrap mounts the host filesystem read-only, provides private `/dev` and `/proc`, and masks the application data directory. Offline commands use private network and IPC namespaces. The network namespace has its own loopback, and seccomp allows Unix, IPv4, IPv6, and route netlink sockets while denying `io_uring`. The offline sandbox covers `/run` when it is outside the work and temp directories and masks visible host Unix sockets with absolute paths at launch. |
+| macOS | Seatbelt denies data-directory reads, writes, and Unix socket connections. The offline profile allows loopback IP and Unix sockets in the command's private temporary directory. See [platform limits](status.md#deployment-limits). |
 
-Protected paths are `<GALATEA_HOME>` and `<workdir>/.git/hooks` (after resolving symlinks; on Linux the read-only overlay applies when the path exists at launch). Shell commands receive a basic development environment such as `PATH`, locale, and SDK paths. Galatea removes configured provider and MCP credential environment names, and omits variables outside its development allowlist. The filesystem remains readable where the host account has read access.
+The writable directories are the Session's working directory and a private temporary directory for that command. Galatea exports its path as `TMPDIR`, `TMP`, and `TEMP` and removes it when the shell settles. The read-only shell has no writable directory. Existing `<workdir>/.git/hooks` stays read-only after symlink resolution. The filesystem outside application data remains readable where the host account has read access.
 
 ## MCP
 
@@ -103,7 +103,7 @@ The optional avatar runs in a helper process under the client account, owning PM
 | adapter | effective boundary |
 |---|---|
 | `read`, `edit`, `write` | Backend account permissions, gated by permission mode and rules |
-| `shell` | OS offline workspace write or child read-only sandbox. Roots may request network access. |
+| `shell` | OS workspace-write or read-only sandbox. Roots may request network access. |
 | lifecycle hooks | User-configured commands under the backend account (unsandboxed) |
 | stdio MCP | Configured server command under the backend account (unsandboxed) |
 | HTTP MCP | Configured endpoint, TLS, and host egress policy |

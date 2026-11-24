@@ -51,6 +51,7 @@ let private historySession =
       spent = Usage.zero
       budget = None
       closed = false
+      workspaceWrite = false
       createdAt = DateTimeOffset.UnixEpoch }
 
 let private readOptions: SessionHistory.ReadOptions =

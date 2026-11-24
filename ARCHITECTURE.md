@@ -56,7 +56,7 @@ Product features that build on these facts—the terminal client, avatar, shared
                                        v
 +=============================================================================+
 |  STORAGE  (Single Source of Truth, survives host crash or exit)             |
-|   - agent/agent.sqlite (WAL, split R/W conns, schema v5):                   |
+|   - agent/agent.sqlite (WAL, split R/W conns, schema v6):                   |
 |       sessions, messages, tasks, trigram search index                       |
 |   - agent/sessions/<id>/: attachments, saved results, task output files     |
 +=============================================================================+
@@ -120,7 +120,7 @@ Check budget -> Build context -> Stream and persist assistant turn
 5. The host persists the assistant turn before executing anything. It checks each call and runs the admissible calls in batches. Commands and agents admitted for background work may return a handle and publish a later notification.
 6. A suspended turn releases the model loop while its task records remain visible to clients. An interrupt cancels its open prompts and approved calls. Tasks that returned a background handle keep running. A natural root turn can trigger the Stop hook before going idle.
 
-Child agents are persistent read-only Sessions. Their shell has a separate OS policy that prohibits workspace writes and network access. Clients can follow their live output and send further input.
+Child agents are persistent Sessions. By default they inherit the parent's working directory with read-only tools and shell. A parent with write authority can delegate a separately prepared subdirectory and confine local writes to that copy. Child shells use the offline OS policy in both cases. Clients can follow live output and send further input. [Delegation](docs/agent.md#delegation) defines the binding and permission rules.
 
 Microcompaction pins its cutoff in memory to preserve the model request prefix across steps, leaving placeholders that point to original SQLite message IDs for read-only inspection via [`session_history`](docs/agent.md#session-history). [Agent core](docs/agent.md) defines the exact contracts.
 

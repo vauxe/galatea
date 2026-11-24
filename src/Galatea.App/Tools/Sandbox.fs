@@ -16,11 +16,14 @@ type NetworkAccess =
 type ShellAccess =
     | ReadOnly
     | Workspace of NetworkAccess
+    | ChildWorkspace
 
 type SandboxPolicy =
     { workdir: string
       tempDirectory: string
+      dataDirectory: string
       readOnlyPaths: string list
+      hiddenSockets: string list
       access: ShellAccess }
 
 type Sandbox =
@@ -29,34 +32,71 @@ type Sandbox =
     | Seatbelt of dataDirectory: string
 
 module Sandbox =
+    let internal offline access =
+        access <> ShellAccess.Workspace NetworkAccess.Online
+
     let internal protectedPaths dataDirectory workdir =
         traverse HostFilePath.resolveRealPath [ dataDirectory; Path.Combine(workdir, ".git", "hooks") ]
         |> Result.map List.distinct
 
     let internal policy access dataDirectory workdir tempDirectory =
         result {
-            let! workdir = HostFilePath.resolveRealPath workdir
+            let requested = workdir
+            let! workdir = HostFilePath.resolveRealPath requested
+            let! dataDirectory = HostFilePath.resolveRealPath dataDirectory
             let! tempDirectory = HostFilePath.resolveRealPath tempDirectory
-            let! readOnlyPaths = protectedPaths dataDirectory workdir
+            let! hooks = HostFilePath.resolveRealPath (Path.Combine(workdir, ".git", "hooks"))
+
+            do!
+                check
+                    (not (
+                        HostFilePath.within dataDirectory workdir
+                        || HostFilePath.within dataDirectory tempDirectory
+                    ))
+                    "The shell workdir and temporary directory must be outside Galatea data."
+
+            do!
+                check
+                    (access <> ShellAccess.ChildWorkspace || HostFilePath.samePath requested workdir)
+                    "The writable child workdir no longer resolves to its bound path."
 
             return
                 { workdir = workdir
                   tempDirectory = tempDirectory
-                  readOnlyPaths = readOnlyPaths
+                  dataDirectory = dataDirectory
+                  readOnlyPaths = [ hooks ]
+                  hiddenSockets = []
                   access = access }
         }
+
+    let private hidesRun policy =
+        offline policy.access
+        && not (
+            HostFilePath.within "/run" policy.workdir
+            || HostFilePath.within "/run" policy.tempDirectory
+        )
+
+    let private protectedAncestors (policy: SandboxPolicy) =
+        let rec ancestors path =
+            match Path.GetDirectoryName(path: string) with
+            | null -> []
+            | parent when parent <> policy.workdir && HostFilePath.within policy.workdir parent ->
+                parent :: ancestors parent
+            | _ -> []
+
+        policy.dataDirectory :: (policy.readOnlyPaths @ policy.hiddenSockets)
+        |> List.collect ancestors
+        |> List.distinct
+        |> List.sort
 
     let internal bubblewrapArguments (policy: SandboxPolicy) invocation =
         [ "--ro-bind"
           "/"
           "/"
-          "--dev"
-          "/dev"
-          "--proc"
-          "/proc"
           match policy.access with
           | ShellAccess.ReadOnly -> ()
-          | ShellAccess.Workspace _ ->
+          | ShellAccess.Workspace _
+          | ShellAccess.ChildWorkspace ->
               yield!
                   [ "--bind"
                     policy.workdir
@@ -64,23 +104,42 @@ module Sandbox =
                     "--bind"
                     policy.tempDirectory
                     policy.tempDirectory ]
-          if policy.access <> ShellAccess.Workspace NetworkAccess.Online then
+
+              // A mount point cannot be renamed from inside the namespace.
+              for path in protectedAncestors policy do
+                  yield! [ "--bind"; path; path ]
+
+          yield! [ "--dev"; "/dev"; "--proc"; "/proc" ]
+
+          if offline policy.access then
               yield! [ "--unshare-net"; "--unshare-ipc"; "--seccomp"; "3" ] ]
         @ (policy.readOnlyPaths
            |> List.collect (fun path -> [ "--ro-bind-try"; path; path ]))
-        @ [ "--chdir"; policy.workdir; "--die-with-parent"; "--unshare-pid"; "--" ]
+        @ (policy.hiddenSockets
+           |> List.collect (fun path -> [ "--ro-bind"; "/dev/null"; path ]))
+        @ [ "--tmpfs"; policy.dataDirectory; "--remount-ro"; policy.dataDirectory ]
+        @ [ if hidesRun policy then
+                yield! [ "--tmpfs"; "/run"; "--remount-ro"; "/run" ]
+
+            yield!
+                [ "--chdir"
+                  policy.workdir
+                  "--new-session"
+                  "--die-with-parent"
+                  "--unshare-pid"
+                  "--" ] ]
         @ invocation
 
     let private offlineFilter () =
         // seccomp_data supplies the audit architecture and syscall number before the syscall runs.
         let abi =
             match RuntimeInformation.ProcessArchitecture with
-            | Architecture.X64 -> Ok(0xC000003Eu, 41u, 42u)
-            | Architecture.Arm64 -> Ok(0xC00000B7u, 198u, 203u)
+            | Architecture.X64 -> Ok(0xC000003Eu, 41u)
+            | Architecture.Arm64 -> Ok(0xC00000B7u, 198u)
             | arch -> Error $"Offline bubblewrap is unsupported on %O{arch}."
 
         abi
-        |> Result.map (fun (architecture, socket, connect) ->
+        |> Result.map (fun (architecture, socket) ->
             let loadWord = 0x20us
             let jumpEqual = 0x15us
             let jumpAtLeast = 0x35us
@@ -90,13 +149,21 @@ module Sandbox =
 
             let instructions =
                 [| loadWord, 0uy, 0uy, 4u
-                   jumpEqual, 0uy, 6uy, architecture
+                   jumpEqual, 0uy, 14uy, architecture
                    loadWord, 0uy, 0uy, 0u
-                   // Reject alternate syscall encodings and async socket operations.
-                   jumpAtLeast, 4uy, 0uy, 0x40000000u
-                   jumpEqual, 3uy, 0uy, socket
-                   jumpEqual, 2uy, 0uy, connect
-                   jumpEqual, 1uy, 0uy, 425u
+                   jumpAtLeast, 12uy, 0uy, 0x40000000u
+                   jumpEqual, 11uy, 0uy, 425u // io_uring_setup
+                   jumpEqual, 10uy, 0uy, 426u // io_uring_enter
+                   jumpEqual, 9uy, 0uy, 427u // io_uring_register
+                   jumpEqual, 0uy, 7uy, socket
+                   // Only families that use the private network namespace or local socket paths.
+                   loadWord, 0uy, 0uy, 16u
+                   jumpEqual, 5uy, 0uy, 1u // AF_UNIX
+                   jumpEqual, 4uy, 0uy, 2u // AF_INET
+                   jumpEqual, 3uy, 0uy, 10u // AF_INET6
+                   jumpEqual, 0uy, 3uy, 16u // AF_NETLINK
+                   loadWord, 0uy, 0uy, 32u
+                   jumpEqual, 0uy, 1uy, 0u // NETLINK_ROUTE
                    ret, 0uy, 0uy, allowed
                    ret, 0uy, 0uy, denied |]
 
@@ -112,26 +179,38 @@ module Sandbox =
             bytes)
 
     let internal seatbeltProfile (policy: SandboxPolicy) =
-        let subpath (path: string) =
+        let pathFilter kind (path: string) =
             let escaped = path.Replace("\\", "\\\\").Replace("\"", "\\\"")
-            $"""(subpath "%s{escaped}")"""
+            $"""(%s{kind} "%s{escaped}")"""
 
-        let writable =
-            [ policy.workdir; "/tmp"; "/private/tmp"; policy.tempDirectory ]
-            |> List.distinct
-            |> List.map subpath
-            |> String.concat " "
+        let subpath = pathFilter "subpath"
+        let literal = pathFilter "literal"
+        let temp = subpath policy.tempDirectory
+        let data = subpath policy.dataDirectory
 
         [ "(version 1)"
           "(allow default)"
           "(deny file-write*)"
-          if policy.access <> ShellAccess.Workspace NetworkAccess.Online then
+          if offline policy.access then
               "(deny network*)"
+              """(allow network-bind (local ip "localhost:*"))"""
+              """(allow network-inbound (local ip "localhost:*"))"""
+              """(allow network-outbound (remote ip "localhost:*"))"""
+              "(allow system-socket (socket-domain AF_UNIX))"
+              $"(allow network-bind (local unix-socket %s{temp}))"
+              $"(allow network-outbound (remote unix-socket %s{temp}))"
           match policy.access with
           | ShellAccess.ReadOnly -> ()
-          | ShellAccess.Workspace _ -> $"""(allow file-write* %s{writable} (literal "/dev/null"))"""
+          | ShellAccess.Workspace _
+          | ShellAccess.ChildWorkspace ->
+              $"""(allow file-write* %s{subpath policy.workdir} %s{temp} (literal "/dev/null"))"""
           for path in policy.readOnlyPaths do
-              $"(deny file-write* %s{subpath path})" ]
+              $"(deny file-write* %s{subpath path})"
+          $"(deny file-read* file-write* %s{data})"
+          $"(deny network-outbound (remote unix-socket %s{data}))"
+
+          for path in protectedAncestors policy do
+              $"(deny file-write-unlink (require-all (vnode-type DIRECTORY) %s{literal path}))" ]
         |> String.concat "\n"
 
     let private executable path =
@@ -173,7 +252,33 @@ module Sandbox =
             true
         with
         | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> false
+        | :? DirectoryNotFoundException
+        | :? UnauthorizedAccessException -> false
+
+    let private hostSockets (policy: SandboxPolicy) =
+        // Pathname Unix sockets can cross Linux network namespaces even on read-only mounts.
+        let sockets =
+            File.ReadLines "/proc/net/unix"
+            |> Seq.choose (fun line ->
+                let fields = line.Split(' ', 8, StringSplitOptions.RemoveEmptyEntries)
+
+                if fields.Length = 8 && Path.IsPathFullyQualified fields[7] && exists fields[7] then
+                    Some fields[7]
+                else
+                    None)
+            |> Seq.distinct
+            |> Seq.truncate 4097
+            |> List.ofSeq
+
+        if sockets.Length > 4096 then
+            Error "Too many host Unix socket paths to mask."
+        else
+            traverse HostFilePath.resolveRealPath sockets
+            |> Result.map (
+                List.filter (fun path ->
+                    not (HostFilePath.within policy.dataDirectory path)
+                    && (not (hidesRun policy) || not (HostFilePath.within "/run" path)))
+            )
 
     let internal command sandbox access workdir tempDirectory invocation =
         match sandbox with
@@ -181,15 +286,21 @@ module Sandbox =
             result {
                 let! policy = policy access dataDirectory workdir tempDirectory
 
-                let! filter =
-                    match access with
-                    | ShellAccess.Workspace NetworkAccess.Online -> Ok None
-                    | _ -> offlineFilter () |> Result.map Some
+                let! filter, hiddenSockets =
+                    if offline access then
+                        result {
+                            let! filter = offlineFilter ()
+                            let! sockets = hostSockets policy
+                            return Some filter, sockets
+                        }
+                    else
+                        Ok(None, [])
 
                 // An attempted bind below the .git file of a worktree fails with ENOTDIR.
                 let policy =
                     { policy with
-                        readOnlyPaths = List.filter exists policy.readOnlyPaths }
+                        readOnlyPaths = List.filter exists policy.readOnlyPaths
+                        hiddenSockets = hiddenSockets }
 
                 return program, bubblewrapArguments policy invocation, policy.workdir, filter
             }

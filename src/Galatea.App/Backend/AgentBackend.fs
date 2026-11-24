@@ -58,6 +58,7 @@ type internal AgentService
 
     let rootCatalog = catalog tools
     let childCatalog = catalog services.childTools
+    let writableChildCatalog = catalog services.writableChildTools
     let toolNames catalog = catalog |> Map.keys |> Set.ofSeq
 
     let stateOf (agent: Host) id =
@@ -122,6 +123,8 @@ type internal AgentService
                 fun session ->
                     AgentInstructions.build directory session.settings.directory session.settings.instructions
             childTools = services.childTools
+            writableChildTools = services.writableChildTools
+            childDirectory = HostFilePath.childDirectory directory
             stop = services.stop
             onSessionCleared = services.onSessionCleared
             permissionScope =
@@ -198,7 +201,10 @@ type internal AgentService
     member _.RootToolNames = toolNames rootCatalog
 
     member _.ToolCatalog(session: Session) =
-        if session.parent.IsSome then childCatalog else rootCatalog
+        match session.parent, session.workspaceWrite with
+        | None, _ -> rootCatalog
+        | Some _, false -> childCatalog
+        | Some _, true -> writableChildCatalog
 
     member _.Notices =
         [ if configuration.Current.model.IsNone then

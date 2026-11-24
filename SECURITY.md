@@ -21,7 +21,8 @@ Do not put exploits, affected paths, or secrets in a public issue. In the privat
 The host operating-system account and configured adapters define Galatea's authority. [Execution boundaries](docs/execution.md#boundaries) list what each adapter can reach and what enforces its boundary.
 
 - File tools run on the host under the backend account, gated by [permission modes and rules](docs/agent.md#permissions).
-- The agent `shell` tool runs offline by default inside an [OS sandbox](docs/execution.md#workspace-write-sandbox).
+- The agent `shell` tool runs offline by default inside an [OS sandbox](docs/execution.md#workspace-write-sandbox) that hides application data, including `host.sock`. See the [platform limits](docs/status.md#deployment-limits) for other local endpoints.
+- Child sessions use bounded [delegation](docs/agent.md#delegation). A writable child's file tools and shell confine writes to its assigned workspace, with private temporary storage for the shell.
 - User-configured lifecycle hooks and stdio MCP servers run unsandboxed under the backend account, and lifecycle hooks are not gated by permission rules.
 
 Treat provider responses, user input, Skill files, local files, command output, and MCP schemas and results as untrusted data. Type checks and byte limits bound shape and size, and source labels record where content came from, but none of these prevent prompt injection.

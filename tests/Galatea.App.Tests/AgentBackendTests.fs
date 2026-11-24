@@ -46,6 +46,7 @@ let private session =
       spent = Usage.zero
       budget = None
       closed = false
+      workspaceWrite = false
       createdAt = at }
 
 let private context: ProjectionContext =
@@ -820,6 +821,7 @@ let private backendWith configure directory (model: FakeModel) (body: Client -> 
                 { model = fun _ -> model.Adapter
                   tools = tools
                   childTools = []
+                  writableChildTools = []
                   stop = HookRunner.stop config.hooks
                   onSessionCleared = ignore
                   notices = []
@@ -2266,6 +2268,275 @@ let private e2eTests =
                           Expect.equal refused (Error BackendDiscovery.supervisorBusy) "the directory is in use"
                       })) ]
 
+let private delegationTests =
+    testList
+        "delegation/e2e"
+        [ testCaseTask "explicit child workspace writes stay inside the copy across nested agents and follow-up"
+          <| fun () ->
+              Fixtures.withDirectory "delegation" (fun root ->
+                  task {
+                      let directory subpath =
+                          Directory.CreateDirectory(Path.Combine(root, subpath)).FullName
+
+                      let parent = directory "project"
+                      let copy = directory "project/copy"
+                      let sibling = directory "project/sibling"
+                      let data = directory "project/state"
+                      Galatea.GitFixture.run parent [ "init"; "-q" ]
+                      Galatea.GitFixture.run parent [ "clone"; "--shared"; "."; copy ]
+                      directory "outside" |> ignore
+
+                      Directory.CreateSymbolicLink(Path.Combine(parent, "escape"), "../outside")
+                      |> ignore
+
+                      Directory.CreateSymbolicLink(Path.Combine(copy, "escape"), "../sibling")
+                      |> ignore
+
+                      File.WriteAllText(Path.Combine(data, "config.json"), """{"permissions":{"mode":"bypass"}}""")
+
+                      let toolCall id name value =
+                          { id = id
+                            name = name
+                            arguments = JsonSerializer.Serialize value }
+
+                      let shell id command =
+                          toolCall id "shell" {| command = command |}
+
+                      let write id path =
+                          toolCall id "write" {| path = path; content = "initial" |}
+
+                      let deniedPaths = [ "."; "../outside"; "escape"; ".git/hooks"; "state"; "missing" ]
+
+                      let observeTools (request: ModelRequest) writable =
+                          let names = request.tools |> List.map _.name
+                          Expect.equal (List.contains "edit" names) writable "edit authority follows workdir"
+                          Expect.equal (List.contains "write" names) writable "write authority follows workdir"
+                          Expect.contains names "read" "children keep read"
+                          Expect.isFalse (List.contains "mcp_probe" names) "children do not inherit MCP"
+                          let spec = request.tools |> List.find (fun tool -> tool.name = "shell")
+                          Expect.isFalse (spec.schema.Contains("\"network\"")) "child shell schema excludes network"
+
+                      let model =
+                          { stream =
+                              fun request _ _ ->
+                                  let calls =
+                                      match (List.last request.messages).body with
+                                      | MessageBody.Input(Source.User, [ Part.Text "delegate" ]) ->
+                                          [ toolCall "readonly" "agent" {| prompt = "inspect" |}
+                                            toolCall "writer" "agent" {| prompt = "write"; workdir = copy |}
+                                            for path in deniedPaths do
+                                                toolCall path "agent" {| prompt = "invalid"; workdir = path |} ]
+                                      | MessageBody.Input(Source.User, [ Part.Text target ]) ->
+                                          [ toolCall
+                                                "follow-up"
+                                                "agent_send"
+                                                {| session = target
+                                                   message = "follow up" |} ]
+                                      | MessageBody.Input(Source.Agent _, [ Part.Text "write" ]) ->
+                                          observeTools request true
+
+                                          [ write "local-write" "file.txt"
+                                            toolCall "local-read" "read" {| path = "file.txt" |}
+                                            toolCall
+                                                "local-edit"
+                                                "edit"
+                                                {| path = "file.txt"
+                                                   old_string = "initial"
+                                                   new_string = "edited" |}
+                                            write "parent-write" "../builtin-forbidden"
+                                            write "symlink-write" "escape/builtin-forbidden"
+                                            shell
+                                                "isolated-shell"
+                                                "git rev-parse --is-inside-work-tree && printf shell > shell.txt && ! touch ../shell-forbidden && ! touch ../sibling/shell-forbidden && touch \"$TMPDIR/ok\""
+                                            toolCall "network" "shell" {| command = "true"; network = true |}
+                                            toolCall "mcp" "mcp_probe" {| payload = "no" |}
+                                            toolCall "history" "session_history" {| action = "inspect" |}
+                                            toolCall "nested" "agent" {| prompt = "inspect" |} ]
+                                      | MessageBody.Input(Source.Agent _, [ Part.Text "inspect" ]) ->
+                                          observeTools request false
+
+                                          [ write "denied-write" "forbidden"
+                                            shell "readonly-shell" "! touch readonly-forbidden" ]
+                                      | MessageBody.Input(Source.Agent _, [ Part.Text "follow up" ]) ->
+                                          observeTools request true
+                                          [ shell "follow-up-shell" "printf continued > follow-up.txt" ]
+                                      | _ -> []
+
+                                  let status =
+                                      if calls.IsEmpty then
+                                          StopReason.Natural
+                                      else
+                                          StopReason.ToolUse
+
+                                  Task.FromResult(
+                                      Ok
+                                          { model = "fake"
+                                            parts = [ Part.Text "reply" ]
+                                            calls = calls
+                                            reasoning = None
+                                            native = None
+                                            usage = { Usage.zero with output = 1L }
+                                            stop = status }
+                                  ) }
+
+                      let factory data config cancellation =
+                          task {
+                              let! result = Composition.services data config cancellation
+
+                              return
+                                  result
+                                  |> Result.map (fun services ->
+                                      { services with
+                                          model = fun _ -> model
+                                          tools =
+                                              tool "mcp_probe" ToolKind.External (fun _ -> Target.Nothing)
+                                              :: services.tools })
+                          }
+
+                      let! outcome =
+                          AgentBackend.standalone
+                              factory
+                              data
+                              (fun _ ->
+                                  InProcessTransport.create (fun connection _ _ ->
+                                      task {
+                                          let client = Client connection
+                                          let! _ = client.Subscribe(Some "root")
+                                          let! first = client.Ask(message "first" "root" parent "delegate")
+                                          let root, _, _ = acceptedOf first
+
+                                          let canonicalCopy =
+                                              Galatea.App.Common.HostFilePath.resolveRealPath copy
+                                              |> Result.defaultWith failtest
+
+                                          let mutable settled = None
+
+                                          do!
+                                              waitUntil
+                                                  within
+                                                  (fun () ->
+                                                      task {
+                                                          match!
+                                                              client.Ask(
+                                                                  Request.HostStatus(Guid.NewGuid().ToString("N"))
+                                                              )
+                                                          with
+                                                          | Notification.HostStatus(_, status) ->
+                                                              let idle =
+                                                                  status.sessions.Length = 4
+                                                                  && status.sessions
+                                                                     |> List.forall (fun s ->
+                                                                         s.state = SessionRunState.Idle)
+
+                                                              if idle then
+                                                                  settled <- Some status
+
+                                                              return idle
+                                                          | reply ->
+                                                              return failtestf "Expected host status, got %A" reply
+                                                      })
+                                                  "delegated Sessions finished"
+
+                                          let status = settled.Value
+
+                                          let writer =
+                                              status.sessions
+                                              |> List.find (fun s ->
+                                                  s.parent = Some root && s.workdir = canonicalCopy)
+
+                                          let nested =
+                                              status.sessions |> List.find (fun s -> s.parent = Some writer.session)
+
+                                          Expect.equal
+                                              nested.workdir
+                                              canonicalCopy
+                                              "nested reader shares the writer's directory"
+
+                                          Expect.isGreaterThan
+                                              (status.sessions
+                                               |> List.find (fun s -> s.session = root)
+                                               |> _.tokens_charged)
+                                              (status.sessions
+                                               |> List.sumBy (fun s ->
+                                                   if s.parent.IsSome then s.tokens_charged else 0L))
+                                              "child usage is charged to the root"
+
+                                          let! _ = client.Subscribe(Some writer.session)
+                                          let! follow = client.Ask(toSession "follow" root writer.session)
+                                          acceptedOf follow |> ignore
+
+                                          let! _ =
+                                              client.WaitFor(
+                                                  (function
+                                                  | Notification.Session s when
+                                                      s.session = writer.session
+                                                      && s.state = SessionRunState.Idle
+                                                      && s.tokens_charged > writer.tokens_charged
+                                                      ->
+                                                      Some s
+                                                  | _ -> None),
+                                                  "follow-up completion"
+                                              )
+
+                                          do!
+                                              waitUntil
+                                                  within
+                                                  (fun () ->
+                                                      Task.FromResult(
+                                                          File.Exists(Path.Combine(copy, "follow-up.txt"))
+                                                      ))
+                                                  "follow-up write"
+
+                                          return Ok()
+                                      }))
+                              CancellationToken.None
+
+                      Expect.equal outcome (Ok()) "backend run"
+
+                      Expect.equal
+                          (File.ReadAllText(Path.Combine(copy, "file.txt")))
+                          "edited"
+                          "file tools write in the copy"
+
+                      Expect.equal
+                          (File.ReadAllText(Path.Combine(copy, "shell.txt")))
+                          "shell"
+                          "shell writes in the copy"
+
+                      Expect.equal
+                          (File.ReadAllText(Path.Combine(copy, "follow-up.txt")))
+                          "continued"
+                          "follow-up keeps the child binding"
+
+                      for path in [ parent; copy; sibling ] do
+                          for file in [ "forbidden"; "readonly-forbidden"; "shell-forbidden"; "builtin-forbidden" ] do
+                              Expect.isFalse (File.Exists(Path.Combine(path, file))) "out-of-scope writes are blocked"
+
+                      use store = Store.Open(Config.storeDirectory data)
+                      let sessions = store.Sessions()
+                      Expect.hasLength sessions 4 "invalid paths created no Sessions"
+                      let tasks = sessions |> List.collect (fun s -> store.Tasks s.id)
+
+                      let state call =
+                          (tasks |> List.find (fun task -> task.callId = call)).state
+
+                      for path in deniedPaths do
+                          match state path with
+                          | TaskState.Done(Outcome.Failed reason) -> Expect.stringContains reason "workdir" path
+                          | state -> failtestf "Expected invalid workdir failure for %s, got %A" path state
+
+                      for call in [ "denied-write"; "parent-write"; "symlink-write"; "network"; "mcp" ] do
+                          match state call with
+                          | TaskState.Done(Outcome.Denied _) -> ()
+                          | state -> failtestf "Expected denial for %s, got %A" call state
+
+                      for call in [ "isolated-shell"; "readonly-shell"; "follow-up-shell" ] do
+                          match state call with
+                          | TaskState.Done(Outcome.Returned [ Part.Text text ]) ->
+                              Expect.stringContains text "Exit code: 0" call
+                          | state -> failtestf "Expected successful shell for %s, got %A" call state
+                  }) ]
+
 let private summaryTests =
     testList
         "session summaries/unit"
@@ -2366,6 +2637,7 @@ let private summaryTests =
                       { model = fun _ -> FakeModel().Adapter
                         tools = [ tool "run" ToolKind.External Target.Command ]
                         childTools = []
+                        writableChildTools = []
                         stop = HookRunner.stop config.hooks
                         onSessionCleared = ignore
                         notices = []
@@ -2496,6 +2768,7 @@ let private configTests =
                           { model = fun _ -> FakeModel().Adapter
                             tools = [ run ]
                             childTools = []
+                            writableChildTools = []
                             stop = HookRunner.stop config.hooks
                             onSessionCleared = ignore
                             notices = []
@@ -3121,6 +3394,7 @@ let private subscriptionTests =
                                     tools =
                                       [ tool "probe" ToolKind.Read (fun _ -> Target.Path(Path.Combine(root, "file"))) ]
                                     childTools = []
+                                    writableChildTools = []
                                     stop = HookRunner.stop config.hooks
                                     onSessionCleared = ignore
                                     notices = []
@@ -3327,5 +3601,6 @@ let tests =
           configTests
           instructionTests
           e2eTests
+          delegationTests
           subscriptionTests
           hostStatusTests ]

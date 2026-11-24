@@ -15,6 +15,7 @@ type internal Services =
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
         childTools: ToolAdapter list
+        writableChildTools: ToolAdapter list
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         onSessionCleared: SessionId -> unit
         /// Optional components that did not start, reported when clients attach.
@@ -137,6 +138,7 @@ module internal Composition =
                                                     arguments
                                                     cancellation })
                               childTools = toolSet.childTools
+                              writableChildTools = toolSet.writableChildTools
                               stop =
                                 fun session text cancellation ->
                                     HookRunner.stop settings.Current.hooks session text cancellation

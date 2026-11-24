@@ -32,9 +32,9 @@ type Host(store: Store, config: HostConfig) =
     static let builtins =
         [ { name = "agent"
             description =
-              "Start a read-only child agent with its own context and an offline shell. It runs in the background; its final answer arrives as a notification."
+              "Start a child agent in the background. It shares your directory read-only by default. An explicit workdir grants local writes in an existing independent subdirectory and keeps the shell offline. Its final answer arrives as a notification."
             schema =
-              """{"type":"object","properties":{"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}}},"required":["prompt"]}""" }
+              """{"type":"object","properties":{"prompt":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string","description":"Existing independent subdirectory, absolute or relative to this Session."}},"required":["prompt"]}""" }
           { name = "agent_send"
             description = "Send a follow-up message to a child agent Session."
             schema =
@@ -96,19 +96,23 @@ type Host(store: Store, config: HostConfig) =
 
     let rootAdapters = adapterMap config.tools
 
-    let childAdapters =
-        config.childTools
+    let childAdapters writable tools =
+        tools
         |> List.filter (fun tool ->
             tool.kind = ToolKind.Read
             || tool.kind = ToolKind.Shell
-            || tool.kind = ToolKind.Harness)
+            || tool.kind = ToolKind.Harness
+            || (writable && tool.kind = ToolKind.Edit))
         |> adapterMap
 
+    let readOnlyAdapters = childAdapters false config.childTools
+    let writableAdapters = childAdapters true config.writableChildTools
+
     let adapters (current: Session) =
-        if current.parent.IsSome then
-            childAdapters
-        else
-            rootAdapters
+        match current.parent, current.workspaceWrite with
+        | None, _ -> rootAdapters
+        | Some _, false -> readOnlyAdapters
+        | Some _, true -> writableAdapters
 
     let toolFor current name =
         match name with
@@ -395,12 +399,30 @@ type Host(store: Store, config: HostConfig) =
 
     let agentArguments arguments =
         let parse (root: JsonElement) =
+            let parseDirectory =
+                match
+                    root.EnumerateObject()
+                    |> Seq.filter (fun field -> field.NameEquals "workdir")
+                    |> Seq.truncate 2
+                    |> List.ofSeq
+                with
+                | [] -> Ok None
+                | [ field ] ->
+                    let value = field.Value
+
+                    match ToolArguments.tryText value with
+                    | Some path when not (String.IsNullOrWhiteSpace path) && not (path.Contains '\u0000') ->
+                        Ok(Some path)
+                    | _ -> Error "agent 'workdir' must be a nonblank directory path."
+                | _ -> Error "agent 'workdir' can only be specified once."
+
             ToolArguments.requiredText "agent" root "prompt"
-            |> Result.bind (fun prompt ->
+            |> Result.bind (fun prompt -> parseDirectory |> Result.map (fun directory -> prompt, directory))
+            |> Result.bind (fun (prompt, directory) ->
                 let error = Error "agent 'tools' must be an array of strings."
 
                 match root.TryGetProperty "tools" with
-                | false, _ -> Ok(prompt, None)
+                | false, _ -> Ok(prompt, None, directory)
                 | true, value when value.ValueKind = JsonValueKind.Array ->
                     let mutable items = value.EnumerateArray()
                     let mutable tools = Ok Set.empty
@@ -410,7 +432,7 @@ type Host(store: Store, config: HostConfig) =
                         | Some name -> tools <- Result.map (Set.add name) tools
                         | None -> tools <- error
 
-                    tools |> Result.map (fun selected -> prompt, Some selected)
+                    tools |> Result.map (fun selected -> prompt, Some selected, directory)
                 | _ -> error)
 
         ToolArguments.parse "agent" parse arguments
@@ -635,31 +657,52 @@ type Host(store: Store, config: HostConfig) =
     and runAgent (current: Session) origin arguments =
         fun cancellation ->
             task {
-                match agentArguments arguments with
+                let childSettings =
+                    agentArguments arguments
+                    |> Result.bind (fun (prompt, selected, workdir) ->
+                        let writable = workdir.IsSome
+
+                        let directory =
+                            match workdir with
+                            | None -> Ok current.settings.directory
+                            | Some _ when current.parent.IsSome && not current.workspaceWrite ->
+                                Error "A read-only child Session cannot delegate workspace writes."
+                            | Some path -> config.childDirectory current.settings.directory path
+
+                        directory
+                        |> Result.map (fun directory ->
+                            let catalog = if writable then writableAdapters else readOnlyAdapters
+                            let available = Set.union builtInNames (catalog |> Map.keys |> Set.ofSeq)
+                            let inherited = Set.intersect current.settings.tools available
+
+                            let tools =
+                                selected
+                                |> Option.map (Set.intersect inherited)
+                                |> Option.defaultValue inherited
+
+                            prompt,
+                            { current.settings with
+                                directory = directory
+                                tools = tools },
+                            writable))
+
+                match childSettings with
                 | Error reason -> return Outcome.Failed reason
-                | Ok(prompt, selected) ->
-                    let tools =
-                        match selected with
-                        | Some selected -> Set.intersect selected current.settings.tools
-                        | None -> current.settings.tools
-
-                    let available = Set.union builtInNames (childAdapters |> Map.keys |> Set.ofSeq)
-                    let tools = Set.intersect tools available
-
+                | Ok(prompt, settings, writable) ->
                     let started =
                         lock gate (fun () ->
                             cancellation.ThrowIfCancellationRequested()
 
                             if not (onBranch current.id origin) then
                                 Error "The calling turn is no longer active."
+                            elif
+                                writable
+                                && (store.Session current.id).Value.settings.directory
+                                   <> current.settings.directory
+                            then
+                                Error "The parent working directory changed before delegation."
                             else
-                                store.CreateAgentSession(
-                                    { current.settings with tools = tools },
-                                    current.id,
-                                    origin,
-                                    prompt,
-                                    now ()
-                                )
+                                store.CreateAgentSession(settings, current.id, origin, prompt, now (), writable)
                                 |> Result.map (fun child ->
                                     let waiter =
                                         TaskCompletionSource<Outcome>(
@@ -816,6 +859,8 @@ type Host(store: Store, config: HostConfig) =
             | Error message -> return Decision.Deny message, None, None
             | Ok _ when not (current.settings.tools.Contains call.name) ->
                 return Decision.Deny "This tool is not selected for the Session.", None, None
+            | Ok _ when call.name = "agent" && depth current >= config.maxDepth ->
+                return Decision.Deny "The child agent depth limit has been reached.", None, None
             | Ok { target = Target.NetworkCommand _ } when current.parent.IsSome ->
                 return Decision.Deny "Child sessions cannot use network-enabled shell.", None, None
             | Ok subject ->
@@ -828,8 +873,16 @@ type Host(store: Store, config: HostConfig) =
                     task {
                         match
                             scope current
-                            |> Result.map (fun scope ->
-                                Permissions.decide current.settings.mode (config.rules ()) scope subject),
+                            |> Result.bind (fun scope ->
+                                match current.workspaceWrite, subject.kind, subject.target with
+                                | true, _, _ when scope.directory <> current.settings.directory ->
+                                    Error "The writable child workdir no longer resolves to its bound path."
+                                | true, ToolKind.Edit, Target.Path path when
+                                    not (Permissions.within scope.directory path)
+                                    || List.exists (fun root -> Permissions.within root path) scope.protectedPaths
+                                    ->
+                                    Error "Child file writes must stay within its workdir and outside protected paths."
+                                | _ -> Ok(Permissions.decide current.settings.mode (config.rules ()) scope subject)),
                             classifier
                         with
                         | Ok Decision.Classify, None -> return Decision.Ask, None

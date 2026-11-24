@@ -142,6 +142,7 @@ type Settings =
 type Session =
     { id: SessionId
       parent: SessionId option
+      workspaceWrite: bool
       root: SessionId
       title: string option
       selector: string option

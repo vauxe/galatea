@@ -71,10 +71,16 @@ module ShellTool =
 
     // ---- pure core ----
 
-    let internal parse readOnly arguments =
+    let internal parse shellAccess arguments =
         result {
             let fields = [ "command"; "timeout_ms"; "description"; "background" ]
-            let! root = ToolJson.parseObject (if readOnly then fields else "network" :: fields) arguments
+
+            let fields =
+                match shellAccess with
+                | ShellAccess.Workspace _ -> "network" :: fields
+                | _ -> fields
+
+            let! root = ToolJson.parseObject fields arguments
             let! command = ToolJson.requiredString root "command"
             let! _ = ToolJson.optionalString root "description"
 
@@ -89,9 +95,10 @@ module ShellTool =
             let! network = flag "network"
 
             let access =
-                if readOnly then ShellAccess.ReadOnly
-                elif network then ShellAccess.Workspace NetworkAccess.Online
-                else ShellAccess.Workspace NetworkAccess.Offline
+                if network then
+                    ShellAccess.Workspace NetworkAccess.Online
+                else
+                    shellAccess
 
             let! timeout = ToolJson.optionalInt root "timeout_ms" 1 Int32.MaxValue
             do! check (not (String.IsNullOrWhiteSpace command)) "'command' must not be blank."
@@ -104,8 +111,8 @@ module ShellTool =
                   access = access }
         }
 
-    let internal target readOnly arguments =
-        parse readOnly arguments
+    let internal target shellAccess arguments =
+        parse shellAccess arguments
         |> Result.map (fun request ->
             match request.access with
             | ShellAccess.Workspace NetworkAccess.Online -> Target.NetworkCommand request.command
@@ -148,9 +155,26 @@ module ShellTool =
 
         launched
 
-    let internal start sandbox access keepEnvironment directory command =
-        ExecutionEnvironment.plan sandbox access keepEnvironment directory command
-        |> Result.map fromPlan
+    let private start sandbox access keepEnvironment directory command =
+        let temp = Directory.CreateTempSubdirectory "gt-"
+        let mutable launched = false
+
+        try
+            ExecutionEnvironment.plan sandbox access keepEnvironment directory temp.FullName command
+            |> Result.map (fun plan ->
+                let child = fromPlan plan
+                launched <- true
+
+                { child with
+                    release =
+                        fun () ->
+                            try
+                                child.release ()
+                            finally
+                                temp.Delete true })
+        finally
+            if not launched then
+                temp.Delete true
 
     /// Decodes one pipe as UTF-8 and passes each chunk on as it arrives. The loop state is local to this task.
     let private pump (stream: Stream) (sink: string -> unit) =
@@ -281,17 +305,15 @@ module ShellTool =
                     release.Value |> ignore
         }
 
-    let create sandbox environment readOnly : ToolAdapter =
-        let sandboxDescription =
-            if readOnly then
-                "Run a shell command in a read-only, offline OS sandbox."
-            else
-                "Run a shell command in the offline workspace write sandbox. Set network: true only when needed. Network access requires separate authorization."
-
-        let properties =
-            if readOnly then
+    let create sandbox environment shellAccess : ToolAdapter =
+        let sandboxDescription, properties =
+            match shellAccess with
+            | ShellAccess.ReadOnly -> "Run a shell command in a read-only, offline OS sandbox.", ""
+            | ShellAccess.ChildWorkspace ->
+                "Run an offline shell command with writes confined to this workdir and a private temporary directory.",
                 ""
-            else
+            | ShellAccess.Workspace _ ->
+                "Run a shell command in the offline workspace write sandbox. Set network: true only when needed. Network access requires separate authorization.",
                 ""","network":{"type":"boolean","description":"Enable network access while keeping the workspace write sandbox."}"""
 
         { spec =
@@ -311,12 +333,12 @@ module ShellTool =
           kind = ToolKind.Shell
           inlineWait =
             fun arguments ->
-                match parse readOnly arguments with
+                match parse shellAccess arguments with
                 | Ok request when request.background -> TimeSpan.Zero
                 | _ -> TimeSpan.FromSeconds 3.
-          target = fun _ arguments -> target readOnly arguments
+          target = fun _ arguments -> target shellAccess arguments
           run =
             fun context arguments cancellation ->
-                match parse readOnly arguments with
+                match parse shellAccess arguments with
                 | Error reason -> Task.FromResult(Outcome.Failed reason)
                 | Ok request -> execute sandbox (environment context.settings) context request cancellation }

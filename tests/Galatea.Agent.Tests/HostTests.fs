@@ -3521,6 +3521,15 @@ let tests =
                               """{"prompt":"go","tools":["read",null]}""",
                               "'tools' must be an array of strings."
                               "agent", """{"prompt":"go","tools":[5]}""", "'tools' must be an array of strings."
+                              "agent",
+                              """{"prompt":"go","workdir":null}""",
+                              "'workdir' must be a nonblank directory path."
+                              "agent",
+                              """{"prompt":"go","workdir":" "}""",
+                              "'workdir' must be a nonblank directory path."
+                              "agent",
+                              """{"prompt":"go","workdir":"x\u0000y"}""",
+                              "'workdir' must be a nonblank directory path."
                               "agent_send", "[]", "arguments must be a JSON object."
                               "agent_send", "{}", "requires a string 'session'."
                               "agent_send", """{"session":7,"message":"go"}""", "requires a string 'session'."

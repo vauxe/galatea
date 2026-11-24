@@ -26,6 +26,7 @@ type internal ToolSet =
     {
         tools: ToolAdapter list
         childTools: ToolAdapter list
+        writableChildTools: ToolAdapter list
         /// Optional MCP servers that did not start, and skipped Skills.
         notices: string list
         onSessionCleared: SessionId -> unit
@@ -90,13 +91,16 @@ module internal ToolSet =
                     let tracker = FileTracker()
 
                     let read = options.fileRead tracker
+                    let files = [ read; FileTools.edit tracker; FileTools.write tracker ]
+                    let skills = Option.toList skill
 
                     let tools =
-                        [ read
-                          FileTools.edit tracker
-                          FileTools.write tracker
-                          ShellTool.create options.shell options.shellEnvironment false ]
-                        @ Option.toList skill
+                        files
+                        @ [ ShellTool.create
+                                options.shell
+                                options.shellEnvironment
+                                (ShellAccess.Workspace NetworkAccess.Offline) ]
+                        @ skills
                         @ (mounts |> List.collect _.tools)
 
                     match tools |> List.countBy _.spec.name |> List.tryFind (fun (_, count) -> count > 1) with
@@ -108,8 +112,16 @@ module internal ToolSet =
                             Ok
                                 { tools = tools
                                   childTools =
-                                    [ read; ShellTool.create options.shell options.shellEnvironment true ]
-                                    @ Option.toList skill
+                                    [ read
+                                      ShellTool.create options.shell options.shellEnvironment ShellAccess.ReadOnly ]
+                                    @ skills
+                                  writableChildTools =
+                                    files
+                                    @ [ ShellTool.create
+                                            options.shell
+                                            options.shellEnvironment
+                                            ShellAccess.ChildWorkspace ]
+                                    @ skills
                                   notices = skillNotices @ mcpNotices
                                   onSessionCleared = tracker.ClearSession
                                   close = closeAll mounts }

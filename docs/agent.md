@@ -8,7 +8,7 @@ See [Architecture](../ARCHITECTURE.md) for the design rationale behind these con
 
 | type | meaning |
 |---|---|
-| `Session` | ID, parent and root IDs, title, optional root `selector` (a client-facing name for a root Session), `head` message ID, `Settings`, recorded spend, optional budget, `closed` flag, and `createdAt`. |
+| `Session` | ID, parent and root IDs, child workspace write authority, title, optional root `selector` (a client-facing name for a root Session), `head` message ID, `Settings`, recorded spend, optional budget, `closed` flag, and `createdAt`. |
 | `Settings` | An App provider profile, model, reasoning effort, working directory, selected tool names, optional Session instructions, and `PermissionMode`. |
 | `Message` | ID, Session ID, parent message ID, timestamp, and `MessageBody`. |
 | `MessageBody` | `Input` (source and parts), `Assistant` (one model turn), `Result` (reply to one tool call), `Summary` (compaction boundary), or `Notice` (harness notice). |
@@ -25,10 +25,10 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 
 `Store` opens two unpooled SQLite connections to `<data>/agent/agent.sqlite` in WAL mode: one read-only and one read/write. Both use a 10-second busy timeout and serialize their own transactions. Reads run in deferred transactions against a committed snapshot while writes proceed. Writes use immediate transactions with `synchronous = FULL` and foreign keys enabled.
 
-Opening the store takes a shared lock on `store.lock`; backup and restore require an exclusive lock. The schema is SQLite `user_version` 5, and startup refuses incompatible stores without modifying them.
+Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The schema is SQLite `user_version` 6. Startup upgrades version 5 in a transaction and keeps existing children read-only. It refuses other incompatible versions without modifying them.
 
 ```sql
-sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at)
+sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write)
 messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at)   -- UNIQUE(session_id, client_id)
 messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
 tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
@@ -167,7 +167,13 @@ For "always allow" answers, `Permissions.suggest` generates an absolute path rul
 
 ## Delegation
 
-`agent` spawns a child Session with the prompt as its first input. Children receive the selected intersection of the parent’s tool names and the read-only tool set. That set includes `read`, offline read-only `shell`, installed Skill instructions, and built-in coordination. Children inherit the parent’s model settings, Session instructions, and permission mode. Children receive `agent` only below depth 3.
+`agent` spawns a child Session with `prompt` as its first input. With no `workdir`, the child shares its parent's directory and can use `read`, a read-only offline `shell`, installed Skill instructions, and built-in coordination.
+
+A root or writable child can pass `workdir` as an absolute path or a path relative to its own directory. It must name an existing strict descendant. Galatea resolves the parent directory, rejects symbolic links in the delegated path, and refuses paths in the application data directory or in a `.git` directory. The child keeps its canonical binding across follow-ups and restart. It can also use `edit`, `write`, and an offline workspace-write `shell`. File write targets must stay inside that binding and outside protected paths in every permission mode. [Execution](execution.md#workspace-write-sandbox) defines the kernel shell boundary.
+
+Both child tool sets are intersected with the parent's selected tools and the optional `tools` argument. MCP and network-enabled shell are unavailable to children. Children inherit the parent's model settings, Session instructions, and permission mode. A read-only child can delegate read-only work, and an omitted `workdir` always creates a read-only child. The maximum depth is 3.
+
+The caller prepares independent copies, for example with `git clone --shared`, and owns review, integration, and cleanup. Use distinct, independently writable copies for parallel work.
 
 The child runs in the background. When its initial loop finishes, its final assistant text completes the spawning `agent` task, and the parent receives `Input(Task taskId, …)` (prefixed with the child Session ID). Follow-up completions after that task has settled—such as replies to `agent_send` or completions after a host restart—arrive as `Input(Agent child, …)`.
 
@@ -211,7 +217,9 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 | `model` | — | Resolves a `ModelAdapter` for a Session's settings. |
 | `tools` | — | External tool adapters. Core automatically adds `agent`, `agent_send`, `task_stop`, `ask_user`, and `session_history`. |
 | `instructions` | empty | Builds the instruction prefix for a Session. |
-| `childTools` | Read adapters | Supplies the child Session’s read-only adapter variants. |
+| `childTools` | Read adapters | Supplies adapters for a child sharing its parent's directory. |
+| `writableChildTools` | empty | Supplies adapters for a child with its own writable directory. |
+| `childDirectory` | refuse | Resolves and validates an explicit child directory. |
 | `stop` | no-op | Accepts a completed root turn or returns feedback for another step. |
 | `rules` | none | Supplies current permission rules on each decision. |
 | `permissionScope` | app data + memory paths | Defines protected and readable default-mode scopes. |

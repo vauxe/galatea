@@ -160,7 +160,7 @@ Choosing **Always allow** on a permission prompt atomically appends suggested ru
 
 ### Shell environment
 
-`shell.pass_env` lists host variable names for the sandboxed tool. For example, `{"shell":{"pass_env":["BUILD_CACHE_URL"]}}` opts in to `BUILD_CACHE_URL` if the host has it. The list accepts unique names using ASCII letters, digits, and underscores, beginning with a letter or underscore. Galatea adds the selected values inside the sandbox. See [Shell](execution.md#shell) for the default environment.
+`shell.pass_env` lists host variable names for the sandboxed tool. For example, `{"shell":{"pass_env":["BUILD_CACHE_URL"]}}` opts in to `BUILD_CACHE_URL` if the host has it. The list accepts unique names using ASCII letters, digits, and underscores, beginning with a letter or underscore. Galatea adds the selected values inside the sandbox and sets the temporary directory variables. See [Shell](execution.md#shell) for the default environment.
 
 ### Skills
 
@@ -237,7 +237,7 @@ For a remote server without a browser:
 
 ## Store and backup
 
-The store uses SQLite WAL schema version 5 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Copying `agent.sqlite` alone is not a consistent backup.
+The store uses SQLite WAL schema version 6 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Copying `agent.sqlite` alone is not a consistent backup.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Copies the database via the SQLite backup API plus all Session directories into an empty or absent destination, excluding workspace files, config, credentials, Skills, `AGENTS.md`, and memory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.

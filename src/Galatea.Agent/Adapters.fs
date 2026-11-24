@@ -96,6 +96,8 @@ type HostConfig =
         model: Settings -> ModelAdapter
         tools: ToolAdapter list
         childTools: ToolAdapter list
+        writableChildTools: ToolAdapter list
+        childDirectory: string -> string -> Result<string, string>
         instructions: Session -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         permissionScope: Scope -> Result<Scope, string>
@@ -123,6 +125,8 @@ module HostConfig =
         { model = model
           tools = tools
           childTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
+          writableChildTools = []
+          childDirectory = fun _ _ -> Error "Writable child Sessions are unavailable."
           instructions = fun _ -> ""
           stop = fun _ _ _ -> Task.FromResult(Ok())
           permissionScope = Ok

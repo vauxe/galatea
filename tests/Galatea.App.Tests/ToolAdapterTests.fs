@@ -627,7 +627,9 @@ let private targetTests =
                   "writes never resolve to Session files"
 
               Expect.equal
-                  (ShellTool.target false (args {| command = "git status && ls" |}))
+                  (ShellTool.target
+                      (ShellAccess.Workspace NetworkAccess.Offline)
+                      (args {| command = "git status && ls" |}))
                   (Ok(Target.Command "git status && ls"))
                   "shell targets the command"
 
@@ -636,7 +638,9 @@ let private targetTests =
                   "unknown arguments are refused"
 
               Expect.isError
-                  (ShellTool.target false (args {| command = "ls"; timeout_ms = 0 |}))
+                  (ShellTool.target
+                      (ShellAccess.Workspace NetworkAccess.Offline)
+                      (args {| command = "ls"; timeout_ms = 0 |}))
                   "timeouts are positive"
 
               Expect.isError ((FileTools.edit h.tracker).target s "[]") "arguments must be an object"
@@ -648,7 +652,9 @@ let private sandboxTests =
           let policy =
               { workdir = "/project space"
                 tempDirectory = "/scratch"
-                readOnlyPaths = [ "/project space/state"; "/project space/.git/hooks" ]
+                dataDirectory = "/project space/state"
+                readOnlyPaths = [ "/project space/.git/hooks" ]
+                hiddenSockets = [ "/home/service.sock" ]
                 access = ShellAccess.Workspace NetworkAccess.Offline }
 
           Expect.equal
@@ -656,28 +662,40 @@ let private sandboxTests =
               [ "--ro-bind"
                 "/"
                 "/"
+                "--bind"
+                "/project space"
+                "/project space"
+                "--bind"
+                "/scratch"
+                "/scratch"
+                "--bind"
+                "/project space/.git"
+                "/project space/.git"
                 "--dev"
                 "/dev"
                 "--proc"
                 "/proc"
-                "--bind"
-                "/project space"
-                "/project space"
-                "--bind"
-                "/scratch"
-                "/scratch"
                 "--unshare-net"
                 "--unshare-ipc"
                 "--seccomp"
                 "3"
                 "--ro-bind-try"
-                "/project space/state"
-                "/project space/state"
-                "--ro-bind-try"
                 "/project space/.git/hooks"
                 "/project space/.git/hooks"
+                "--ro-bind"
+                "/dev/null"
+                "/home/service.sock"
+                "--tmpfs"
+                "/project space/state"
+                "--remount-ro"
+                "/project space/state"
+                "--tmpfs"
+                "/run"
+                "--remount-ro"
+                "/run"
                 "--chdir"
                 "/project space"
+                "--new-session"
                 "--die-with-parent"
                 "--unshare-pid"
                 "--"
@@ -691,7 +709,9 @@ let private sandboxTests =
           let policy =
               { workdir = "/project with \"quotes\" and \\slash"
                 tempDirectory = "/private/var/temp"
-                readOnlyPaths = [ "/project with \"quotes\" and \\slash/state"; "/project/.git/hooks" ]
+                dataDirectory = "/project with \"quotes\" and \\slash/state"
+                readOnlyPaths = [ "/project/.git/hooks" ]
+                hiddenSockets = []
                 access = ShellAccess.Workspace NetworkAccess.Offline }
 
           let expected =
@@ -699,9 +719,16 @@ let private sandboxTests =
                 "(allow default)"
                 "(deny file-write*)"
                 "(deny network*)"
-                """(allow file-write* (subpath "/project with \"quotes\" and \\slash") (subpath "/tmp") (subpath "/private/tmp") (subpath "/private/var/temp") (literal "/dev/null"))"""
-                """(deny file-write* (subpath "/project with \"quotes\" and \\slash/state"))"""
-                """(deny file-write* (subpath "/project/.git/hooks"))""" ]
+                """(allow network-bind (local ip "localhost:*"))"""
+                """(allow network-inbound (local ip "localhost:*"))"""
+                """(allow network-outbound (remote ip "localhost:*"))"""
+                "(allow system-socket (socket-domain AF_UNIX))"
+                """(allow network-bind (local unix-socket (subpath "/private/var/temp")))"""
+                """(allow network-outbound (remote unix-socket (subpath "/private/var/temp")))"""
+                """(allow file-write* (subpath "/project with \"quotes\" and \\slash") (subpath "/private/var/temp") (literal "/dev/null"))"""
+                """(deny file-write* (subpath "/project/.git/hooks"))"""
+                """(deny file-read* file-write* (subpath "/project with \"quotes\" and \\slash/state"))"""
+                """(deny network-outbound (remote unix-socket (subpath "/project with \"quotes\" and \\slash/state")))""" ]
               |> String.concat "\n"
 
           Expect.equal (Sandbox.seatbeltProfile policy) expected "the full profile preserves rule order and escaping"
@@ -735,22 +762,64 @@ let private sandboxTests =
               let workLink = Path.Combine(root, "work-link")
               let tempLink = Path.Combine(root, "temp-link")
               let dataLink = Path.Combine(h.directory, "data-link")
+              let state = Directory.CreateDirectory(Path.Combine(root, "state")).FullName
 
               Directory.CreateSymbolicLink(Path.Combine(git, "hooks"), "../hooks-target")
               |> ignore
 
               Directory.CreateSymbolicLink(workLink, "work") |> ignore
               Directory.CreateSymbolicLink(tempLink, "session") |> ignore
-              Directory.CreateSymbolicLink(dataLink, "../session") |> ignore
+              Directory.CreateSymbolicLink(dataLink, "../state") |> ignore
 
               Expect.equal
                   (Sandbox.policy (ShellAccess.Workspace NetworkAccess.Offline) dataLink workLink tempLink)
                   (Ok
                       { workdir = h.directory
                         tempDirectory = h.sessionDirectory
-                        readOnlyPaths = [ h.sessionDirectory; actualHooks ]
+                        dataDirectory = state
+                        readOnlyPaths = [ actualHooks ]
+                        hiddenSockets = []
                         access = ShellAccess.Workspace NetworkAccess.Offline })
                   "links resolve before mounting writable or protected paths"
+          }
+
+      fileCase "child workdirs resolve relative and absolute paths and reject escapes"
+      <| fun h ->
+          task {
+              let root = (Directory.GetParent h.directory |> nonNull).FullName
+              let clone = Directory.CreateDirectory(Path.Combine(h.directory, "clone")).FullName
+              let state = Directory.CreateDirectory(Path.Combine(h.directory, "state")).FullName
+
+              let hooks =
+                  Directory.CreateDirectory(Path.Combine(h.directory, "clone", ".git", "hooks")).FullName
+
+              let other = Directory.CreateDirectory(Path.Combine(root, "work-other")).FullName
+              let file = Path.Combine(h.directory, "file")
+              File.WriteAllText(file, "file")
+
+              Directory.CreateSymbolicLink(Path.Combine(h.directory, "alias"), clone)
+              |> ignore
+
+              Directory.CreateSymbolicLink(Path.Combine(h.directory, "escape"), other)
+              |> ignore
+
+              let validate = HostFilePath.childDirectory state h.directory
+              let canonical = HostFilePath.resolveRealPath clone
+              Expect.equal (validate "clone/") canonical "relative directory"
+              Expect.equal (validate clone) canonical "absolute directory"
+
+              for path in
+                  [ "."
+                    h.directory
+                    "file"
+                    "absent"
+                    "../work-other"
+                    other
+                    "alias"
+                    "escape"
+                    hooks
+                    state ] do
+                  Expect.isError (validate path) path
           } ]
 
 let private pathPermissionTests =
@@ -1039,7 +1108,11 @@ let private optionalToolTests =
 
 let private shellRun (h: Harness) (value: obj) cancellation =
     let sandbox = Sandbox.require h.sessionDirectory |> requireOk "workspace sandbox"
-    (ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) false).run h.context (args value) cancellation
+
+    (ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (ShellAccess.Workspace NetworkAccess.Offline)).run
+        h.context
+        (args value)
+        cancellation
 
 let private shellPassEnvironment =
     fileCase "shell pass_env changes live and restores values inside the sandbox" (fun h ->
@@ -1130,8 +1203,16 @@ let private shellBoundary =
                 listener.Start()
                 let port = (listener.LocalEndpoint :?> IPEndPoint).Port
                 let sandbox = Sandbox.require h.sessionDirectory |> requireOk "workspace sandbox"
-                let regular = ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) false
-                let child = ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) true
+
+                let regular =
+                    ShellTool.create
+                        sandbox
+                        (fun _ -> set [ "CC" ], Set.empty)
+                        (ShellAccess.Workspace NetworkAccess.Offline)
+
+                let child =
+                    ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) ShellAccess.ReadOnly
+
                 let command = $"curl --silent --show-error --max-time 2 telnet://127.0.0.1:%d{port}"
 
                 let initialCC = Environment.GetEnvironmentVariable "CC"
@@ -1305,9 +1386,17 @@ let private shellTests =
                   let hooks =
                       Directory.CreateDirectory(Path.Combine(h.directory, ".git", "hooks")).FullName
 
-                  let data = Directory.CreateDirectory(Path.Combine(h.directory, "state")).FullName
+                  let state = Path.Combine(h.directory, "state")
+                  let data = Directory.CreateDirectory(Path.Combine(state, "galatea")).FullName
                   let hook = Path.Combine(hooks, "pre-commit")
                   let config = Path.Combine(data, "config.json")
+                  let hostSocket = Path.Combine(data, "host.sock")
+
+                  use host =
+                      new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+                  host.Bind(UnixDomainSocketEndPoint hostSocket)
+                  host.Listen 1
                   let alias = Path.Combine(root, "linked-workdir")
                   Directory.CreateSymbolicLink(alias, h.directory) |> ignore
                   File.WriteAllText(outside, "outside")
@@ -1320,23 +1409,69 @@ let private shellTests =
                   try
                       Environment.SetEnvironmentVariable("TMPDIR", temp)
                       let sandbox = Sandbox.require data |> requireOk "workspace sandbox"
-                      let shell = ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) false
-                      Expect.equal shell.kind ToolKind.Shell "shell is always sandboxed"
 
-                      let tempFile = Path.Combine(temp, "temp.txt")
+                      let shell =
+                          ShellTool.create
+                              sandbox
+                              (fun _ -> Set.empty, Set.empty)
+                              (ShellAccess.Workspace NetworkAccess.Offline)
+
+                      Expect.equal shell.kind ToolKind.Shell "shell is always sandboxed"
 
                       let command =
                           [ "printf inside > inside.txt || exit 1"
-                            $"printf temp > %s{quote tempFile} || exit 2"
-                            for path in [ outside; hook; config ] do
+                            """printf temp > "$TMPDIR/temp.txt" && test "$(cat "$TMPDIR/temp.txt")" = temp || exit 2"""
+                            """printf 'temp:%s\n' "$TMPDIR" """
+                            "if mv state moved-state; then exit 4; fi"
+                            for path in [ outside; hook ] do
                                 $"if printf changed > %s{quote path}; then exit 3; fi"
-                            "exit 0" ]
-                          |> String.concat "; "
+                            $"python3 - %s{quote config} %s{quote hostSocket} <<'PY'\n"
+                            + """import ctypes
+import errno
+import os
+import socket
+import sys
+
+assert not os.path.exists(sys.argv[1])
+for operation in (lambda: open(sys.argv[1]), lambda: open(sys.argv[1], "w"),
+                  lambda: socket.socket(socket.AF_UNIX).connect(sys.argv[2])):
+    try:
+        operation()
+    except OSError as failure:
+        assert failure.errno in (errno.ENOENT, errno.EROFS, errno.EACCES), failure
+    else:
+        raise AssertionError("the command reached Galatea data")
+
+with socket.socket() as external:
+    external.settimeout(1)
+    assert external.connect_ex(("198.51.100.1", 80)) == errno.ENETUNREACH
+
+for family, address in [(socket.AF_INET, ("127.0.0.1", 0)),
+                        (socket.AF_UNIX, os.path.join(os.environ["TMPDIR"], "local.sock"))]:
+    with socket.socket(family) as listener, socket.socket(family) as client:
+        listener.settimeout(1)
+        client.settimeout(1)
+        listener.bind(address)
+        listener.listen()
+        client.connect(listener.getsockname())
+        connection, _ = listener.accept()
+        with connection:
+            client.sendall(b"local")
+            assert connection.recv(5) == b"local"
+
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.syscall(425, 1, ctypes.byref(ctypes.create_string_buffer(128))) == -1
+assert ctypes.get_errno() == errno.EPERM
+PY"""
+                            "test $? -eq 0" ]
+                          |> String.concat "\n"
 
                       let! outcome =
                           shell.run
                               { h.context with directory = alias }
-                              (args {| command = command |})
+                              (args
+                                  {| command = command
+                                     timeout_ms = 5000 |})
                               CancellationToken.None
 
                       let output = returnedText outcome
@@ -1344,7 +1479,7 @@ let private shellTests =
 
                       Expect.equal
                           (output.Split("Read-only file system").Length - 1)
-                          3
+                          2
                           "all protected writes report EROFS"
 
                       Expect.equal
@@ -1352,7 +1487,14 @@ let private shellTests =
                           "inside"
                           "workspace write"
 
-                      Expect.equal (File.ReadAllText(Path.Combine(temp, "temp.txt"))) "temp" "temporary write"
+                      let tempPath =
+                          output.Split('\n')
+                          |> Array.find (fun line -> line.StartsWith("temp:", StringComparison.Ordinal))
+
+                      Expect.isFalse
+                          (Directory.Exists(tempPath.Substring 5))
+                          "the private temporary directory is released"
+
                       Expect.equal (File.ReadAllText outside) "outside" "host file stays intact"
                       Expect.equal (File.ReadAllText hook) "hook" "hooks stay intact"
                       Expect.equal (File.ReadAllText config) "config" "application data stays intact"
@@ -1544,13 +1686,17 @@ let private propertyTests =
               Sandbox.requireLinux (fun _ -> true) "/usr/bin" (Path.GetTempPath())
               |> requireOk "fixture sandbox"
 
-          let adapter = ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) false
+          let adapter =
+              ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) (ShellAccess.Workspace NetworkAccess.Offline)
 
           for arguments, background in
               [ """{"command":"ls"}""", false
                 """{"command":"ls","background":false}""", false
                 """{"command":"ls","background":true}""", true ] do
-              let request = ShellTool.parse false arguments |> Result.defaultWith failtest
+              let request =
+                  ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) arguments
+                  |> Result.defaultWith failtest
+
               Expect.equal request.background background arguments
 
               let wait =
@@ -1563,18 +1709,30 @@ let private propertyTests =
 
           for value in [ "null"; "0"; JsonSerializer.Serialize "true"; "{}"; "[]" ] do
               let arguments = """{"command":"ls","background":""" + value + "}"
-              Expect.equal (ShellTool.parse false arguments) (Error "'background' must be a boolean.") arguments
+
+              Expect.equal
+                  (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) arguments)
+                  (Error "'background' must be a boolean.")
+                  arguments
 
       testCase "argument parsers refuse invalid input as values"
       <| fun () ->
-          Expect.isError (ShellTool.parse false """{"command":"  "}""") "blank commands"
-          Expect.isError (ShellTool.parse false """{"command":"ls","timeout_ms":0}""") "timeouts start at 1"
+          Expect.isError
+              (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"  "}""")
+              "blank commands"
 
-          match ShellTool.parse false """{"command":"ls"}""" with
+          Expect.isError
+              (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls","timeout_ms":0}""")
+              "timeouts start at 1"
+
+          match ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls"}""" with
           | Ok request -> Expect.isNone request.timeoutMs "without timeout_ms a command has no time bound"
           | Error reason -> failtest reason
 
-          Expect.isError (ShellTool.parse false """{"command":"ls","command":"pwd"}""") "duplicate members"
+          Expect.isError
+              (ShellTool.parse (ShellAccess.Workspace NetworkAccess.Offline) """{"command":"ls","command":"pwd"}""")
+              "duplicate members"
+
           Expect.isError (FileTools.parseEdit """{"path":"a","old_string":"x","new_string":"x"}""") "identical edits"
           Expect.isError (FileTools.parseEdit """{"path":"a","old_string":"","new_string":"x"}""") "empty old_string"
           Expect.isError (FileTools.parseRead """{"path":"a","offset":0}""") "offsets start at 1"

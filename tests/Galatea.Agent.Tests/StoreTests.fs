@@ -579,7 +579,7 @@ let tests =
                         let origin = store.Append(parent.id, assistant [], now).message.id
 
                         let child =
-                            store.CreateAgentSession(settings, parent.id, origin, "child work", now)
+                            store.CreateAgentSession(settings, parent.id, origin, "child work", now, false)
                             |> Result.defaultWith failtest
 
                         let input = store.AttachQueued child.id |> List.exactlyOne
@@ -1080,7 +1080,7 @@ let tests =
                         Expect.equal (command.ExecuteScalar() :?> int64) 0L "subtree deletion removed the index rows"
                         Expect.isEmpty (search filter) "deleted messages no longer match")
 
-                testCase "schema 5 stores selectors in SQLite across opens"
+                testCase "schema 6 stores selectors in SQLite across opens"
                 <| fun () ->
                     withDirectory (fun directory ->
                         let session =
@@ -1098,7 +1098,7 @@ let tests =
                         connection.Open()
                         use version = connection.CreateCommand()
                         version.CommandText <- "PRAGMA user_version;"
-                        Expect.equal (version.ExecuteScalar() :?> int64) 5L "a fresh database has schema 5"
+                        Expect.equal (version.ExecuteScalar() :?> int64) 6L "a fresh database has schema 6"
 
                         Expect.equal
                             (store.Session session.id |> Option.bind _.selector)
@@ -1108,6 +1108,52 @@ let tests =
                         Expect.isFalse
                             (File.Exists(Path.Combine(store.SessionDirectory session.id, "selector")))
                             "no selector sidecar")
+
+                testCase "schema 5 children stay read-only and an explicit workspace survives reopening"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        let parent, legacy =
+                            use store = Store.Open directory
+
+                            let parent =
+                                store.CreateSession(settings, None, None, now) |> Result.defaultWith failtest
+
+                            let child =
+                                store.CreateSession(settings, Some parent.id, None, now)
+                                |> Result.defaultWith failtest
+
+                            parent, child
+
+                        do
+                            let database = Path.Combine(directory, "agent.sqlite")
+                            use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
+                            connection.Open()
+                            use command = connection.CreateCommand()
+
+                            command.CommandText <-
+                                "ALTER TABLE sessions DROP COLUMN workspace_write; PRAGMA user_version = 5;"
+
+                            command.ExecuteNonQuery() |> ignore
+
+                        let writable =
+                            use store = Store.Open directory
+                            Expect.equal (store.Session legacy.id) (Some legacy) "existing child remains read-only"
+                            let origin = store.Append(parent.id, MessageBody.Notice "spawn", now).message.id
+
+                            store.CreateAgentSession(
+                                { settings with
+                                    directory = Path.Combine(settings.directory, "child") },
+                                parent.id,
+                                origin,
+                                "work",
+                                now,
+                                true
+                            )
+                            |> Result.defaultWith failtest
+
+                        use store = Store.Open directory
+                        Expect.isTrue writable.workspaceWrite "workspace authority was granted"
+                        Expect.equal (store.Session writable.id) (Some writable) "mode and binding survive reopening")
 
                 testCase "a version 3 store is refused without changing its database"
                 <| fun () ->
@@ -1131,7 +1177,7 @@ let tests =
                         with :? InvalidDataException as error ->
                             Expect.stringContains
                                 error.Message
-                                "version 3 does not match this build (5)"
+                                "version 3 does not match this build (6)"
                                 "version refusal"
 
                         Expect.equal

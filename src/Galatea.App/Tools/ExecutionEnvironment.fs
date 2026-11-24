@@ -112,17 +112,20 @@ module internal ExecutionEnvironment =
             [ "/bin/sh"; "-c"; restore; "galatea-shell" ] @ invocation,
             (environment |> List.map (fun (_, alias, value) -> alias, value))
 
-    let plan sandbox access (excluded, passed) (workingDirectory: string) command =
+    let plan sandbox access (excluded, passed) (workingDirectory: string) tempDirectory command =
         if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
             Error $"The working directory does not exist: %s{workingDirectory}"
         else
-            let invocation, additional = shellInvocation passed command
+            let tempVariables = [ "TMPDIR"; "TMP"; "TEMP" ]
 
-            Sandbox.command sandbox access workingDirectory (Path.GetTempPath()) invocation
+            let invocation, additional =
+                shellInvocation (Set.difference passed (Set.ofList tempVariables)) command
+
+            Sandbox.command sandbox access workingDirectory tempDirectory invocation
             |> Result.map (fun (program, arguments, realWorkdir, filter) ->
                 { program = program
                   arguments = arguments
                   hostWorkingDirectory = realWorkdir
                   keepEnvironment = Some(keepEnvironment excluded Set.empty)
-                  additionalEnvironment = additional
+                  additionalEnvironment = additional @ (tempVariables |> List.map (fun name -> name, tempDirectory))
                   seccomp = filter })

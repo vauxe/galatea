@@ -5,7 +5,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 ## Compatibility
 
-- The SQLite store uses `user_version` 5. The earlier unpublished v5 Session provider profile is incompatible with the current profile. Use a fresh `GALATEA_HOME` for incompatible development stores. The old inline provider configuration requires conversion to a named `providers` entry.
+- The SQLite store uses `user_version` 6 and upgrades v5 stores with the current Session provider profile. The earlier unpublished provider profile is incompatible. Use a fresh `GALATEA_HOME` for incompatible development stores. The old inline provider configuration requires conversion to a named `providers` entry.
 - The unpublished client protocol carries no version number. The host and terminal client ship together and decode JSON strictly on both sides.
 
 ## Agent core
@@ -62,7 +62,9 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 ## Deployment limits
 
 - Project `.galatea/config.json` supplies Session model defaults only. Parent-directory config discovery, project trust registries, and project hooks are intentionally absent.
-- Child agents share the parent's working directory; the parent coordinates concurrent edits.
+- Writable child directories are caller-managed. Concurrent writers need independent copies without file hardlinks to other workspaces.
+- Linux isolates IP and abstract Unix sockets in a private network namespace. Pathname Unix sockets outside the masked directories that are created after launch or bound with a relative pathname can remain reachable. The application data directory is masked for the lifetime of the shell.
+- macOS Seatbelt permits the host loopback interface. Loopback services share it with sandbox commands.
 - On Linux, the shell sandbox overlays existing `.git/hooks` read-only, while other Git metadata inside the workspace stays writable. See the [deployment checklist](../SECURITY.md#deployment-checklist).
 - User `!` commands use `setsid` process-group termination on Linux/WSL2 when available and process-tree termination as a fallback on macOS; macOS execution still needs a platform run.
 
