@@ -2556,6 +2556,229 @@ let private lifecycleRegressions =
               do! settle f
           } ]
 
+let private yieldTests =
+    let park =
+        { tool "probe" ToolKind.Harness within (fun _ _ -> returned "posted") with
+            run =
+                fun context _ _ ->
+                    context.yieldTurn ()
+                    returned "posted" }
+
+    let failed =
+        tool "slow" ToolKind.Read within (fun _ _ -> Task.FromResult(Outcome.Failed "sibling failed"))
+
+    let run = tool "run" ToolKind.External within (fun _ _ -> returned "approved")
+
+    testList
+        "tool yield/integration"
+        [ testCaseTask "successful tools commit a paired result and release isolated input before the next turn"
+          <| fun () ->
+              task {
+                  use f = fixture (fun c -> { c with tools = [ park ] })
+                  let s = createdIn f (settings PermissionMode.Ask)
+
+                  f.model.Reply(fun _ ->
+                      { turn "" [ call "park" "probe" "{}" ] with
+                          parts = [] })
+
+                  match f.host.SendIsolated(s.id, [ Part.Text "coordinate" ]) with
+                  | Ok _ -> ()
+                  | Error error -> failtestf "Could not send isolated input: %A" error
+
+                  do! settle f
+                  Expect.hasLength f.model.Requests 1 "yield does not call the model again"
+                  Expect.equal (f.host.State s.id) (Some SessionState.Idle) "the Session is idle"
+                  Expect.isNone (f.host.IsolatedInput s.id) "the isolated turn released its scope"
+
+                  let result =
+                      MessageBody.Result("park", TaskReply.Finished(Outcome.Returned [ Part.Text "posted" ]))
+
+                  Expect.equal (List.last (f.Bodies s.id)) result "the paired result is durable"
+
+                  Expect.equal
+                      (Seq.last f.events)
+                      (Event.SessionChanged s.id)
+                      "settlement precedes the final state event"
+
+                  f.model.Reply(fun request ->
+                      match List.rev request.messages with
+                      | input :: prior :: _ ->
+                          Expect.equal
+                              input.body
+                              (MessageBody.Input(Source.User, [ Part.Text "worker replied" ]))
+                              "new input"
+
+                          Expect.equal prior.body result "the new input follows the result"
+                      | _ -> failtest "missing input and result"
+
+                      turn "finished" [])
+
+                  send f s.id "worker replied"
+                  do! settle f
+                  Expect.hasLength f.model.Requests 2 "new input starts exactly one model step"
+                  Expect.equal (lastText (List.rev (f.Bodies s.id))) (Some "finished") "new input completed"
+              }
+          testCaseTask "inputs queued before the first step do not rerun a yielded turn"
+          <| fun () ->
+              task {
+                  use f = fixture (fun c -> { c with tools = [ park ] })
+                  let s = createdIn f (settings PermissionMode.Ask)
+                  f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
+
+                  f.host.Bind(
+                      s.id,
+                      fun settings ->
+                          send f s.id "first"
+                          send f s.id "second"
+                          Ok settings
+                  )
+                  |> Result.defaultWith failtest
+
+                  do! settle f
+                  let request = List.exactlyOne f.model.Requests
+
+                  Expect.equal
+                      (request.messages |> List.map _.body)
+                      [ MessageBody.Input(Source.User, [ Part.Text "first" ])
+                        MessageBody.Input(Source.User, [ Part.Text "second" ]) ]
+                      "both inputs are handled by the first step"
+
+                  Expect.hasLength
+                      (f.events |> Seq.filter ((=) (Event.SessionChanged s.id)) |> Seq.toList)
+                      1
+                      "attaching input consumes its pending wake"
+              }
+          testCaseTask "input attached before a yielding continuation does not wake it again"
+          <| fun () ->
+              task {
+                  let read = tool "slow" ToolKind.Read within (fun _ _ -> returned "read")
+                  use f = fixture (fun c -> { c with tools = [ read; park ] })
+                  let s = createdIn f (settings PermissionMode.Ask)
+
+                  f.model.ReplyAsync(fun _ token ->
+                      task {
+                          do! f.release.Task.WaitAsync token
+                          return turn "" [ call "read" "slow" "{}" ]
+                      })
+
+                  f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
+                  send f s.id "first"
+                  do! eventually (fun () -> f.model.Requests.Length = 1) "the first step entered"
+                  send f s.id "queued during the first step"
+                  f.release.SetResult()
+                  do! settle f
+
+                  Expect.hasLength f.model.Requests 2 "the second step yields"
+
+                  Expect.equal
+                      (List.last f.model.Requests |> _.messages |> List.last |> _.body)
+                      (MessageBody.Input(Source.User, [ Part.Text "queued during the first step" ]))
+                      "the second step handles the queued input"
+
+                  Expect.hasLength
+                      (f.events |> Seq.filter ((=) (Event.SessionChanged s.id)) |> Seq.toList)
+                      1
+                      "the continuation consumes the wake before yielding"
+              }
+          testCaseTask "input queued during a yielding step wakes the Session after settlement"
+          <| fun () ->
+              task {
+                  let yielding =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let release =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let park =
+                      { park with
+                          run =
+                              fun context _ token ->
+                                  task {
+                                      context.yieldTurn ()
+                                      yielding.SetResult()
+                                      do! release.Task.WaitAsync token
+                                      return Outcome.Returned [ Part.Text "posted" ]
+                                  } }
+
+                  use f = fixture (fun c -> { c with tools = [ park ] })
+                  let s = createdIn f (settings PermissionMode.Ask)
+                  f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}" ])
+                  f.model.Reply(fun _ -> turn "finished" [])
+                  send f s.id "first"
+                  do! yielding.Task.WaitAsync within
+                  send f s.id "queued during yield"
+                  release.SetResult()
+                  do! settle f
+
+                  Expect.hasLength f.model.Requests 2 "the new input starts exactly one more step"
+
+                  Expect.equal
+                      (List.last f.model.Requests
+                       |> _.messages
+                       |> List.rev
+                       |> List.take 2
+                       |> List.map _.body)
+                      [ MessageBody.Input(Source.User, [ Part.Text "queued during yield" ])
+                        MessageBody.Result("park", TaskReply.Finished(Outcome.Returned [ Part.Text "posted" ])) ]
+                      "the new input attaches after the paired tool result"
+              }
+          testCaseTask "a concurrent failure or denial takes precedence over a sibling's yield"
+          <| fun () ->
+              task {
+                  for denied in [ false; true ] do
+                      use f =
+                          fixture (fun c ->
+                              let deny = if denied then [ { tool = "slow"; pattern = None } ] else []
+
+                              { c with
+                                  tools = [ park; failed ]
+                                  rules = fun () -> { Permissions.empty with deny = deny } })
+
+                      let s = createdIn f (settings PermissionMode.Ask)
+                      f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}"; call "sibling" "slow" "{}" ])
+                      f.model.Reply(fun _ -> turn "handled" [])
+                      send f s.id "coordinate"
+                      do! settle f
+                      Expect.hasLength f.model.Requests 2 "the model sees the sibling failure"
+
+                      let body = f.model.Requests[1].messages |> List.map _.body
+
+                      Expect.isTrue
+                          (hasResult
+                              "sibling"
+                              (function
+                              | TaskReply.Finished(Outcome.Denied _) -> denied
+                              | TaskReply.Finished(Outcome.Failed "sibling failed") -> not denied
+                              | _ -> false)
+                              body)
+                          "the exact sibling outcome was attached"
+              }
+          testCaseTask "a permission suspension resumes with both results despite a sibling's yield"
+          <| fun () ->
+              task {
+                  use f = fixture (fun c -> { c with tools = [ park; run ] })
+                  let s = createdIn f (settings PermissionMode.Ask)
+                  f.model.Reply(fun _ -> turn "" [ call "park" "probe" "{}"; call "approval" "run" "external" ])
+                  f.model.Reply(fun _ -> turn "resumed" [])
+                  send f s.id "coordinate"
+                  do! settle f
+                  Expect.hasLength f.model.Requests 1 "the permission request suspends the turn"
+
+                  let permission = f.store.Tasks s.id |> List.find (fun t -> t.callId = "approval")
+                  Expect.equal permission.state (TaskState.WaitingForPermission "/work") "approval is still pending"
+                  f.host.Answer(permission.id, true) |> Result.defaultWith failtest
+
+                  do! settle f
+                  Expect.hasLength f.model.Requests 2 "approval resumes the model"
+                  let bodies = f.model.Requests[1].messages |> List.map _.body
+
+                  for id, text in [ "park", "posted"; "approval", "approved" ] do
+                      Expect.isTrue
+                          (hasResult id ((=) (TaskReply.Finished(Outcome.Returned [ Part.Text text ]))) bodies)
+                          "the resumed model sees both paired results"
+              } ]
+
+
 let tests =
     testList
         "host"
@@ -2564,6 +2787,7 @@ let tests =
           testList "compaction/e2e" compactionFallbackTests
           testList "session history/e2e" historyTests
           testList "session history/integration" searchStoreTests
+          yieldTests
           testList
               "unit"
               [ testCaseTask "a background shell returns a handle before later batches and notifies on completion"

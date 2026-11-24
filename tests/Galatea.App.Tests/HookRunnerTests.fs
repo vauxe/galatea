@@ -134,6 +134,7 @@ let tests =
                               sessionDirectory = directory
                               reviewedPath = None
                               commitObservation = fun commit -> commit ()
+                              yieldTurn = ignore
                               write = ignore
                               save = fun _ _ -> failtest "the fixture does not save files" }
 

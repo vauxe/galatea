@@ -6,6 +6,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 ## Compatibility
 
 - The SQLite store uses `user_version` 6 and upgrades v5 stores with the current Session provider profile. The earlier unpublished provider profile is incompatible. Use a fresh `GALATEA_HOME` for incompatible development stores. The old inline provider configuration requires conversion to a named `providers` entry.
+- The channel store uses `channels.sqlite` schema v2. Use a fresh development directory for v1 channel stores.
 - The unpublished client protocol carries no version number. The host and terminal client ship together and decode JSON strictly on both sides.
 
 ## Agent core
@@ -29,7 +30,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 ## Client
 
-- The terminal edits profiles and manages groups and DMs through the client protocol. The terminal channel view supports member streams, scoped questions and approvals, and navigation into private Sessions. See [Channels](terminal-client.md#channels).
+- The terminal edits profiles and manages peer groups, coordinated groups, and DMs through the client protocol. The terminal channel view supports member streams, scoped questions and approvals, and navigation into private Sessions. See [Channels](terminal-client.md#channels).
 - Committed channel messages and cursors survive restart. Pending channel wakes and reply scopes are held in memory and do not replay after restart. Startup removes any isolated input that was still waiting to attach.
 
 - The TUI edits all seven backend configuration sections through versioned settings requests. Session snapshots include the profile name. They do not carry the raw prompt flag or original instructions, so the Settings drawer marks both fields as set at creation once the Session is live. WebUI and separately packaged clients are not implemented.

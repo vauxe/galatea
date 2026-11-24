@@ -161,19 +161,23 @@ module internal DetailForms =
           system_prompt = read (pf ProfileField.SystemPrompt) }
         |> Profile.validate
 
-    let channelFields managing =
+    let channelFields managing defaultTtl =
         [ text (cf ChannelField.Title) "Title"
-          text (cf ChannelField.Ttl) "Relay budget (1–32)"
+          let range = "Relay budget (1–" + string<int> ChannelLimits.maximumTtl
+
+          let label =
+              defaultTtl
+              |> Option.map (fun value -> range + ", default " + string<int> value)
+              |> Option.defaultValue range
+
+          text (cf ChannelField.Ttl) (label + ")")
+
           if managing then
               toggle (cf ChannelField.Archived) "Archived" ]
 
     let channelSeed (snapshot: ChannelSnapshot option) =
         [ cf ChannelField.Title, (snapshot |> Option.map _.title |> raw)
-          cf ChannelField.Ttl,
-          (snapshot
-           |> Option.map _.ttl_budget
-           |> Option.defaultValue ChannelLimits.defaultTtl
-           |> string<int>)
+          cf ChannelField.Ttl, (snapshot |> Option.map _.ttl_budget |> Option.map string<int> |> raw)
           for channel in Option.toList snapshot do
               cf ChannelField.Archived, boolText channel.archived ]
 
@@ -197,16 +201,24 @@ module internal DetailForms =
         else
             []
 
-    let channelValues panel =
+    let channelValues defaultTtl panel =
         result {
             let! title = ChannelLimits.title ((read panel (cf ChannelField.Title)).Trim())
 
             let! ttl =
-                match
-                    Int32.TryParse(read panel (cf ChannelField.Ttl), NumberStyles.Integer, CultureInfo.InvariantCulture)
-                with
-                | true, value -> ChannelLimits.ttl value
-                | _ -> Error "Relay budget must be an integer between 1 and 32."
+                let budget = read panel (cf ChannelField.Ttl)
+
+                match defaultTtl, System.String.IsNullOrWhiteSpace budget with
+                | Some value, true -> Ok value
+                | _ ->
+                    match Int32.TryParse(budget, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+                    | true, value -> ChannelLimits.ttl value
+                    | _ ->
+                        Error(
+                            "Relay budget must be an integer between 1 and "
+                            + string<int> ChannelLimits.maximumTtl
+                            + "."
+                        )
 
             return title, ttl, read panel (cf ChannelField.Archived) = "true"
         }

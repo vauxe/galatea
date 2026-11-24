@@ -189,7 +189,7 @@ type ChannelAddSource =
 
 [<RequireQualifiedAccess>]
 type ChannelDetail =
-    | Create of ChannelKind * ChannelMemberSpec list
+    | Create of ChannelKind * ChannelMemberSpec list * coordinator: int option
     | Manage of baseline: ChannelSnapshot
     | Add of channelId: string option * ChannelAddSource
     | ConfirmDelete of string
@@ -204,6 +204,8 @@ type ChannelAction =
     | MemberSource of ChannelMemberSource
     | ChooseDirectory
     | RemoveDraftMember of index: int * expected: ChannelMemberSpec
+    | ToggleDraftCoordinator of index: int * expected: ChannelMemberSpec
+    | ToggleCoordinator of actorId: string * handle: string
     | Save
     | ConfirmDelete of string
     | RemoveMember of actorId: string * handle: string

@@ -78,6 +78,11 @@ module internal CollaborationChecks =
             return profile
         }
 
+    let sessionHandle profile selector id =
+        profile
+        |> Option.orElseWith (fun () -> selector |> Option.filter (fun name -> Result.isOk (handle "$.handle" name)))
+        |> Option.defaultValue id
+
 module Profile =
     let validate = CollaborationChecks.profile
 
@@ -230,6 +235,7 @@ type ChannelSnapshot =
       kind: ChannelKind
       title: string
       ttl_budget: int
+      coordinator: string option
       archived: bool
       created_at: int64
       updated_at: int64
@@ -256,9 +262,19 @@ type ChannelHistory =
 [<RequireQualifiedAccess>]
 type ChannelRequest =
     | List of after: string option * page_size: int
-    | Create of kind: ChannelKind * title: string * ttl_budget: int * members: ChannelMemberSpec list
+    | Create of
+        kind: ChannelKind *
+        title: string *
+        ttl_budget: int *
+        members: ChannelMemberSpec list *
+        coordinator: string option
     | Get of channel_id: string
-    | Update of channel_id: string * title: string option * ttl_budget: int option * archived: bool option
+    | Update of
+        channel_id: string *
+        title: string option *
+        ttl_budget: int option *
+        archived: bool option *
+        coordinator: string option option
     | Delete of channel_id: string
     | AddMember of channel_id: string * member_spec: ChannelMemberSpec
     | RemoveMember of channel_id: string * handle: string
@@ -286,9 +302,19 @@ type ChannelReply =
 module internal ChannelLimits =
     let maximumMembers = 16
     let defaultTtl = 6
-    let maximumTtl = 32
+    let defaultCoordinatorTtl = 24
+    let maximumTtl = 128
     let maximumContentBytes = 16_384L
     let maximumPageSize = 16
+
+    let initialTtl coordinated =
+        if coordinated then defaultCoordinatorTtl else defaultTtl
+
+    let coordinator kind handle =
+        result {
+            do! check (kind = ChannelKind.Group) "Only group channels can have a coordinator."
+            return! CollaborationChecks.handle "$.coordinator" handle
+        }
 
     let content text =
         check
@@ -300,7 +326,7 @@ module internal ChannelLimits =
     let title text = RequestChecks.identity "$.title" text
 
     let ttl value =
-        check (value >= 1 && value <= maximumTtl) "$.ttl_budget must be between 1 and 32."
+        check (value >= 1 && value <= maximumTtl) "$.ttl_budget must be between 1 and 128."
         |> Result.map (fun () -> value)
 
 module ChannelWire =
@@ -318,7 +344,8 @@ module ChannelWire =
           channel_kind: ChannelKind
           title: string
           ttl_budget: int option
-          members: ChannelMemberSpec list option }
+          members: ChannelMemberSpec list option
+          coordinator: string option }
 
     type Target =
         { kind: string
@@ -333,7 +360,9 @@ module ChannelWire =
           channel_id: string
           title: string option
           ttl_budget: int option
-          archived: bool option }
+          archived: bool option
+          [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)>]
+          coordinator: JsonElement }
 
     type AddMember =
         { kind: string
@@ -421,11 +450,13 @@ module ChannelRequest =
             result {
                 let! wire = HostJson.decode<ChannelWire.Create> root
                 let! title = ChannelLimits.title wire.title
-                let! ttl = ChannelLimits.ttl (defaultArg wire.ttl_budget ChannelLimits.defaultTtl)
+                let! coordinator = traverseOption (ChannelLimits.coordinator wire.channel_kind) wire.coordinator
+
+                let! ttl = ChannelLimits.ttl (defaultArg wire.ttl_budget (ChannelLimits.initialTtl coordinator.IsSome))
                 let members = defaultArg wire.members []
                 do! check (members.Length <= ChannelLimits.maximumMembers) "$.members has too many entries."
                 let! _ = traverse validateMember members
-                return ChannelRequest.Create(wire.channel_kind, title, ttl, members)
+                return ChannelRequest.Create(wire.channel_kind, title, ttl, members, coordinator)
             }
 
         let target make root =
@@ -438,8 +469,22 @@ module ChannelRequest =
                 let! channel = identify wire.channel_id
                 let! title = traverseOption ChannelLimits.title wire.title
                 let! ttl = traverseOption ChannelLimits.ttl wire.ttl_budget
-                do! check (title.IsSome || ttl.IsSome || wire.archived.IsSome) "$.update requires a change."
-                return ChannelRequest.Update(channel, title, ttl, wire.archived)
+
+                let! coordinator =
+                    match wire.coordinator.ValueKind with
+                    | JsonValueKind.Undefined -> Ok None
+                    | JsonValueKind.Null -> Ok(Some None)
+                    | _ ->
+                        RequestChecks.optionalText "$.coordinator" wire.coordinator
+                        |> Result.bind (traverseOption (CollaborationChecks.handle "$.coordinator"))
+                        |> Result.map Some
+
+                do!
+                    check
+                        (title.IsSome || ttl.IsSome || wire.archived.IsSome || coordinator.IsSome)
+                        "$.update requires a change."
+
+                return ChannelRequest.Update(channel, title, ttl, wire.archived, coordinator)
             }
 
         let add root =
@@ -540,7 +585,7 @@ module ChannelRequest =
                   page_size = Some size }
                 : ChannelWire.List
             )
-        | ChannelRequest.Create(channelKind, title, ttl, members) ->
+        | ChannelRequest.Create(channelKind, title, ttl, members, coordinator) ->
             HostJson.serialize (
                 { kind = kind
                   id = id
@@ -548,11 +593,12 @@ module ChannelRequest =
                   channel_kind = channelKind
                   title = title
                   ttl_budget = Some ttl
-                  members = Some members }
+                  members = Some members
+                  coordinator = coordinator }
                 : ChannelWire.Create
             )
         | ChannelRequest.Get channel -> target "get" channel
-        | ChannelRequest.Update(channel, title, ttl, archived) ->
+        | ChannelRequest.Update(channel, title, ttl, archived, coordinator) ->
             HostJson.serialize (
                 { kind = kind
                   id = id
@@ -560,7 +606,11 @@ module ChannelRequest =
                   channel_id = channel
                   title = title
                   ttl_budget = ttl
-                  archived = archived }
+                  archived = archived
+                  coordinator =
+                    coordinator
+                    |> Option.map HostJson.serializeToElement
+                    |> Option.defaultValue Unchecked.defaultof<JsonElement> }
                 : ChannelWire.Update
             )
         | ChannelRequest.Delete channel -> target "delete" channel
@@ -622,7 +672,7 @@ module ChannelRequest =
         | ChannelRequest.List _, ChannelReply.Listed _
         | ChannelRequest.Create _, ChannelReply.Created _ -> true
         | ChannelRequest.Get id, ChannelReply.Found snapshot
-        | ChannelRequest.Update(id, _, _, _), ChannelReply.Updated snapshot
+        | ChannelRequest.Update(id, _, _, _, _), ChannelReply.Updated snapshot
         | ChannelRequest.AddMember(id, _), ChannelReply.MemberAdded snapshot
         | ChannelRequest.RemoveMember(id, _), ChannelReply.MemberRemoved snapshot
         | ChannelRequest.SetMuted(id, _, _), ChannelReply.Muted snapshot -> id = snapshot.channel_id

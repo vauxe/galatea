@@ -114,11 +114,13 @@ module internal HostState =
             rerun = state.rerun.Remove id },
         state.rerun.Contains id
 
-    /// An interrupt discards pending reruns, so the loop stays stopped.
-    let interrupt id state =
+    let clearRerun id state =
         { state with
             rerun = state.rerun.Remove id }
-        |> resetStopBlocks id
+
+    /// An interrupt discards pending reruns, so the loop stays stopped.
+    let interrupt id state =
+        clearRerun id state |> resetStopBlocks id
 
     let taskStarted id background state =
         let slot = if background then Background else WaitingInline

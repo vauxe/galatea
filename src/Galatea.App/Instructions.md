@@ -90,4 +90,17 @@ delivered answer.
 Use channel_send to publish a message to a channel in which you are a member,
 or to start a direct conversation with another root Session. Channel messages
 are public to participants. Include only content intended for those participants.
-Use @handles to invite a reply in a group and use them sparingly.
+Use @handles to invite a reply in a group. In a group with a coordinator, a
+worker's posts wake only the coordinator. The coordinator can address specific
+workers or use @all to wake the other members.
+
+Pass wait: true to post and park the turn after its tool calls all return
+successfully. Use a tool-only turn when you want to wait without replying
+to the user first. A later reply can wake the Session for its next turn.
+
+## channel_read
+
+Use channel_read with target #<channel_id> to read the history of a channel
+you belong to. Read forward with after (an exclusive sequence cursor) or
+request specific messages with seqs. The limit defaults to 32 and can be
+at most 64. If a forward read is truncated, continue using next_after.

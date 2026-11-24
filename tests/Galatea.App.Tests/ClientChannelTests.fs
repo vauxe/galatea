@@ -75,6 +75,7 @@ let private room members : ChannelSnapshot =
       title = "Review"
       kind = ChannelKind.Group
       ttl_budget = 6
+      coordinator = None
       archived = false
       created_at = 0L
       updated_at = 0L
@@ -998,7 +999,7 @@ let private unitTests =
                   Expect.isNone panel.request "request completed"
 
                   Expect.equal
-                      (DetailForms.channelValues panel)
+                      (DetailForms.channelValues None panel)
                       (Ok(current.title, current.ttl_budget, current.archived))
                       "server values seed every field"
 
@@ -1013,7 +1014,7 @@ let private unitTests =
                   |> channel ChannelAction.Save
 
               let id =
-                  channelRequest (ChannelRequest.Update("room", Some "B", None, None)) effects
+                  channelRequest (ChannelRequest.Update("room", Some "B", None, None, None)) effects
 
               let updated =
                   { found with
@@ -1028,7 +1029,7 @@ let private unitTests =
                   |> field (DetailFieldId.Channel ChannelField.Title) "A"
                   |> channel ChannelAction.Save
 
-              channelRequest (ChannelRequest.Update("room", Some "A", None, None)) effects
+              channelRequest (ChannelRequest.Update("room", Some "A", None, None, None)) effects
               |> ignore
 
           testCase "a create reply adds the channel to the list after Escape"
@@ -1046,7 +1047,7 @@ let private unitTests =
 
               let id =
                   channelRequest
-                      (ChannelRequest.Create(ChannelKind.Group, "In flight", 6, [ ChannelMemberSpec.Human "me" ]))
+                      (ChannelRequest.Create(ChannelKind.Group, "In flight", 6, [ ChannelMemberSpec.Human "me" ], None))
                       effects
 
               let browser = apply ClientAction.Escape saving
@@ -1180,6 +1181,142 @@ let private unitTests =
                       ""
                       "hidden editor stays empty"
 
+          testCase "group drafts select a Session or Profile coordinator and restore the peer default when removed"
+          <| fun () ->
+              let sid = "session-reviewer"
+
+              let reviewer =
+                  { session sid with
+                      profile = Some "reviewer" }
+
+              let workdir = Path.GetTempPath()
+              let title = DetailFieldId.Channel ChannelField.Title
+              let ttl = DetailFieldId.Channel ChannelField.Ttl
+              let handle = DetailFieldId.ChannelMember ChannelMemberField.Handle
+              let sessionField = DetailFieldId.ChannelMember ChannelMemberField.Session
+              let profileField = DetailFieldId.ChannelMember ChannelMemberField.Profile
+              let workdirField = DetailFieldId.ChannelMember ChannelMemberField.Workdir
+              let existing = ChannelMemberSpec.Session(sid, None)
+
+              let profile =
+                  ChannelMemberSpec.Profile("analyst", workdir, Some "lead", None, None, None)
+
+              let draft =
+                  baseState ()
+                  |> note (Notification.Session reviewer)
+                  |> listed [] None
+                  |> manage (ChannelAction.Create ChannelKind.Group)
+                  |> field title "Board"
+                  |> manage ChannelAction.Add
+                  |> field handle "user"
+                  |> manage ChannelAction.Save
+                  |> manage ChannelAction.Add
+                  |> manage (ChannelAction.MemberSource ChannelMemberSource.Session)
+                  |> field sessionField sid
+                  |> manage ChannelAction.Save
+                  |> manage (ChannelAction.ToggleDraftCoordinator(1, existing))
+
+              let user = ChannelMemberSpec.Human "user"
+
+              let expected budget members coordinator =
+                  ChannelRequest.Create(ChannelKind.Group, "Board", budget, members, coordinator)
+
+              channel ChannelAction.Save draft
+              |> snd
+              |> channelRequest (expected 24 [ user; existing ] (Some "reviewer"))
+              |> ignore
+
+              let adding, effects =
+                  draft
+                  |> manage ChannelAction.Add
+                  |> channel (ChannelAction.MemberSource ChannelMemberSource.Profile)
+
+              let profiles = sends effects |> List.exactlyOne |> Request.id
+
+              let draft =
+                  adding
+                  |> note (Notification.Profile(profiles, ProfileReply.Listed [ "analyst" ]))
+                  |> field profileField "analyst"
+                  |> field workdirField workdir
+                  |> field handle "lead"
+                  |> manage ChannelAction.Save
+                  |> manage (ChannelAction.ToggleDraftCoordinator(2, profile))
+
+              channel ChannelAction.Save draft
+              |> snd
+              |> channelRequest (expected 24 [ user; existing; profile ] (Some "lead"))
+              |> ignore
+
+              let removed = draft |> manage (ChannelAction.RemoveDraftMember(0, user))
+
+              channel ChannelAction.Save removed
+              |> snd
+              |> channelRequest (expected 24 [ existing; profile ] (Some "lead"))
+              |> ignore
+
+              let cleared = removed |> manage (ChannelAction.RemoveDraftMember(1, profile))
+
+              channel ChannelAction.Save cleared
+              |> snd
+              |> channelRequest (expected 6 [ existing ] None)
+              |> ignore
+
+              for accepted in [ 1; 128 ] do
+                  cleared
+                  |> field ttl (string<int> accepted)
+                  |> channel ChannelAction.Save
+                  |> snd
+                  |> channelRequest (expected accepted [ existing ] None)
+                  |> ignore
+
+              for refused in [ "0"; "129"; "bad" ] do
+                  let state, effects = cleared |> field ttl refused |> channel ChannelAction.Save
+                  Expect.isEmpty (sends effects) "bad TTL never sends a create request"
+                  Expect.isSome (state.panel |> Option.bind _.notice) "the field refusal is visible"
+
+          testCase "manage sets and clears coordinator while preserving unsaved fields"
+          <| fun () ->
+              let reviewer = agent "reviewer" SessionRunState.Idle
+              let snapshot = room [ human "me"; reviewer ]
+              let title = DetailFieldId.Channel ChannelField.Title
+              let form = manageRoom snapshot (baseState ()) |> field title "Unsaved title"
+              let action = ChannelAction.ToggleCoordinator(reviewer.actor_id, reviewer.handle)
+              let changed, effects = channel action form
+
+              let id =
+                  channelRequest (ChannelRequest.Update("room", None, None, None, Some(Some "reviewer"))) effects
+
+              let coordinated =
+                  { snapshot with
+                      coordinator = Some "reviewer" }
+
+              let form = note (Notification.Channel(id, ChannelReply.Updated coordinated)) changed
+
+              Expect.stringContains
+                  (ChannelPanels.memberText coordinated reviewer)
+                  "[coord]"
+                  "coordinator is marked in the member rack"
+
+              for blocked in
+                  [ ChannelAction.ToggleMuted(reviewer.actor_id, reviewer.handle)
+                    ChannelAction.RemoveMember(reviewer.actor_id, reviewer.handle) ] do
+                  Expect.isEmpty
+                      (channel blocked form |> snd |> sends)
+                      "an active coordinator cannot be muted or removed"
+
+              let changed, effects = channel action form
+
+              let id =
+                  channelRequest (ChannelRequest.Update("room", None, None, None, Some None)) effects
+
+              let form = note (Notification.Channel(id, ChannelReply.Updated snapshot)) changed
+
+              form
+              |> channel ChannelAction.Save
+              |> snd
+              |> channelRequest (ChannelRequest.Update("room", Some "Unsaved title", None, None, None))
+              |> ignore
+
           testCase "channel drawer pages, creates groups and DMs, and manages a live snapshot"
           <| fun () ->
               let snapshot = room [ human "me"; agent "reviewer" SessionRunState.Idle ]
@@ -1211,7 +1348,7 @@ let private unitTests =
 
               let id =
                   channelRequest
-                      (ChannelRequest.Create(ChannelKind.Group, "New group", 8, [ ChannelMemberSpec.Human "me" ]))
+                      (ChannelRequest.Create(ChannelKind.Group, "New group", 8, [ ChannelMemberSpec.Human "me" ], None))
                       effects
 
               let created =
@@ -1288,7 +1425,8 @@ let private unitTests =
                           "DM",
                           6,
                           [ ChannelMemberSpec.Human "me"
-                            ChannelMemberSpec.Profile("reviewer", directory, None, None, Some "override", None) ]
+                            ChannelMemberSpec.Profile("reviewer", directory, None, None, Some "override", None) ],
+                          None
                       ))
                       effects
 
@@ -1330,7 +1468,9 @@ let private unitTests =
                   |> channel ChannelAction.Save
 
               let id =
-                  channelRequest (ChannelRequest.Update("room", Some "Review renamed", Some 12, Some true)) effects
+                  channelRequest
+                      (ChannelRequest.Update("room", Some "Review renamed", Some 12, Some true, None))
+                      effects
 
               let changed =
                   { snapshot with
@@ -1966,6 +2106,39 @@ let private managementJourney =
                                       do! peer.Notify(Notification.ChannelUpdated snapshot, token)
                                       let! _ = terminal.WaitForBounds(add, token)
 
+                                      let coordinator = "channel-detail:button:detail:member:coordinator:reviewer"
+                                      do! activate coordinator
+
+                                      let! id =
+                                          request (
+                                              ChannelRequest.Update("room", None, None, None, Some(Some "reviewer"))
+                                          )
+
+                                      let coordinated =
+                                          { snapshot with
+                                              coordinator = Some "reviewer" }
+
+                                      do! respond id (ChannelReply.Updated coordinated)
+                                      do! terminal.WaitFor("[coord] @reviewer", token)
+                                      do! terminal.WaitFor("Clear coordinator", token)
+
+                                      do!
+                                          terminal.WaitForNoBounds(
+                                              "channel-detail:button:detail:member:remove:reviewer",
+                                              token
+                                          )
+
+                                      do!
+                                          terminal.WaitForNoBounds(
+                                              "channel-detail:button:detail:member:mute:reviewer",
+                                              token
+                                          )
+
+                                      do! activate coordinator
+                                      let! id = request (ChannelRequest.Update("room", None, None, None, Some None))
+                                      do! respond id (ChannelReply.Updated snapshot)
+                                      do! terminal.WaitFor("Set coordinator", token)
+
                                       do! activate "channel-detail:button:detail:member:remove:reviewer"
                                       let! id = request (ChannelRequest.RemoveMember("room", "reviewer"))
 
@@ -2068,7 +2241,8 @@ let private managementJourney =
                                                         None,
                                                         None,
                                                         None
-                                                    ) ]
+                                                    ) ],
+                                                  None
                                               )
                                           )
 

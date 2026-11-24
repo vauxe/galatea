@@ -29,7 +29,11 @@ type internal AgentService
     let channelTool =
         ChannelTool.create (fun session target contents -> this.SendChannel(session, target, contents))
 
-    let model, tools = services.model, channelTool :: services.tools
+    let channelReadTool =
+        ChannelReadTool.create (fun session target after seqs limit ->
+            this.ReadChannel(session, target, after, seqs, limit))
+
+    let model, tools = services.model, channelTool :: channelReadTool :: services.tools
     let gate = transport.PublicationGate
     let profileGate = obj ()
     let sessionChanges = new ReaderWriterLockSlim()
@@ -207,11 +211,7 @@ type internal AgentService
     let primaryHandle (session: Session) =
         let id = BackendProjection.sessionText session.id
 
-        (channels.Profile id |> Option.bind _.name)
-        |> Option.orElseWith (fun () ->
-            session.selector
-            |> Option.filter (fun name -> Result.isOk (CollaborationChecks.handle "$.handle" name)))
-        |> Option.defaultValue id
+        CollaborationChecks.sessionHandle (channels.Profile id |> Option.bind _.name) session.selector id
 
     let router =
         new ChannelRouter(
@@ -303,6 +303,9 @@ type internal AgentService
 
     member _.SendChannel(session, target, contents) : Result<ChannelMessage, string> =
         router.Send(BackendProjection.sessionText session, target, contents)
+
+    member _.ReadChannel(session, target, after, seqs, limit) =
+        router.Read(BackendProjection.sessionText session, target, after, seqs, limit)
 
     member _.ChannelRequest(request, prepareMember) = router.Request(request, prepareMember)
 

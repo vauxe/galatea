@@ -177,11 +177,12 @@ let private wireTests =
                             "team",
                             4,
                             [ ChannelMemberSpec.Human "user"
-                              ChannelMemberSpec.Profile("ed", "/work", None, None, Some "m", Some "high") ]
+                              ChannelMemberSpec.Profile("ed", "/work", None, None, Some "m", Some "high") ],
+                            None
                         )
                     )
                     Request.Channel("g", ChannelRequest.Get "one")
-                    Request.Channel("u", ChannelRequest.Update("one", None, Some 2, Some true))
+                    Request.Channel("u", ChannelRequest.Update("one", None, Some 2, Some true, None))
                     Request.Channel("d", ChannelRequest.Delete "one")
                     Request.Channel("a", ChannelRequest.AddMember("one", ChannelMemberSpec.Session("root", Some "ed")))
                     Request.Channel("r", ChannelRequest.RemoveMember("one", "ed"))
@@ -270,7 +271,7 @@ let private wireTests =
                     memberProfile "editor" "/work" None None (Some "") None
                     memberProfile "editor" "/work" None None None (Some(String('e', 257))) ] do
                   for request in
-                      [ ChannelRequest.Create(ChannelKind.Group, "Room", 1, [ member_ ])
+                      [ ChannelRequest.Create(ChannelKind.Group, "Room", 1, [ member_ ], None)
                         ChannelRequest.AddMember("room", member_) ] do
                       Request.Channel("invalid", request) |> ClientProtocol.encode |> invalidRequest
 
@@ -326,7 +327,87 @@ let private wireTests =
                   (ClientProtocol.decode
                       ClientLimits.maxObjectUtf8Bytes
                       """{"kind":"channel_delta","channel_id":"one","session_id":"root","handle":"ed","text":"x","reasoning":true}""")
-                  "channel deltas have no reasoning field" ]
+                  "channel deltas have no reasoning field"
+
+          testCase "coordinator create defaults and update tri-state use the strict wire"
+          <| fun () ->
+              let decode = Protocol.decode ClientLimits.maxObjectUtf8Bytes
+
+              let create fields =
+                  """{"kind":"channel","id":"create","operation":"create","channel_kind":"group","title":"Board" """
+                  + fields
+                  + "}"
+
+              for fields, budget, coordinator in
+                  [ "", 6, None
+                    ""","coordinator":"Lead" """, 24, Some "Lead"
+                    ""","ttl_budget":128,"coordinator":"Lead" """, 128, Some "Lead" ] do
+                  Expect.equal
+                      (decode (create fields))
+                      (Ok(
+                          Request.Channel(
+                              "create",
+                              ChannelRequest.Create(ChannelKind.Group, "Board", budget, [], coordinator)
+                          )
+                      ))
+                      "create defaults follow the mode"
+
+              let baseUpdate =
+                  """{"kind":"channel","id":"update","operation":"update","channel_id":"board" """
+
+              for fields, title, coordinator in
+                  [ ""","title":"Edited" """, Some "Edited", None
+                    ""","coordinator":null""", None, Some None
+                    ""","coordinator":"Lead" """, None, Some(Some "Lead") ] do
+                  let expected =
+                      Request.Channel("update", ChannelRequest.Update("board", title, None, None, coordinator))
+
+                  Expect.equal (decode (baseUpdate + fields + "}")) (Ok expected) "tri-state decode"
+                  let encoded = ClientProtocol.encode expected
+                  Expect.equal (decode encoded) (Ok expected) "tri-state round-trip"
+                  let node = (JsonNode.Parse encoded |> nonNull).AsObject()
+                  Expect.equal (node.ContainsKey("coordinator")) coordinator.IsSome "the untouched field is omitted"
+
+                  if coordinator = Some None then
+                      Expect.isNull node["coordinator"] "clearing uses literal JSON null"
+
+              for invalid in
+                  [ create ""","coordinator":null"""
+                    create ""","coordinator":"@Lead" """
+                    create ""","coordinator":"all" """
+                    create ""","ttl_budget":129"""
+                    (create ""","coordinator":"Lead" """).Replace("\"group\"", "\"dm\"")
+                    baseUpdate + ""","coordinator":true}"""
+                    baseUpdate + ""","coordinator":"bad handle"}"""
+                    baseUpdate + "}" ] do
+                  Expect.isError (decode invalid) "invalid coordinator, budget, or empty update"
+
+              let snapshot: ChannelSnapshot =
+                  { channel_id = "board"
+                    title = "Board"
+                    kind = ChannelKind.Group
+                    ttl_budget = 24
+                    coordinator = None
+                    archived = false
+                    created_at = 0L
+                    updated_at = 0L
+                    latest_seq = 0L
+                    members = [] }
+
+              for coordinator in [ None; Some "Lead" ] do
+                  let notification =
+                      Notification.ChannelUpdated
+                          { snapshot with
+                              coordinator = coordinator }
+
+                  let json = Protocol.encode notification
+
+                  Expect.equal
+                      (ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes json)
+                      (Ok notification)
+                      "snapshot round-trip"
+
+                  Expect.equal (json.Contains("\"coordinator\"")) coordinator.IsSome "peer snapshots omit the field" ]
 
 let private targetTests =
     testList
@@ -341,13 +422,14 @@ let private targetTests =
                     kind = ChannelKind.Group
                     title = "Group"
                     ttl_budget = 6
+                    coordinator = None
                     archived = false
                     created_at = 0L
                     updated_at = 0L
                     latest_seq = 0L
                     members = [ member_ "alpha"; member_ "beta"; { member_ "gamma" with muted = true } ] }
 
-              let targets kind sender text =
+              let targetsFor snapshot kind sender handle text =
                   let message: ChannelMessage =
                       { channel_id = row.channel_id
                         seq = 1L
@@ -355,12 +437,15 @@ let private targetTests =
                         sender_kind = kind
                         sender_id = sender
                         session_id = None
-                        handle = "sender"
+                        handle = handle
                         content = text
                         mentions = ChannelRouting.mentions text
                         created_at = 0L }
 
-                  ChannelRouting.targets row message |> List.map _.handle
+                  ChannelRouting.targets snapshot message |> List.map _.handle
+
+              let targets kind sender text =
+                  targetsFor row kind sender "sender" text
 
               Expect.equal (targets ChannelActorKind.Session "alpha-id" "@all") [] "agents cannot broadcast"
 
@@ -370,7 +455,22 @@ let private targetTests =
                   "explicit target matches regardless of case, excluding self and muted members"
 
               Expect.equal (targets ChannelActorKind.Human "user" "@all") [ "alpha"; "beta" ] "human all respects mute"
-              Expect.equal (ChannelRouting.mentions "me@beta.test @@beta (@BETA) @beta") [ "beta" ] "mention boundaries" ]
+              Expect.equal (ChannelRouting.mentions "me@beta.test @@beta (@BETA) @beta") [ "beta" ] "mention boundaries"
+
+              let coordinated = targetsFor { row with coordinator = Some "alpha" }
+              let user = coordinated ChannelActorKind.Human "user" "user"
+              let coord = coordinated ChannelActorKind.Session "alpha-id" "ALPHA"
+              let worker = coordinated ChannelActorKind.Session "beta-id" "beta"
+
+              Expect.equal (user "plain") [ "alpha" ] "human defaults to coordinator"
+              Expect.equal (user "@gamma @unknown") [ "alpha" ] "muted or unknown mentions do not override"
+              Expect.equal (user "@BETA") [ "beta" ] "explicit worker overrides the coordinator"
+              Expect.equal (user "@all") [ "alpha"; "beta" ] "human all includes the coordinator and workers"
+              Expect.equal (coord "@BETA @alpha") [ "beta" ] "coordinator can mention a worker and excludes self"
+              Expect.equal (coord "@all") [ "beta" ] "coordinator can fan out with all"
+              Expect.isEmpty (coord "plain") "plain coordinator posts wake nobody"
+              Expect.equal (worker "plain") [ "alpha" ] "worker replies return implicitly"
+              Expect.equal (worker "@all @gamma @beta") [ "alpha" ] "prose mentions cannot change worker routing" ]
 
 type private RoutingFixture(directory, sessions: string list) =
     let gate = obj ()
@@ -452,12 +552,15 @@ type private RoutingFixture(directory, sessions: string list) =
         let _, receipt, _ = this.Starts |> List.findBack (fun (id, _, _) -> id = session)
         this.Event session (ChannelMemberEvent.Input receipt)
 
-    member this.Release session =
+    member this.Release(session, ?state) =
         lock gate (fun () ->
-            this.SetIdle session
+            states[session] <-
+                { idle with
+                    state = defaultArg state SessionRunState.Idle }
+
             this.Event session ChannelMemberEvent.StateChanged)
 
-    member _.Request request =
+    member _.TryRequest request =
         router.Request(
             request,
             (function
@@ -467,9 +570,10 @@ type private RoutingFixture(directory, sessions: string list) =
                 Ok(ExistingMember(ChannelRouting.memberOf ChannelActorKind.Session id (defaultArg handle id)))
             | ChannelMemberSpec.Profile _ -> failtest "unexpected profile in routing fixture")
         )
-        |> ok
 
-    member _.Timeline channel = store.History(channel, 0L, 16)
+    member this.Request request = this.TryRequest request |> ok
+
+    member _.Timeline channel = store.Read(channel, None, [], 16)
 
     interface IDisposable with
         member _.Dispose() =
@@ -484,7 +588,7 @@ let private routerTests =
         ChannelRouting.memberOf ChannelActorKind.Human handle handle
 
     let create (f: RoutingFixture) kind title ttl members =
-        (f.Store.Create(kind, title, ttl, members)).channel_id
+        (f.Store.Create(kind, title, ttl, members, None)).channel_id
 
     let post (f: RoutingFixture) ch text =
         f.Request(ChannelRequest.Post(ch, None, text)) |> ignore
@@ -536,7 +640,8 @@ let private routerTests =
                           ChannelKind.Group,
                           id,
                           1,
-                          [ ChannelRouting.memberOf ChannelActorKind.Session id "same" ]
+                          [ ChannelRouting.memberOf ChannelActorKind.Session id "same" ],
+                          None
                       )
                       |> ignore
 
@@ -633,7 +738,11 @@ let private routerTests =
                       do! waitForStarts f 2
                       f.Attach "agent"
                       f.Release "agent"
-                      Expect.equal (f.Timeline group |> List.map _.content) [ "group reply" ] "human actor is distinct"
+
+                      Expect.equal
+                          (f.Timeline group |> List.map _.content)
+                          [ "group reply"; "@agent ended its turn without a reply." ]
+                          "human actor is distinct"
 
                       let dm = create f ChannelKind.Dm "DM" 1 [ human "user"; session "agent" ]
                       post f dm "start DM"
@@ -736,7 +845,13 @@ let private routerTests =
                       let text = String(' ', int ChannelLimits.maximumContentBytes) + "below the limit"
                       f.Event "agent" (ChannelMemberEvent.Assistant(Some text))
                       f.Release "agent"
-                      Expect.isEmpty (f.Timeline ch) "the retained prefix is entirely whitespace"
+                      let messages = f.Timeline ch
+                      let notice = List.exactlyOne messages
+
+                      Expect.equal
+                          notice.sender_kind
+                          ChannelActorKind.System
+                          "the retained prefix is entirely whitespace"
 
                       f.Router.Stop()
                       Expect.isError (f.Router.Send("agent", "#" + ch, "late tool call")) "stopped router refuses send"
@@ -748,7 +863,470 @@ let private routerTests =
                           ))
                           "stopped router refuses wakes"
 
-                      Expect.isEmpty (f.Timeline ch) "stopped router did not write"
+                      Expect.equal (f.Timeline ch) messages "stopped router did not write"
+                  }) ]
+
+let private coordinatorTests =
+    let specs =
+        [ yield ChannelMemberSpec.Human "user"
+          for handle in [ "coord"; "a"; "b"; "c" ] do
+              yield ChannelMemberSpec.Session(handle, Some handle) ]
+
+    let openBoard (f: RoutingFixture) ttl =
+        match f.Request(ChannelRequest.Create(ChannelKind.Group, "Board", ttl, specs, Some "COORD")) with
+        | ChannelReply.Created snapshot ->
+            Expect.equal snapshot.coordinator (Some "coord") "coordinator is canonicalized"
+            snapshot.channel_id
+        | other -> failtestf "Expected a coordinated group: %A" other
+
+    testList
+        "coordinator routing/integration"
+        [ testCase "coordinator assignment refuses invalid members and protects the active coordinator"
+          <| fun () ->
+              withDirectorySync "coordinator-membership-" (fun root ->
+                  use f = new RoutingFixture(root, [ "coord"; "a"; "b"; "c" ])
+                  let id = openBoard f 24
+
+                  let update channel coord =
+                      ChannelRequest.Update(channel, None, None, None, Some(Some coord))
+
+                  for request in
+                      [ ChannelRequest.RemoveMember(id, "COORD")
+                        ChannelRequest.SetMuted(id, "COORD", true) ] do
+                      Expect.equal
+                          (f.TryRequest request)
+                          (Error "Reassign or clear the channel coordinator first.")
+                          "membership guard applies case-insensitively"
+
+                  f.Request(ChannelRequest.SetMuted(id, "a", true)) |> ignore
+
+                  for name in [ "user"; "a"; "absent" ] do
+                      if name <> "a" then
+                          Expect.isError
+                              (f.TryRequest(ChannelRequest.Create(ChannelKind.Group, "Invalid", 24, specs, Some name)))
+                              "creation requires a Session member"
+
+                      Expect.isError (f.TryRequest(update id name)) "assignment requires an unmuted Session"
+
+                  let dmSpecs =
+                      [ ChannelMemberSpec.Human "user"; ChannelMemberSpec.Session("a", None) ]
+
+                  Expect.equal
+                      (f.TryRequest(ChannelRequest.Create(ChannelKind.Dm, "DM", 6, dmSpecs, Some "a")))
+                      (Error "Only group channels can have a coordinator.")
+                      "typed create also validates channel kind"
+
+                  let dm =
+                      match f.Request(ChannelRequest.Create(ChannelKind.Dm, "DM", 6, dmSpecs, None)) with
+                      | ChannelReply.Created snapshot -> snapshot.channel_id
+                      | other -> failtestf "Expected a DM: %A" other
+
+                  Expect.equal
+                      (f.TryRequest(update dm "a"))
+                      (Error "Only group channels can have a coordinator.")
+                      "typed update validates the stored channel kind"
+
+                  f.Request(update id "B") |> ignore
+                  Expect.equal (f.Store.Get(id).Value.coordinator) (Some "b") "the replacement is canonical"
+                  f.Request(ChannelRequest.RemoveMember(id, "coord")) |> ignore
+                  f.Request(ChannelRequest.Update(id, None, None, None, Some None)) |> ignore
+                  f.Request(ChannelRequest.SetMuted(id, "b", true)) |> ignore
+                  Expect.isNone (f.Store.Get(id).Value.coordinator) "the group returns to peer mode")
+
+          testCaseTask "three workers coalesce at zero remaining TTL and deliver every reply to the coordinator"
+          <| fun () ->
+              withDirectory "coordinator-fanin-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "coord"; "a"; "b"; "c" ])
+                      let id = openBoard f 4
+                      f.Request(ChannelRequest.Post(id, None, "Please coordinate.")) |> ignore
+                      do! eventually 4. "the default wake starts the coordinator" (fun () -> f.Starts.Length = 1)
+                      let actor, _, briefing = List.exactlyOne f.Starts
+                      Expect.equal actor "coord" "frontstage default"
+                      Expect.stringContains briefing "Mode: coordinator (@coord)" "mode"
+                      Expect.stringContains briefing "@a (session) [idle]" "member state"
+                      Expect.stringContains briefing "Backstage update from #" "coordinator wake guidance"
+                      Expect.stringContains briefing "channel_read" "history tool guidance"
+                      f.Attach "coord"
+                      f.Event "coord" (ChannelMemberEvent.Delta "private delta")
+                      f.Event "coord" (ChannelMemberEvent.Assistant(Some "private answer"))
+                      f.Router.Send("coord", "#" + id, "@all work") |> ok |> ignore
+                      do! eventually 4. "all three workers have started" (fun () -> f.Starts.Length = 4)
+
+                      for handle in [ "a"; "b"; "c" ] do
+                          f.Attach handle
+                          let _, _, work = f.Starts |> List.find (fun (id, _, _) -> id = handle)
+                          Expect.stringContains work "under coordinator @coord" "worker wake guidance"
+                          f.Event handle (ChannelMemberEvent.Assistant(Some("reply from " + handle + " @b")))
+                          f.Release handle
+
+                      Expect.hasLength f.Starts 4 "busy coordinator still has its original turn"
+                      f.Release "coord"
+                      do! eventually 4. "a single return wake dispatches" (fun () -> f.Starts.Length = 5)
+                      let receiver, _, input = List.last f.Starts
+                      Expect.equal receiver "coord" "all replies return only to the coordinator"
+
+                      for handle in [ "a"; "b"; "c" ] do
+                          Expect.stringContains input ("reply from " + handle) "the return wake covers the reply"
+
+                      Expect.isFalse
+                          (f.Timeline id |> List.exists (fun m -> m.sender_kind = ChannelActorKind.System))
+                          "queued coalescing at zero TTL emits no limit notice"
+
+                      f.Attach "coord"
+                      f.Event "coord" (ChannelMemberEvent.Delta "private synthesis")
+                      f.Event "coord" (ChannelMemberEvent.Assistant(Some "private synthesis"))
+                      f.Release "coord"
+
+                      Expect.equal
+                          (f.Timeline id |> List.map _.content)
+                          [ "Please coordinate."
+                            "@all work"
+                            "reply from a @b"
+                            "reply from b @b"
+                            "reply from c @b" ]
+                          "only explicit coordinator posts are public"
+
+                      Expect.isFalse
+                          (f.Notices
+                           |> List.exists (function
+                               | Notification.ChannelDelta(_, "coord", _, _) -> true
+                               | _ -> false))
+                          "coordinator deltas stay private"
+
+                      Expect.hasLength f.Starts 5 "coalescence did not leave extra wakes"
+                  })
+
+          testCaseTask "a worker notice or empty final sends a system reply to the coordinator"
+          <| fun () ->
+              withDirectory "coordinator-silent-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "coord"; "a"; "b"; "c" ])
+                      let id = openBoard f 1
+
+                      for index, handle, finalEvent in
+                          [ 0, "a", ChannelMemberEvent.Notice
+                            2, "b", ChannelMemberEvent.Assistant(Some " \t") ] do
+                          f.Request(ChannelRequest.Post(id, None, "@" + handle + " work")) |> ignore
+                          do! eventually 4. "direct worker override" (fun () -> f.Starts.Length = index + 1)
+                          let worker, _, _ = List.last f.Starts
+                          Expect.equal worker handle "the worker receives the human override"
+                          f.Attach handle
+                          f.Event handle finalEvent
+                          f.Release handle
+
+                          do! eventually 4. "the silent return wake" (fun () -> f.Starts.Length = index + 2)
+                          let receiver, _, input = List.last f.Starts
+                          let notice = "@" + handle + " ended its turn without a reply."
+                          Expect.equal receiver "coord" "the worker's failure wakes the coordinator"
+                          Expect.stringContains input notice "the failure is included in the wake"
+                          let last = f.Timeline id |> List.last
+                          Expect.equal last.content notice "the system notice is durable"
+                          Expect.equal last.sender_kind ChannelActorKind.System "correct message kind"
+                          f.Attach "coord"
+                          f.Release "coord"
+                  })
+
+          testCaseTask "aborted, truncated, and closed worker turns wake the coordinator with a system notice"
+          <| fun () ->
+              withDirectory "coordinator-unpublished-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "coord"; "a"; "b"; "c" ])
+                      let id = openBoard f 1
+                      let truncated = String(' ', int ChannelLimits.maximumContentBytes) + "reply"
+
+                      for index, (handle, finalText, state) in
+                          List.indexed
+                              [ "a", None, SessionRunState.Idle
+                                "b", Some truncated, SessionRunState.Idle
+                                "c", Some "unpublished reply", SessionRunState.Closed ] do
+                          let count = index * 2
+                          f.Request(ChannelRequest.Post(id, None, "@" + handle + " work")) |> ignore
+                          do! eventually 4. "the worker was admitted" (fun () -> f.Starts.Length = count + 1)
+
+                          let worker, _, _ = List.last f.Starts
+                          Expect.equal worker handle "the worker receives the human override"
+
+                          match finalText with
+                          | Some text ->
+                              f.Attach handle
+                              f.Event handle (ChannelMemberEvent.Assistant(Some text))
+                          | None ->
+                              f.Event handle ChannelMemberEvent.Notice
+                              let channel = f.Store.Get(id).Value
+                              let member_ = channel.members |> List.find (fun member_ -> member_.handle = handle)
+                              Expect.equal member_.last_seen_seq channel.latest_seq "admission advanced the cursor"
+
+                          f.Release(handle, state)
+                          do! eventually 4. "the coordinator was woken" (fun () -> f.Starts.Length = count + 2)
+
+                          let receiver, _, input = List.last f.Starts
+                          let notice = "@" + handle + " ended its turn without a reply."
+                          Expect.equal receiver "coord" "the coordinator receives the wake"
+                          Expect.stringContains input notice "the wake includes the failure notice"
+                          let timeline = f.Timeline id
+                          let message = List.last timeline
+                          Expect.equal message.content notice "the failure notice is durable"
+                          Expect.equal message.sender_kind ChannelActorKind.System "the notice is a system message"
+                          Expect.hasLength timeline (count + 2) "only the human post and notice were added"
+                          f.Attach "coord"
+                          f.Release "coord"
+                  }) ]
+
+let private channelStoreTests =
+    testList
+        "channel store/integration"
+        [ testCase "schema v2 persists coordinator changes, enforces TTL and clears a removed Session"
+          <| fun () ->
+              withDirectorySync "channel-store-v2-" (fun root ->
+                  let member_ = ChannelRouting.memberOf ChannelActorKind.Session "session" "Coord"
+
+                  let group =
+                      use store = ChannelStore.Open root
+                      let group = store.Create(ChannelKind.Group, "Board", 128, [ member_ ], Some "Coord")
+
+                      for ttl in [ 0; 129 ] do
+                          Expect.throwsT<SqliteException>
+                              (fun () -> store.Update(group.channel_id, None, Some ttl, None, None) |> ignore)
+                              "SQLite rejects an out-of-range TTL"
+
+                      group.channel_id
+
+                  use store = ChannelStore.Open root
+                  let read () = store.Get(group).Value
+
+                  Expect.equal (read ()).ttl_budget 128 "upper endpoint is persisted"
+                  Expect.equal (read ()).coordinator (Some "Coord") "creation survives reopening"
+
+                  store.Update(group, Some "Renamed", Some 1, None, None) |> ignore
+                  Expect.equal (read ()).ttl_budget 1 "lower endpoint is accepted"
+                  Expect.equal (read ()).coordinator (Some "Coord") "unrelated updates keep the coordinator"
+
+                  store.Update(group, None, None, None, Some None) |> ignore
+                  Expect.isNone (read ()).coordinator "explicit clear stores NULL"
+
+                  store.Update(group, None, None, None, Some(Some "COORD")) |> ignore
+                  Expect.equal (read ()).coordinator (Some "COORD") "explicit set was persisted"
+                  Expect.equal (store.RemoveSession("session", true)) [ group ] "the membership was removed"
+                  Expect.isNone (read ()).coordinator "member deletion clears a case-insensitive coordinator match"
+                  Expect.isEmpty (read ()).members "the member was removed in the same operation")
+
+          testCase "history lookup isolates the channel, orders and deduplicates sequence requests"
+          <| fun () ->
+              withDirectorySync "channel-store-read-" (fun root ->
+                  use store = ChannelStore.Open root
+                  let group = store.Create(ChannelKind.Group, "Board", 6, [], None).channel_id
+                  let other = store.Create(ChannelKind.Group, "Other", 6, [], None).channel_id
+
+                  let append channel text =
+                      store.Append(channel, ChannelActorKind.Human, "user", "user", text, [])
+
+                  let first = append group "first"
+                  let excluded = append other "another group"
+                  let second = append group "second"
+                  let third = append group "third"
+
+                  Expect.equal
+                      (store.Read(group, Some first.seq, [], 1))
+                      [ second ]
+                      "exclusive forward cursor and limit"
+
+                  Expect.equal
+                      (store.Read(group, None, [ third.seq; first.seq; second.seq; first.seq; excluded.seq ], 2))
+                      [ first; second ]
+                      "explicit sequence lookup is limited after ordering and ignores duplicates and foreign messages") ]
+
+let private channelToolTests =
+    let context root session : ToolContext =
+        { session = SessionId session
+          settings =
+            { providerProfile = None
+              instructions = None
+              model = "fake"
+              effort = None
+              directory = root
+              tools = Set.empty
+              mode = PermissionMode.Ask }
+          directory = root
+          sessionDirectory = root
+          reviewedPath = None
+          commitObservation = fun commit -> commit ()
+          yieldTurn = ignore
+          write = ignore
+          save = fun _ _ -> failtest "channel tools do not save files" }
+
+    testList
+        "channel tools/integration"
+        [ testCaseTask "channel_read enforces membership and returns bounded forward and explicit history"
+          <| fun () ->
+              withDirectory "channel-read-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "reader"; "outsider" ])
+                      let reader = ChannelRouting.memberOf ChannelActorKind.Session "reader" "reader"
+
+                      let channel =
+                          f.Store.Create(ChannelKind.Group, "Board", 6, [ reader ], None).channel_id
+
+                      let tool =
+                          ChannelReadTool.create (fun (SessionId id) target after seqs limit ->
+                              f.Router.Read(id, target, after, seqs, limit))
+
+                      let run session args =
+                          tool.run
+                              (context root session)
+                              ("""{"target":"#""" + channel + "\"" + args + "}")
+                              CancellationToken.None
+
+                      let append text =
+                          f.Store.Append(channel, ChannelActorKind.Human, "user", "user", text, [])
+
+                      let first = append "first message"
+                      let second = append "second message"
+                      let third = append "third message"
+
+                      let read args =
+                          task {
+                              match! run "reader" args with
+                              | Outcome.Returned parts ->
+                                  return
+                                      parts
+                                      |> List.map (function
+                                          | Part.Text text ->
+                                              Expect.isLessThanOrEqual
+                                                  (System.Text.Encoding.UTF8.GetByteCount text)
+                                                  (int ChannelLimits.maximumContentBytes)
+                                                  "each text part stays inline"
+
+                                              text
+                                          | other -> failtestf "Expected an inline text part: %A" other)
+                                      |> String.concat ""
+                              | other -> return failtestf "Expected channel text: %A" other
+                          }
+
+                      let! refused = run "outsider" ""
+
+                      Expect.equal
+                          refused
+                          (Outcome.Failed "The Session is not a channel member.")
+                          "an open nonmember is refused"
+
+                      let! continued = read (sprintf ""","after":%d,"limit":1""" first.seq)
+
+                      Expect.stringContains
+                          continued
+                          (ChannelRouting.quote second)
+                          "forward read starts after the cursor"
+
+                      Expect.stringContains
+                          continued
+                          (sprintf "next_after: %d" second.seq)
+                          "count truncation returns a cursor"
+
+                      let! selected = read (sprintf ""","seqs":[%d,%d,%d]""" third.seq first.seq third.seq)
+
+                      Expect.equal
+                          selected
+                          (ChannelRouting.quote first + "\n\n" + ChannelRouting.quote third)
+                          "specific messages are sorted and deduplicated"
+
+                      let! selectedWithNulls =
+                          read (sprintf ""","after":null,"seqs":[%d,%d],"limit":null""" first.seq third.seq)
+
+                      Expect.equal selectedWithNulls selected "null after and limit use the defaults"
+
+                      let! continuedWithNull = read (sprintf ""","after":%d,"seqs":null,"limit":1""" first.seq)
+                      Expect.equal continuedWithNull continued "null seqs leaves the forward cursor active"
+
+                      let! empty = read ""","seqs":[]"""
+                      Expect.equal empty "No channel messages found." "an empty sequence selection has no matches"
+
+                      for args in
+                          [ ""","after":0,"seqs":[]"""
+                            ""","after":-1"""
+                            ""","after":9223372036854775808"""
+                            ""","seqs":[0]"""
+                            ""","seqs":[1.5]"""
+                            ""","limit":65"""
+                            ""","seqs":[""" + String.concat "," (List.replicate 65 "1") + "]" ] do
+                          match! run "reader" args with
+                          | Outcome.Failed _ -> ()
+                          | other -> failtestf "Accepted invalid history arguments %s: %A" args other
+
+                      let large = String.replicate 8192 "é"
+                      let largePosts = [ for _ in 1..5 -> append large ]
+                      let! bounded = read (sprintf ""","after":%d""" third.seq)
+                      let cursor = sprintf "next_after: %d" largePosts[2].seq
+                      Expect.stringContains bounded cursor "byte truncation returns the last included sequence"
+
+                      Expect.isLessThanOrEqual
+                          (System.Text.Encoding.UTF8.GetByteCount bounded)
+                          65_536
+                          "output obeys the UTF-8 byte cap"
+
+                      let seqs =
+                          largePosts
+                          |> List.map (fun message -> string<int64> message.seq)
+                          |> String.concat ","
+
+                      let! explicit = read (""","seqs":[""" + seqs + "]")
+
+                      Expect.stringContains
+                          explicit
+                          "2 matching messages omitted."
+                          "explicit truncation counts the omitted matches"
+
+                      Expect.isLessThanOrEqual
+                          (System.Text.Encoding.UTF8.GetByteCount explicit)
+                          65_536
+                          "explicit reads obey the same cap"
+
+                      f.Router.RemoveSession("reader", false)
+                      let! removed = run "reader" ""
+                      Expect.equal removed refused "removed members lose access immediately"
+                  })
+
+          testCaseTask "channel_send requests a yield only after a successful wait post"
+          <| fun () ->
+              withDirectory "channel-send-wait-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [ "sender" ])
+                      let sender = ChannelRouting.memberOf ChannelActorKind.Session "sender" "sender"
+
+                      let channel =
+                          f.Store.Create(ChannelKind.Group, "Board", 6, [ sender ], None).channel_id
+
+                      let tool =
+                          ChannelTool.create (fun (SessionId id) target text -> f.Router.Send(id, target, text))
+
+                      let mutable yields = 0
+
+                      let context =
+                          { context root "sender" with
+                              yieldTurn = fun () -> yields <- yields + 1 }
+
+                      let run target text fields =
+                          tool.run
+                              context
+                              (sprintf """{"target":"%s","message":"%s"%s}""" target text fields)
+                              CancellationToken.None
+
+                      let! _ = run ("#" + channel) "regular" ""
+                      let! _ = run "#missing" "error" ""","wait":true"""
+                      let! _ = run ("#" + channel) "bad flag" ""","wait":"yes" """
+                      let! _ = run ("#" + channel) "" ""","wait":true"""
+                      Expect.equal yields 0 "only successful waiting posts request a yield"
+
+                      match! run ("#" + channel) "waiting post" ""","wait":true""" with
+                      | Outcome.Returned [ Part.Text text ] ->
+                          Expect.stringEnds text "Waiting for replies." "receipt explains the pause"
+                      | other -> failtestf "Expected a successful post: %A" other
+
+                      Expect.equal yields 1 "successful wait requests one yield"
+
+                      Expect.equal
+                          (f.Timeline channel |> List.map _.content)
+                          [ "regular"; "waiting post" ]
+                          "invalid calls never posted"
                   }) ]
 
 type private Client(connection: IClientConnection, cancellation: CancellationToken) =
@@ -968,7 +1546,8 @@ let private profileServiceTests =
                               ChannelKind.Group,
                               "Review",
                               1,
-                              List.map memberSpec [ "first"; second ]
+                              List.map memberSpec [ "first"; second ],
+                              None
                           )
 
                       service.ChangeSession((fun () -> service.ChannelRequest(request, prepare)), exclusive = true)
@@ -1103,6 +1682,233 @@ let private subscribe (client: Client) channel =
         | other -> failtestf "Expected subscription, got %A" other
     }
 
+let private coordinatorRoundTrips =
+    let exercise earlyReply =
+        withDirectory "coordinator-roundtrip-" (fun root ->
+            let directory = Path.Combine(root, "host")
+
+            let releaseWorker =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let releaseSibling =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let requests = ConcurrentQueue<ModelRequest>()
+            let mutable channel = ""
+
+            let hold =
+                { spec =
+                    { name = "hold_post"
+                      description = "Hold tool settlement."
+                      schema = "{}" }
+                  kind = ToolKind.Harness
+                  source = "fixture"
+                  inlineWait = fun _ -> Timeout.InfiniteTimeSpan
+                  target = fun _ _ -> Ok Target.Nothing
+                  run =
+                    fun _ _ cancellation ->
+                        task {
+                            do! releaseSibling.Task.WaitAsync cancellation
+                            return Outcome.Returned [ Part.Text "settled" ]
+                        } }
+
+            let responder request emit (cancellation: CancellationToken) =
+                task {
+                    requests.Enqueue request
+
+                    if request.settings.model = "worker" then
+                        do! releaseWorker.Task.WaitAsync cancellation
+                        emit false "worker findings"
+                        return reply request "worker findings" []
+                    elif lastInput request = "Investigate privately." then
+                        let args =
+                            {| target = "#" + channel
+                               message = "@worker Investigate."
+                               wait = true |}
+
+                        let calls =
+                            [ yield
+                                  { id = "post"
+                                    name = "channel_send"
+                                    arguments = HostJson.serialize args }
+                              if earlyReply then
+                                  yield
+                                      { id = "hold"
+                                        name = "hold_post"
+                                        arguments = "{}" } ]
+
+                        return reply request "" calls
+                    else
+                        let text =
+                            if (lastInput request).Contains "worker findings" then
+                                "Final synthesis for the user."
+                            else
+                                "Unexpected continuation before the worker."
+
+                        emit false text
+                        return reply request text []
+                }
+
+            withHostTools directory [ hold ] responder (fun connect ->
+                task {
+                    use! client = connect ()
+
+                    do!
+                        client.Save
+                            { profile "coord" "Coordinator" with
+                                tools = Some [ "channel_send"; "channel_read"; "hold_post" ] }
+
+                    do! client.Save(profile "worker" "Worker")
+
+                    let! made =
+                        client.Channel(
+                            ChannelRequest.Create(
+                                ChannelKind.Group,
+                                "Backstage",
+                                24,
+                                [ ChannelMemberSpec.Human "user"
+                                  profileMember "coord" root
+                                  profileMember "worker" root ],
+                                Some "coord"
+                            )
+                        )
+
+                    let snapshot = created made
+                    channel <- snapshot.channel_id
+                    let coord = (actor "coord" snapshot).actor_id
+                    do! subscribe client (Some channel)
+                    let! _ = client.Ask(Request.Subscribe("private-coord", Some coord))
+                    let! _ = client.Ask(mkRequest (MessageTarget.Session coord) "Investigate privately.")
+                    let! _ = observePost client channel "@worker Investigate."
+
+                    use store = Store.Open(Config.storeDirectory directory)
+
+                    let history () =
+                        store.Path(SessionId coord) |> List.map _.body
+
+                    if earlyReply then
+                        releaseWorker.SetResult()
+                        let! _ = observePost client channel "worker findings"
+
+                        Expect.isFalse
+                            (history ()
+                             |> List.exists (function
+                                 | MessageBody.Result _ -> true
+                                 | _ -> false))
+                            "the worker replied while the coordinator's tool batch was still in flight"
+
+                        releaseSibling.SetResult()
+                    else
+                        do!
+                            waitUntil
+                                (TimeSpan.FromSeconds 8.)
+                                (fun () ->
+                                    task {
+                                        let! found = client.Channel(ChannelRequest.Get channel)
+
+                                        let coord =
+                                            actor
+                                                "coord"
+                                                (match found with
+                                                 | ChannelReply.Found row -> row
+                                                 | _ -> failtest "No board")
+
+                                        return coord.state = Some SessionRunState.Idle
+                                    })
+                                "coordinator parked before the worker finishes"
+
+                        match history () |> List.rev with
+                        | MessageBody.Result("post", TaskReply.Finished(Outcome.Returned _)) :: MessageBody.Assistant turn :: _ ->
+                            Expect.isEmpty turn.parts "the first coordinator turn produced no user text"
+                        | _ -> failtest "expected an assistant tool call and its paired result"
+
+                        releaseWorker.SetResult()
+
+                    let! _ =
+                        client.Wait(
+                            (function
+                            | Notification.Delta(id, _, false, "Final synthesis for the user.") when id = coord ->
+                                Some()
+                            | _ -> None),
+                            "final answer streamed to the private Session"
+                        )
+
+                    let! final =
+                        client.Wait(
+                            (function
+                            | Notification.Message message when message.session = coord ->
+                                match message.body with
+                                | MessageContent.Assistant(_, _, []) -> Some message
+                                | _ -> None
+                            | _ -> None),
+                            "final answer was stored privately"
+                        )
+
+                    let! _ =
+                        client.Wait(
+                            (function
+                            | Notification.Session row when
+                                row.session = coord
+                                && row.head = Some final.id
+                                && row.state = SessionRunState.Idle
+                                ->
+                                Some()
+                            | _ -> None),
+                            "coordinator's return turn settled"
+                        )
+
+                    let coords =
+                        requests
+                        |> Seq.filter (fun request -> request.settings.model = "coord")
+                        |> List.ofSeq
+
+                    Expect.hasLength coords 2 "one frontstage tool turn and one return wake"
+
+                    let tools = coords.Head.tools |> List.map _.name
+                    Expect.contains tools "channel_read" "root catalog includes the read tool"
+
+                    Expect.stringContains
+                        coords.Head.instructions
+                        "Use channel_read"
+                        "enabled tools receive their instructions"
+
+                    Expect.isFalse
+                        ((requests |> Seq.find (fun request -> request.settings.model = "worker"))
+                            .instructions.Contains
+                            "Use channel_read")
+                        "instructions are scoped to enabled tools"
+
+                    match List.rev coords[1].messages |> List.map _.body with
+                    | MessageBody.Input _ :: tail ->
+                        Expect.isTrue
+                            (tail
+                             |> List.exists (function
+                                 | MessageBody.Result("post", TaskReply.Finished(Outcome.Returned _)) -> true
+                                 | _ -> false))
+                            "the return wake follows settled tool results"
+                    | _ -> failtest "expected the isolated return wake"
+
+                    let! timeline = client.History channel
+
+                    Expect.equal
+                        (timeline |> List.map _.content)
+                        [ "@worker Investigate."; "worker findings" ]
+                        "only the request and work are backstage"
+
+                    Expect.isFalse
+                        (client.Received
+                         |> List.exists (function
+                             | Notification.ChannelDelta(_, id, _, _) when id = coord -> true
+                             | _ -> false))
+                        "private synthesis never streams backstage"
+                }))
+
+    testList
+        "coordinator frontstage and backstage/e2e"
+        [ testCaseTask "waiting send parks frontstage until an isolated worker reply" (fun () -> exercise false)
+          testCaseTask "a worker reply queued before tool settlement wakes the yielded coordinator" (fun () ->
+              exercise true) ]
+
 let private groupTests =
     testList
         "channel routing/e2e"
@@ -1136,7 +1942,8 @@ let private groupTests =
                                               6,
                                               [ ChannelMemberSpec.Human "user"
                                                 profileMember "alpha" root
-                                                profileMember "beta" root ]
+                                                profileMember "beta" root ],
+                                              None
                                           )
                                       )
 
@@ -1199,7 +2006,8 @@ let private groupTests =
                                               "Second",
                                               5,
                                               [ ChannelMemberSpec.Human "user"
-                                                ChannelMemberSpec.Session(underlying, Some "alpha") ]
+                                                ChannelMemberSpec.Session(underlying, Some "alpha") ],
+                                              None
                                           )
                                       )
 
@@ -1382,7 +2190,8 @@ let private groupTests =
                                       ChannelKind.Group,
                                       "Scoped",
                                       6,
-                                      [ ChannelMemberSpec.Human "user"; ChannelMemberSpec.Session(id, Some "agent") ]
+                                      [ ChannelMemberSpec.Human "user"; ChannelMemberSpec.Session(id, Some "agent") ],
+                                      None
                                   )
                               )
 
@@ -1394,7 +2203,8 @@ let private groupTests =
                                       ChannelKind.Group,
                                       "Other",
                                       6,
-                                      [ ChannelMemberSpec.Session(id, Some "agent") ]
+                                      [ ChannelMemberSpec.Session(id, Some "agent") ],
+                                      None
                                   )
                               )
 
@@ -1607,7 +2417,8 @@ let private groupTests =
                                       ChannelKind.Group,
                                       "Background work",
                                       6,
-                                      [ ChannelMemberSpec.Human "user"; ChannelMemberSpec.Session(id, Some "agent") ]
+                                      [ ChannelMemberSpec.Human "user"; ChannelMemberSpec.Session(id, Some "agent") ],
+                                      None
                                   )
                               )
 
@@ -1878,7 +2689,8 @@ let private groupTests =
                                       6,
                                       [ ChannelMemberSpec.Human "user"
                                         profileMember "alpha" root
-                                        profileMember "beta" root ]
+                                        profileMember "beta" root ],
+                                      None
                                   )
                               )
 
@@ -1996,7 +2808,8 @@ let private terminalTests =
                                       ChannelKind.Group,
                                       "Review room",
                                       6,
-                                      [ ChannelMemberSpec.Human "me"; profileMember "reviewer" root ]
+                                      [ ChannelMemberSpec.Human "me"; profileMember "reviewer" root ],
+                                      None
                                   )
                               )
 
@@ -2085,6 +2898,10 @@ let tests =
           wireTests
           targetTests
           routerTests
+          coordinatorTests
+          channelStoreTests
+          channelToolTests
           groupTests
+          coordinatorRoundTrips
           terminalTests
           profileServiceTests ]

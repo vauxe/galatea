@@ -38,6 +38,7 @@ let private context: ToolContext =
       sessionDirectory = "/"
       reviewedPath = None
       commitObservation = fun commit -> commit ()
+      yieldTurn = ignore
       write = ignore
       save = fun _ _ -> failtest "This fixture returns text." }
 

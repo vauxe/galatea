@@ -1,6 +1,7 @@
 module Galatea.App.ProtocolSchemaTests
 
 open System
+open System.Collections.Generic
 open System.IO
 open System.Reflection
 open System.Text.Json
@@ -76,13 +77,25 @@ let private generate () =
         | "Profile", ("display_name" | "provider" | "model" | "reasoning_effort")
         | "ChannelMemberSpec", ("session_id" | "provider" | "model" | "reasoning_effort") -> Some(identity ())
         | "ChannelMemberSpec", "workdir" -> Some(nonBlankText ())
-        | "ChannelMemberSpec", "handle" ->
+        | ("ChannelWire.Create" | "ChannelWire.Update" | "ChannelSnapshot"), "ttl_budget" ->
+            let schema = valueSchema "integer"
+            schema["minimum"] <- JsonValue.Create 1
+            schema["maximum"] <- JsonValue.Create ChannelLimits.maximumTtl
+            Some schema
+        | "ChannelMemberSpec", "handle"
+        | ("ChannelWire.Create" | "ChannelWire.Update" | "ChannelSnapshot"), "coordinator" ->
             let schema = valueSchema "string"
             schema["pattern"] <- JsonValue.Create @"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\s\S])"
             let reserved = JsonObject()
             reserved["pattern"] <- JsonValue.Create @"^[aA][lL][lL](?![\s\S])"
             schema["not"] <- reserved
-            Some schema
+
+            match typeName with
+            | "ChannelWire.Update" ->
+                let nullable = JsonObject()
+                nullable["anyOf"] <- JsonArray(schema, valueSchema "null")
+                Some nullable
+            | _ -> Some schema
         | "Profile", "system_prompt" ->
             let schema = valueSchema "string"
             schema["maxLength"] <- JsonValue.Create ClientLimits.maxInstructionsUtf8Bytes
@@ -173,6 +186,22 @@ let private generate () =
 
             if not (isOption field.PropertyType) && field.PropertyType <> typeof<JsonElement> then
                 required.Add field.Name
+
+        if typeName = "ChannelWire.Create" || typeName = "ChannelSnapshot" then
+            let kindField =
+                if typeName = "ChannelWire.Create" then
+                    "channel_kind"
+                else
+                    "kind"
+
+            let dm = JsonObject()
+            dm["const"] <- JsonValue.Create "dm"
+            let condition = JsonObject()
+            condition["properties"] <- JsonObject([ KeyValuePair(kindField, dm :> JsonNode) ])
+            let restriction = JsonObject()
+            restriction["properties"] <- JsonObject([ KeyValuePair("coordinator", JsonValue.Create false :> JsonNode) ])
+            schema["if"] <- condition
+            schema["then"] <- restriction
 
         schema["properties"] <- properties
         schema["required"] <- strings required

@@ -143,8 +143,8 @@ type internal ChannelStore private (connection: SqliteConnection) =
     let snapshot transaction channel =
         let snapshots =
             query transaction "SELECT kind, title, ttl_budget, archived, created_at, updated_at,
-                 COALESCE((SELECT MAX(seq) FROM channel_messages WHERE channel_id = @channel), 0)
-                 FROM channels WHERE id = @channel;" [ id channel ] (fun reader ->
+                 COALESCE((SELECT MAX(seq) FROM channel_messages WHERE channel_id = @channel), 0),
+                 coordinator FROM channels WHERE id = @channel;" [ id channel ] (fun reader ->
                 { channel_id = channel
                   kind = kind (reader.GetString 0)
                   title = reader.GetString 1
@@ -153,6 +153,7 @@ type internal ChannelStore private (connection: SqliteConnection) =
                   created_at = reader.GetInt64 4
                   updated_at = reader.GetInt64 5
                   latest_seq = reader.GetInt64 6
+                  coordinator = if reader.IsDBNull 7 then None else Some(reader.GetString 7)
                   members = [] })
 
         snapshots
@@ -178,15 +179,25 @@ type internal ChannelStore private (connection: SqliteConnection) =
               parameter "@handle" member_.handle
               parameter "@now" stamp ]
 
-    let insertChannel transaction channel (channelKind: ChannelKind) title ttl stamp (entries: ChannelMember list) =
+    let insertChannel
+        transaction
+        channel
+        (channelKind: ChannelKind)
+        title
+        ttl
+        coordinator
+        stamp
+        (entries: ChannelMember list)
+        =
         execute
             transaction
-            "INSERT INTO channels(id, kind, title, ttl_budget, created_at, updated_at)
-             VALUES (@channel, @kind, @title, @ttl, @now, @now);"
+            "INSERT INTO channels(id, kind, title, ttl_budget, coordinator, created_at, updated_at)
+             VALUES (@channel, @kind, @title, @ttl, @coordinator, @now, @now);"
             [ id channel
               parameter "@kind" channelKind.key
               parameter "@title" title
               parameter "@ttl" ttl
+              optional "@coordinator" coordinator
               parameter "@now" stamp ]
 
         entries |> List.iter (insertMember transaction channel stamp)
@@ -215,10 +226,10 @@ type internal ChannelStore private (connection: SqliteConnection) =
                 snapshot tx channel
                 |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot.")))
 
-    member _.Create(kind, title, ttl, entries) =
+    member _.Create(kind, title, ttl, entries, coordinator) =
         transaction true (fun tx ->
             let channel = Guid.NewGuid().ToString("N")
-            insertChannel tx channel kind title ttl (now ()) entries
+            insertChannel tx channel kind title ttl coordinator (now ()) entries
 
             snapshot tx channel
             |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot."))
@@ -252,7 +263,7 @@ type internal ChannelStore private (connection: SqliteConnection) =
             | None ->
                 let channel = Guid.NewGuid().ToString("N")
                 let title = first.handle + " / " + second.handle
-                insertChannel tx channel ChannelKind.Dm title ChannelLimits.defaultTtl (now ()) [ first; second ]
+                insertChannel tx channel ChannelKind.Dm title ChannelLimits.defaultTtl None (now ()) [ first; second ]
 
                 Ok(
                     snapshot tx channel
@@ -260,16 +271,19 @@ type internal ChannelStore private (connection: SqliteConnection) =
                     true
                 ))
 
-    member _.Update(channel, title, ttl, archived) =
+    member _.Update(channel, title, ttl, archived, coordinator: string option option) =
         transaction true (fun tx ->
             execute
                 tx
                 "UPDATE channels SET title = COALESCE(@title, title), ttl_budget = COALESCE(@ttl, ttl_budget),
-                 archived = COALESCE(@archived, archived), updated_at = @now WHERE id = @channel;"
+                 archived = COALESCE(@archived, archived),
+                 coordinator = CASE WHEN @change_coordinator THEN @coordinator ELSE coordinator END, updated_at = @now WHERE id = @channel;"
                 [ id channel
                   optional "@title" title
                   optional "@ttl" ttl
                   optional "@archived" archived
+                  parameter "@change_coordinator" coordinator.IsSome
+                  optional "@coordinator" (Option.flatten coordinator)
                   parameter "@now" (now ()) ]
 
             snapshot tx channel)
@@ -314,6 +328,14 @@ type internal ChannelStore private (connection: SqliteConnection) =
         transaction true (fun tx ->
             let channels = affected tx session
             let stamp = now ()
+
+            execute
+                tx
+                "UPDATE channels SET coordinator = NULL WHERE EXISTS (
+                     SELECT 1 FROM channel_members
+                     WHERE channel_id = channels.id AND actor_kind = 'session' AND actor_id = @actor
+                     AND handle = channels.coordinator COLLATE NOCASE);"
+                [ parameter "@actor" session ]
 
             execute
                 tx
@@ -370,15 +392,27 @@ type internal ChannelStore private (connection: SqliteConnection) =
             touch tx channel stamp
             message)
 
-    member _.History(channel, after, limit) =
+    member _.Read(channel, after: int64 option, seqs: int64 list, limit: int) =
+        let predicate, parameters =
+            match seqs with
+            | [] -> "seq > @after", [ parameter "@after" (defaultArg after 0L) ]
+            | _ ->
+                let parameters =
+                    seqs
+                    |> List.distinct
+                    |> List.mapi (fun index seq -> parameter ("@seq" + string<int> index) seq)
+
+                "seq IN (" + (parameters |> List.map fst |> String.concat ", ") + ")", parameters
+
         transaction false (fun tx ->
             query
                 tx
                 ("SELECT "
                  + messageColumns
-                 + " FROM channel_messages
-                  WHERE channel_id = @channel AND seq > @after ORDER BY seq LIMIT @limit;")
-                [ id channel; parameter "@after" after; parameter "@limit" limit ]
+                 + " FROM channel_messages WHERE channel_id = @channel AND "
+                 + predicate
+                 + " ORDER BY seq LIMIT @limit;")
+                (id channel :: parameter "@limit" limit :: parameters)
                 (readMessage channel))
 
     member _.Recent(channel, after, limit) =
@@ -444,7 +478,8 @@ type internal ChannelStore private (connection: SqliteConnection) =
                     id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL CHECK(kind IN ('group', 'dm')),
                     title TEXT NOT NULL,
-                    ttl_budget INTEGER NOT NULL CHECK(ttl_budget BETWEEN 1 AND 32),
+                    ttl_budget INTEGER NOT NULL CHECK(ttl_budget BETWEEN 1 AND 128),
+                    coordinator TEXT CHECK(coordinator IS NULL OR kind = 'group'),
                     archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0, 1)),
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
@@ -479,11 +514,11 @@ type internal ChannelStore private (connection: SqliteConnection) =
                     profile TEXT,
                     raw_prompt INTEGER NOT NULL CHECK(raw_prompt IN (0, 1))
                 ) STRICT;
-                PRAGMA user_version = 1;
+                PRAGMA user_version = 2;
                 """
 
             command.ExecuteNonQuery() |> ignore
-        | 1L -> ()
+        | 2L -> ()
         | version -> raise (InvalidDataException("Unsupported channel store schema version " + string<int64> version))
 
         transaction.Commit()

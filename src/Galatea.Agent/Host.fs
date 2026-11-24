@@ -470,7 +470,13 @@ type Host(store: Store, config: HostConfig) as this =
                 | None ->
                     Task.FromResult(Outcome.Failed "No task with that ID belongs to this Session or its descendants.")
 
-    let runTool (current: Session) origin (task: TaskRecord) reviewedPath : CancellationToken -> Task<Outcome> =
+    let runTool
+        (current: Session)
+        origin
+        (task: TaskRecord)
+        reviewedPath
+        yieldTurn
+        : CancellationToken -> Task<Outcome> =
         match task.name with
         | BuiltInTool.Agent -> runAgent current origin task.arguments
         | BuiltInTool.AgentSend -> sendToAgent current origin task.arguments
@@ -505,10 +511,11 @@ type Host(store: Store, config: HostConfig) as this =
                             (store.SessionDirectory current.id)
                             commitObservation
                             reviewedPath
+                            yieldTurn
 
                     adapter.run context task.arguments cancellation
 
-    let launch (current: Session) (record: TaskRecord) origin delivery reviewedPath =
+    let launch (current: Session) (record: TaskRecord) origin delivery reviewedPath yieldTurn =
         if delivery <> TaskDelivery.Suspended then
             updateState (HostState.taskStarted record.id (delivery = TaskDelivery.Background))
 
@@ -528,7 +535,7 @@ type Host(store: Store, config: HostConfig) as this =
             taskRunner.Start(
                 record,
                 canRun,
-                (fun cancellation -> runTool current origin record reviewedPath cancellation),
+                (fun cancellation -> runTool current origin record reviewedPath yieldTurn cancellation),
                 finished,
                 report record
             )
@@ -612,6 +619,7 @@ type Host(store: Store, config: HostConfig) as this =
         tool
         hasNextBatch
         remember
+        yieldTurn
         (cancellation: CancellationToken)
         =
         task {
@@ -678,6 +686,7 @@ type Host(store: Store, config: HostConfig) as this =
                                      else
                                          TaskDelivery.Inline)
                                     reviewedPath
+                                    (if background then ignore else yieldTurn)
                             else
                                 Task.CompletedTask
 
@@ -747,6 +756,10 @@ type Host(store: Store, config: HostConfig) as this =
         let replies = Array.create indexed.Length None
         let admitted = Array.create indexed.Length None
         let mutable committed = false
+        let mutable yieldRequested = 0
+
+        let yieldTurn () =
+            Interlocked.Exchange(&yieldRequested, 1) |> ignore
 
         let settle failure =
             lock gate (fun () ->
@@ -808,6 +821,7 @@ type Host(store: Store, config: HostConfig) as this =
                                 tool
                                 hasNextBatch
                                 (fun id -> admitted[index] <- Some id)
+                                yieldTurn
                                 stopAdmission.Token
 
                         return Ok(index, reply)
@@ -856,12 +870,13 @@ type Host(store: Store, config: HostConfig) as this =
                             let! reply = answer call
                             collect [ reply ]
 
-                let messages, cancelled =
+                let messages, cancelled, yielded =
                     lock gate (fun () ->
                         if not (isOpen id) then
-                            [], []
+                            [], [], false
                         elif cancellation.IsCancellationRequested then
-                            settle None
+                            let messages, cancelled = settle None
+                            messages, cancelled, false
                         else
                             let ordered =
                                 indexed |> List.map (fun (index, call) -> call.id, Option.get replies[index])
@@ -879,7 +894,7 @@ type Host(store: Store, config: HostConfig) as this =
                                         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously) }
 
                                 committed <- true
-                                [], []
+                                [], [], false
                             else
                                 let results =
                                     ordered
@@ -889,11 +904,19 @@ type Host(store: Store, config: HostConfig) as this =
 
                                 let messages = store.AppendTurnResults(id, results, now ())
                                 committed <- true
-                                messages, [])
+
+                                let yielded =
+                                    Volatile.Read(&yieldRequested) <> 0
+                                    && (results
+                                        |> List.forall (function
+                                            | _, TaskReply.Finished(Outcome.Returned _) -> true
+                                            | _ -> false))
+
+                                messages, [], yielded)
 
                 publishSettlement (messages, cancelled)
                 cancellation.ThrowIfCancellationRequested()
-                return true
+                return not yielded
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 if not committed then
@@ -1039,7 +1062,7 @@ type Host(store: Store, config: HostConfig) as this =
                         | Some(task, path) ->
                             match task.origin with
                             | TaskOrigin.IssuedBy origin ->
-                                launch current task origin TaskDelivery.Suspended path |> ignore
+                                launch current task origin TaskDelivery.Suspended path ignore |> ignore
                             | TaskOrigin.Unrecorded -> invalidOp "A suspended task must have an issuing turn."
 
                             false, []
@@ -1153,6 +1176,7 @@ type Host(store: Store, config: HostConfig) as this =
             try
                 try
                     let mutable continuing = true
+                    let mutable firstIteration = true
 
                     while continuing do
                         token.Token.ThrowIfCancellationRequested()
@@ -1175,6 +1199,7 @@ type Host(store: Store, config: HostConfig) as this =
                                             | _ -> None
 
                                         let attached = store.AttachQueued(id, ?isolated = isolated)
+                                        updateState (HostState.clearRerun id)
 
                                         if
                                             attached
@@ -1194,7 +1219,13 @@ type Host(store: Store, config: HostConfig) as this =
                             for message in attached do
                                 publish (Event.MessageAppended message)
 
-                            if not (Loop.needsStep (store.Head id |> Option.map _.body)) then
+                            let needsStep =
+                                match store.Head id |> Option.map _.body with
+                                | Some(MessageBody.Result _) when firstIteration && not resumed && attached.IsEmpty ->
+                                    false
+                                | head -> Loop.needsStep head
+
+                            if not needsStep then
                                 continuing <- false
                             elif
                                 Loop.budgetSpent current
@@ -1210,6 +1241,7 @@ type Host(store: Store, config: HostConfig) as this =
 
                                 progressed <- true
                                 let! more = step current token.Token
+                                firstIteration <- false
                                 continuing <- more
                 with
                 | :? OperationCanceledException when token.IsCancellationRequested ->

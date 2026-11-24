@@ -259,10 +259,9 @@ module ClientBottomPane =
                     [ TerminalTheme.strong palette ("#" + singleLine view.snapshot.title)
                       TerminalTheme.secondary
                           palette
-                          (if view.snapshot.archived then
-                               " · archived"
-                           else
-                               " · " + view.snapshot.kind.key) ]
+                          (" · "
+                           + ClientChannelDetails.modeText view.snapshot
+                           + (if view.snapshot.archived then " · archived" else "")) ]
                 | None ->
                     ClientChrome.horizonSpans
                         palette

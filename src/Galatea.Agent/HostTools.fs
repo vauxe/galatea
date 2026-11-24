@@ -136,7 +136,7 @@ module internal HostTools =
                 if not moved then
                     File.Delete temporary
 
-    let context (current: Session) (task: TaskRecord) sessionDirectory commitObservation reviewedPath =
+    let context (current: Session) (task: TaskRecord) sessionDirectory commitObservation reviewedPath yieldTurn =
         let (FileRef output) = task.output
         let outputPath = Path.Combine(sessionDirectory, output)
         let (TaskId taskId) = task.id
@@ -156,6 +156,7 @@ module internal HostTools =
           sessionDirectory = sessionDirectory
           reviewedPath = reviewedPath
           commitObservation = commitObservation
+          yieldTurn = yieldTurn
           write =
             fun text ->
                 lock outputGate (fun () ->

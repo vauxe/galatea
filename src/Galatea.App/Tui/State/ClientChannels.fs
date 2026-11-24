@@ -526,6 +526,22 @@ module internal ClientChannels =
                  else
                      finished),
                 []
+            | Request.Channel(_, ChannelRequest.Update(_, None, None, None, Some _)), ChannelReply.Updated snapshot ->
+                applySnapshot snapshot next
+                |> ClientPanels.reply pending id (fun panel ->
+                    match panel.state with
+                    | PanelState.ChannelDetail(ChannelDetail.Manage baseline) ->
+                        { panel with
+                            request = None
+                            notice = None
+                            state =
+                                PanelState.ChannelDetail(
+                                    ChannelDetail.Manage
+                                        { baseline with
+                                            coordinator = snapshot.coordinator }
+                                ) }
+                    | _ -> panel)
+                |> catchUp snapshot.channel_id
             | _, ChannelReply.Found snapshot
             | _, ChannelReply.Updated snapshot ->
                 applySnapshot snapshot next

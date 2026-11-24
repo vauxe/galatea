@@ -573,6 +573,7 @@ type OmniControl =
 
 [<RequireQualifiedAccess>]
 type ChannelMemberOperation =
+    | Coordinator
     | Mute
     | Trigger
     | Remove
@@ -598,6 +599,7 @@ type PanelButton =
     | MoreChannels
     | AddMember
     | RemoveDraftMember of index: int
+    | DraftCoordinator of index: int
     | MemberSource of ChannelMemberSource
     | OpenChannel
     | MemberOp of ChannelMemberOperation * handle: string
@@ -667,12 +669,14 @@ type PanelButton =
         | PanelButton.NewChannel kind -> "detail:new-" + kind.key
         | PanelButton.MoreChannels -> "detail:more"
         | PanelButton.AddMember -> "detail:add-member"
+        | PanelButton.DraftCoordinator index -> "detail:coordinator-draft:" + string<int> index
         | PanelButton.RemoveDraftMember index -> "detail:remove-draft:" + string<int> index
         | PanelButton.MemberSource source -> "detail:source:" + source.key
         | PanelButton.OpenChannel -> "detail:open-channel"
         | PanelButton.MemberOp(operation, handle) ->
             let key =
                 match operation with
+                | ChannelMemberOperation.Coordinator -> "coordinator"
                 | ChannelMemberOperation.Mute -> "mute"
                 | ChannelMemberOperation.Trigger -> "trigger"
                 | ChannelMemberOperation.Remove -> "remove"

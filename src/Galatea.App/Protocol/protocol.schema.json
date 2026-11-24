@@ -145,6 +145,18 @@
     },
     "ChannelWire.Create": {
       "type": "object",
+      "if": {
+        "properties": {
+          "channel_kind": {
+            "const": "dm"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "coordinator": false
+        }
+      },
       "properties": {
         "kind": {
           "type": "string"
@@ -166,12 +178,21 @@
           "type": "string"
         },
         "ttl_budget": {
-          "type": "integer"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
         },
         "members": {
           "type": "array",
           "items": {
             "$ref": "#/$defs/ChannelMemberSpec"
+          }
+        },
+        "coordinator": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "pattern": "^[aA][lL][lL](?![\\s\\S])"
           }
         }
       },
@@ -395,10 +416,26 @@
           "type": "string"
         },
         "ttl_budget": {
-          "type": "integer"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
         },
         "archived": {
           "type": "boolean"
+        },
+        "coordinator": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+              "not": {
+                "pattern": "^[aA][lL][lL](?![\\s\\S])"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -3342,6 +3379,18 @@
     },
     "ChannelSnapshot": {
       "type": "object",
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "dm"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "coordinator": false
+        }
+      },
       "properties": {
         "channel_id": {
           "type": "string"
@@ -3357,7 +3406,16 @@
           "type": "string"
         },
         "ttl_budget": {
-          "type": "integer"
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "coordinator": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "pattern": "^[aA][lL][lL](?![\\s\\S])"
+          }
         },
         "archived": {
           "type": "boolean"

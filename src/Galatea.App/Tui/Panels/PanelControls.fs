@@ -525,8 +525,8 @@ module internal PanelControls =
                   | PanelKind.Channels -> "Channels"
                   | PanelKind.ChannelDetail ->
                       match panel.state with
-                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, _)) -> "New group"
-                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Dm, _)) -> "New DM"
+                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, _, _)) -> "New group"
+                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Dm, _, _)) -> "New DM"
                       | PanelState.ChannelDetail(ChannelDetail.Add _) -> "Add channel member"
                       | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> "Delete channel"
                       | _ -> "Manage channel"

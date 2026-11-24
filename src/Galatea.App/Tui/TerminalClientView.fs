@@ -101,7 +101,7 @@ module internal TerminalClientView =
     let private buildMembers (palette: TerminalPalette) dispatch compact width (view: ChannelView) =
         let controls =
             [ for member_ in view.snapshot.members do
-                  let label = safe (ChannelPanels.memberText member_)
+                  let label = safe (ChannelPanels.memberText view.snapshot member_)
 
                   let tone =
                       if member_.question.IsSome then

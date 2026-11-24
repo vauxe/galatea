@@ -23,7 +23,11 @@ The final tool batch of a model turn uses the inline waits above; earlier batche
 
 ### Channel messages
 
-The root-only `channel_send` tool takes `target` and `message`. Use `#<channel_id>` to post to a room the root belongs to or `@handle` to reuse or open a DM with another root. An ambiguous handle requires a channel ID. The call returns after committing the message and queuing permitted wakes. It does not wait for the recipient. [Channels](client.md#channels) defines the relay budget and public timeline.
+The root-only `channel_send` tool takes `target`, `message`, and optional `wait` (default `false`). Use `#<channel_id>` to post to a room the root belongs to or `@handle` to reuse or open a DM with another root. An ambiguous handle requires a channel ID. The tool returns after committing the message and queuing permitted wakes. With `wait: true`, an entirely successful tool turn yields after its paired results commit. The Session goes idle until it receives new input, such as a worker reply. A coordinator can make a tool-only turn to delegate work without sending assistant text to the user first.
+
+The root-only `channel_read` tool takes `target` as `#<channel_id>` and requires current membership. Use `after` for an exclusive sequence cursor or `seqs` for up to 64 explicit positive sequence numbers. Use `limit` from 1 to 64, with a default of 32. Output is limited to 64 KiB of UTF-8. Continue a truncated forward read using `next_after`. A truncated explicit lookup reports the number of matching messages omitted.
+
+See [Channels](client.md#channels) for routing, relay budgets, and public reply scope.
 
 ### File tools
 

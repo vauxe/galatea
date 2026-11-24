@@ -50,6 +50,8 @@ type ToolContext =
         reviewedPath: string option
         /// Publishes adapter state while the Session and issuing turn are active.
         commitObservation: (unit -> unit) -> unit
+        /// Requests a pause after this turn if every tool call returns successfully.
+        yieldTurn: unit -> unit
         /// Appends to the task's output file, which clients and the model can read while it runs.
         write: string -> unit
         /// Saves bytes under the Session directory and returns their reference, for images and attachments.

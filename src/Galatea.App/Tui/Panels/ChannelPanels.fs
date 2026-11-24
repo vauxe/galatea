@@ -32,7 +32,7 @@ module internal ChannelPanels =
                         let suffix = if channel.archived then " · archived" else ""
 
                         channel.channel_id,
-                        channel.title + " · " + channel.kind.key + suffix,
+                        channel.title + " · " + ClientChannelDetails.modeText channel + suffix,
                         fun () -> dispatch frame (ChannelAction.Open channel.channel_id) ]
           yield
               buttons
@@ -119,8 +119,11 @@ module internal ChannelPanels =
           yield! DetailForms.channelMemberFields source.kind |> List.map (fieldView frame)
           yield command frame PanelButton.SaveMember "Add member" ChannelAction.Save ]
 
-    let memberText (member_: ChannelMember) =
-        "@"
+    let memberText snapshot (member_: ChannelMember) =
+        (if ClientChannelDetails.isCoordinator snapshot member_ then
+             "[coord] @"
+         else
+             "@")
         + member_.handle
         + (member_.state
            |> Option.map (fun state -> " · " + state.key)
@@ -130,15 +133,32 @@ module internal ChannelPanels =
 
     let detail (frame: PanelRenderFrame) detail =
         match detail with
-        | ChannelDetail.Create(kind, members) ->
-            [ yield! DetailForms.channelFields false |> List.map (fieldView frame)
+        | ChannelDetail.Create(kind, members, coordinator) ->
+            [ yield!
+                  DetailForms.channelFields false (Some(ChannelLimits.initialTtl coordinator.IsSome))
+                  |> List.map (fieldView frame)
               for index, member_ in List.indexed members do
+                  let selected = coordinator = Some index
+                  let label = (if selected then "[coord] " else "") + memberLabel member_
+
                   yield
-                      command
-                          frame
-                          (PanelButton.RemoveDraftMember index)
-                          ("Remove " + memberLabel member_)
-                          (ChannelAction.RemoveDraftMember(index, member_))
+                      buttons
+                          [ yield
+                                command
+                                    frame
+                                    (PanelButton.RemoveDraftMember index)
+                                    ("Remove " + label)
+                                    (ChannelAction.RemoveDraftMember(index, member_))
+                            if
+                                kind = ChannelKind.Group
+                                && (selected || (ClientChannelDetails.draftHandle frame.state member_).IsSome)
+                            then
+                                yield
+                                    command
+                                        frame
+                                        (PanelButton.DraftCoordinator index)
+                                        (if selected then "Clear coordinator" else "Set coordinator")
+                                        (ChannelAction.ToggleDraftCoordinator(index, member_)) ]
               yield
                   buttons
                       [ if ClientChannelDetails.hasRoom kind members.Length then
@@ -148,7 +168,7 @@ module internal ChannelPanels =
             let cid = baseline.channel_id
 
             [ for channel in frame.state.channels.TryFind cid |> Option.toList do
-                  yield! DetailForms.channelFields true |> List.map (fieldView frame)
+                  yield! DetailForms.channelFields true None |> List.map (fieldView frame)
 
                   yield
                       buttons
@@ -159,19 +179,34 @@ module internal ChannelPanels =
 
                   for member_ in channel.snapshot.members do
                       let sid, handle = member_.actor_id, member_.handle
-                      yield mutedNote frame (memberText member_)
+                      let coordinator = ClientChannelDetails.isCoordinator channel.snapshot member_
+                      yield mutedNote frame (memberText channel.snapshot member_)
 
                       yield
                           buttons
                               [ if member_.actor_kind = ChannelActorKind.Session then
-                                    let label = if member_.muted then "Unmute" else "Mute"
+                                    if
+                                        channel.snapshot.kind = ChannelKind.Group
+                                        && (coordinator
+                                            || (not member_.muted && member_.state <> Some SessionRunState.Closed))
+                                    then
+                                        yield
+                                            command
+                                                frame
+                                                (PanelButton.MemberOp(ChannelMemberOperation.Coordinator, handle))
+                                                (if coordinator then
+                                                     "Clear coordinator"
+                                                 else
+                                                     "Set coordinator")
+                                                (ChannelAction.ToggleCoordinator(sid, handle))
 
-                                    yield
-                                        command
-                                            frame
-                                            (PanelButton.MemberOp(ChannelMemberOperation.Mute, handle))
-                                            label
-                                            (ChannelAction.ToggleMuted(sid, handle))
+                                    if not coordinator then
+                                        yield
+                                            command
+                                                frame
+                                                (PanelButton.MemberOp(ChannelMemberOperation.Mute, handle))
+                                                (if member_.muted then "Unmute" else "Mute")
+                                                (ChannelAction.ToggleMuted(sid, handle))
 
                                     if ClientChannelDetails.canTrigger channel.snapshot member_ then
                                         yield
@@ -180,12 +215,13 @@ module internal ChannelPanels =
                                                 (PanelButton.MemberOp(ChannelMemberOperation.Trigger, handle))
                                                 "Trigger"
                                                 (ChannelAction.TriggerMember(sid, handle))
-                                yield
-                                    command
-                                        frame
-                                        (PanelButton.MemberOp(ChannelMemberOperation.Remove, handle))
-                                        "Remove"
-                                        (ChannelAction.RemoveMember(sid, handle)) ]
+                                if not coordinator then
+                                    yield
+                                        command
+                                            frame
+                                            (PanelButton.MemberOp(ChannelMemberOperation.Remove, handle))
+                                            "Remove"
+                                            (ChannelAction.RemoveMember(sid, handle)) ]
 
                   yield command frame PanelButton.Delete "Delete channel…" (ChannelAction.ConfirmDelete cid)
               if not (frame.state.channels.ContainsKey cid) then

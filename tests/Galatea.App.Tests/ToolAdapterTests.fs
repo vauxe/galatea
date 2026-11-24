@@ -49,6 +49,7 @@ let private harness (root: string) =
           sessionDirectory = sessionDirectory
           reviewedPath = None
           commitObservation = fun commit -> commit ()
+          yieldTurn = ignore
           write = fun text -> lock buffer (fun () -> buffer.Append text |> ignore)
           save =
             fun name bytes ->

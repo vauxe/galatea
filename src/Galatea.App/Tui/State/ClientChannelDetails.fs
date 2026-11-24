@@ -21,6 +21,27 @@ module internal ClientChannelDetails =
         && not member_.muted
         && member_.state <> Some SessionRunState.Closed
 
+    let modeText (channel: ChannelSnapshot) =
+        match channel.kind, channel.coordinator with
+        | ChannelKind.Group, Some handle -> "group · coordinator @" + handle
+        | ChannelKind.Group, None -> "group · peer"
+        | ChannelKind.Dm, _ -> channel.kind.key
+
+    let isCoordinator (snapshot: ChannelSnapshot) (member_: ChannelMember) =
+        snapshot.coordinator
+        |> Option.exists (fun handle ->
+            System.String.Equals(handle, member_.handle, System.StringComparison.OrdinalIgnoreCase))
+
+    let draftHandle (state: ClientSnapshot) =
+        function
+        | ChannelMemberSpec.Human _ -> None
+        | ChannelMemberSpec.Profile(profile, _, handle, _, _, _) -> Some(defaultArg handle profile)
+        | ChannelMemberSpec.Session(sid, handle) ->
+            state.sessions.TryFind sid
+            |> Option.filter (fun session -> session.parent.IsNone && session.state <> SessionRunState.Closed)
+            |> Option.map (fun session ->
+                defaultArg handle (CollaborationChecks.sessionHandle session.profile (Some session.selector) sid))
+
     let private openDetail detail fields state =
         ClientPanels.openPanel (PanelState.ChannelDetail detail) state
         |> ClientPanels.update (DetailForms.seedValues fields)
@@ -37,24 +58,34 @@ module internal ClientChannelDetails =
         ClientPanels.update
             (fun panel ->
                 match panel.state with
-                | PanelState.ChannelDetail(ChannelDetail.Create(kind, members)) when hasRoom kind members.Length ->
+                | PanelState.ChannelDetail(ChannelDetail.Create(kind, members, coordinator)) when
+                    hasRoom kind members.Length
+                    ->
                     { panel with
-                        state = PanelState.ChannelDetail(ChannelDetail.Create(kind, members @ [ spec ])) }
+                        state = PanelState.ChannelDetail(ChannelDetail.Create(kind, members @ [ spec ], coordinator)) }
                 | _ -> panel)
             next,
         []
 
     let private save detail panel state =
         match detail with
-        | ChannelDetail.Create(kind, members) ->
-            match DetailForms.channelValues panel with
+        | ChannelDetail.Create(kind, members, coordinator) ->
+            let selected =
+                coordinator
+                |> Option.bind (fun index -> List.tryItem index members |> Option.bind (draftHandle state))
+
+            let defaultTtl = ChannelLimits.initialTtl coordinator.IsSome
+
+            match DetailForms.channelValues (Some defaultTtl) panel with
             | Error reason -> notice reason state
             | Ok _ when kind = ChannelKind.Dm && members.Length <> 2 -> notice "A DM requires two members." state
-            | Ok(title, ttl, _) -> ClientChannels.manage (ChannelRequest.Create(kind, title, ttl, members)) state
+            | Ok _ when coordinator.IsSome && selected.IsNone -> notice "Choose an open Session as coordinator." state
+            | Ok(title, ttl, _) ->
+                ClientChannels.manage (ChannelRequest.Create(kind, title, ttl, members, selected)) state
         | ChannelDetail.Manage baseline when not (state.channels.ContainsKey baseline.channel_id) ->
             notice "This channel was deleted." state
         | ChannelDetail.Manage baseline ->
-            match DetailForms.channelValues panel with
+            match DetailForms.channelValues None panel with
             | Error reason -> notice reason state
             | Ok(title, ttl, archived) ->
                 let changed prior value =
@@ -67,7 +98,7 @@ module internal ClientChannelDetails =
                 if title.IsNone && ttl.IsNone && archived.IsNone then
                     state, []
                 else
-                    ClientChannels.manage (ChannelRequest.Update(baseline.channel_id, title, ttl, archived)) state
+                    ClientChannels.manage (ChannelRequest.Update(baseline.channel_id, title, ttl, archived, None)) state
         | ChannelDetail.Add(Some cid, source) ->
             match state.channels.TryFind cid with
             | None -> notice "This channel was deleted." state
@@ -113,7 +144,7 @@ module internal ClientChannelDetails =
                     |> ClientChannels.manage (ChannelRequest.Get cid)
                 | None -> state, []
             | ChannelAction.Create kind ->
-                openDetail (ChannelDetail.Create(kind, [])) (DetailForms.channelSeed None) state, []
+                openDetail (ChannelDetail.Create(kind, [], None)) (DetailForms.channelSeed None) state, []
             | _ -> state, []
         | Some({ state = PanelState.ChannelDetail detail
                  request = None } as panel) ->
@@ -121,7 +152,7 @@ module internal ClientChannelDetails =
             | ChannelAction.Save, _ -> save detail panel state
             | ChannelAction.Open cid, ChannelDetail.Manage current when cid = current.channel_id ->
                 ClientChannels.openChannel cid state
-            | ChannelAction.Add, ChannelDetail.Create(kind, members) when hasRoom kind members.Length ->
+            | ChannelAction.Add, ChannelDetail.Create(kind, members, _) when hasRoom kind members.Length ->
                 add None state, []
             | ChannelAction.Add, ChannelDetail.Manage baseline ->
                 let cid = baseline.channel_id
@@ -130,13 +161,37 @@ module internal ClientChannelDetails =
                 | Some view when hasRoom view.snapshot.kind view.snapshot.members.Length -> add (Some cid) state, []
                 | Some _ -> notice "This channel is full." state
                 | None -> notice "This channel was deleted." state
-            | ChannelAction.RemoveDraftMember(index, expected), ChannelDetail.Create(kind, members) when
+            | ChannelAction.RemoveDraftMember(index, expected), ChannelDetail.Create(kind, members, coordinator) when
                 List.tryItem index members = Some expected
                 ->
+                let coordinator =
+                    coordinator
+                    |> Option.bind (fun current ->
+                        if current = index then
+                            None
+                        else
+                            Some(if current > index then current - 1 else current))
+
                 ClientPanels.update
                     (fun panel ->
                         { panel with
-                            state = PanelState.ChannelDetail(ChannelDetail.Create(kind, List.removeAt index members)) })
+                            state =
+                                PanelState.ChannelDetail(
+                                    ChannelDetail.Create(kind, List.removeAt index members, coordinator)
+                                ) })
+                    state,
+                []
+            | ChannelAction.ToggleDraftCoordinator(index, expected),
+              ChannelDetail.Create(ChannelKind.Group, members, coordinator) when
+                List.tryItem index members = Some expected
+                && (coordinator = Some index || (draftHandle state expected).IsSome)
+                ->
+                let next = if coordinator = Some index then None else Some index
+
+                ClientPanels.update
+                    (fun panel ->
+                        { panel with
+                            state = PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, members, next)) })
                     state,
                 []
             | ChannelAction.MemberSource source, ChannelDetail.Add(cid, current) when source <> current.kind ->
@@ -176,14 +231,30 @@ module internal ClientChannelDetails =
                 cid = current.channel_id && state.channels.ContainsKey cid
                 ->
                 openDetail (ChannelDetail.ConfirmDelete cid) [] state, []
+            | ChannelAction.ToggleCoordinator(sid, handle), ChannelDetail.Manage baseline ->
+                let cid = baseline.channel_id
+
+                withMember cid sid handle state (fun snapshot m ->
+                    if snapshot.kind = ChannelKind.Group && m.actor_kind = ChannelActorKind.Session then
+                        if isCoordinator snapshot m then
+                            Some(ChannelRequest.Update(cid, None, None, None, Some None))
+                        elif not m.muted && m.state <> Some SessionRunState.Closed then
+                            Some(ChannelRequest.Update(cid, None, None, None, Some(Some handle)))
+                        else
+                            None
+                    else
+                        None)
             | ChannelAction.RemoveMember(sid, handle), ChannelDetail.Manage baseline ->
-                withMember baseline.channel_id sid handle state (fun _ _ ->
-                    Some(ChannelRequest.RemoveMember(baseline.channel_id, handle)))
+                withMember baseline.channel_id sid handle state (fun snapshot m ->
+                    if isCoordinator snapshot m then
+                        None
+                    else
+                        Some(ChannelRequest.RemoveMember(baseline.channel_id, handle)))
             | ChannelAction.ToggleMuted(sid, handle), ChannelDetail.Manage baseline ->
                 let cid = baseline.channel_id
 
-                withMember cid sid handle state (fun _ m ->
-                    if m.actor_kind = ChannelActorKind.Session then
+                withMember cid sid handle state (fun snapshot m ->
+                    if m.actor_kind = ChannelActorKind.Session && not (isCoordinator snapshot m) then
                         Some(ChannelRequest.SetMuted(cid, handle, not m.muted))
                     else
                         None)

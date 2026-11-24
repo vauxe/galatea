@@ -58,7 +58,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |  STORAGE  (Single Source of Truth, survives host crash or exit)             |
 |   - agent/agent.sqlite (WAL, split R/W conns, schema v6):                   |
 |       sessions, messages, tasks, trigram search index                       |
-|   - agent/channels.sqlite (WAL): channels, members, messages, bindings     |
+|   - agent/channels.sqlite (WAL, v2): channels, members, messages, bindings     |
 |   - agent/sessions/<id>/: attachments, saved results, task output files     |
 +=============================================================================+
 ```
@@ -90,11 +90,11 @@ A **task** represents one tool invocation or child agent, recording its call, pe
 
 ## Collaboration
 
-A profile is a static role template. A root Session owns its model context, work directory, tools, and private child tree. One root can participate in multiple channels while keeping the same context. Direct user input goes to the Session. A channel is a separate append-only timeline shared by a group or a DM pair.
+A profile is a static role template. A root Session owns its model context, work directory, tools, and private child tree. One root can participate in multiple channels while keeping the same context. Direct user input goes to the Session. A channel is a separate append-only timeline shared by a group or a DM pair. A group uses peer routing by default. Assigning one root member as its coordinator makes that Session the frontstage conversation and the channel the backstage timeline. The user controls membership and coordinator assignment.
 
 The App owns the channel database and a member driver for input and state. The native Host handles member cancellation and answers through the same Session controls as private conversations. It admits at most one channel turn per Session at a time and advances that member's cursor after input is queued. Each admission uses the newest unread messages within the input bound. It reports any omitted older unread messages in the input. The Host's isolated input admission defers later private client input while a channel turn is active or waiting for approval.
 
-Wakes are independent of message visibility. Human posts and explicit triggers start a relay. Agent-to-Agent wakes, including those from `channel_send` in other channels, consume the same relay's budget. The App correlates the final assistant reply with the channel that admitted the turn. Reasoning, tool records, child output, and direct replies stay in Session history. A same-channel `channel_send` takes the place of the automatic final reply.
+Wakes are independent of message visibility. Human posts and explicit triggers start a relay. Agent-to-Agent wakes, including those from `channel_send` in other channels, consume the same relay's budget. Pending wakes for the same member, channel, and relay coalesce. The App correlates each final assistant reply with the channel that admitted the turn. Peer and worker turns can publish their final reply automatically, and a same-channel `channel_send` takes its place. Coordinator streams and final replies stay in the private Session. See [Channels](docs/client.md#channels) for the routing and relay rules.
 
 ## Loop
 
@@ -119,7 +119,7 @@ Check budget -> Build context -> Stream and persist assistant turn
                   |
                   +-- user decision needed --> Park until settlement
                   |
-                  +-- all answers available --> Commit paired results and continue
+                  +-- all answers available --> Commit paired results, then continue or yield
 ```
 
 1. New input, a background task notification, or a prompt answer wakes the Session.
@@ -127,7 +127,7 @@ Check budget -> Build context -> Stream and persist assistant turn
 3. The loop checks the token budget and builds a model request from the active branch, frozen Session settings and instructions, and ordered tool specs. It compacts history near the context limit.
 4. The provider streams one turn. Unstarted rate-limit and overload failures retry with bounded backoff.
 5. The host persists the assistant turn before executing anything. It checks each call and runs the admissible calls in batches. Commands and agents admitted for background work may return a handle and publish a later notification.
-6. A suspended turn releases the model loop while its task records remain visible to clients. An interrupt cancels its open prompts and approved calls. Tasks that returned a background handle keep running. A natural root turn can trigger the Stop hook before going idle.
+6. A suspended turn releases the model loop while its task records remain visible to clients. An interrupt cancels its open prompts and approved calls. Tasks that returned a background handle keep running. A tool can request that the Session yield after the host commits all of the turn's tool results. A natural root turn can trigger the Stop hook before going idle.
 
 Child agents are persistent Sessions. By default they inherit the parent's working directory with read-only tools and shell. A parent with write authority can delegate a separately prepared subdirectory and confine local writes to that copy. Child shells use the offline OS policy in both cases. Clients can follow live output and send further input. [Delegation](docs/agent.md#delegation) defines the binding and permission rules.
 
