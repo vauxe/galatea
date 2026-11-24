@@ -48,7 +48,7 @@ This file defines the development workflow for Galatea. See [CONTRIBUTING.md](CO
 - State behavior first, define project terms on first use, and distinguish content digests (byte hashes) from prose summaries. Format actual type and field names as code.
 - Give each contract one owning document and link to it instead of duplicating rules. Check root summaries and links when a contract changes.
 - Keep `README.md`, `docs/configuration.md`, `docs/execution.md`, `docs/avatar.md`, and `SECURITY.md` aligned with running code. Record gaps and qualification boundaries only in `docs/status.md`.
-- Commit English source documents. Optional `*.zh-CN.md` translations stay local and CI ignores them.
+- Commit English source documents and localized README files under `docs/i18n/` (`README.md` and `docs/` remain authoritative). Optional root `*.zh-CN.md` mirrors stay local and CI ignores them.
 - Keep entry points and policy at the repository root and subsystem documentation in `docs/`. Reserve `src/Galatea.App/Instructions.md` for bundled runtime instructions.
 - Add ADRs only for expensive-to-reverse decisions once a repository ADR convention is established.
 

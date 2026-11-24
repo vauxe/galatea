@@ -1,16 +1,31 @@
+<div align="center">
+
 # Galatea
 
-Galatea is a single-user local harness for working with language models through conversations and tools. It persists every conversation and tool result in SQLite for inspection, rewind, fork, and crash recovery.
+A persistent, local AI agent for your terminal.
 
-See [Implementation status](docs/status.md) for current gaps, compatibility limits, and verification boundaries.
+**English** · [简体中文](docs/i18n/README.zh-CN.md) · [日本語](docs/i18n/README.ja.md) · [한국어](docs/i18n/README.ko.md)
+
+[![CI](https://github.com/vauxe/galatea/actions/workflows/ci.yml/badge.svg)](https://github.com/vauxe/galatea/actions/workflows/ci.yml)
+![.NET 10 / F#](https://img.shields.io/badge/.NET%2010-F%23-512BD4?style=flat)
+![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20WSL2%20%7C%20macOS-0969da?style=flat)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2ea44f?style=flat)](LICENSE)
+
+</div>
+
+> [!NOTE]
+> See [Implementation status](docs/status.md) for current gaps, compatibility limits, and verification boundaries.
+
+## Why Galatea
+
+- **Survives closed terminals** — A local background host keeps tasks and subagents running after you close the window. Reattach anytime from one or more terminals with `galatea attach`.
+- **Rewind, fork, and honest recovery** — Every turn and tool output stays local for search, rewind, and branching. Interrupted actions are marked unknown rather than silently replayed.
+- **Hard local boundaries** — Shell commands stay inside an [OS workspace sandbox](docs/execution.md#workspace-write-sandbox) by default, edits outside the workspace [prompt for approval](docs/configuration.md#permissions), and untrusted text can never grant permissions.
+- **Optional 3D avatar** — Load a local PMX model to render an interactive character behind the terminal UI (off by default; see [Terminal avatar](docs/avatar.md)).
 
 ## Quick start
 
-Galatea supports Linux, WSL2, and macOS.
-
-1. Install the .NET SDK version pinned in `global.json`.
-2. On Linux and WSL2, install bubblewrap (for example, `sudo apt install bubblewrap`). On macOS, Galatea uses `/usr/bin/sandbox-exec`.
-3. Restore, build, and launch from the repository root:
+Requires Linux, WSL2, or macOS, the .NET SDK pinned in [global.json](global.json), and `bubblewrap` on Linux/WSL2 (macOS uses `/usr/bin/sandbox-exec`).
 
 ```sh
 dotnet restore galatea.slnx --locked-mode
@@ -18,25 +33,21 @@ dotnet build galatea.slnx --no-restore -v quiet -graphBuild
 dotnet run --project src/Galatea.App --no-build
 ```
 
-The first launch creates an empty `config.json` in the [application data directory](docs/configuration.md#application-data).
-
-4. Open `/config` and choose a provider (`anthropic`, `openai`, `openai-compat`, or `chatgpt`) and model.
-5. Configure provider credentials and restart the host. See [Model providers](docs/configuration.md#model-providers).
-6. Type a message and press Enter.
-
-By default, the agent can read and edit files in the working directory and run commands inside the [OS workspace write sandbox](docs/execution.md#workspace-write-sandbox). Edits outside the workspace or in protected paths prompt for approval; see [permissions](docs/configuration.md#permissions). Shell calls can run immediately in the background, and the final batch of a turn waits up to three seconds before moving a running command to the background.
-
-Press `Ctrl+P` to search commands or `/exit` to leave. Each `GALATEA_HOME` runs one background host over the private `host.sock` Unix socket, keeping conversations and tasks alive after the terminal closes. Run `galatea attach` to reconnect (including from multiple windows) and `galatea stop` to shut down the host; see [commands](docs/configuration.md#commands).
-
-For daily use, see the [terminal client guide](docs/terminal-client.md), [user and workspace instructions](docs/configuration.md#user-and-workspace-instructions), [workspace memory](docs/configuration.md#workspace-memory), and [lifecycle hooks](docs/configuration.md#lifecycle-hooks).
-
-An optional [terminal avatar](docs/avatar.md) renders a local 3D character behind the terminal UI. It is disabled by default and requires user-supplied PMX assets and a compatible GPU.
+1. First launch creates `config.json` in the [application data directory](docs/configuration.md#application-data). Run `/config` to pick a provider (`anthropic`, `openai`, `openai-compat`, or `chatgpt`) and model.
+2. Add credentials and restart the host (run `/stop-host`, then launch again). See [Model providers](docs/configuration.md#model-providers).
+3. Start chatting. Press `Ctrl+P` for commands, `/exit` to detach or quit, or `galatea attach` to reconnect (see [commands](docs/configuration.md#commands)).
 
 ## Documentation
 
-- **Start here**: [configuration and operation](docs/configuration.md), [security](SECURITY.md)
-- **Design**: [architecture](ARCHITECTURE.md), [implementation status](docs/status.md)
-- **Agent**: [agent core](docs/agent.md), [providers](docs/providers.md), [execution](docs/execution.md)
-- **Interface**: [client protocol](docs/client.md), [terminal client](docs/terminal-client.md), [TUI architecture](docs/tui-architecture.md)
-- **Avatar**: [terminal avatar](docs/avatar.md), [avatar architecture](docs/avatar-architecture.md)
-- **Contributing**: [agent workflow and checks](AGENTS.md), [testing](docs/testing.md), [contribution guide](CONTRIBUTING.md)
+| Area | Documents |
+|---|---|
+| **Start here** | [Configuration and operation](docs/configuration.md) · [Security](SECURITY.md) |
+| **Design** | [Architecture](ARCHITECTURE.md) · [Implementation status](docs/status.md) |
+| **Agent** | [Agent core](docs/agent.md) · [Providers](docs/providers.md) · [Execution](docs/execution.md) |
+| **Interface** | [Client protocol](docs/client.md) · [Terminal client](docs/terminal-client.md) · [TUI architecture](docs/tui-architecture.md) |
+| **Avatar** | [Terminal avatar](docs/avatar.md) · [Avatar architecture](docs/avatar-architecture.md) |
+| **Contributing** | [Agent workflow and checks](AGENTS.md) · [Testing](docs/testing.md) · [Contribution guide](CONTRIBUTING.md) |
+
+## License
+
+[MIT](LICENSE)
