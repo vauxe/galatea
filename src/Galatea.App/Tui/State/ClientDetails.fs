@@ -15,9 +15,9 @@ module internal ClientDetails =
         match (conversation state).session with
         | Some _ -> state, []
         | None ->
-            let value = update (conversation state).setup
+            let value: DraftSetup = update (conversation state).setup
 
-            match SessionSetup.validate value with
+            match SessionSetup.validateDetails value.instructions value.profile value.tools with
             | Ok() -> setSetup (fun _ -> value) state |> closePanel
             | Error reason -> notice reason state
 
@@ -35,8 +35,8 @@ module internal ClientDetails =
         let next =
             ClientPanels.openPanel (PanelState.SettingsDetail(detail, settings)) state
 
-        let fields = DetailForms.settingsFields detail settings (conversation state).setup
-        ClientPanels.update (DetailForms.seed fields) next
+        let fields = ConfigForms.seedValues detail settings (conversation state).setup
+        ClientPanels.update (DetailForms.seedValues fields) next
 
     let private openDetail detail (panel: ClientPanel) (state: ClientSnapshot) =
         match detail with
@@ -49,18 +49,18 @@ module internal ClientDetails =
                 let next = openSettings detail None state
 
                 match detail with
-                | SettingsDetail.SessionProfile _ when next.connected -> profile ProfileRequest.List next
+                | SettingsDetail.SessionProfile _ -> listProfiles next
                 | _ -> next, []
         | _ ->
             match panel.settings with
             | Some settings ->
                 match detail with
                 | SettingsDetail.Mount(Some index) when
-                    (DetailForms.mounts settings.config |> List.tryItem index).IsNone
+                    (ConfigForms.mounts settings.config |> List.tryItem index).IsNone
                     ->
                     state, []
                 | SettingsDetail.Hook(group, Some index) when
-                    (DetailForms.hookList group settings.config |> List.tryItem index).IsNone
+                    (ConfigForms.hookList group settings.config |> List.tryItem index).IsNone
                     ->
                     state, []
                 | _ -> openSettings detail (Some settings) state, []
@@ -97,7 +97,7 @@ module internal ClientDetails =
 
         match panel.state with
         | PanelState.SettingsDetail(SettingsDetail.Instructions, _) ->
-            let text = read "instructions"
+            let text = read DetailFieldId.Instructions
 
             submitSetup
                 (fun setup ->
@@ -108,10 +108,10 @@ module internal ClientDetails =
             submitSetup
                 (fun setup ->
                     { setup with
-                        tools = DetailForms.tools read })
+                        tools = DetailForms.tools DetailFieldId.SessionTools read })
                 state
         | PanelState.SettingsDetail(detail, Some settings) ->
-            match DetailForms.sections detail settings.config read with
+            match ConfigForms.sections detail settings.config read with
             | Ok sections -> saveSettings SettingsSaveDestination.Parent settings sections state
             | Error reason -> notice reason state
         | PanelState.ProfileDetail ProfileDetail.New -> saveProfile None panel state
@@ -129,24 +129,24 @@ module internal ClientDetails =
             saveSettings
                 (SettingsSaveDestination.Collection None)
                 settings
-                (DetailForms.providerChanges config (Some name) None)
+                (ConfigForms.providerChanges config (Some name) None)
                 state
         | DetailAction.RemoveMount index, SettingsCollection.Mcp ->
-            let items = DetailForms.mounts config
+            let items = ConfigForms.mounts config
 
             if index >= 0 && index < items.Length then
                 ConfigurationSection.Mcp(Some(List.removeAt index items)) |> save
             else
                 state, []
         | DetailAction.RemoveHook(group, index), SettingsCollection.Hooks expected when group = expected ->
-            let items = DetailForms.hookList group config
+            let items = ConfigForms.hookList group config
 
             if index >= 0 && index < items.Length then
-                items |> List.removeAt index |> DetailForms.hookSection group config |> save
+                items |> List.removeAt index |> ConfigForms.hookSection group config |> save
             else
                 state, []
         | DetailAction.MoveHook(group, index, delta), SettingsCollection.Hooks expected when group = expected ->
-            let items = DetailForms.hookList group config
+            let items = ConfigForms.hookList group config
             let destination = index + delta
 
             if
@@ -158,7 +158,7 @@ module internal ClientDetails =
                 items
                 |> List.removeAt index
                 |> List.insertAt destination items[index]
-                |> DetailForms.hookSection group config
+                |> ConfigForms.hookSection group config
                 |> fun section ->
                     saveSettings
                         (SettingsSaveDestination.Collection(Some(string<int> destination)))
@@ -178,7 +178,7 @@ module internal ClientDetails =
             setSetup
                 (fun setup ->
                     { setup with
-                        permission_mode = Some mode })
+                        permissionMode = Some mode })
                 state,
             []
         | Some _ when
@@ -210,11 +210,11 @@ module internal ClientDetails =
                 setSetup
                     (fun setup ->
                         let raw =
-                            match setup.raw_prompt with
+                            match setup.rawPrompt with
                             | Some false when setup.profile.IsSome -> None
                             | current -> Some(not (defaultArg current false))
 
-                        { setup with raw_prompt = raw })
+                        { setup with rawPrompt = raw })
                     state,
                 []
             | DetailAction.SetSessionProfile name, PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) when
@@ -226,12 +226,12 @@ module internal ClientDetails =
             | _ when panel.request.IsSome -> state, []
             | DetailAction.Save, _ -> save panel state
             | DetailAction.ClearModel, PanelState.SettingsDetail(SettingsDetail.Model classifier, Some settings) ->
-                saveSettings SettingsSaveDestination.Parent settings [ DetailForms.modelSection classifier None ] state
+                saveSettings SettingsSaveDestination.Parent settings [ ConfigForms.modelSection classifier None ] state
             | _, PanelState.SettingsDetail(SettingsDetail.Collection collection, Some settings) ->
                 changeCollection action collection settings state
             | DetailAction.NewProfile, PanelState.Profiles _ ->
                 ClientPanels.openPanel (PanelState.ProfileDetail ProfileDetail.New) state
-                |> ClientPanels.update (DetailForms.seed (DetailForms.profileFields None)),
+                |> ClientPanels.update (DetailForms.seedValues (DetailForms.profileValues None)),
                 []
             | DetailAction.OpenProfile name, PanelState.Profiles names when List.contains name names ->
                 ClientPanels.openPanel (PanelState.ProfileDetail(ProfileDetail.Loading name)) state

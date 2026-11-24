@@ -101,18 +101,23 @@
     <Compile Include="Tui/State/ClientFeedback.fs" />
     <Compile Include="Tui/State/ClientGit.fs" />
     <Compile Include="Tui/State/AvatarInteraction.fs" />
+    <Compile Include="Tui/State/SessionRecords.fs" />
     <Compile Include="Tui/State/ClientModel.fs" />
+    <Compile Include="Tui/State/SettingFields.fs" />
+    <Compile Include="Tui/State/ClientCommands.fs" />
     <Compile Include="Tui/State/ClientConversations.fs" />
     <Compile Include="Tui/State/ClientEditors.fs" />
     <Compile Include="Tui/State/DetailForms.fs" />
+    <Compile Include="Tui/State/ConfigForms.fs" />
     <Compile Include="Tui/State/ClientShell.fs" />
     <Compile Include="Tui/State/ClientRequests.fs" />
     <Compile Include="Tui/State/ClientReads.fs" />
     <Compile Include="Tui/State/ClientState.fs" />
-    <Compile Include="Tui/State/ClientChannels.fs" />
     <Compile Include="Tui/State/ClientDrafts.fs" />
+    <Compile Include="Tui/State/ClientChannels.fs" />
     <Compile Include="Tui/State/ClientManagementReplies.fs" />
     <Compile Include="Tui/State/ClientNotifications.fs" />
+    <Compile Include="Tui/State/ClientRuntimeEvents.fs" />
     <Compile Include="Tui/State/ClientSettingsActions.fs" />
     <Compile Include="Tui/State/ClientPathPicker.fs" />
     <Compile Include="Tui/State/ClientChannelDetails.fs" />
@@ -207,6 +212,7 @@
     <Compile Include="Backend/BackendPresentation.fs" />
     <Compile Include="Backend/ChannelRouting.fs" />
     <Compile Include="Backend/Composition.fs" />
+    <Compile Include="Backend/AgentService.fs" />
     <Compile Include="Backend/AgentBackend.fs" />
 
     <Compile Include="Supervisor.fs" />

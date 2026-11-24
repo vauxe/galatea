@@ -9,7 +9,7 @@ module internal ChannelPanels =
         renderDispatch frame (ClientAction.Channel action)
 
     let private command frame key label action =
-        renderButton frame (PanelButton.Detail key) label (fun () -> dispatch frame action)
+        renderButton frame key label (fun () -> dispatch frame action)
 
     let browser (frame: PanelRenderFrame) (browser: ChannelBrowser) =
         let key =
@@ -37,11 +37,21 @@ module internal ChannelPanels =
           yield
               buttons
                   [ for channel in Option.toList selected do
-                        yield command frame "manage" "Manage" (ChannelAction.Manage channel.channel_id)
-                    yield command frame "new-group" "New group" (ChannelAction.Create ChannelKind.Group)
-                    yield command frame "new-dm" "New DM" (ChannelAction.Create ChannelKind.Dm)
+                        yield command frame PanelButton.ManageChannel "Manage" (ChannelAction.Manage channel.channel_id)
+                    yield
+                        command
+                            frame
+                            (PanelButton.NewChannel ChannelKind.Group)
+                            "New group"
+                            (ChannelAction.Create ChannelKind.Group)
+                    yield
+                        command
+                            frame
+                            (PanelButton.NewChannel ChannelKind.Dm)
+                            "New DM"
+                            (ChannelAction.Create ChannelKind.Dm)
                     for cursor in Option.toList browser.next do
-                        yield command frame "more" "Load more" (ChannelAction.ListMore cursor) ] ]
+                        yield command frame PanelButton.MoreChannels "Load more" (ChannelAction.ListMore cursor) ] ]
 
     let private fieldView frame =
         DetailPanels.fieldView frame (fun _ -> dispatch frame ChannelAction.ChooseDirectory)
@@ -56,25 +66,26 @@ module internal ChannelPanels =
     let private chooseField frame name value =
         renderChangePage frame (PanelAction.SetFieldText(PanelField.Detail name, value))
 
-    let private add frame source (profiles: string list) =
+    let private add frame (source: ChannelAddSource) =
         [ yield
               buttons
                   [ for candidate, label in
                         [ ChannelMemberSource.Human, "Human"
                           ChannelMemberSource.Session, "Session"
                           ChannelMemberSource.Profile, "Profile" ] do
-                        let label = if source = candidate then label + " ✓" else label
+                        let label = if source.kind = candidate then label + " ✓" else label
 
                         yield
                             command
                                 frame
-                                ("source-" + string<ChannelMemberSource> candidate)
+                                (PanelButton.MemberSource candidate)
                                 label
                                 (ChannelAction.MemberSource candidate) ]
 
           match source with
-          | ChannelMemberSource.Session ->
-              let selected = DetailForms.read frame.panel "session"
+          | ChannelAddSource.Session ->
+              let selected =
+                  DetailForms.read frame.panel (DetailFieldId.ChannelMember ChannelMemberField.Session)
 
               yield
                   renderList
@@ -85,22 +96,28 @@ module internal ChannelPanels =
 
                                 session.session,
                                 SessionDisplay.snapshot session + badge,
-                                fun () -> chooseField frame "session" session.session ]
-          | ChannelMemberSource.Profile when not profiles.IsEmpty ->
-              let selected = DetailForms.read frame.panel "profile"
+                                fun () ->
+                                    chooseField
+                                        frame
+                                        (DetailFieldId.ChannelMember ChannelMemberField.Session)
+                                        session.session ]
+          | ChannelAddSource.Profile profiles when not profiles.IsEmpty ->
+              let selected =
+                  DetailForms.read frame.panel (DetailFieldId.ChannelMember ChannelMemberField.Profile)
 
               yield
                   renderList
                       frame
                       [ for name in profiles do
                             let badge = if selected = name then " · ✓" else ""
-                            name, name + badge, fun () -> chooseField frame "profile" name ]
+
+                            name,
+                            name + badge,
+                            fun () -> chooseField frame (DetailFieldId.ChannelMember ChannelMemberField.Profile) name ]
           | _ -> ()
 
-          yield!
-              DetailForms.channelMemberFields source (ClientState.conversation frame.state).workdir
-              |> List.map (fieldView frame)
-          yield command frame "save-member" "Add member" ChannelAction.Save ]
+          yield! DetailForms.channelMemberFields source.kind |> List.map (fieldView frame)
+          yield command frame PanelButton.SaveMember "Add member" ChannelAction.Save ]
 
     let memberText (member_: ChannelMember) =
         "@"
@@ -114,31 +131,31 @@ module internal ChannelPanels =
     let detail (frame: PanelRenderFrame) detail =
         match detail with
         | ChannelDetail.Create(kind, members) ->
-            [ yield! DetailForms.channelFields None |> List.map (fieldView frame)
+            [ yield! DetailForms.channelFields false |> List.map (fieldView frame)
               for index, member_ in List.indexed members do
                   yield
                       command
                           frame
-                          ("remove-draft-" + string<int> index)
+                          (PanelButton.RemoveDraftMember index)
                           ("Remove " + memberLabel member_)
                           (ChannelAction.RemoveDraftMember(index, member_))
               yield
                   buttons
                       [ if ClientChannelDetails.hasRoom kind members.Length then
-                            yield command frame "add-member" "Add member…" ChannelAction.Add
-                        yield command frame "save" "Create channel" ChannelAction.Save ] ]
+                            yield command frame PanelButton.AddMember "Add member…" ChannelAction.Add
+                        yield command frame PanelButton.Save "Create channel" ChannelAction.Save ] ]
         | ChannelDetail.Manage baseline ->
             let cid = baseline.channel_id
 
             [ for channel in frame.state.channels.TryFind cid |> Option.toList do
-                  yield! DetailForms.channelFields (Some channel.snapshot) |> List.map (fieldView frame)
+                  yield! DetailForms.channelFields true |> List.map (fieldView frame)
 
                   yield
                       buttons
-                          [ yield command frame "save" "Save" ChannelAction.Save
-                            yield command frame "open" "Open channel" (ChannelAction.Open cid)
+                          [ yield command frame PanelButton.Save "Save" ChannelAction.Save
+                            yield command frame PanelButton.OpenChannel "Open channel" (ChannelAction.Open cid)
                             if ClientChannelDetails.hasRoom channel.snapshot.kind channel.snapshot.members.Length then
-                                yield command frame "add-member" "Add member…" ChannelAction.Add ]
+                                yield command frame PanelButton.AddMember "Add member…" ChannelAction.Add ]
 
                   for member_ in channel.snapshot.members do
                       let sid, handle = member_.actor_id, member_.handle
@@ -150,28 +167,32 @@ module internal ChannelPanels =
                                     let label = if member_.muted then "Unmute" else "Mute"
 
                                     yield
-                                        command frame ("mute-" + handle) label (ChannelAction.ToggleMuted(sid, handle))
+                                        command
+                                            frame
+                                            (PanelButton.MemberOp(ChannelMemberOperation.Mute, handle))
+                                            label
+                                            (ChannelAction.ToggleMuted(sid, handle))
 
                                     if ClientChannelDetails.canTrigger channel.snapshot member_ then
                                         yield
                                             command
                                                 frame
-                                                ("trigger-" + handle)
+                                                (PanelButton.MemberOp(ChannelMemberOperation.Trigger, handle))
                                                 "Trigger"
                                                 (ChannelAction.TriggerMember(sid, handle))
                                 yield
                                     command
                                         frame
-                                        ("remove-" + handle)
+                                        (PanelButton.MemberOp(ChannelMemberOperation.Remove, handle))
                                         "Remove"
                                         (ChannelAction.RemoveMember(sid, handle)) ]
 
-                  yield command frame "delete" "Delete channel…" (ChannelAction.ConfirmDelete cid)
+                  yield command frame PanelButton.Delete "Delete channel…" (ChannelAction.ConfirmDelete cid)
               if not (frame.state.channels.ContainsKey cid) then
                   yield mutedNote frame "This channel was deleted." ]
-        | ChannelDetail.Add(Some cid, _, _) when not (frame.state.channels.ContainsKey cid) ->
+        | ChannelDetail.Add(Some cid, _) when not (frame.state.channels.ContainsKey cid) ->
             [ mutedNote frame "This channel was deleted." ]
-        | ChannelDetail.Add(_, source, profiles) -> add frame source profiles
+        | ChannelDetail.Add(_, source) -> add frame source
         | ChannelDetail.ConfirmDelete cid ->
             [ match frame.state.channels.TryFind cid with
               | Some channel ->
@@ -184,6 +205,6 @@ module internal ChannelPanels =
 
                   yield
                       buttons
-                          [ renderButton frame (PanelButton.Detail "cancel-delete") "Cancel" (renderClose frame)
-                            command frame "confirm-delete" "Delete channel" ChannelAction.Save ]
+                          [ renderButton frame PanelButton.CancelDelete "Cancel" (renderClose frame)
+                            command frame PanelButton.ConfirmDelete "Delete channel" ChannelAction.Save ]
               | None -> yield mutedNote frame "This channel was deleted." ]

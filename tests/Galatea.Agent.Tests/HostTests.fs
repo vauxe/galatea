@@ -3528,7 +3528,7 @@ let tests =
 
                         Expect.equal
                             (f.host.Delete(missing, false))
-                            (Error "No Session with that ID exists.")
+                            (Error DeleteSessionError.NotFound)
                             "missing Session refusal"
 
                         f.model.Reply(fun _ -> turn "running a tool" [ call "slow" "slow" "{}" ])
@@ -3539,7 +3539,7 @@ let tests =
 
                         Expect.equal
                             (f.host.Delete(root.id, false))
-                            (Error "The Session or a descendant is still open or active. Stop it first or pass --force.")
+                            (Error DeleteSessionError.ActiveSubtree)
                             "open work is preserved"
 
                         Expect.isFalse ended.Task.IsCompleted "refusal leaves the child running"

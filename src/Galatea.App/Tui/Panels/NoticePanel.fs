@@ -16,19 +16,35 @@ module internal NoticePanel =
 
         let content = ClientState.noticeDetails state
 
+        let visible, hidden =
+            state.recoveredDrafts
+            |> List.partition (fun (_, draft) -> ClientDrafts.visibleRecovery draft state)
+
+        let otherSurfaces =
+            hidden
+            |> List.map (fun (_, draft) ->
+                match draft.surface with
+                | ActiveSurface.Channel cid -> "channel " + state.channels[cid].snapshot.title
+                | ActiveSurface.Session _ -> "other chats")
+            |> List.distinct
+
         [ yield (button PanelButton.DismissNotice "Hide notice" (fun () -> dispatch ClientAction.DismissNotice))
 
           yield (display ReaderSlot.Summary "Notice" content)
 
-          for id, recovered in state.recoveredDrafts do
-              if state.activeChannel.IsNone && recovered.target = state.selected then
-                  yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
+          if not otherSurfaces.IsEmpty then
+              yield (mutedNote frame ("Recovered drafts in " + String.concat ", " otherSurfaces + "."))
 
-                  yield (text (sprintf "Delivery: %s" recovered.admission.label))
+          for id, recovered in visible do
+              yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
 
-                  yield
-                      (button (PanelButton.RestoreRecovered id) "Restore to empty composer" (fun () ->
-                          dispatch (ClientAction.RestoreRecovered id)))
+              yield (text (sprintf "Delivery: %s" recovered.admission.label))
+
+              yield
+                  (button (PanelButton.RestoreRecovered id) "Restore to empty composer" (fun () ->
+                      dispatch (ClientAction.RestoreRecovered id)))
+
+              yield (button (PanelButton.CopyRecovered id) "Copy" (fun () -> dispatch (ClientAction.CopyRecovered id)))
 
           for KeyValue(id, pending) in state.pending do
               if

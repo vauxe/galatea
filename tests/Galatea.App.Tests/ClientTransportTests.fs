@@ -565,7 +565,7 @@ let tests =
                                 tasks =
                                   [ { task_id = "task"
                                       name = "probe"
-                                      state = "running"
+                                      state = HostTaskState.Running
                                       elapsed_ms = Some 50L } ] } ] }
 
                     let replies =

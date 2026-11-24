@@ -94,10 +94,35 @@ module internal RequestChecks =
         | _ -> Error(path + " must be text or null.")
 
 
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type HostTaskState =
+    | Pending
+    | Running
+    | WaitingForPermission
+    | WaitingForAnswer
+
+    member this.key =
+        match this with
+        | HostTaskState.Pending -> "pending"
+        | HostTaskState.Running -> "running"
+        | HostTaskState.WaitingForPermission -> "waiting_for_permission"
+        | HostTaskState.WaitingForAnswer -> "waiting_for_answer"
+
+    interface IWireValue<HostTaskState> with
+        member this.key = this.key
+
+        static member parse value =
+            match value with
+            | "pending" -> Ok HostTaskState.Pending
+            | "running" -> Ok HostTaskState.Running
+            | "waiting_for_permission" -> Ok HostTaskState.WaitingForPermission
+            | "waiting_for_answer" -> Ok HostTaskState.WaitingForAnswer
+            | _ -> Error "is not a known HostTaskState."
+
 type HostTaskStatus =
     { task_id: string
       name: string
-      state: string
+      state: HostTaskState
       elapsed_ms: int64 option }
 
 type HostSessionStatus =

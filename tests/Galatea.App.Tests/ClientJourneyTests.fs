@@ -235,13 +235,25 @@ let tests =
 
                             do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
 
-                            do! presentation.WaitForFocusedMetric("profiles:button:new", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:button:detail:new", cancellation)
                             presentation.Push "\r"
-                            do! presentation.WaitForFocusedMetric("profile-detail:entry:name", cancellation)
+
+                            do!
+                                presentation.WaitForFocusedMetric(
+                                    "profile-detail:entry:detail:profile:name",
+                                    cancellation
+                                )
+
                             presentation.Push "reviewer"
-                            do! presentation.TabToMetric("profile-detail:entry:system-prompt", cancellation)
+
+                            do!
+                                presentation.TabToMetric(
+                                    "profile-detail:entry:detail:profile:system-prompt",
+                                    cancellation
+                                )
+
                             presentation.Push "first line\rsecond line"
-                            do! presentation.TabToMetric("profile-detail:button:save", cancellation)
+                            do! presentation.TabToMetric("profile-detail:button:detail:save", cancellation)
                             presentation.Push "\r"
 
                             let! requested = nextUserRequest reader writer cancellation
@@ -259,7 +271,7 @@ let tests =
                                 "plain Enter is a newline in profile prompts"
 
                             do! send writer (Notification.Profile(id, ProfileReply.Saved saved)) cancellation
-                            do! presentation.TabToMetric("profile-detail:button:start", cancellation)
+                            do! presentation.TabToMetric("profile-detail:button:detail:start", cancellation)
                             presentation.Push "\r"
                             do! presentation.WaitForFocusedRegion("composer", cancellation)
                             presentation.Push "hello\r"
@@ -1501,9 +1513,14 @@ let tests =
                             presentation.Push "MCP mounts"
                             do! presentation.TabToMetric("settings:list:settings-fields", cancellation)
                             presentation.Push "\r"
-                            do! presentation.WaitForFocusedMetric("settings-detail:button:add", cancellation)
+                            do! presentation.WaitForFocusedMetric("settings-detail:button:detail:add", cancellation)
                             presentation.Push "\r"
-                            do! presentation.WaitForFocusedMetric("settings-detail:entry:prefix", cancellation)
+
+                            do!
+                                presentation.WaitForFocusedMetric(
+                                    "settings-detail:entry:detail:mount:prefix",
+                                    cancellation
+                                )
                         })
 
                 testCaseTask "moving a hook to the last row never transfers focus to Delete"
@@ -1516,7 +1533,7 @@ let tests =
                                   timeout_ms = None }
 
                             let hooks =
-                                { DetailForms.emptyHooks with
+                                { ConfigForms.emptyHooks with
                                     stop = Some [ hook "first-hook"; hook "middle-hook"; hook "last-hook" ] }
 
                             let defaults = SettingsFixtures.defaults
@@ -1546,7 +1563,7 @@ let tests =
                                 eventually presentation cancellation "the middle hook is selected" (fun () ->
                                     presentation.FocusedListItem = Some "middle-hook")
 
-                            do! presentation.TabToMetric("settings-detail:button:down", cancellation)
+                            do! presentation.TabToMetric("settings-detail:button:detail:down", cancellation)
                             presentation.Push "\r"
                             let! requested = nextUserRequest reader writer cancellation
 
@@ -1583,7 +1600,12 @@ let tests =
                                 "selection follows the moved hook"
 
                             presentation.Push "\r"
-                            do! presentation.WaitForFocusedMetric("settings-detail:entry:command", cancellation)
+
+                            do!
+                                presentation.WaitForFocusedMetric(
+                                    "settings-detail:entry:detail:hook:command",
+                                    cancellation
+                                )
                         })
 
                 testCaseTask "session deletion remains cancellable after filtering out all rows"
@@ -1612,16 +1634,16 @@ let tests =
                                         cancellation
                             | other -> failtestf "Expected Sessions query, got %A" other
 
-                            do! presentation.TabToMetric("sessions:button:delete", cancellation)
+                            do! presentation.TabToMetric("sessions:button:detail:delete", cancellation)
                             presentation.Push "\r"
-                            do! presentation.WaitForFocusedMetric("sessions:button:cancel-delete", cancellation)
+                            do! presentation.WaitForFocusedMetric("sessions:button:detail:cancel-delete", cancellation)
                             do! presentation.TabToMetric("sessions:entry:session-query", cancellation)
                             presentation.Push "no matching sessions"
                             do! presentation.WaitForEditorCursor("no matching sessions".Length, cancellation)
 
-                            do! presentation.TabToMetric("sessions:button:cancel-delete", cancellation)
+                            do! presentation.TabToMetric("sessions:button:detail:cancel-delete", cancellation)
                             presentation.Push "\r"
-                            do! presentation.WaitForNoBounds("sessions:button:confirm-delete", cancellation)
+                            do! presentation.WaitForNoBounds("sessions:button:detail:confirm-delete", cancellation)
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Permanently delete")
@@ -1653,6 +1675,7 @@ let tests =
                                           question =
                                             Some
                                                 { id = "a1/call-approve"
+                                                  kind = QuestionKind.Approval
                                                   text = "Execute external command?"
                                                   options = [ "Deny"; "Approve once" ] }
                                           root = "sess-gate"
@@ -1726,6 +1749,7 @@ let tests =
                                             question =
                                                 Some
                                                     { id = "q-ordinary"
+                                                      kind = QuestionKind.Prompt
                                                       text = "Pick target?"
                                                       options = [ "Alpha"; "Beta" ] } }
 

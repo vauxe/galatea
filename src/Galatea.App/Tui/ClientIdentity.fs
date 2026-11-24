@@ -10,6 +10,42 @@ type ActiveSurface =
         | ActiveSurface.Session key
         | ActiveSurface.Channel key -> key
 
+[<RequireQualifiedAccess>]
+type RuleGroup =
+    | Allow
+    | Ask
+    | Deny
+
+    member this.key =
+        match this with
+        | RuleGroup.Allow -> "allow"
+        | RuleGroup.Ask -> "ask"
+        | RuleGroup.Deny -> "deny"
+
+[<RequireQualifiedAccess>]
+type HookGroup =
+    | PreToolUse
+    | PostToolUse
+    | Stop
+
+    member this.key =
+        match this with
+        | HookGroup.PreToolUse -> "pre_tool_use"
+        | HookGroup.PostToolUse -> "post_tool_use"
+        | HookGroup.Stop -> "stop"
+
+[<RequireQualifiedAccess>]
+type ChannelMemberSource =
+    | Human
+    | Session
+    | Profile
+
+    member this.key =
+        match this with
+        | ChannelMemberSource.Human -> "Human"
+        | ChannelMemberSource.Session -> "Session"
+        | ChannelMemberSource.Profile -> "Profile"
+
 /// Closed page identity. Keys are emitted only for terminal controls and display.
 [<RequireQualifiedAccess>]
 type PanelKind =
@@ -181,6 +217,186 @@ type AdmissionState =
         | AdmissionState.Refused -> "refused"
 
 [<RequireQualifiedAccess>]
+type ProviderField =
+    | Name
+    | Kind
+    | KeyEnvironment
+    | BaseUrl
+    | AuthFile
+
+
+[<RequireQualifiedAccess>]
+type ModelField =
+    | Provider
+    | Model
+    | ReasoningEffort
+    | ContextWindow
+    | MaxTokens
+
+
+[<RequireQualifiedAccess>]
+type MountField =
+    | Prefix
+    | Transport
+    | Required
+    | Command
+    | Arguments
+    | Environment
+    | Url
+    | Auth
+    | AuthEnvironment
+    | TokenFile
+
+
+[<RequireQualifiedAccess>]
+type HookField =
+    | Command
+    | Timeout
+    | Matcher
+
+
+[<RequireQualifiedAccess>]
+type ProfileField =
+    | Name
+    | DisplayName
+    | Provider
+    | Model
+    | ReasoningEffort
+    | PermissionMode
+    | RawPrompt
+    | SystemPrompt
+
+
+[<RequireQualifiedAccess>]
+type ToolSelectionField =
+    | Mode
+    | Names
+
+
+[<RequireQualifiedAccess>]
+type ChannelField =
+    | Title
+    | Ttl
+    | Archived
+
+
+[<RequireQualifiedAccess>]
+type ChannelMemberField =
+    | Handle
+    | Session
+    | Profile
+    | Workdir
+    | Provider
+    | Model
+    | Effort
+
+
+[<RequireQualifiedAccess>]
+type DetailFieldId =
+    | Provider of ProviderField
+    | Model of ModelField
+    | Mount of MountField
+    | Hook of HookField
+    | Profile of ProfileField
+    | ProfileTools of ToolSelectionField
+    | SessionTools of ToolSelectionField
+    | Channel of ChannelField
+    | ChannelMember of ChannelMemberField
+    | PermissionsMode
+    | Rules
+    | ShellPassEnv
+    | Instructions
+
+    member this.key =
+        match this with
+        | DetailFieldId.Provider ProviderField.Name -> "provider:name"
+        | DetailFieldId.Provider ProviderField.Kind -> "provider:kind"
+        | DetailFieldId.Provider ProviderField.KeyEnvironment -> "provider:key-env"
+        | DetailFieldId.Provider ProviderField.BaseUrl -> "provider:base-url"
+        | DetailFieldId.Provider ProviderField.AuthFile -> "provider:auth-file"
+        | DetailFieldId.Model ModelField.Provider -> "model:provider"
+        | DetailFieldId.Model ModelField.Model -> "model:model"
+        | DetailFieldId.Model ModelField.ReasoningEffort -> "model:reasoning-effort"
+        | DetailFieldId.Model ModelField.ContextWindow -> "model:context-window"
+        | DetailFieldId.Model ModelField.MaxTokens -> "model:max-tokens"
+        | DetailFieldId.Mount MountField.Prefix -> "mount:prefix"
+        | DetailFieldId.Mount MountField.Transport -> "mount:transport"
+        | DetailFieldId.Mount MountField.Required -> "mount:required"
+        | DetailFieldId.Mount MountField.Command -> "mount:command"
+        | DetailFieldId.Mount MountField.Arguments -> "mount:args"
+        | DetailFieldId.Mount MountField.Environment -> "mount:env"
+        | DetailFieldId.Mount MountField.Url -> "mount:url"
+        | DetailFieldId.Mount MountField.Auth -> "mount:auth"
+        | DetailFieldId.Mount MountField.AuthEnvironment -> "mount:auth-env"
+        | DetailFieldId.Mount MountField.TokenFile -> "mount:token-file"
+        | DetailFieldId.Hook HookField.Command -> "hook:command"
+        | DetailFieldId.Hook HookField.Timeout -> "hook:timeout"
+        | DetailFieldId.Hook HookField.Matcher -> "hook:matcher"
+        | DetailFieldId.Profile ProfileField.Name -> "profile:name"
+        | DetailFieldId.Profile ProfileField.DisplayName -> "profile:display-name"
+        | DetailFieldId.Profile ProfileField.Provider -> "profile:provider"
+        | DetailFieldId.Profile ProfileField.Model -> "profile:model"
+        | DetailFieldId.Profile ProfileField.ReasoningEffort -> "profile:reasoning-effort"
+        | DetailFieldId.Profile ProfileField.PermissionMode -> "profile:permission-mode"
+        | DetailFieldId.Profile ProfileField.RawPrompt -> "profile:raw-prompt"
+        | DetailFieldId.Profile ProfileField.SystemPrompt -> "profile:system-prompt"
+        | DetailFieldId.Channel ChannelField.Title -> "channel:title"
+        | DetailFieldId.Channel ChannelField.Ttl -> "channel:ttl"
+        | DetailFieldId.Channel ChannelField.Archived -> "channel:archived"
+        | DetailFieldId.ChannelMember ChannelMemberField.Handle -> "channel-member:handle"
+        | DetailFieldId.ChannelMember ChannelMemberField.Session -> "channel-member:session"
+        | DetailFieldId.ChannelMember ChannelMemberField.Profile -> "channel-member:profile"
+        | DetailFieldId.ChannelMember ChannelMemberField.Workdir -> "channel-member:workdir"
+        | DetailFieldId.ChannelMember ChannelMemberField.Provider -> "channel-member:provider"
+        | DetailFieldId.ChannelMember ChannelMemberField.Model -> "channel-member:model"
+        | DetailFieldId.ChannelMember ChannelMemberField.Effort -> "channel-member:effort"
+        | DetailFieldId.ProfileTools field
+        | DetailFieldId.SessionTools field ->
+            let form =
+                match this with
+                | DetailFieldId.ProfileTools _ -> "profile:"
+                | _ -> "session:"
+
+            match field with
+            | ToolSelectionField.Mode -> form + "tools-mode"
+            | ToolSelectionField.Names -> form + "tools"
+        | DetailFieldId.PermissionsMode -> "permissions-mode"
+        | DetailFieldId.Rules -> "rules"
+        | DetailFieldId.ShellPassEnv -> "shell-pass-env"
+        | DetailFieldId.Instructions -> "instructions"
+
+[<RequireQualifiedAccess>]
+type SettingsRowId =
+    | Providers
+    | DefaultModel
+    | ClassifierModel
+    | GlobalPermissionMode
+    | Permissions of RuleGroup
+    | ShellPassEnv
+    | Mcp
+    | Hooks of HookGroup
+    | SessionPermissionMode
+    | SessionProfile
+    | SessionRawPrompt
+    | SessionInstructions
+
+
+    member this.key =
+        match this with
+        | SettingsRowId.Providers -> "providers"
+        | SettingsRowId.DefaultModel -> "default-model"
+        | SettingsRowId.ClassifierModel -> "classifier-model"
+        | SettingsRowId.GlobalPermissionMode -> "global-permission-mode"
+        | SettingsRowId.Permissions group -> "permissions-" + group.key
+        | SettingsRowId.ShellPassEnv -> "shell-pass-env"
+        | SettingsRowId.Mcp -> "mcp"
+        | SettingsRowId.Hooks group -> "hooks-" + group.key
+        | SettingsRowId.SessionPermissionMode -> "session-permission-mode"
+        | SettingsRowId.SessionProfile -> "session-profile"
+        | SettingsRowId.SessionRawPrompt -> "session-raw-prompt"
+        | SettingsRowId.SessionInstructions -> "session-instructions"
+
+[<RequireQualifiedAccess>]
 type PanelField =
     | QuestionAnswer of question: string
     | Default of SettingField
@@ -189,7 +405,8 @@ type PanelField =
     | CapabilityQuery
     | CustomModel
     | SessionTitle
-    | Detail of string
+    | Detail of DetailFieldId
+    | SettingsRow of SettingsRowId
     | ProfileDirectory
     | TokenBudget
 
@@ -208,7 +425,8 @@ type PanelField =
         | PanelField.CapabilityQuery -> "capability-query"
         | PanelField.CustomModel -> "custom-model"
         | PanelField.SessionTitle -> "title"
-        | PanelField.Detail key -> key
+        | PanelField.Detail field -> "detail:" + field.key
+        | PanelField.SettingsRow row -> "settings-row:" + row.key
         | PanelField.ProfileDirectory -> "profile-directory"
         | PanelField.TokenBudget -> "budget"
         | PanelField.Query -> "query"
@@ -246,6 +464,11 @@ type EditorKey =
     | ChannelMessage of channelId: string
     | Shell of conversation: string
     | Panel of conversation: string * field: PanelField
+
+    static member prompt =
+        function
+        | ActiveSurface.Session key -> EditorKey.Message key
+        | ActiveSurface.Channel cid -> EditorKey.ChannelMessage cid
 
     static member composer conversation shell =
         if shell then
@@ -349,8 +572,38 @@ type OmniControl =
         | OmniControl.Card -> "omni:card"
 
 [<RequireQualifiedAccess>]
+type ChannelMemberOperation =
+    | Mute
+    | Trigger
+    | Remove
+
+
+[<RequireQualifiedAccess>]
 type PanelButton =
-    | Detail of string
+    | Save
+    | SaveMember
+    | Cancel
+    | Add
+    | Delete
+    | ConfirmDelete
+    | CancelDelete
+    | ClearModel
+    | BrowseDetail of DetailFieldId
+    | CycleChoice of DetailFieldId
+    | MoveHook of direction: int
+    | NewProfile
+    | StartProfile of chooseDirectory: bool
+    | ManageChannel
+    | NewChannel of Galatea.Protocol.ChannelKind
+    | MoreChannels
+    | AddMember
+    | RemoveDraftMember of index: int
+    | MemberSource of ChannelMemberSource
+    | OpenChannel
+    | MemberOp of ChannelMemberOperation * handle: string
+    | StepWaitingMember of direction: int
+    | OpenMemberSession
+    | CancelMemberTurn
     | Back
     | RefreshMetadata
     | CloseSession
@@ -386,13 +639,52 @@ type PanelButton =
     | LoadPartText of string * int
     | CopyPartText of string * int
     | RestoreRecovered of string
+    | CopyRecovered of string
     | RetryAdmission of string
     | RetryAnswer of string
     | ReconnectAnswer of string
 
     member this.key =
         match this with
-        | PanelButton.Detail key -> key
+        | PanelButton.Save -> "detail:save"
+        | PanelButton.SaveMember -> "detail:save-member"
+        | PanelButton.Cancel -> "detail:cancel"
+        | PanelButton.Add -> "detail:add"
+        | PanelButton.Delete -> "detail:delete"
+        | PanelButton.ConfirmDelete -> "detail:confirm-delete"
+        | PanelButton.CancelDelete -> "detail:cancel-delete"
+        | PanelButton.ClearModel -> "detail:clear"
+        | PanelButton.BrowseDetail field -> "detail:browse:" + field.key
+        | PanelButton.CycleChoice field -> "detail:choice:" + field.key
+        | PanelButton.MoveHook direction -> if direction < 0 then "detail:up" else "detail:down"
+        | PanelButton.NewProfile -> "detail:new"
+        | PanelButton.StartProfile chooseDirectory ->
+            if chooseDirectory then
+                "detail:start-directory"
+            else
+                "detail:start"
+        | PanelButton.ManageChannel -> "detail:manage"
+        | PanelButton.NewChannel kind -> "detail:new-" + kind.key
+        | PanelButton.MoreChannels -> "detail:more"
+        | PanelButton.AddMember -> "detail:add-member"
+        | PanelButton.RemoveDraftMember index -> "detail:remove-draft:" + string<int> index
+        | PanelButton.MemberSource source -> "detail:source:" + source.key
+        | PanelButton.OpenChannel -> "detail:open-channel"
+        | PanelButton.MemberOp(operation, handle) ->
+            let key =
+                match operation with
+                | ChannelMemberOperation.Mute -> "mute"
+                | ChannelMemberOperation.Trigger -> "trigger"
+                | ChannelMemberOperation.Remove -> "remove"
+
+            "detail:member:" + key + ":" + handle
+        | PanelButton.StepWaitingMember direction ->
+            if direction < 0 then
+                "detail:previous-member"
+            else
+                "detail:next-member"
+        | PanelButton.OpenMemberSession -> "detail:open-member-session"
+        | PanelButton.CancelMemberTurn -> "detail:cancel-member-turn"
         | PanelButton.Back -> "back"
         | PanelButton.RefreshMetadata -> "refresh-metadata"
         | PanelButton.CloseSession -> "close-session"
@@ -427,7 +719,8 @@ type PanelButton =
         | PanelButton.Tab(panel) -> "tab:" + panel.key
         | PanelButton.LoadPartText(id, index) -> "load-part-text:" + id + ":" + string<int> index
         | PanelButton.CopyPartText(id, index) -> "copy-part-text:" + id + ":" + string<int> index
-        | PanelButton.RestoreRecovered(id) -> "restore-recovered:" + id
+        | PanelButton.RestoreRecovered id -> "restore-recovered:" + id
+        | PanelButton.CopyRecovered id -> "copy-recovered:" + id
         | PanelButton.RetryAdmission(id) -> "retry-admission:" + id
         | PanelButton.RetryAnswer(id) -> "retry-answer:" + id
         | PanelButton.ReconnectAnswer(id) -> "reconnect-answer:" + id

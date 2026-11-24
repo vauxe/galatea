@@ -29,7 +29,11 @@ module CommandAvailability =
             privatePanel panel
             ->
             Some "Available in a private Session."
-        | ActiveSurface.Channel _, (ClientAction.RestoreRecovered _ | ClientAction.CopyRecovered _) ->
+        | ActiveSurface.Channel _, (ClientAction.RestoreRecovered id | ClientAction.CopyRecovered id) when
+            match state.drafts.TryFind id with
+            | Some(PromptDraft.Recovered { surface = ActiveSurface.Session _ }) -> true
+            | _ -> false
+            ->
             Some "Available in a private Session."
         | ActiveSurface.Channel _, ClientAction.RetryPending id when
             state.pending.TryFind id

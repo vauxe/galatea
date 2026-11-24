@@ -206,16 +206,16 @@ module internal ClientChannels =
                 next, []
         | _ -> state, []
 
-    let private contentLimit = 16 * 1024
-
     let private receiveDelta cid sid handle (text: string) state =
         let append (view: ChannelView) =
             if view.snapshot.members |> List.exists (fun m -> m.actor_id = sid && canStream m) then
                 let previous =
                     view.streams.TryFind sid |> Option.map _.text |> Option.defaultValue ""
 
-                let remaining = contentLimit - Encoding.UTF8.GetByteCount previous
-                let suffix = UnicodeText.prefixUtf8Bytes (int64 remaining) text
+                let remaining =
+                    ChannelLimits.maximumContentBytes - int64 (Encoding.UTF8.GetByteCount previous)
+
+                let suffix = UnicodeText.prefixUtf8Bytes remaining text
 
                 if suffix = "" then
                     view
@@ -310,7 +310,7 @@ module internal ClientChannels =
             let reason =
                 postReason state view
                 |> Option.orElseWith (fun () ->
-                    if Encoding.UTF8.GetByteCount text > contentLimit then
+                    if int64 (Encoding.UTF8.GetByteCount text) > ChannelLimits.maximumContentBytes then
                         Some "Channel messages must be at most 16 KiB of UTF-8."
                     else
                         None)
@@ -321,33 +321,27 @@ module internal ClientChannels =
             | None ->
                 let cid = view.snapshot.channel_id
                 let handle = if (humans view).Length = 1 then None else sender view
-                let next, effects = send cid None (ChannelRequest.Post(cid, handle, text)) state
-                updateEditor (EditorKey.ChannelMessage cid) (fun editor -> editor.Replace "") next, effects
+                let id, next = requestId state
 
-    let private retainDraft target id cid text reason (state: ClientSnapshot) =
-        let owner = FeedbackOwner.ChannelDraft(cid, id)
+                let next, effects =
+                    sendAs
+                        cid
+                        None
+                        RequestContext.Default
+                        (Request.Channel(id, ChannelRequest.Post(cid, handle, text)))
+                        next
 
-        let feedback =
-            ClientFeedback.report owner id target (reason + "\n\n" + text) state.feedback
+                let cleared = editor.Replace ""
 
-        { state with
-            feedback =
-                if state.active = ActiveSurface.Channel cid then
-                    { feedback with
-                        actionOwner = Some owner }
-                else
-                    feedback }
+                next
+                |> ClientEditors.set (EditorKey.ChannelMessage cid) cleared
+                |> ClientDrafts.track
+                    id
+                    (ActiveSurface.Channel cid)
+                    (SubmittedPrompt.Editor(editor, Some cleared.Version)),
+                effects
 
-    let recoverPost id cid text reason (state: ClientSnapshot) =
-        let key = EditorKey.ChannelMessage cid
-
-        if state.channels.ContainsKey cid && (state.interaction.editor key).Length = 0 then
-            updateEditor key (fun editor -> editor.Replace text) state
-        else
-            let target = if state.channels.ContainsKey cid then Some cid else None
-            retainDraft target id cid text reason state
-
-    let fail id request reason state =
+    let fail id request state =
         match request with
         | ChannelRequest.History(cid, _, _) ->
             change
@@ -358,7 +352,7 @@ module internal ClientChannels =
                     else
                         view)
                 state
-        | ChannelRequest.Post(cid, _, text) -> recoverPost id cid text reason state
+        | ChannelRequest.Post _ -> ClientDrafts.recover id AdmissionState.Refused state
         | _ -> state
 
     let disconnected pending (state: ClientSnapshot) =
@@ -375,14 +369,14 @@ module internal ClientChannels =
         (next, pending)
         ||> Map.fold (fun current id pending ->
             match pending.request with
-            | Request.Channel(_, ChannelRequest.Post(cid, _, text)) ->
+            | Request.Channel(_, ChannelRequest.Post(cid, _, _)) ->
                 let reason = "Connection dropped before the channel post was confirmed."
 
                 let next =
                     { current with
                         feedback = ClientFeedback.report (requestOwner pending) id (Some cid) reason current.feedback }
 
-                recoverPost id cid text reason next
+                ClientDrafts.recover id AdmissionState.Unknown next
             | _ -> current)
 
     let private updateLists transform state =
@@ -397,19 +391,23 @@ module internal ClientChannels =
 
     let private delete cid (state: ClientSnapshot) =
         let key = EditorKey.ChannelMessage cid
-        let text = (state.interaction.editor key).Text
+        let editor = state.interaction.editor key
 
         let state =
-            if String.IsNullOrWhiteSpace text then
+            if String.IsNullOrWhiteSpace editor.Text then
                 state
             else
-                retainDraft
-                    None
-                    ("deleted-" + string<int64> state.feedback.sequence)
-                    cid
-                    text
-                    "The channel was deleted. Draft preserved here."
-                    state
+                let id, next = requestId state
+                let reason = "The channel was deleted. Draft preserved in Alerts."
+
+                ClientDrafts.retain
+                    id
+                    (ActiveSurface.Channel cid)
+                    editor
+                    AdmissionState.NotSent
+                    { next with
+                        feedback =
+                            ClientFeedback.report (localOwner cid ClientOperation.Recovery) id None reason next.feedback }
 
         let next =
             { state with
@@ -461,6 +459,18 @@ module internal ClientChannels =
                         actionOwner = Some owner } },
             []
 
+    let closeDeletedDetail cid state =
+        let closeManage state =
+            match state.panel with
+            | Some { state = PanelState.ChannelDetail(ChannelDetail.Manage snapshot) } when snapshot.channel_id = cid ->
+                ClientPanels.pop state
+            | _ -> state
+
+        match state.panel with
+        | Some { state = PanelState.ChannelDetail(ChannelDetail.ConfirmDelete channel) } when channel = cid ->
+            ClientPanels.pop state |> closeManage
+        | _ -> closeManage state
+
     let private reply id response (state: ClientSnapshot) =
         match state.pending.TryFind id with
         | Some pending ->
@@ -501,12 +511,18 @@ module internal ClientChannels =
                     next,
                 []
             | _, ChannelReply.History page -> receiveHistory id page completed
-            | _, ChannelReply.Posted message -> change message.channel_id (mergeMessage message) completed, []
+            | _, ChannelReply.Posted message ->
+                change
+                    message.channel_id
+                    (mergeMessage message)
+                    { completed with
+                        drafts = completed.drafts.Remove id },
+                []
             | _, ChannelReply.Deleted cid ->
                 let finished = delete cid completed
 
-                (if ownsPage && finished.panel.IsSome then
-                     ClientPanels.pop finished
+                (if ownsPage then
+                     closeDeletedDetail cid finished
                  else
                      finished),
                 []
@@ -518,7 +534,7 @@ module internal ClientChannels =
                         request = None
                         notice = None
                         state = PanelState.ChannelDetail(ChannelDetail.Manage snapshot) }
-                    |> DetailForms.seed (DetailForms.channelFields (Some snapshot)))
+                    |> DetailForms.seedValues (DetailForms.channelSeed (Some snapshot)))
                 |> catchUp snapshot.channel_id
             | _, ChannelReply.Created snapshot
             | _, ChannelReply.MemberAdded snapshot
@@ -564,7 +580,13 @@ module internal ClientChannels =
                 applySnapshot snapshot state, []
             else
                 state, []
-        | Notification.ChannelDeleted cid -> delete cid state, []
+        | Notification.ChannelDeleted cid ->
+            let next = delete cid state
+
+            match next.panel with
+            | Some { state = PanelState.ChannelDetail(ChannelDetail.ConfirmDelete channel) } when channel = cid ->
+                closeDeletedDetail cid next, []
+            | _ -> next, []
         | Notification.ChannelMessage(cid, session, _, message) -> receiveMessage cid session message state, []
         | Notification.ChannelDelta(cid, sid, handle, text) -> receiveDelta cid sid handle text state, []
         | _ -> state, []

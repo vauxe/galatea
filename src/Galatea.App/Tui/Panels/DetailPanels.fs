@@ -9,18 +9,15 @@ module internal DetailPanels =
     let private action frame value =
         renderDispatch frame (ClientAction.Detail value)
 
-    let private button frame key label callback =
-        renderButton frame (PanelButton.Detail key) label callback
-
     let private command frame key label value =
-        button frame key label (fun () -> action frame value)
+        renderButton frame key label (fun () -> action frame value)
 
     let private cancel frame =
-        button frame "cancel" "Cancel" (renderClose frame)
+        renderButton frame PanelButton.Cancel "Cancel" (renderClose frame)
 
-    let fieldView frame browse (field: DetailField) =
-        let key = PanelField.Detail field.key
-        let value = DetailForms.read frame.panel field.key
+    let fieldView frame browse (field: DetailFieldSpec) =
+        let key = PanelField.Detail field.id
+        let value = DetailForms.read frame.panel field.id
 
         match field.input with
         | DetailInput.Text -> renderPanelEntry frame field.label key value None
@@ -28,23 +25,29 @@ module internal DetailPanels =
         | DetailInput.Path ->
             Ui.vertical
                 [ renderPanelEntry frame field.label key value None
-                  button frame ("browse-" + field.key) ("Browse " + field.label) (fun () -> browse key) ]
+                  renderButton frame (PanelButton.BrowseDetail field.id) ("Browse " + field.label) (fun () ->
+                      browse key) ]
+        | DetailInput.Choices [] -> mutedNote frame field.label
         | DetailInput.Choices choices ->
             let selected =
                 choices |> List.tryFindIndex (fst >> (=) value) |> Option.defaultValue 0
 
             let _, label = choices[selected]
 
-            button frame field.key (field.label + " · " + label) (fun () ->
+            renderButton frame (PanelButton.CycleChoice field.id) (field.label + " · " + label) (fun () ->
                 let next, _ = choices[(selected + 1) % choices.Length]
                 renderChangePage frame (PanelAction.SetFieldText(key, next)))
 
-    let private form frame fields actions =
+    let private form frame visible (fields: DetailFieldSpec list) actions =
         [ yield!
               fields
-              |> List.filter (DetailForms.visible (DetailForms.read frame.panel))
+              |> List.filter (fun field -> visible field.id)
               |> List.map (fieldView frame (ClientAction.BrowseSetting >> renderDispatch frame))
-          yield buttons ([ command frame "save" "Save" DetailAction.Save; cancel frame ] @ actions) ]
+          yield
+              buttons (
+                  [ command frame PanelButton.Save "Save" DetailAction.Save; cancel frame ]
+                  @ actions
+              ) ]
 
     let private listKey frame =
         { panel = frame.panel.name
@@ -58,27 +61,27 @@ module internal DetailPanels =
             match kind with
             | SettingsCollection.Providers ->
                 SettingsDetail.Provider None,
-                [ for KeyValue(name, provider) in DetailForms.providers config do
+                [ for KeyValue(name, provider) in ConfigForms.providers config do
                       (name, name + " · " + provider.kind, openForm (SettingsDetail.Provider(Some name))),
-                      [ command frame "delete" "Delete" (DetailAction.RemoveProvider name) ] ]
+                      [ command frame PanelButton.Delete "Delete" (DetailAction.RemoveProvider name) ] ]
             | SettingsCollection.Mcp ->
                 SettingsDetail.Mount None,
-                [ for index, mount in DetailForms.mounts config |> List.indexed do
+                [ for index, mount in ConfigForms.mounts config |> List.indexed do
                       let transport = if mount.url.IsSome then "HTTP" else "Stdio"
 
                       (string<int> index, mount.prefix + " · " + transport, openForm (SettingsDetail.Mount(Some index))),
-                      [ command frame "delete" "Delete" (DetailAction.RemoveMount index) ] ]
+                      [ command frame PanelButton.Delete "Delete" (DetailAction.RemoveMount index) ] ]
             | SettingsCollection.Hooks group ->
-                let hooks = DetailForms.hookList group config
+                let hooks = ConfigForms.hookList group config
 
                 SettingsDetail.Hook(group, None),
                 [ for index, hook in List.indexed hooks do
                       (string<int> index, hook.command, openForm (SettingsDetail.Hook(group, Some index))),
                       [ if index > 0 then
-                            command frame "up" "Move up" (DetailAction.MoveHook(group, index, -1))
+                            command frame (PanelButton.MoveHook -1) "Move up" (DetailAction.MoveHook(group, index, -1))
                         if index < hooks.Length - 1 then
-                            command frame "down" "Move down" (DetailAction.MoveHook(group, index, 1))
-                        command frame "delete" "Delete" (DetailAction.RemoveHook(group, index)) ] ]
+                            command frame (PanelButton.MoveHook 1) "Move down" (DetailAction.MoveHook(group, index, 1))
+                        command frame PanelButton.Delete "Delete" (DetailAction.RemoveHook(group, index)) ] ]
 
         let selected =
             frame.panel.listSelections.TryFind key
@@ -88,7 +91,7 @@ module internal DetailPanels =
         [ yield renderList frame (List.map fst rows)
           yield
               buttons (
-                  command frame "add" "Add" (DetailAction.Open add)
+                  command frame PanelButton.Add "Add" (DetailAction.Open add)
                   :: (selected |> Option.map snd |> Option.defaultValue [])
               ) ]
 
@@ -120,10 +123,15 @@ module internal DetailPanels =
         | _ ->
             let actions =
                 match detail with
-                | SettingsDetail.Model _ -> [ command frame "clear" "Clear model" DetailAction.ClearModel ]
+                | SettingsDetail.Model _ ->
+                    [ command frame PanelButton.ClearModel "Clear model" DetailAction.ClearModel ]
                 | _ -> []
 
-            form frame (DetailForms.settingsFields detail settings view.setup) actions
+            form
+                frame
+                (ConfigForms.visible detail (DetailForms.read frame.panel))
+                (ConfigForms.fieldsFor detail)
+                actions
 
     let profiles frame names =
         [ yield
@@ -131,7 +139,7 @@ module internal DetailPanels =
                   frame
                   [ for name in names do
                         name, name, fun () -> action frame (DetailAction.OpenProfile name) ]
-          yield command frame "new" "New profile" DetailAction.NewProfile ]
+          yield command frame PanelButton.NewProfile "New profile" DetailAction.NewProfile ]
 
     let profile frame detail =
         match detail with
@@ -139,19 +147,20 @@ module internal DetailPanels =
         | ProfileDetail.ConfirmDelete name ->
             [ mutedNote frame ("Delete profile " + name + "?")
               buttons
-                  [ command frame "confirm-delete" "Delete profile" DetailAction.DeleteProfile
-                    button frame "cancel-delete" "Cancel" (fun () -> renderDispatch frame ClientAction.Escape) ] ]
+                  [ command frame PanelButton.ConfirmDelete "Delete profile" DetailAction.DeleteProfile
+                    renderButton frame PanelButton.CancelDelete "Cancel" (fun () ->
+                        renderDispatch frame ClientAction.Escape) ] ]
         | (ProfileDetail.New | ProfileDetail.Edit _) ->
             let isNew = detail = ProfileDetail.New
 
-            let fields =
-                DetailForms.profileFields None
-                |> List.filter (fun field -> isNew || field.key <> "name")
-
             let actions =
                 [ if not isNew then
-                      command frame "start" "Start Session" (DetailAction.StartProfile false)
-                      command frame "start-directory" "Choose directory…" (DetailAction.StartProfile true)
-                      command frame "delete" "Delete" DetailAction.ConfirmProfileDelete ]
+                      command frame (PanelButton.StartProfile false) "Start Session" (DetailAction.StartProfile false)
+                      command frame (PanelButton.StartProfile true) "Choose directory…" (DetailAction.StartProfile true)
+                      command frame PanelButton.Delete "Delete" DetailAction.ConfirmProfileDelete ]
 
-            form frame fields actions
+            form
+                frame
+                (DetailForms.toolsVisible DetailFieldId.ProfileTools (DetailForms.read frame.panel))
+                (DetailForms.profileFields isNew)
+                actions

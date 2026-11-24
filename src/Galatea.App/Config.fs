@@ -20,10 +20,6 @@ module internal PermissionModes =
     let toCore mode =
         modes |> List.find (snd >> (=) mode) |> fst
 
-    let tryParse key =
-        modes
-        |> List.tryPick (fun (mode, wire) -> if wire.key = key then Some mode else None)
-
 /// Permission mode and rules for the agent core. Only user and host configuration supply them.
 type PermissionPolicy =
     { mode: Galatea.Agent.PermissionMode
@@ -320,7 +316,7 @@ module Config =
                 match dto |> Option.bind _.mode with
                 | None -> Ok Galatea.Agent.PermissionMode.Auto
                 | Some key ->
-                    match PermissionModes.tryParse key with
+                    match SessionPermissionMode.tryOfKey key |> Option.map PermissionModes.toCore with
                     | Some mode -> Ok mode
                     | None -> fail "$.permissions.mode" "must be auto, ask, or bypass."
 

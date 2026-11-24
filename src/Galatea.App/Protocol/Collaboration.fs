@@ -168,14 +168,16 @@ type ChannelKind =
         | ChannelKind.Group -> "group"
         | ChannelKind.Dm -> "dm"
 
+    static member parse value =
+        match value with
+        | "group" -> Ok ChannelKind.Group
+        | "dm" -> Ok ChannelKind.Dm
+        | _ -> Error "is not a known channel kind."
+
     interface IWireValue<ChannelKind> with
         member this.key = this.key
 
-        static member parse value =
-            match value with
-            | "group" -> Ok ChannelKind.Group
-            | "dm" -> Ok ChannelKind.Dm
-            | _ -> Error "is not a known channel kind."
+        static member parse value = ChannelKind.parse value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ChannelActorKind =
@@ -189,15 +191,17 @@ type ChannelActorKind =
         | ChannelActorKind.Session -> "session"
         | ChannelActorKind.System -> "system"
 
+    static member parse value =
+        match value with
+        | "human" -> Ok ChannelActorKind.Human
+        | "session" -> Ok ChannelActorKind.Session
+        | "system" -> Ok ChannelActorKind.System
+        | _ -> Error "is not a known channel actor kind."
+
     interface IWireValue<ChannelActorKind> with
         member this.key = this.key
 
-        static member parse value =
-            match value with
-            | "human" -> Ok ChannelActorKind.Human
-            | "session" -> Ok ChannelActorKind.Session
-            | "system" -> Ok ChannelActorKind.System
-            | _ -> Error "is not a known channel actor kind."
+        static member parse value = ChannelActorKind.parse value
 
 [<RequireQualifiedAccess>]
 type ChannelMemberSpec =
@@ -606,7 +610,10 @@ module ChannelRequest =
                 { kind = kind
                   id = id
                   operation = "subscribe"
-                  channel_id = HostJson.serializeToElement channel }
+                  channel_id =
+                    channel
+                    |> Option.map HostJson.serializeToElement
+                    |> Option.defaultValue Unchecked.defaultof<JsonElement> }
                 : ChannelWire.Subscribe
             )
 

@@ -1,6 +1,8 @@
 namespace Galatea.Protocol
 
 open System
+open System.Text.Json.Serialization
+open Galatea.App.Common
 
 [<RequireQualifiedAccess>]
 type HostMode =
@@ -21,8 +23,28 @@ type ContextSnapshot =
     { estimated_tokens: int64 option
       window_tokens: int64 }
 
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
+type QuestionKind =
+    | Prompt
+    | Approval
+
+    member this.key =
+        match this with
+        | QuestionKind.Prompt -> "prompt"
+        | QuestionKind.Approval -> "approval"
+
+    interface IWireValue<QuestionKind> with
+        member this.key = this.key
+
+        static member parse value =
+            match value with
+            | "prompt" -> Ok QuestionKind.Prompt
+            | "approval" -> Ok QuestionKind.Approval
+            | _ -> Error "is not a known QuestionKind."
+
 type QuestionSnapshot =
     { id: string
+      kind: QuestionKind
       text: string
       options: string list }
 
@@ -31,10 +53,7 @@ module internal QuestionSnapshot =
     let approveAnswer = "Approve once"
     let alwaysAnswer = "Always allow"
 
-    let isApproval (question: QuestionSnapshot) =
-        question.text.StartsWith("Authorize ", StringComparison.Ordinal)
-        && (question.options = [ denyAnswer; approveAnswer ]
-            || question.options = [ denyAnswer; approveAnswer; alwaysAnswer ])
+    let isApproval (question: QuestionSnapshot) = question.kind = QuestionKind.Approval
 
 /// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
 /// Budgets belong to the root Session; a child charges its root.

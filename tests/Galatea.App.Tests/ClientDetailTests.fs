@@ -126,7 +126,7 @@ let tests =
               let editing =
                   providers
                   |> openDetail (SettingsDetail.Provider(Some "openai"))
-                  |> field "name" "primary"
+                  |> field (DetailFieldId.Provider ProviderField.Name) "primary"
 
               let saving, (id, version, patch) = save editing
               Expect.equal version snapshot.version "uses the version at open"
@@ -137,7 +137,12 @@ let tests =
 
               let refused = refuse id ProblemCode.Refused "The configuration changed." saving
               Expect.equal refused.panel.Value.scope editing.panel.Value.scope "host refusal keeps editing page"
-              Expect.equal (DetailForms.read refused.panel.Value "name") "primary" "host refusal keeps edited fields"
+
+              Expect.equal
+                  (DetailForms.read refused.panel.Value (DetailFieldId.Provider ProviderField.Name))
+                  "primary"
+                  "host refusal keeps edited fields"
+
               Expect.equal refused.panel.Value.notice (Some "The configuration changed.") "host error is inline"
 
               let updated, _ = receive (Notification.Settings(id, renamed)) saving
@@ -151,10 +156,10 @@ let tests =
                   updated
                   |> openDetail (SettingsDetail.Provider None)
                   |> fields
-                      [ "name", "subscriber"
-                        "kind", "chatgpt"
-                        "key-env", "DISCARDED"
-                        "auth-file", "/work/auth.json" ]
+                      [ (DetailFieldId.Provider ProviderField.Name), "subscriber"
+                        (DetailFieldId.Provider ProviderField.Kind), "chatgpt"
+                        (DetailFieldId.Provider ProviderField.KeyEnvironment), "DISCARDED"
+                        (DetailFieldId.Provider ProviderField.AuthFile), "/work/auth.json" ]
 
               let saving, (id, _, patch) = save adding
               let added = snapshotWith patch renamed
@@ -189,16 +194,18 @@ let tests =
                       config example
                       |> openDetail (SettingsDetail.Model classifier)
                       |> fields
-                          [ "provider", "openai"
-                            "model", "review"
-                            "reasoning-effort", "high"
-                            "context-window", "4096"
-                            "max-tokens", "4096" ]
+                          [ (DetailFieldId.Model ModelField.Provider), "openai"
+                            (DetailFieldId.Model ModelField.Model), "review"
+                            (DetailFieldId.Model ModelField.ReasoningEffort), "high"
+                            (DetailFieldId.Model ModelField.ContextWindow), "4096"
+                            (DetailFieldId.Model ModelField.MaxTokens), "4096" ]
 
                   let invalid, effects = detail DetailAction.Save editing
                   Expect.isEmpty effects "invalid context sends no request"
                   Expect.isSome invalid.panel.Value.notice "validation is inline"
-                  let _, (_, _, patch) = invalid |> field "max-tokens" "1024" |> save
+
+                  let _, (_, _, patch) =
+                      invalid |> field (DetailFieldId.Model ModelField.MaxTokens) "1024" |> save
 
                   let section =
                       if classifier then
@@ -225,7 +232,11 @@ let tests =
                   for window, tokens, expectedWindow, expectedTokens in
                       [ "", "200000", None, Some 200_000L; "4096", "", Some 4096L, None ] do
                       let _, (_, _, patch) =
-                          editing |> fields [ "context-window", window; "max-tokens", tokens ] |> save
+                          editing
+                          |> fields
+                              [ (DetailFieldId.Model ModelField.ContextWindow), window
+                                (DetailFieldId.Model ModelField.MaxTokens), tokens ]
+                          |> save
 
                       Expect.equal
                           patch
@@ -242,7 +253,7 @@ let tests =
           testCase "permissions and shell preserve other settings and submit line lists"
           <| fun () ->
               let initial =
-                  { DetailForms.emptyPermissions with
+                  { ConfigForms.emptyPermissions with
                       mode = Some "ask"
                       deny = Some [ "shell(rm *)" ] }
 
@@ -257,7 +268,7 @@ let tests =
               let _, (_, _, mode) =
                   settings
                   |> openDetail SettingsDetail.PermissionsMode
-                  |> field "permission-mode" "bypass"
+                  |> field DetailFieldId.PermissionsMode "bypass"
                   |> save
 
               Expect.equal
@@ -269,18 +280,18 @@ let tests =
                   let _, (_, _, patch) =
                       settings
                       |> openDetail (SettingsDetail.Rules group)
-                      |> field "rules" "read(/work/*)\r\n\r\nshell(git status)"
+                      |> field DetailFieldId.Rules "read(/work/*)\r\n\r\nshell(git status)"
                       |> save
 
                   let expected =
-                      DetailForms.setRules group (Some [ "read(/work/*)"; "shell(git status)" ]) initial
+                      ConfigForms.setRules group (Some [ "read(/work/*)"; "shell(git status)" ]) initial
 
                   Expect.equal patch [ ConfigurationSection.Permissions(Some expected) ] "writes one rules group"
 
               let _, (_, _, patch) =
                   settings
                   |> openDetail SettingsDetail.Shell
-                  |> field "pass-env" "ONE\nTWO"
+                  |> field DetailFieldId.ShellPassEnv "ONE\nTWO"
                   |> save
 
               Expect.equal
@@ -297,11 +308,11 @@ let tests =
                   collection
                   |> openDetail (SettingsDetail.Mount None)
                   |> fields
-                      [ "prefix", "local"
-                        "command", "/work/server"
-                        "args", "--flag\n\"\"\n\"two\\nlines\""
-                        "env", "SERVER_KEY"
-                        "url", "https://ignored.test" ]
+                      [ (DetailFieldId.Mount MountField.Prefix), "local"
+                        (DetailFieldId.Mount MountField.Command), "/work/server"
+                        (DetailFieldId.Mount MountField.Arguments), "--flag\n\"\"\n\"two\\nlines\""
+                        (DetailFieldId.Mount MountField.Environment), "SERVER_KEY"
+                        (DetailFieldId.Mount MountField.Url), "https://ignored.test" ]
 
               let saving, (id, _, patch) = save stdio
               let snapshot = snapshotWith patch example
@@ -332,12 +343,12 @@ let tests =
                       collection
                       |> openDetail (SettingsDetail.Mount(Some 0))
                       |> fields
-                          [ "transport", "http"
-                            "url", "https://example.test/mcp"
-                            "auth", kind
-                            "auth-env", "TOKEN"
-                            "token-file", "/work/token"
-                            "required", "true" ]
+                          [ (DetailFieldId.Mount MountField.Transport), "http"
+                            (DetailFieldId.Mount MountField.Url), "https://example.test/mcp"
+                            (DetailFieldId.Mount MountField.Auth), kind
+                            (DetailFieldId.Mount MountField.AuthEnvironment), "TOKEN"
+                            (DetailFieldId.Mount MountField.TokenFile), "/work/token"
+                            (DetailFieldId.Mount MountField.Required), "true" ]
                       |> save
 
                   let mount = (snapshotWith patch snapshot).config.mcp.Value |> List.exactlyOne
@@ -365,7 +376,7 @@ let tests =
                         matcher = None
                         timeout_ms = None }
 
-                  let value = DetailForms.setHooks group (Some [ first ]) DetailForms.emptyHooks
+                  let value = ConfigForms.setHooks group (Some [ first ]) ConfigForms.emptyHooks
 
                   let snapshot =
                       { example with
@@ -380,13 +391,16 @@ let tests =
                   let creating = collection |> openDetail (SettingsDetail.Hook(group, None))
 
                   Expect.equal
-                      (creating.panel.Value.editors.ContainsKey(PanelField.Detail "matcher"))
+                      (creating.panel.Value.editors.ContainsKey(PanelField.Detail(DetailFieldId.Hook HookField.Matcher)))
                       (group <> HookGroup.Stop)
                       "stop form omits matcher"
 
                   let saving, (id, _, patch) =
                       creating
-                      |> fields [ "command", "second"; "matcher", "edit*"; "timeout", "5000" ]
+                      |> fields
+                          [ (DetailFieldId.Hook HookField.Command), "second"
+                            (DetailFieldId.Hook HookField.Matcher), "edit*"
+                            (DetailFieldId.Hook HookField.Timeout), "5000" ]
                       |> save
 
                   let second =
@@ -397,7 +411,7 @@ let tests =
                   let updated = snapshotWith patch snapshot
 
                   Expect.equal
-                      (DetailForms.hookList group updated.config)
+                      (ConfigForms.hookList group updated.config)
                       [ first; second ]
                       "append maintains order and matcher rules"
 
@@ -406,11 +420,11 @@ let tests =
                   let _, (_, _, patch) =
                       collection
                       |> openDetail (SettingsDetail.Hook(group, Some 0))
-                      |> field "command" "edited"
+                      |> field (DetailFieldId.Hook HookField.Command) "edited"
                       |> save
 
                   Expect.equal
-                      (DetailForms.hookList group (snapshotWith patch updated).config)
+                      (ConfigForms.hookList group (snapshotWith patch updated).config)
                       [ { first with command = "edited" }; second ]
                       "editing preserves index"
 
@@ -418,7 +432,7 @@ let tests =
                   let _, _, patch = settingsUpdate effects
 
                   Expect.equal
-                      (DetailForms.hookList group (snapshotWith patch updated).config)
+                      (ConfigForms.hookList group (snapshotWith patch updated).config)
                       [ second; first ]
                       "reorder on the host"
 
@@ -426,7 +440,7 @@ let tests =
                   let _, _, patch = settingsUpdate effects
 
                   Expect.equal
-                      (DetailForms.hookList group (snapshotWith patch updated).config)
+                      (ConfigForms.hookList group (snapshotWith patch updated).config)
                       [ second ]
                       "delete leaves the other entries"
 
@@ -451,7 +465,7 @@ let tests =
               let snapshot =
                   snapshotWith
                       [ ConfigurationSection.Mcp(Some [ mount ])
-                        DetailForms.hookSection group example.config [ hook ] ]
+                        ConfigForms.hookSection group example.config [ hook ] ]
                       example
 
               let settings = config snapshot
@@ -483,12 +497,12 @@ let tests =
                       [ mountForm, SettingsDetail.Mount None
                         hookForm, SettingsDetail.Hook(group, None) ] do
                       let fields target =
-                          DetailForms.settingsFields target (Some snapshot) SessionSetup.empty
+                          ConfigForms.seedValues target (Some snapshot) DraftSetup.empty
 
                       Expect.equal (fields stale) (fields newItem) "a missing item safely falls back to unseeded fields"
 
                   Expect.equal
-                      (DetailForms.replace (Some index) "edited" [ "original" ])
+                      (ConfigForms.replace (Some index) "edited" [ "original" ])
                       [ "original" ]
                       "stale edits preserve the list"
 
@@ -517,7 +531,7 @@ let tests =
                     matcher = None }
 
               let updated =
-                  snapshotWith [ DetailForms.hookSection group example.config [ hook ] ] example
+                  snapshotWith [ ConfigForms.hookSection group example.config [ hook ] ] example
 
               let refreshed, _ = receive (Notification.Settings(id, updated)) reconnecting
               Expect.equal refreshed.panel.Value.settings (Some updated) "the active collection shows the refresh"
@@ -525,7 +539,7 @@ let tests =
               let _, effects = detail (DetailAction.RemoveHook(group, 0)) refreshed
               let _, version, patch = settingsUpdate effects
               Expect.equal version updated.version "the edit uses the refreshed version"
-              Expect.equal patch [ DetailForms.hookSection group updated.config [] ] "the edit uses the refreshed list"
+              Expect.equal patch [ ConfigForms.hookSection group updated.config [] ] "the edit uses the refreshed list"
 
           testCase "first message carries the full draft setup and validates instruction bytes"
           <| fun () ->
@@ -552,7 +566,7 @@ let tests =
 
               let refused, effects =
                   editing
-                  |> field "instructions" (String.replicate 23000 "界")
+                  |> field DetailFieldId.Instructions (String.replicate 23000 "界")
                   |> detail DetailAction.Save
 
               Expect.isEmpty effects "oversize text never reaches the host"
@@ -561,10 +575,14 @@ let tests =
               let instructions = "First line\n第二行"
 
               let ready, _ =
-                  refused |> field "instructions" instructions |> detail DetailAction.Save
+                  refused
+                  |> field DetailFieldId.Instructions instructions
+                  |> detail DetailAction.Save
 
               let tools =
-                  ready |> openDetail SettingsDetail.SessionTools |> field "tools-mode" "list"
+                  ready
+                  |> openDetail SettingsDetail.SessionTools
+                  |> field (DetailFieldId.SessionTools ToolSelectionField.Mode) "list"
 
               let chat, _ = detail DetailAction.Save tools
               Expect.equal (ClientState.conversation chat).setup.tools (Some []) "empty whitelist is explicit"
@@ -572,7 +590,7 @@ let tests =
               let ready, _ =
                   chat
                   |> openDetail SettingsDetail.SessionTools
-                  |> field "tools" "probe\nrun"
+                  |> field (DetailFieldId.SessionTools ToolSelectionField.Names) "probe\nrun"
                   |> detail DetailAction.Save
 
               let _, effects =
@@ -617,7 +635,7 @@ let tests =
                           Expect.isEmpty effects "a draft choice is local"
 
                           Expect.equal
-                              (ClientState.conversation next).setup.raw_prompt
+                              (ClientState.conversation next).setup.rawPrompt
                               raw
                               "raw prompt cycles through the applicable choices"
 
@@ -659,7 +677,7 @@ let tests =
                   ClientState.create "/work" "root" |> receive (Notification.Session saved)
 
               let settings =
-                  ClientPanels.openPanel (PanelState.create PanelKind.Settings) settings
+                  ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get)) settings
 
               let _, effects =
                   detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) settings
@@ -694,7 +712,8 @@ let tests =
               let _, effects = act ClientAction.CyclePermissionMode closed
               Expect.isEmpty (sent effects) "closed Session cycling sends no binding"
 
-              let settings = ClientPanels.openPanel (PanelState.create PanelKind.Settings) closed
+              let settings =
+                  ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get)) closed
 
               let _, effects =
                   detail (DetailAction.SetSessionPermission SessionPermissionMode.Bypass) settings
@@ -770,8 +789,7 @@ let tests =
               let deleting, effects = detail DetailAction.DeleteSession confirming
               let id = sent effects |> List.exactlyOne |> Request.id
 
-              let failed =
-                  refuse id ProblemCode.Refused "The Session or a descendant is still open or active." deleting
+              let failed = refuse id ProblemCode.ActiveSubtree "Force is required." deleting
 
               Expect.isNonEmpty failed.feedback.conditions "the original refusal is visible"
               let deleting, effects = detail DetailAction.DeleteSession failed
@@ -820,10 +838,18 @@ let tests =
                   | [ Request.DeleteSession(id, "root", false) ] -> id
                   | actual -> failtestf "Expected non-forced deletion, got %A" actual
 
+              let unrelated =
+                  refuse id ProblemCode.Refused "The Session or a descendant is still open or active." deleting
+
+              Expect.equal
+                  unrelated.panel.Value.sessions.Value.deletion
+                  confirming.panel.Value.sessions.Value.deletion
+                  "English prose cannot change the confirmation kind"
+
               let retry =
                   refuse
                       id
-                      ProblemCode.Refused
+                      ProblemCode.ActiveSubtree
                       "The Session or a descendant is still open or active. Stop it first or pass --force."
                       deleting
 

@@ -7,6 +7,11 @@ open Galatea.Protocol
 open PanelControls
 
 module internal QuestionPanel =
+    type private Target =
+        | SessionQuestion of session: string * QuestionSnapshot
+        | ChannelQuestion of session: string * handle: string * QuestionSnapshot
+
+
     let view (frame: PanelRenderFrame) (question: QuestionSnapshot option) =
         let state = frame.state
         let dispatch = renderDispatch frame
@@ -16,10 +21,10 @@ module internal QuestionPanel =
             match state.active with
             | ActiveSurface.Channel _ ->
                 channelQuestion
-                |> Option.map (fun (sid, handle, value) -> sid, Some handle, value)
+                |> Option.map (fun (sid, handle, value) -> ChannelQuestion(sid, handle, value))
             | ActiveSurface.Session _ ->
                 (ClientState.conversation state).session
-                |> Option.bind (fun sid -> question |> Option.map (fun value -> sid, None, value))
+                |> Option.bind (fun sid -> question |> Option.map (fun value -> SessionQuestion(sid, value)))
 
         let button = renderButton frame
         let listNamed = renderListNamed frame
@@ -27,7 +32,11 @@ module internal QuestionPanel =
 
         let pending = ClientState.pendingAnswers state
         let waiting = ClientChannels.questions state
-        let pendingDisplay = if channelQuestion.IsSome then [] else pending
+
+        let pendingDisplay =
+            match state.active with
+            | ActiveSurface.Channel _ -> []
+            | ActiveSurface.Session _ -> pending
 
         [ for id, _, question, answer in pendingDisplay do
               yield
@@ -44,32 +53,36 @@ module internal QuestionPanel =
                        button (PanelButton.ReconnectAnswer id) "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
 
           match target with
-          | Some(session, handle, question) ->
-              let active =
-                  handle.IsSome
-                  || (ClientState.selectedSession state
-                      |> Option.bind _.question
-                      |> Option.exists (fun current -> current.id = question.id))
+          | Some target ->
+              let session, question, active, approvalCall, channelHandle =
+                  match target with
+                  | ChannelQuestion(session, handle, question) -> session, question, true, None, Some handle
+                  | SessionQuestion(session, question) ->
+                      let active =
+                          ClientState.selectedSession state
+                          |> Option.bind _.question
+                          |> Option.exists (fun current -> current.id = question.id)
 
-              let approvalCall =
-                  if handle.IsSome then
-                      None
-                  else
-                      ClientState.userApprovalCall question.id state
+                      let call =
+                          if QuestionSnapshot.isApproval question then
+                              ClientState.userApprovalCall question.id state
+                          else
+                              None
 
-              let approval =
-                  approvalCall.IsSome || (handle.IsSome && QuestionSnapshot.isApproval question)
+                      session, question, active, call, None
 
-              for name in Option.toList handle do
+              let approval = QuestionSnapshot.isApproval question
+
+              for name in Option.toList channelHandle do
                   if waiting.Length > 1 then
                       let index = waiting |> List.findIndex (fun (sid, _, _) -> sid = session)
 
                       yield
                           buttons
-                              [ button (PanelButton.Detail "previous-member") "‹" (fun () ->
+                              [ button (PanelButton.StepWaitingMember -1) "‹" (fun () ->
                                     dispatch (ClientAction.ChannelQuestion -1))
                                 text (sprintf "%d/%d" (index + 1) waiting.Length)
-                                button (PanelButton.Detail "next-member") "›" (fun () ->
+                                button (PanelButton.StepWaitingMember 1) "›" (fun () ->
                                     dispatch (ClientAction.ChannelQuestion 1)) ]
 
                   let label =
@@ -79,9 +92,9 @@ module internal QuestionPanel =
 
                   yield
                       buttons
-                          [ button (PanelButton.Detail "open-member-session") ("Open @" + name + " Session") (fun () ->
+                          [ button PanelButton.OpenMemberSession ("Open @" + name + " Session") (fun () ->
                                 dispatch (ClientAction.OpenChannelSession session))
-                            button (PanelButton.Detail "cancel-member-turn") "Cancel turn" (fun () ->
+                            button PanelButton.CancelMemberTurn "Cancel turn" (fun () ->
                                 dispatch (ClientAction.CancelChannelMember session)) ]
 
               let choices =
@@ -193,7 +206,7 @@ module internal QuestionPanel =
                       renderEntryAccept answerFrame "Your answer" field (renderDraftFor answerFrame field) submitAnswer
 
                   yield entryElement
-          | None when pending.IsEmpty ->
+          | None when pendingDisplay.IsEmpty ->
               yield
                   (text (
                       if state.activeChannel.IsSome then

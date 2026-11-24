@@ -111,6 +111,7 @@ module ClientBottomPane =
                   hint KeyActionId.PromptHistory "history" ]
 
         match state.notice, activeProblem, sendRestriction with
+        | _ when state.interaction.exiting && state.feedback.transient.IsSome -> fit None [ state.feedback.transient ]
         | _ when state.interaction.backtrackPrimed && ClientState.canBacktrack state ->
             fit None [ Some "Esc Esc rewind" ]
         | Some _, Some problemText, _ ->

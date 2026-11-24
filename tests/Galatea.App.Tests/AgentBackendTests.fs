@@ -905,17 +905,17 @@ let private e2eTests =
                       | other -> failtestf "Expected settings snapshot, got %A" other
 
                       Expect.isEmpty (detail (DetailAction.Open SettingsDetail.Shell)) "shell form opens locally"
-                      field "pass-env" "VALID_NAME\ninvalid-name"
+                      field DetailFieldId.ShellPassEnv "VALID_NAME\ninvalid-name"
                       let! rejected = detail DetailAction.Save |> roundTrip
                       let error = problemOf rejected
                       Expect.equal state.panel.Value.notice (Some error) "host validator error remains inline"
 
                       Expect.equal
-                          (DetailForms.read state.panel.Value "pass-env")
+                          (DetailForms.read state.panel.Value DetailFieldId.ShellPassEnv)
                           "VALID_NAME\ninvalid-name"
                           "host error preserves edit"
 
-                      field "pass-env" "VALID_NAME"
+                      field DetailFieldId.ShellPassEnv "VALID_NAME"
                       let! saved = detail DetailAction.Save |> roundTrip
 
                       match saved with
@@ -935,7 +935,7 @@ let private e2eTests =
                       | other -> failtestf "Expected empty profiles, got %A" other
 
                       Expect.isEmpty (detail DetailAction.NewProfile) "new form opens locally"
-                      field "name" "Invalid Name"
+                      field (DetailFieldId.Profile ProfileField.Name) "Invalid Name"
                       Expect.isEmpty (detail DetailAction.Save) "invalid name is rejected before sending"
 
                       Expect.stringContains
@@ -943,12 +943,12 @@ let private e2eTests =
                           "lowercase ASCII"
                           "inline validation explains the name rule"
 
-                      field "name" "reviewer"
-                      field "display-name" "Reviewer"
-                      field "system-prompt" "One line\nAnother line"
-                      field "tools-mode" "list"
-                      field "permission-mode" "ask"
-                      field "raw-prompt" "true"
+                      field (DetailFieldId.Profile ProfileField.Name) "reviewer"
+                      field (DetailFieldId.Profile ProfileField.DisplayName) "Reviewer"
+                      field (DetailFieldId.Profile ProfileField.SystemPrompt) "One line\nAnother line"
+                      field (DetailFieldId.ProfileTools ToolSelectionField.Mode) "list"
+                      field (DetailFieldId.Profile ProfileField.PermissionMode) "ask"
+                      field (DetailFieldId.Profile ProfileField.RawPrompt) "true"
                       let! saved = detail DetailAction.Save |> roundTrip
 
                       let profile =
@@ -971,7 +971,7 @@ let private e2eTests =
                           Expect.equal existing profile "Get reloads the saved profile"
                       | other -> failtestf "Expected profile Get, got %A" other
 
-                      field "display-name" "Updated Reviewer"
+                      field (DetailFieldId.Profile ProfileField.DisplayName) "Updated Reviewer"
                       let! _ = detail DetailAction.Save |> roundTrip
                       let! _ = detail (DetailAction.StartProfile false) |> roundTrip
                       Expect.isNone state.panel "Start Session returns to the composer"
@@ -2837,7 +2837,9 @@ let private summaryTests =
                           ignore
                       )
 
-                  let askArguments = """{"question":"Which colour?","options":["Blue","Green"]}"""
+                  let askArguments =
+                      """{"question":"Authorize this suggestion?","options":["Deny","Approve once"]}"""
+
                   addTask permission "probe" "file" (TaskState.Done(Outcome.Returned []))
                   addTask permission "run" "make" (TaskState.WaitingForPermission directory)
                   addTask permission "ask_user" askArguments TaskState.WaitingForAnswer
@@ -2922,8 +2924,18 @@ let private summaryTests =
 
                   Expect.equal
                       (row ask).snapshot.question.Value.options
-                      [ "Blue"; "Green" ]
+                      [ "Deny"; "Approve once" ]
                       "ask_user choices survive projection"
+
+                  Expect.equal
+                      (row ask).snapshot.question.Value.kind
+                      QuestionKind.Prompt
+                      "approval-like ask_user text stays a prompt"
+
+                  Expect.equal
+                      (row permission).snapshot.question.Value.kind
+                      QuestionKind.Approval
+                      "permission task projects as approval"
 
                   Expect.equal (row running).priority 1L "running work follows prompts"
                   Expect.isTrue (row closed).closed "closed Sessions remain listed") ]
@@ -3476,7 +3488,7 @@ let private hostStatusTests =
                                   Expect.equal child.state SessionRunState.Running "the child is active"
                                   Expect.equal task.name "probe" "running task name"
                                   Expect.isNonEmpty task.task_id "running task ID"
-                                  Expect.equal task.state "running" "unfinished task state"
+                                  Expect.equal task.state HostTaskState.Running "unfinished task state"
 
                                   Expect.isTrue
                                       (task.elapsed_ms |> Option.exists (fun elapsed -> elapsed >= 0L))
@@ -3488,6 +3500,14 @@ let private hostStatusTests =
                                       (problemOf refusal)
                                       "still open or active"
                                       "open subtree refusal"
+
+                                  match refusal with
+                                  | Notification.Problem problem ->
+                                      Expect.equal
+                                          problem.code
+                                          ProblemCode.ActiveSubtree
+                                          "typed refusal requires force"
+                                  | other -> failtestf "Expected active-subtree refusal, got %A" other
 
                                   Expect.isFalse stopped.Task.IsCompleted "refusal preserves the running task"
 

@@ -29,14 +29,50 @@ module internal SettingsPanel =
             "HTTPS address for the provider. Leave blank for its default."
         | Some(PanelField.Avatar AvatarSettingField.Model) -> "Choose a PMX model or clear it to turn off the avatar."
         | Some(PanelField.Avatar AvatarSettingField.Display) -> "Choose how your terminal draws the avatar."
-        | _ -> "Select a setting to edit it."
+        | Some(PanelField.SettingsRow SettingsRowId.Providers) -> "Manage named model providers and their credentials."
+        | Some(PanelField.SettingsRow SettingsRowId.DefaultModel) -> "Set the model and token limits for new chats."
+        | Some(PanelField.SettingsRow SettingsRowId.ClassifierModel) ->
+            "Choose the model that reviews tool permissions in Auto mode."
+        | Some(PanelField.SettingsRow SettingsRowId.GlobalPermissionMode) -> "Set the permission mode for new chats."
+        | Some(PanelField.SettingsRow(SettingsRowId.Permissions group)) ->
+            "Manage tool permission rules in the " + group.key + " group."
+        | Some(PanelField.SettingsRow SettingsRowId.ShellPassEnv) ->
+            "Choose which environment variables the shell can inherit."
+        | Some(PanelField.SettingsRow SettingsRowId.Mcp) -> "Manage MCP tool servers. Changes apply after host restart."
+        | Some(PanelField.SettingsRow(SettingsRowId.Hooks group)) ->
+            "Manage commands that run at the " + group.key + " event."
+        | Some(PanelField.SettingsRow SettingsRowId.SessionPermissionMode) ->
+            "Choose how tools are approved in this chat."
+        | Some(PanelField.SettingsRow SettingsRowId.SessionProfile) ->
+            if hasSession then
+                "Profile used to create this chat."
+            else
+                "Choose a profile for the new chat."
+        | Some(PanelField.SettingsRow SettingsRowId.SessionRawPrompt) ->
+            if hasSession then
+                "Raw prompt behavior is fixed at creation."
+            else
+                "Choose whether the new chat uses the raw prompt."
+        | Some(PanelField.SettingsRow SettingsRowId.SessionInstructions) ->
+            if hasSession then
+                "Session instructions are fixed at creation."
+            else
+                "Set instructions for the new chat."
+        | _ -> "Select a setting."
+
+    [<RequireQualifiedAccess>]
+    type private RowMode =
+        | Editable of (unit -> unit)
+        | Subpage of (unit -> unit)
+        | Choice of (unit -> unit)
+        | ReadOnly
 
     type private SettingRow =
         { field: PanelField
           label: string
           value: PanelValue
           display: string
-          activate: unit -> unit
+          mode: RowMode
           canStep: bool }
 
     let private settingRow frame field label (raw: string) display canStep =
@@ -61,7 +97,11 @@ module internal SettingsPanel =
           label = label
           value = value
           display = display
-          activate = activate
+          mode =
+            match field with
+            | PanelField.Session SettingField.Tools -> RowMode.Subpage activate
+            | _ when field.isClosedChoice -> RowMode.Choice activate
+            | _ -> RowMode.Editable activate
           canStep = canStep }
 
     let private editorLabel =
@@ -114,7 +154,14 @@ module internal SettingsPanel =
             |> Option.orElseWith (fun () -> rows |> List.tryPick trySetting)
 
         let describe row =
-            row.field.key, (row.label, row.value), row.activate
+            let activate =
+                match row.mode with
+                | RowMode.Editable run
+                | RowMode.Subpage run
+                | RowMode.Choice run -> run
+                | RowMode.ReadOnly -> ignore
+
+            row.field.key, (row.label, row.value), activate
 
         let list =
             rows
@@ -165,29 +212,38 @@ module internal SettingsPanel =
           let hint =
               if panel.settingField.IsSome then
                   "Enter save · Esc cancel"
-              elif field = Some(PanelField.Session SettingField.Tools) then
-                  "↑↓ row · Enter choose tools · Esc back"
-              elif field |> Option.bind PathPickerTarget.tryCreate |> Option.isSome then
-                  "↑↓ row · Enter browse · Esc back"
-              elif field |> Option.exists _.isClosedChoice then
-                  "↑↓ row · ←→/Enter switch · Esc back"
-              elif focusedRow |> Option.exists _.canStep then
-                  "↑↓ row · ←→ apply · Enter edit · Esc back"
               else
-                  "↑↓ row · Enter edit · Esc back"
+                  match focusedRow with
+                  | Some { mode = RowMode.ReadOnly } -> "↑↓ row · Read only · Esc back"
+                  | Some { field = PanelField.Session SettingField.Tools } -> "↑↓ row · Enter choose tools · Esc back"
+                  | Some { mode = RowMode.Subpage _ } -> "↑↓ row · Enter open · Esc back"
+                  | Some { field = field } when (PathPickerTarget.tryCreate field).IsSome ->
+                      "↑↓ row · Enter browse · Esc back"
+                  | Some { mode = RowMode.Choice _
+                           canStep = true } -> "↑↓ row · ←→/Enter switch · Esc back"
+                  | Some { mode = RowMode.Choice _ } -> "↑↓ row · Enter switch · Esc back"
+                  | Some { canStep = true } -> "↑↓ row · ←→ apply · Enter edit · Esc back"
+                  | Some _ -> "↑↓ row · Enter edit · Esc back"
+                  | None -> "Esc back"
 
           yield renderMenuHint frame hint ]
 
-    let private actionRow key label value activate =
-        { field = PanelField.Detail key
+    let private actionRow field label value mode =
+        { field = field
           label = label
           value = plain value
           display = value
-          activate = activate
+          mode = mode
           canStep = false }
 
-    let private detailRow frame key label value detail =
-        actionRow key label value (fun () -> renderDispatch frame (ClientAction.Detail(DetailAction.Open detail)))
+    let private detailRow frame field label value detail =
+        actionRow
+            field
+            label
+            value
+            (RowMode.Subpage(fun () -> renderDispatch frame (ClientAction.Detail(DetailAction.Open detail))))
+
+    let private settingsRow id = PanelField.SettingsRow id
 
     let private globalDetails frame (settings: SettingsSnapshot option) =
         let config = settings |> Option.map _.config
@@ -204,21 +260,21 @@ module internal SettingsPanel =
 
         [ detailRow
               frame
-              "providers"
+              (settingsRow SettingsRowId.Providers)
               "Providers"
               (config
-               |> Option.map (DetailForms.providers >> Map.count >> string<int>)
+               |> Option.map (ConfigForms.providers >> Map.count >> string<int>)
                |> Option.defaultValue "0")
               (SettingsDetail.Collection SettingsCollection.Providers)
           detailRow
               frame
-              "default-model"
+              (settingsRow SettingsRowId.DefaultModel)
               "Default model details"
               (config |> Option.bind _.model |> modelSummary "Unset")
               (SettingsDetail.Model false)
           detailRow
               frame
-              "classifier-model"
+              (settingsRow SettingsRowId.ClassifierModel)
               "Classifier model"
               (config |> Option.bind _.classifier_model |> modelSummary "Same as Session")
               (SettingsDetail.Model true)
@@ -226,43 +282,45 @@ module internal SettingsPanel =
 
           detailRow
               frame
-              "global-permission-mode"
+              (settingsRow SettingsRowId.GlobalPermissionMode)
               "Default permission mode"
-              (permissions |> Option.bind _.mode |> Option.defaultValue "auto")
+              (permissions
+               |> Option.bind _.mode
+               |> Option.defaultValue SessionPermissionMode.Auto.key)
               SettingsDetail.PermissionsMode
 
           for group in [ RuleGroup.Allow; RuleGroup.Ask; RuleGroup.Deny ] do
-              let key = DetailForms.ruleKey group
+              let key = group.key
 
               detailRow
                   frame
-                  ("permissions-" + key)
+                  (settingsRow (SettingsRowId.Permissions group))
                   ("Permissions · " + key)
-                  (permissions |> Option.bind (DetailForms.rules group) |> count)
+                  (permissions |> Option.bind (ConfigForms.rules group) |> count)
                   (SettingsDetail.Rules group)
 
           detailRow
               frame
-              "shell-pass-env"
+              (settingsRow SettingsRowId.ShellPassEnv)
               "Shell · pass_env"
               (config |> Option.bind _.shell |> Option.bind _.pass_env |> count)
               SettingsDetail.Shell
 
           detailRow
               frame
-              "mcp"
+              (settingsRow SettingsRowId.Mcp)
               "MCP mounts"
               (config |> Option.bind _.mcp |> count)
               (SettingsDetail.Collection SettingsCollection.Mcp)
 
           for group in [ HookGroup.PreToolUse; HookGroup.PostToolUse; HookGroup.Stop ] do
-              let key = DetailForms.hookKey group
+              let key = group.key
 
               detailRow
                   frame
-                  ("hooks-" + key)
+                  (settingsRow (SettingsRowId.Hooks group))
                   ("Hooks · " + key)
-                  (config |> Option.bind _.hooks |> Option.bind (DetailForms.hooks group) |> count)
+                  (config |> Option.bind _.hooks |> Option.bind (ConfigForms.hooks group) |> count)
                   (SettingsDetail.Collection(SettingsCollection.Hooks group)) ]
 
     let private conversationGroups (frame: PanelRenderFrame) (settings: SettingsSnapshot option) =
@@ -316,13 +374,12 @@ module internal SettingsPanel =
               match current with
               | None when view.session.IsNone ->
                   yield
-                      { detailRow
-                            frame
-                            "draft-tools"
-                            "Allowed tools"
-                            (DetailForms.toolsLabel view.setup.tools)
-                            SettingsDetail.SessionTools with
-                          field = PanelField.Session SettingField.Tools }
+                      detailRow
+                          frame
+                          (PanelField.Session SettingField.Tools)
+                          "Allowed tools"
+                          (DetailForms.toolsLabel view.setup.tools)
+                          SettingsDetail.SessionTools
               | _ -> yield row (PanelField.Session SettingField.Tools) "Allowed tools" "" tools false
 
               if not (SettingFields.providerChoices settings).IsEmpty then
@@ -356,43 +413,48 @@ module internal SettingsPanel =
                               subdued display
                         display = display
                         canStep = false
-                        activate =
-                          fun () ->
-                              if session.root = session.session && session.state <> SessionRunState.Closed then
+                        mode =
+                          if session.root = session.session && session.state <> SessionRunState.Closed then
+                              RowMode.Editable(fun () ->
                                   edit
                                       PanelField.TokenBudget
-                                      (budget |> Option.map string<int64> |> Option.defaultValue "")
-                              else
+                                      (budget |> Option.map string<int64> |> Option.defaultValue ""))
+                          else
+                              RowMode.Subpage(fun () ->
                                   renderDispatch
                                       frame
                                       (ClientAction.VisitSession(
                                           session.root,
                                           SessionDestination.Panel PanelKind.Settings
-                                      )) }
+                                      ))) }
 
-              let modeKey = ClientState.permissionMode settings state
+              let mode = ClientState.permissionMode settings state
 
               let next =
-                  match modeKey with
-                  | "auto" -> SessionPermissionMode.Ask
-                  | "ask" -> SessionPermissionMode.Bypass
-                  | _ -> SessionPermissionMode.Auto
+                  match mode with
+                  | SessionPermissionMode.Auto -> SessionPermissionMode.Ask
+                  | SessionPermissionMode.Ask -> SessionPermissionMode.Bypass
+                  | SessionPermissionMode.Bypass -> SessionPermissionMode.Auto
 
               yield
-                  actionRow "session-permission-mode" "Permission mode" modeKey (fun () ->
-                      renderDispatch frame (ClientAction.Detail(DetailAction.SetSessionPermission next)))
+                  actionRow
+                      (settingsRow SettingsRowId.SessionPermissionMode)
+                      "Permission mode"
+                      mode.key
+                      (RowMode.Choice(fun () ->
+                          renderDispatch frame (ClientAction.Detail(DetailAction.SetSessionPermission next))))
 
               if view.session.IsNone then
                   yield
                       detailRow
                           frame
-                          "session-profile"
+                          (settingsRow SettingsRowId.SessionProfile)
                           "Profile"
                           (defaultArg view.setup.profile "None")
                           (SettingsDetail.SessionProfile [])
 
                   let raw =
-                      view.setup.raw_prompt
+                      view.setup.rawPrompt
                       |> Option.map (fun enabled -> if enabled then "true" else "false")
                       |> Option.defaultValue (
                           if view.setup.profile.IsSome then
@@ -402,34 +464,46 @@ module internal SettingsPanel =
                       )
 
                   yield
-                      actionRow "session-raw-prompt" "Raw prompt" raw (fun () ->
-                          renderDispatch frame (ClientAction.Detail DetailAction.ToggleRawPrompt))
+                      actionRow
+                          (settingsRow SettingsRowId.SessionRawPrompt)
+                          "Raw prompt"
+                          raw
+                          (RowMode.Choice(fun () ->
+                              renderDispatch frame (ClientAction.Detail DetailAction.ToggleRawPrompt)))
 
                   let instructions =
                       view.setup.instructions
                       |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
                       |> Option.defaultValue "None"
 
-                  yield detailRow frame "session-instructions" "Instructions" instructions SettingsDetail.Instructions
+                  yield
+                      detailRow
+                          frame
+                          (settingsRow SettingsRowId.SessionInstructions)
+                          "Instructions"
+                          instructions
+                          SettingsDetail.Instructions
               else
                   yield
                       actionRow
-                          "session-profile"
+                          (settingsRow SettingsRowId.SessionProfile)
                           "Profile"
                           (current |> Option.bind _.profile |> Option.defaultValue "None")
-                          ignore
-
-                  let raw =
-                      view.setup.raw_prompt
-                      |> Option.map (fun enabled -> if enabled then "true" else "false")
-
-                  let instructions =
-                      view.setup.instructions |> Option.map (Utf8.byteCount >> sprintf "%d bytes")
-
-                  yield actionRow "session-raw-prompt" "Raw prompt" (defaultArg raw "Set at creation") ignore
+                          RowMode.ReadOnly
 
                   yield
-                      actionRow "session-instructions" "Instructions" (defaultArg instructions "Set at creation") ignore ]
+                      actionRow
+                          (settingsRow SettingsRowId.SessionRawPrompt)
+                          "Raw prompt"
+                          "Set at creation"
+                          RowMode.ReadOnly
+
+                  yield
+                      actionRow
+                          (settingsRow SettingsRowId.SessionInstructions)
+                          "Instructions"
+                          "Set at creation"
+                          RowMode.ReadOnly ]
 
         let globalRows =
             let saved = settings |> Option.bind _.saved
@@ -482,7 +556,7 @@ module internal SettingsPanel =
 
     let view (frame: PanelRenderFrame) settings =
         let query = (ClientEditors.pageText frame.panel PanelField.SettingsFilter "").Trim()
-        let hasSession = (ClientState.selectedSession frame.state).IsSome
+        let hasSession = (ClientState.conversation frame.state).session.IsSome
 
         let groups =
             conversationGroups frame settings @ [ avatarGroup frame ]

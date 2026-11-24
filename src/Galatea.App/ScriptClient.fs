@@ -66,7 +66,7 @@ module internal ScriptClient =
         Map.add id (kinds @ [ Request.responseKind request ]) pending
 
     /// A response settles the expectation of its kind; a problem response settles the oldest one.
-    let private settle id (kind: string option) pending =
+    let private settle id (kind: ResponseKind option) pending =
         match Map.tryFind id pending with
         | None -> pending
         | Some kinds ->
@@ -85,7 +85,7 @@ module internal ScriptClient =
 
     type private Relay =
         {
-            pending: Map<string, string list>
+            pending: Map<string, ResponseKind list>
             /// The plain message that waits for its receipt, and the receipt once it arrived.
             receipt: (string * bool option) option
             plainSessionCreated: bool
@@ -106,8 +106,8 @@ module internal ScriptClient =
                 pending = settle id kind relay.pending
                 receipt =
                     match relay.receipt with
-                    | Some(expected, None) when expected = id && (kind.IsNone || kind = Some "accepted") ->
-                        Some(expected, Some(kind = Some "accepted"))
+                    | Some(expected, None) when expected = id && (kind.IsNone || kind = Some ResponseKind.Accepted) ->
+                        Some(expected, Some(kind = Some ResponseKind.Accepted))
                     | receipt -> receipt }
 
     let private admit plain request relay =

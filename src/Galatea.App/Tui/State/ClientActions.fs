@@ -203,7 +203,9 @@ module internal ClientActions =
         else
             state
 
-    let private openPanel openPage name (state: ClientSnapshot) =
+    let private openPanel openPage (page: PanelState) (state: ClientSnapshot) =
+        let name = page.kind
+
         let state =
             match name, state.active with
             | PanelKind.Settings, ActiveSurface.Channel _ ->
@@ -234,7 +236,7 @@ module internal ClientActions =
 
                 PanelState.Diagnostics inspection
             else
-                PanelState.create name
+                page
 
         let next =
             match state.panel with
@@ -261,9 +263,7 @@ module internal ClientActions =
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.HostStatus id) next
             | PanelKind.Channels when next.connected -> ClientChannels.list None next
-            | PanelKind.Profiles when next.connected ->
-                let id, next = requestId next
-                sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
+            | PanelKind.Profiles -> listProfiles next
             | PanelKind.Rewind -> history false next.selected None None next
             | PanelKind.Tools ->
                 let query = (ClientEditors.pageText panel PanelField.CapabilityQuery "").Trim()
@@ -272,36 +272,21 @@ module internal ClientActions =
             | _ -> next, []
 
     let actOpenPanel name (state: ClientSnapshot) =
-        if
-            List.contains
-                name
-                [ PanelKind.PathPicker
-                  PanelKind.SettingsDetail
-                  PanelKind.ProfileDetail
-                  PanelKind.ChannelDetail ]
-        then
-            state, []
-        else
+        match PanelState.tryCreate name with
+        | None -> state, []
+        | Some page ->
             let state =
                 match state.panel with
                 | Some { state = PanelState.Sessions browser } when name = PanelKind.Sessions && browser.attentionOnly ->
-                    ClientPanels.openPanel (PanelState.create name) state
+                    ClientPanels.openPanel page state
                 | _ -> state
 
-            openPanel ClientPanels.openPanel name state
+            openPanel ClientPanels.openPanel page state
 
     let actSwitchPanel name state =
-        if
-            List.contains
-                name
-                [ PanelKind.PathPicker
-                  PanelKind.SettingsDetail
-                  PanelKind.ProfileDetail
-                  PanelKind.ChannelDetail ]
-        then
-            state, []
-        else
-            openPanel ClientPanels.switch name state
+        match PanelState.tryCreate name with
+        | None -> state, []
+        | Some page -> openPanel ClientPanels.switch page state
 
     let actOpenModelSettings = actOpenPanel PanelKind.ModelPicker
 
@@ -337,17 +322,16 @@ module internal ClientActions =
         | _ -> state, []
 
     let actOpenAttention (state: ClientSnapshot) =
-        let next =
-            match state.panel |> Option.bind _.sessions with
-            | Some browser when browser.attentionOnly -> state
-            | _ ->
-                ClientPanels.openPanel
-                    (PanelState.Sessions
-                        { SessionBrowserState.Empty with
-                            attentionOnly = true })
-                    state
+        match state.panel |> Option.bind _.sessions with
+        | Some browser when browser.attentionOnly ->
+            openPanel ClientPanels.openPanel (PanelState.Sessions browser) state
+        | _ ->
+            let page =
+                PanelState.Sessions
+                    { SessionBrowserState.Empty with
+                        attentionOnly = true }
 
-        openPanel ClientPanels.openPanel PanelKind.Sessions next
+            ClientPanels.openPanel page state |> openPanel ClientPanels.openPanel page
 
     let actOpenCall callId (state: ClientSnapshot) =
         match state.panel with
@@ -694,7 +678,7 @@ module internal ClientActions =
                 |> List.tryFindBack (fun e -> e.kind = TranscriptKind.AssistantMessage && e.complete)
 
             match latest with
-            | Some reply -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.selected, reply.text) ]
+            | Some reply -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.active.target, reply.text) ]
             | None -> validationFailed ClientOperation.Copy "No completed reply is available to copy." state
 
     let actBrowseInput direction (state: ClientSnapshot) =
@@ -921,7 +905,7 @@ module internal ClientActions =
         let mode = permissionMode None state
 
         let next =
-            if mode = "auto" then
+            if mode = SessionPermissionMode.Auto then
                 SessionPermissionMode.Ask
             else
                 SessionPermissionMode.Auto
@@ -1056,6 +1040,12 @@ module internal ClientActions =
         else
             state, []
 
+    let private cancelChannelWithEmptyComposer state =
+        if (composerEditor state).Length = 0 then
+            ClientChannels.cancelRunning state
+        else
+            state, []
+
     let actEscape (state: ClientSnapshot) =
         let unprimed =
             { state with
@@ -1096,10 +1086,7 @@ module internal ClientActions =
                 elif not (composerFocused unprimed) then
                     unprimed, []
                 elif unprimed.activeChannel.IsSome then
-                    if (composerEditor unprimed).Length = 0 then
-                        ClientChannels.cancelRunning unprimed
-                    else
-                        unprimed, []
+                    cancelChannelWithEmptyComposer unprimed
                 elif executionActive unprimed then
                     actInterrupt unprimed
                 elif shellMode unprimed then
@@ -1112,11 +1099,7 @@ module internal ClientActions =
     let actHandleInterrupt (state: ClientSnapshot) =
         match tryDismissInteraction state with
         | Some result -> result
-        | None when state.activeChannel.IsSome ->
-            if (composerEditor state).Length = 0 then
-                ClientChannels.cancelRunning state
-            else
-                state, []
+        | None when state.activeChannel.IsSome && executionActive state -> cancelChannelWithEmptyComposer state
         | None when executionActive state -> actInterrupt state
         | None ->
             let key = composerKey state
@@ -1131,11 +1114,7 @@ module internal ClientActions =
     let actDismissOrInterrupt (state: ClientSnapshot) =
         match tryDismissInteraction state with
         | Some result -> result
-        | None when state.activeChannel.IsSome ->
-            if (composerEditor state).Length = 0 then
-                ClientChannels.cancelRunning state
-            else
-                state, []
+        | None when state.activeChannel.IsSome && executionActive state -> cancelChannelWithEmptyComposer state
         | None when executionActive state -> actInterrupt state
         | None -> state, []
 

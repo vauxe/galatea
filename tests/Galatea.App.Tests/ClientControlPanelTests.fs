@@ -54,7 +54,7 @@ let private initial panelName =
                     session = Some selected.session
                     workdir = selected.binding.workdir }
             )
-        panel = Some(ClientPanel.create created.selected (PanelState.create panelName)) }
+        panel = Some(ClientPanel.create created.selected ((PanelState.tryCreate panelName |> Option.get))) }
 
 let private inspectSized columns lines state verify =
     task {
@@ -321,21 +321,60 @@ let tests =
                                 })
 
                     }
+                testCaseTask "Config focuses and filters post-creation read-only rows"
+                <| fun () ->
+                    let state = initial PanelKind.Settings
+
+                    inspect state (fun presentation token act _ snapshot ->
+                        task {
+                            for label, description in
+                                [ "Profile", "Profile used to create this chat."
+                                  "Raw prompt", "Raw prompt behavior is fixed at creation."
+                                  "Instructions", "Session instructions are fixed at creation." ] do
+                                act (
+                                    ClientAction.UpdatePanel(
+                                        PanelOwner.Active,
+                                        PanelAction.SetFieldText(PanelField.SettingsFilter, description)
+                                    )
+                                )
+
+                                do! shown presentation token label
+                                do! shown presentation token description
+                                do! shown presentation token "Read only"
+
+                                let key =
+                                    ({ panel = PanelKind.Settings
+                                       slot = PanelListSlot.SettingsFields }
+                                    : PanelListKey)
+                                        .terminalKey
+
+                                do! presentation.TabToMetric(key, token)
+                                presentation.Push "\r"
+                                let current, effects = snapshot ()
+
+                                Expect.isNone
+                                    current.panel.Value.settingField
+                                    "Enter leaves the immutable setting closed"
+
+                                Expect.isEmpty effects "read-only rows perform no write"
+                        })
+
                 testCaseTask "Draft instructions accept standard Enter and Tab to save"
                 <| fun () ->
                     let state =
                         ClientState.create "/work" "draft"
-                        |> ClientPanels.openPanel (PanelState.create PanelKind.Settings)
+                        |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
 
                     inspect state (fun presentation token act _ snapshot ->
                         task {
                             act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
 
                             let entry =
-                                PanelControlKey.entry PanelKind.SettingsDetail (PanelField.Detail "instructions")
+                                PanelControlKey.entry
+                                    PanelKind.SettingsDetail
+                                    (PanelField.Detail DetailFieldId.Instructions)
 
-                            let save =
-                                PanelControlKey.button PanelKind.SettingsDetail (PanelButton.Detail "save")
+                            let save = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Save
 
                             do! presentation.TabToMetric(entry, token)
                             presentation.Push("first\rsecond")
@@ -343,7 +382,10 @@ let tests =
                             let! edited =
                                 TestWait.Until(
                                     (fun () ->
-                                        ClientState.pageText (PanelField.Detail "instructions") "" (fst (snapshot ())) = "first\nsecond"),
+                                        ClientState.pageText
+                                            (PanelField.Detail DetailFieldId.Instructions)
+                                            ""
+                                            (fst (snapshot ())) = "first\nsecond"),
                                     2000
                                 )
 
@@ -392,7 +434,7 @@ let tests =
                         task {
                             do! shown presentation token "Permission mode · auto"
 
-                            let field = PanelField.Detail "permission-mode"
+                            let field = PanelField.Detail DetailFieldId.PermissionsMode
 
                             replace (
                                 ClientPanelUpdate.update
@@ -407,7 +449,9 @@ let tests =
                             do! shown presentation token "Unexpected form value."
 
                             let key =
-                                PanelControlKey.button PanelKind.SettingsDetail (PanelButton.Detail "permission-mode")
+                                PanelControlKey.button
+                                    PanelKind.SettingsDetail
+                                    (PanelButton.CycleChoice DetailFieldId.PermissionsMode)
 
                             do! click presentation token key
 
@@ -492,7 +536,7 @@ let tests =
                                 tasks =
                                   [ { task_id = "one"
                                       name = "probe"
-                                      state = "running"
+                                      state = HostTaskState.Running
                                       elapsed_ms = Some 110L } ] } ] }
 
                     let state, _ =
@@ -920,12 +964,12 @@ let tests =
                                     })
                     }
 
-                testCaseTask "Alerts keep recovered text and the restore action without a copy button"
+                testCaseTask "Alerts keep recovered text with restore and copy actions"
                 <| fun () ->
                     let initial = initial PanelKind.Notice
 
                     let draft =
-                        { target = "draft"
+                        { surface = ActiveSurface.Session "draft"
                           editor = TextEditor("refused message")
                           admission = AdmissionState.Refused }
 
@@ -937,7 +981,7 @@ let tests =
                         task {
                             do! shown presentation token "refused message"
                             do! shown presentation token "Restore to empty composer"
-                            Expect.isFalse (presentation.ScreenContains "Copy recovered message") "no redundant button"
+                            let! _ = presentation.WaitForBounds("notice:button:copy-recovered:request", token)
                             do! click presentation token "notice:button:restore-recovered:request"
 
                             let! restored =

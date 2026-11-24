@@ -11,6 +11,7 @@ module ClientTransition =
     open ClientConversations
     open ClientDrafts
     open ClientNotifications
+    open ClientRuntimeEvents
     open ClientRequests
     open ClientSettingsActions
     open ClientState
@@ -271,7 +272,7 @@ module ClientTransition =
 
             state,
             [ if editor.HasSelection then
-                  ClientEffect.Copy(state.selected, editor.SelectedText) ]
+                  ClientEffect.Copy(state.active.target, editor.SelectedText) ]
         | ClientEvent.Act(ClientAction.PasteComposerText text) ->
             if text.Length > 262144 then
                 act
@@ -487,7 +488,7 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.CopyLatest -> finish actCopyLatest
         | ClientEvent.Act(ClientAction.CopyItem(displayId, field)) -> finish (ClientReads.copyItem displayId field)
         | ClientEvent.Act(ClientAction.Copy text) ->
-            finish (fun state -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.selected, text) ])
+            finish (fun state -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.active.target, text) ])
         | ClientEvent.Act(ClientAction.Notice text) -> finish (actNotice text)
         | ClientEvent.Act(ClientAction.Progress text) ->
             finish (fun state ->

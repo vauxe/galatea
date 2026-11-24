@@ -5,6 +5,8 @@
   "x-problem-codes": [
     "invalid_request",
     "refused",
+    "not_found",
+    "active_subtree",
     "too_large",
     "unavailable",
     "internal"
@@ -2849,6 +2851,13 @@
         "id": {
           "type": "string"
         },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "prompt",
+            "approval"
+          ]
+        },
         "text": {
           "type": "string"
         },
@@ -2861,6 +2870,7 @@
       },
       "required": [
         "id",
+        "kind",
         "text",
         "options"
       ],
@@ -2933,6 +2943,8 @@
           "enum": [
             "invalid_request",
             "refused",
+            "not_found",
+            "active_subtree",
             "too_large",
             "unavailable",
             "internal"
@@ -3640,7 +3652,13 @@
           "type": "string"
         },
         "state": {
-          "type": "string"
+          "type": "string",
+          "enum": [
+            "pending",
+            "running",
+            "waiting_for_permission",
+            "waiting_for_answer"
+          ]
         },
         "elapsed_ms": {
           "type": "integer"

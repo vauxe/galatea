@@ -449,7 +449,18 @@ module internal TerminalClientRuntime =
 
         let requestExit () =
             if not (exiting ()) then
-                if not state.connected then
+                let stopHost = (state.host |> Option.map _.mode) = Some HostMode.Standalone
+
+                let pendingChannelPost =
+                    state.pending
+                    |> Map.exists (fun _ pending ->
+                        match pending.request with
+                        | Request.Channel(_, ChannelRequest.Post _) -> true
+                        | _ -> false)
+
+                if stopHost && not pendingChannelPost then
+                    requestQuitAgent true
+                elif not state.connected then
                     stopped <- true
                     app |> Option.iter _.Stop()
                 else
@@ -462,6 +473,8 @@ module internal TerminalClientRuntime =
                         task {
                             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             deadline.CancelAfter(TimeSpan.FromSeconds 10.)
+
+                            let mutable shutdownAfterDrain = false
 
                             try
                                 let awaitingAdmission () =
@@ -477,6 +490,7 @@ module internal TerminalClientRuntime =
                                             |> Map.exists (fun id pending ->
                                                 match pending.request with
                                                 | Request.Message _ -> not (ClientState.admissionUnknown id state)
+                                                | Request.Channel(_, ChannelRequest.Post _) -> true
                                                 | _ -> false)))
 
                                 let mutable pending = true
@@ -498,6 +512,8 @@ module internal TerminalClientRuntime =
                                                     "Still open because a message was rejected. Check your recovered draft before leaving."
                                             )
                                         )
+                                elif stopHost then
+                                    shutdownAfterDrain <- true
                                 else
                                     let! writer = onLoop deadline.Token (fun () -> sender)
 
@@ -527,7 +543,16 @@ module internal TerminalClientRuntime =
                                                 "Still open because some messages are unconfirmed. Check or retry your messages before leaving."
                                         ))
 
-                            do! enqueue cancellation (fun () -> act (ClientAction.SetExiting false))
+                            do!
+                                enqueue cancellation (fun () ->
+                                    act (ClientAction.SetExiting false)
+
+                                    if
+                                        shutdownAfterDrain
+                                        && state.connected
+                                        && obj.ReferenceEquals(source, connection)
+                                    then
+                                        requestQuitAgent true)
                         }
 
                     shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
@@ -602,7 +627,7 @@ module internal TerminalClientRuntime =
             | ClientEffect.CopySelection(key, snapshot) ->
                 let target =
                     match key with
-                    | ReaderKey.Channel _ -> state.selected
+                    | ReaderKey.Channel cid -> cid
                     | ReaderKey.Conversation target
                     | ReaderKey.Panel(target, _, _) -> target
 
@@ -674,10 +699,7 @@ module internal TerminalClientRuntime =
                 |> trackBackground
             | ClientEffect.ApplyAvatar target -> applyAvatar target
             | ClientEffect.QuitAgent closeWindow -> requestQuitAgent closeWindow
-            | ClientEffect.Quit ->
-                match state.host |> Option.map _.mode with
-                | Some HostMode.Standalone -> requestQuitAgent true
-                | _ -> requestExit ()
+            | ClientEffect.Quit -> requestExit ()
 
         let mutable lastSubscribedSession = None
         let mutable lastSubscribedChannel = None
@@ -741,7 +763,8 @@ module internal TerminalClientRuntime =
                 match problem.id |> Option.bind state.pending.TryFind with
                 | Some pending ->
                     match pending.request with
-                    | Request.Message _ -> exitRejected <- true
+                    | Request.Message _
+                    | Request.Channel(_, ChannelRequest.Post _) -> exitRejected <- true
                     | _ -> ()
                 | None -> ()
             | _ -> ()
@@ -883,7 +906,7 @@ module internal TerminalClientRuntime =
                   palette = framePalette
                   pulse = pulseTick
                   dispatch = act
-                  copy = fun text -> copyWithConfirmation state.selected None text
+                  copy = fun text -> copyWithConfirmation state.active.target None text
                   currentReader = fun key -> state.interaction.reader key
                   prepareReader = fun key reader -> preparedReaders <- preparedReaders.Add(key, reader)
                   renderAvatar = renderAvatar }

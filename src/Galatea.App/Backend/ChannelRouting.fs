@@ -20,9 +20,20 @@ type internal MemberStatus =
 
 type internal ChannelMemberDriver =
     { send: string -> string -> Result<string, IsolatedSendError>
-      cancel: string -> unit
-      status: string -> MemberStatus option
-      answer: string -> string -> Approval -> Result<unit, string> }
+      status: string -> MemberStatus option }
+
+type internal CreatedChannelSession =
+    { publish: unit -> unit
+      rollback: unit -> unit }
+
+type internal PreparedChannelMember =
+    | ExistingMember of ChannelMember
+    | NewSession of ChannelMember * create: (unit -> Result<CreatedChannelSession, string>)
+
+    member this.memberInfo =
+        match this with
+        | ExistingMember member_
+        | NewSession(member_, _) -> member_
 
 [<RequireQualifiedAccess>]
 type internal ChannelMemberEvent =
@@ -200,7 +211,7 @@ type internal ChannelRouter
         failed: exn -> unit
     ) =
     let maxPending = 256
-    let maxMemberships = 64
+    let maximumMemberships = 64
     let pending = Dictionary<string, Queue<Wake>>()
     let turns = Dictionary<string, ChannelTurn>()
     let directRelays = Dictionary<string, Relay>()
@@ -469,7 +480,9 @@ type internal ChannelRouter
         store.Get channel |> ofOption "Channel is unavailable."
 
     let newMembers (existing: ChannelMember list) prepared =
-        let additions = prepared |> List.map fst
+        let additions =
+            prepared |> List.map (fun (entry: PreparedChannelMember) -> entry.memberInfo)
+
         let members = existing @ additions
 
         let handles =
@@ -482,21 +495,51 @@ type internal ChannelRouter
             |> List.map (fun member_ -> member_.actor_kind, member_.actor_id)
             |> Set.ofList
 
+        let rec createSessions created =
+            function
+            | [] ->
+                created |> List.rev |> List.iter (fun entry -> entry.publish ())
+                Ok additions
+            | ExistingMember _ :: rest -> createSessions created rest
+            | NewSession(_, create) :: rest ->
+                let undo () =
+                    created |> List.iter (fun entry -> entry.rollback ())
+
+                let attempt =
+                    try
+                        create ()
+                    with _ ->
+                        undo ()
+                        reraise ()
+
+                match attempt with
+                | Ok entry -> createSessions (entry :: created) rest
+                | Error detail ->
+                    undo ()
+                    Error detail
+
         result {
             do! check (handles.Count = members.Length) "A channel cannot have duplicate handles."
             do! check (actors.Count = members.Length) "A channel cannot have duplicate members."
 
-            for member_ in additions do
+            for entry in prepared do
+                let member_ = entry.memberInfo
+
+                match entry with
+                | ExistingMember _ when member_.actor_kind = ChannelActorKind.Session ->
+                    do!
+                        check
+                            (primaryHandle member_.actor_id |> Option.isSome)
+                            "Only open root Sessions can join a channel."
+                | _ -> ()
+
                 if member_.actor_kind = ChannelActorKind.Session then
                     do!
                         check
-                            ((store.SessionChannels member_.actor_id).Length < maxMemberships)
-                            "The Session is already in 64 channels."
+                            ((store.SessionChannels member_.actor_id).Length < maximumMemberships)
+                            ("The Session is already in " + string<int> maximumMemberships + " channels.")
 
-            for _, create in prepared do
-                do! create ()
-
-            return additions
+            return! createSessions [] prepared
         }
 
     let clearSession session deleteBinding =
@@ -512,6 +555,193 @@ type internal ChannelRouter
 
                 publishSnapshot row |> ignore
             | None -> ()
+
+    let listChannels (after, limit) =
+        result {
+            let found = store.List(after, limit + 1)
+            let items = found |> List.truncate limit |> List.map snapshot
+
+            let next =
+                if found.Length > limit then
+                    Some((List.last items).channel_id)
+                else
+                    None
+
+            return ChannelReply.Listed(items, next)
+        }
+
+    let findChannel channel =
+        result {
+            let! row = get channel
+            return ChannelReply.Found(snapshot row)
+        }
+
+    let subscribe channel =
+        result {
+            let! row = traverseOption get channel
+            return ChannelReply.Subscribed(Option.map snapshot row)
+        }
+
+    let update (channel, title, ttl, archived) =
+        result {
+            let! _ = get channel
+            let! title = traverseOption ChannelLimits.title title
+            let! ttl = traverseOption ChannelLimits.ttl ttl
+
+            let row =
+                store.Update(channel, title, ttl, archived)
+                |> Option.defaultWith (fun () -> invalidOp "Expected the channel being updated to exist.")
+
+            if row.archived then
+                revoke (fun _ wake -> wake.channel = channel)
+
+            return ChannelReply.Updated(publishSnapshot row)
+        }
+
+    let deleteChannel channel =
+        result {
+            let! _ = get channel
+            store.Delete channel
+            revoke (fun _ wake -> wake.channel = channel)
+            publish (Notification.ChannelDeleted channel)
+            return ChannelReply.Deleted channel
+        }
+
+    let removeMember (channel, handle) =
+        result {
+            let! row = get channel
+            let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
+            let remaining = store.Remove(channel, handle)
+
+            if remaining.kind = ChannelKind.Dm then
+                revoke (fun _ wake -> wake.channel = channel)
+            elif member_.actor_kind = ChannelActorKind.Session then
+                revoke (fun session wake -> session = member_.actor_id && wake.channel = channel)
+
+            return ChannelReply.MemberRemoved(publishSnapshot remaining)
+        }
+
+    let setMuted (channel, handle, muted) =
+        result {
+            let! row = get channel
+            let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
+
+            if muted && member_.actor_kind = ChannelActorKind.Session then
+                clearPending (fun session wake -> session = member_.actor_id && wake.channel = channel)
+
+            return ChannelReply.Muted(store.SetMuted(channel, handle, muted) |> publishSnapshot)
+        }
+
+    let postChannel (channel, handle, content) =
+        result {
+            let! row = get channel
+            do! enabled row
+            do! ChannelLimits.content content
+
+            let humans =
+                row.members
+                |> List.filter (fun member_ -> member_.actor_kind = ChannelActorKind.Human)
+
+            let! sender =
+                match handle, humans with
+                | None, [ human ] -> Ok human
+                | None, _ -> Error "Choose a human member's handle for this post."
+                | Some handle, _ ->
+                    humans
+                    |> List.tryFind (fun human -> ChannelRouting.sameHandle human.handle handle)
+                    |> ofOption "The sender must be a human channel member."
+
+            return ChannelReply.Posted(append row sender (newRelay row) content)
+        }
+
+    let trigger (channel, handle) =
+        result {
+            let! row = get channel
+            do! enabled row
+            let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
+            do! check (ChannelRouting.canWake member_ && live member_.actor_id) "The member cannot be woken."
+
+            let wake =
+                { channel = channel
+                  cause = None
+                  relay = newRelay row }
+
+            do! check (enqueue member_.actor_id wake) "The member's wake queue is full."
+            return ChannelReply.Triggered(channel, member_.handle)
+        }
+
+    let history (channel, after, limit) =
+        result {
+            let! _ = get channel
+            let found = store.History(channel, after, limit + 1)
+            let messages = List.truncate limit found
+
+            let next =
+                if found.Length > limit then
+                    Some((List.last messages).seq)
+                else
+                    None
+
+            return
+                ChannelReply.History
+                    { channel_id = channel
+                      messages = messages
+                      next_after = next }
+        }
+
+    let requestWhileRunning run =
+        lock gate (fun () ->
+            if shutdown.IsCancellationRequested then
+                Error "Channel routing is stopping."
+            else
+                run ())
+
+    let createChannel kind title ttl members prepareMember =
+        result {
+            let members =
+                if kind = ChannelKind.Group && List.isEmpty members then
+                    [ ChannelMemberSpec.Human "user" ]
+                else
+                    members
+
+            do! ChannelLimits.title title |> Result.map ignore
+            let! ttl = ChannelLimits.ttl ttl
+
+            do!
+                check
+                    (members.Length <= ChannelLimits.maximumMembers
+                     && (kind <> ChannelKind.Dm || members.Length = 2))
+                    "A group allows up to 16 members and a DM requires two."
+
+            let! prepared = traverse prepareMember members
+
+            return!
+                requestWhileRunning (fun () ->
+                    newMembers [] prepared
+                    |> Result.map (fun additions ->
+                        ChannelReply.Created(store.Create(kind, title, ttl, additions) |> publishSnapshot)))
+        }
+
+    let addMember channel spec prepareMember =
+        result {
+            let! entry = prepareMember spec
+
+            return!
+                requestWhileRunning (fun () ->
+                    result {
+                        let! row = get channel
+
+                        let capacity =
+                            if row.kind = ChannelKind.Dm then
+                                2
+                            else
+                                ChannelLimits.maximumMembers
+
+                        do! check (row.members.Length < capacity) "The channel is full."
+                        let! additions = newMembers row.members [ entry ]
+                        return ChannelReply.MemberAdded(store.Add(row, List.exactlyOne additions) |> publishSnapshot)
+                    })
+        }
 
     member _.Reconcile() =
         lock gate (fun () ->
@@ -592,7 +822,7 @@ type internal ChannelRouter
                             let left = ChannelRouting.memberOf ChannelActorKind.Session session ownHandle
                             let right = ChannelRouting.memberOf ChannelActorKind.Session other otherHandle
 
-                            let! channel, created = store.EnsureDm(left, right, maxMemberships)
+                            let! channel, created = store.EnsureDm(left, right, maximumMemberships)
 
                             if created then
                                 publishSnapshot channel |> ignore
@@ -629,144 +859,23 @@ type internal ChannelRouter
             })
 
     member _.Request(request, prepareMember) =
-        lock gate (fun () ->
-            result {
-                do! check (not shutdown.IsCancellationRequested) "Channel routing is stopping."
-
-                match request with
-                | ChannelRequest.List(after, limit) ->
-                    let found = store.List(after, limit + 1)
-                    let items = found |> List.truncate limit |> List.map snapshot
-
-                    let next =
-                        if found.Length > limit then
-                            Some((List.last items).channel_id)
-                        else
-                            None
-
-                    return ChannelReply.Listed(items, next)
-                | ChannelRequest.Get channel ->
-                    let! row = get channel
-                    return ChannelReply.Found(snapshot row)
-                | ChannelRequest.Subscribe channel ->
-                    let! row = traverseOption get channel
-                    return ChannelReply.Subscribed(Option.map snapshot row)
-                | ChannelRequest.Create(kind, title, ttl, members) ->
-                    let members =
-                        if kind = ChannelKind.Group && members.IsEmpty then
-                            [ ChannelMemberSpec.Human "user" ]
-                        else
-                            members
-
-                    do! ChannelLimits.title title |> Result.map ignore
-                    let! ttl = ChannelLimits.ttl ttl
-
-                    do!
-                        check
-                            (members.Length <= ChannelLimits.maximumMembers
-                             && (kind <> ChannelKind.Dm || members.Length = 2))
-                            "A group allows up to 16 members and a DM requires two."
-
-                    let! prepared = traverse prepareMember members
-                    let! additions = newMembers [] prepared
-                    return ChannelReply.Created(store.Create(kind, title, ttl, additions) |> publishSnapshot)
-                | ChannelRequest.Update(channel, title, ttl, archived) ->
-                    let! _ = get channel
-                    let! title = traverseOption ChannelLimits.title title
-                    let! ttl = traverseOption ChannelLimits.ttl ttl
-                    let row = store.Update(channel, title, ttl, archived) |> Option.get
-
-                    if row.archived then
-                        revoke (fun _ wake -> wake.channel = channel)
-
-                    return ChannelReply.Updated(publishSnapshot row)
-                | ChannelRequest.Delete channel ->
-                    let! _ = get channel
-                    store.Delete channel
-                    revoke (fun _ wake -> wake.channel = channel)
-                    publish (Notification.ChannelDeleted channel)
-                    return ChannelReply.Deleted channel
-                | ChannelRequest.AddMember(channel, spec) ->
-                    let! row = get channel
-
-                    let capacity =
-                        if row.kind = ChannelKind.Dm then
-                            2
-                        else
-                            ChannelLimits.maximumMembers
-
-                    do! check (row.members.Length < capacity) "The channel is full."
-                    let! entry = prepareMember spec
-                    let! additions = newMembers row.members [ entry ]
-                    return ChannelReply.MemberAdded(store.Add(row, List.exactlyOne additions) |> publishSnapshot)
-                | ChannelRequest.RemoveMember(channel, handle) ->
-                    let! row = get channel
-                    let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
-                    let remaining = store.Remove(channel, handle)
-
-                    if remaining.kind = ChannelKind.Dm then
-                        revoke (fun _ wake -> wake.channel = channel)
-                    elif member_.actor_kind = ChannelActorKind.Session then
-                        revoke (fun session wake -> session = member_.actor_id && wake.channel = channel)
-
-                    return ChannelReply.MemberRemoved(publishSnapshot remaining)
-                | ChannelRequest.SetMuted(channel, handle, muted) ->
-                    let! row = get channel
-                    let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
-
-                    if muted && member_.actor_kind = ChannelActorKind.Session then
-                        clearPending (fun session wake -> session = member_.actor_id && wake.channel = channel)
-
-                    return ChannelReply.Muted(store.SetMuted(channel, handle, muted) |> publishSnapshot)
-                | ChannelRequest.Post(channel, handle, content) ->
-                    let! row = get channel
-                    do! enabled row
-                    do! ChannelLimits.content content
-
-                    let humans =
-                        row.members
-                        |> List.filter (fun member_ -> member_.actor_kind = ChannelActorKind.Human)
-
-                    let! sender =
-                        match handle, humans with
-                        | None, [ human ] -> Ok human
-                        | None, _ -> Error "Choose a human member's handle for this post."
-                        | Some handle, _ ->
-                            humans
-                            |> List.tryFind (fun human -> ChannelRouting.sameHandle human.handle handle)
-                            |> ofOption "The sender must be a human channel member."
-
-                    return ChannelReply.Posted(append row sender (newRelay row) content)
-                | ChannelRequest.Trigger(channel, handle) ->
-                    let! row = get channel
-                    do! enabled row
-                    let! member_ = ChannelRouting.findHandle handle row |> ofOption "No member has that handle."
-                    do! check (ChannelRouting.canWake member_ && live member_.actor_id) "The member cannot be woken."
-
-                    let wake =
-                        { channel = channel
-                          cause = None
-                          relay = newRelay row }
-
-                    do! check (enqueue member_.actor_id wake) "The member's wake queue is full."
-                    return ChannelReply.Triggered(channel, member_.handle)
-                | ChannelRequest.History(channel, after, limit) ->
-                    let! _ = get channel
-                    let found = store.History(channel, after, limit + 1)
-                    let messages = List.truncate limit found
-
-                    let next =
-                        if found.Length > limit then
-                            Some((List.last messages).seq)
-                        else
-                            None
-
-                    return
-                        ChannelReply.History
-                            { channel_id = channel
-                              messages = messages
-                              next_after = next }
-            })
+        match request with
+        | ChannelRequest.Create(kind, title, ttl, members) -> createChannel kind title ttl members prepareMember
+        | ChannelRequest.AddMember(channel, spec) -> addMember channel spec prepareMember
+        | ChannelRequest.List(after, limit) -> requestWhileRunning (fun () -> listChannels (after, limit))
+        | ChannelRequest.Get channel -> requestWhileRunning (fun () -> findChannel channel)
+        | ChannelRequest.Subscribe channel -> requestWhileRunning (fun () -> subscribe channel)
+        | ChannelRequest.Update(channel, title, ttl, archived) ->
+            requestWhileRunning (fun () -> update (channel, title, ttl, archived))
+        | ChannelRequest.Delete channel -> requestWhileRunning (fun () -> deleteChannel channel)
+        | ChannelRequest.RemoveMember(channel, handle) -> requestWhileRunning (fun () -> removeMember (channel, handle))
+        | ChannelRequest.SetMuted(channel, handle, muted) ->
+            requestWhileRunning (fun () -> setMuted (channel, handle, muted))
+        | ChannelRequest.Post(channel, handle, content) ->
+            requestWhileRunning (fun () -> postChannel (channel, handle, content))
+        | ChannelRequest.Trigger(channel, handle) -> requestWhileRunning (fun () -> trigger (channel, handle))
+        | ChannelRequest.History(channel, after, limit) ->
+            requestWhileRunning (fun () -> history (channel, after, limit))
 
     member _.HasReadyWork =
         lock gate (fun () ->

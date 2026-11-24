@@ -26,6 +26,7 @@ module internal ClientNotifications =
                 (fun v ->
                     { v with
                         session = Some snapshot.session
+                        setup = DraftSetup.empty
                         workdir = snapshot.binding.workdir
                         providerChoice = BindingChoice.Inherited snapshot.binding.provider
                         modelChoice = BindingChoice.Inherited(Some snapshot.binding.model)
@@ -279,10 +280,7 @@ module internal ClientNotifications =
 
                     { ConversationItems.rename ("pending:" + id) confirmedId v with
                         session = Some session
-                        setup =
-                            match message.target with
-                            | MessageTarget.Selector(_, setup) -> setup
-                            | MessageTarget.Session _ -> v.setup })
+                        setup = DraftSetup.empty })
                 next
 
         let next =
@@ -515,36 +513,20 @@ module internal ClientNotifications =
                     next
 
             let next =
-                if request.context <> RequestContext.Configuration then
-                    next
-                else
+                if request.context = RequestContext.Configuration && applies then
                     change
                         request.target
                         (fun v ->
-                            let failedDefaults =
-                                request.context = RequestContext.Configuration
-                                && currentDefaults request initialState
-
                             { v with
-                                providerChoice =
-                                    if failedDefaults then
-                                        v.providerChoice.withDefault None
-                                    else
-                                        v.providerChoice
-                                modelChoice =
-                                    if failedDefaults then
-                                        v.modelChoice.withDefault None
-                                    else
-                                        v.modelChoice
-                                effortChoice =
-                                    if failedDefaults then
-                                        v.effortChoice.withDefault None
-                                    else
-                                        v.effortChoice })
+                                providerChoice = v.providerChoice.withDefault None
+                                modelChoice = v.modelChoice.withDefault None
+                                effortChoice = v.effortChoice.withDefault None })
                         next
+                else
+                    next
 
             match request.request with
-            | Request.Channel(_, operation) -> ClientChannels.fail problemId operation problem.text next, []
+            | Request.Channel(_, operation) -> ClientChannels.fail problemId operation next, []
             | Request.Message message ->
                 let waiting =
                     if message.target.IsSelector then
@@ -570,8 +552,7 @@ module internal ClientNotifications =
                      |> List.rev)
                     ||> List.fold (fun current queued ->
                         match queued.origin with
-                        | MessageOrigin.Composer ->
-                            recoverMessage request.target queued.message AdmissionState.Refused current
+                        | MessageOrigin.Composer -> recover queued.message.id AdmissionState.Refused current
                         | MessageOrigin.Shell _ ->
                             shellDelivery request.target queued.origin ItemState.NotShared current)
 
@@ -1274,262 +1255,3 @@ module internal ClientNotifications =
         | Notification.Message message -> receivedMessage message state
         | Notification.Task task -> receivedTask task state
         | Notification.Delta(session, after, reasoning, text) -> receivedStepDelta session after reasoning text state
-
-    let onSelectionCopied key snapshot (state: ClientSnapshot) =
-        { state with
-            interaction =
-                { state.interaction with
-                    readers =
-                        state.interaction.readers
-                        |> Map.change key (Option.map (fun reader -> reader.ClearCopiedSelection snapshot)) } },
-        []
-
-    let onClipboardStarted operation target selection (state: ClientSnapshot) =
-        let feedback =
-            ClientFeedback.resolve (localOwner target ClientOperation.Copy) state.feedback
-
-        { state with
-            interaction =
-                { state.interaction with
-                    clipboardPending =
-                        Some
-                            { operation = operation
-                              target = target
-                              selection = selection } }
-            feedback =
-                if target = state.selected then
-                    ClientFeedback.progress "Copying..." feedback
-                else
-                    feedback },
-        []
-
-    let onClipboardFinished operation target result (state: ClientSnapshot) =
-        match state.interaction.clipboardPending with
-        | Some pending when pending.operation = operation && pending.target = target ->
-            let feedback =
-                match result with
-                | Ok() -> ClientFeedback.resolve (localOwner target ClientOperation.Copy) state.feedback
-                | Error text ->
-                    ClientFeedback.report
-                        (localOwner target ClientOperation.Copy)
-                        operation
-                        (Some target)
-                        text
-                        state.feedback
-
-            let next =
-                { state with
-                    interaction =
-                        { state.interaction with
-                            clipboardPending = None }
-                    feedback =
-                        if Result.isOk result && target = state.selected then
-                            ClientFeedback.progress "Copied." feedback
-                        else
-                            feedback }
-
-            match result, pending.selection with
-            | Ok(), Some(key, snapshot) -> onSelectionCopied key snapshot next
-            | _ -> next, []
-        | _ -> state, []
-
-    let onGitBranchRead target id directory branch (state: ClientSnapshot) =
-        match state.conversations.TryFind target with
-        | Some view when
-            view.gitBranchRequest = Some(id, directory, view.session)
-            && view.workdir = directory
-            ->
-            change
-                target
-                (fun view ->
-                    { view with
-                        gitBranchCache = Some(directory, view.session, branch)
-                        gitBranchRequest = None })
-                state,
-            []
-        | _ -> state, []
-
-    let onDisconnected reason (state: ClientSnapshot) =
-        if not state.connected then
-            state, []
-        else
-            let pendingMessages =
-                state.messageOrder
-                |> List.choose (fun id ->
-                    state.pending.TryFind id
-                    |> Option.bind (fun pending ->
-                        match pending.request with
-                        | Request.Message message when not message.context_only -> Some(pending.target, message)
-                        | _ -> None))
-
-            let queued =
-                [ for KeyValue(target, view) in state.conversations do
-                      for message in view.queued do
-                          yield target, message ]
-
-            let retained =
-                state.pending
-                |> Map.filter (fun _ request ->
-                    match request.request, request.context with
-                    | Request.Message _, _
-                    | Request.Answer _, _
-                    | Request.Control(_, ControlRequest.Fork _), _
-                    | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt _ -> true
-                    | _ -> false)
-
-            let next =
-                { state with
-                    connected = false
-                    pendingCopy = None
-                    pending = retained
-                    metadataRefresh = []
-                    conversations =
-                        state.conversations
-                        |> Map.map (fun _ view ->
-                            if view.queued.IsEmpty && view.capabilities.IsNone then
-                                view
-                            else
-                                { view with
-                                    queued = []
-                                    capabilities =
-                                        view.capabilities
-                                        |> Option.map (fun capabilities ->
-                                            { capabilities with
-                                                status = CapabilityStatus.Unavailable
-                                                cursor = None
-                                                notice = Some "Reconnect to refresh tools." }) })
-                    feedback =
-                        ClientFeedback.report
-                            FeedbackOwner.Connection
-                            (string<int64> (state.feedback.sequence + 1L))
-                            None
-                            (if pendingMessages.IsEmpty then
-                                 "Connection dropped. " + reason
-                             else
-                                 "Connection dropped before confirmation. Check or retry your message.")
-                            (state.pending
-                             |> Map.fold
-                                 (fun feedback id pending ->
-                                     if pending.current && pending.context = RequestContext.SessionMetadata then
-                                         ClientFeedback.report
-                                             (requestOwner pending)
-                                             id
-                                             (Some pending.target)
-                                             "Connection dropped while loading chat details."
-                                             feedback
-                                     else
-                                         feedback)
-                                 state.feedback) }
-
-            let views =
-                next.conversations
-                |> Map.map (fun _ view ->
-                    { view with
-                        historyRequest = None
-                        desiredHistoryTarget = None
-                        reveal = None
-                        items =
-                            view.items
-                            |> Map.map (fun _ item ->
-                                if item.state = ItemState.Sharing then
-                                    { item with
-                                        state = ItemState.Unconfirmed }
-                                elif item.state = ItemState.Streaming then
-                                    { item with
-                                        state = ItemState.Interrupted
-                                        label = "Interrupted · output may be incomplete"
-                                        availability = Some ContentAvailability.Partial }
-                                else
-                                    item) })
-
-            let next =
-                { next with
-                    conversations = views
-                    presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq) }
-
-            let next =
-                (next, List.rev queued)
-                ||> List.fold (fun current (target, queued) ->
-                    match queued.origin with
-                    | MessageOrigin.Composer -> recoverMessage target queued.message AdmissionState.NotSent current
-                    | MessageOrigin.Shell _ -> shellDelivery target queued.origin ItemState.NotShared current)
-
-            let next =
-                (next, List.rev pendingMessages)
-                ||> List.fold (fun current (target, message) ->
-                    recoverMessage target message AdmissionState.Unknown current)
-
-            ClientPanels.map
-                (fun panel ->
-                    { panel with
-                        request = panel.request |> Option.filter retained.ContainsKey })
-                (ClientChannels.disconnected state.pending next),
-            []
-
-    let onReconnected (state: ClientSnapshot) =
-        let next =
-            { state with
-                connected = true
-                sessionInstance = None
-                host = None
-                hostStatus = None
-                metadataRefresh =
-                    state.selected :: (state.conversations |> Map.keys |> Seq.toList)
-                    |> List.distinct
-                feedback =
-                    ClientFeedback.progress
-                        ("Reconnected.")
-                        (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
-
-        let next, browser = ClientChannels.list None next
-
-        let refreshed, effects =
-            match next.panel with
-            | Some({ state = PanelState.Settings _ | PanelState.ModelPicker _ | PanelState.SettingsDetail(SettingsDetail.Collection _,
-                                                                                                          _) } as panel) ->
-                querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
-            | Some { state = PanelState.Status } ->
-                let id, next = requestId next
-                sendRequest RequestContext.Default (Request.HostStatus id) next
-            | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) | PanelState.ChannelDetail(ChannelDetail.Add(_,
-                                                                                                                                                                ChannelMemberSource.Profile,
-                                                                                                                                                                _)) } ->
-                let id, next = requestId next
-                sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
-            | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading name) } ->
-                let id, next = requestId next
-                sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
-            | _ -> next, []
-
-        refreshed, browser @ effects
-
-    let onShellFinished target id share result (state: ClientSnapshot) =
-        let entry, message = ClientShell.capture id share result
-
-        let next =
-            change
-                target
-                (fun view ->
-                    { view with
-                        shellRunning = None
-                        shellPending = false })
-                state
-            |> add target entry
-
-        if not share then
-            next, []
-        else
-            let origin = MessageOrigin.Shell entry.id
-
-            let sent, effects = beginMessage target ("shell-" + id) message origin next
-
-            let accepted =
-                sent.pending.ContainsKey("shell-" + id)
-                || (sent.conversations[target].queued
-                    |> List.exists (fun queued -> queued.message.id = "shell-" + id))
-
-            (if accepted then
-                 sent
-             else
-                 shellDelivery target origin ItemState.NotShared sent),
-            effects

@@ -154,12 +154,15 @@ module internal ClientState =
             view.session
             |> Option.bind state.sessions.TryFind
             |> Option.map _.binding.permission_mode
-            |> Option.orElse view.setup.permission_mode
+            |> Option.orElse view.setup.permissionMode
 
         current
-        |> Option.map _.key
-        |> Option.orElseWith (fun () -> defaults |> Option.bind _.config.permissions |> Option.bind _.mode)
-        |> Option.defaultValue "auto"
+        |> Option.orElseWith (fun () ->
+            defaults
+            |> Option.bind _.config.permissions
+            |> Option.bind _.mode
+            |> Option.bind SessionPermissionMode.tryOfKey)
+        |> Option.defaultValue SessionPermissionMode.Auto
 
     let desiredSubscription state =
         match state.active with
@@ -557,6 +560,13 @@ module internal ClientState =
 
             next, effects
 
+    let listProfiles (state: ClientSnapshot) =
+        if state.connected then
+            let id, next = requestId state
+            sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
+        else
+            state, []
+
     let rename title state =
         match (conversation state).session with
         | None ->
@@ -897,7 +907,6 @@ module internal ClientState =
         let feedback =
             ClientFeedback.selectWhere
                 (function
-                | FeedbackOwner.ChannelDraft _ -> true
                 | FeedbackOwner.Request(cid, ClientOperation.ChannelSubscription, _) ->
                     showChannel || not (state.channels.ContainsKey cid)
                 | FeedbackOwner.Local(_, operation)
@@ -959,7 +968,7 @@ module internal ClientState =
                     id,
                     { draft next workdir with
                         setup =
-                            { SessionSetup.empty with
+                            { DraftSetup.empty with
                                 profile = Some profile } }
                 )
             presentationUpdates = Set.add id next.presentationUpdates }

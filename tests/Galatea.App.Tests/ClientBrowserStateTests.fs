@@ -487,7 +487,9 @@ let tests =
                 testCase "menu values retain explicit tones when labels and values contain status-like text"
                 <| fun () ->
                     let state = ClientState.create (absolutePath "/project") "draft"
-                    let opened = ClientPanels.openPanel (PanelState.create PanelKind.Settings) state
+
+                    let opened =
+                        ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get)) state
 
                     let frame =
                         { state = opened
@@ -593,6 +595,7 @@ let tests =
                     let question id =
                         { id = id
                           text = id
+                          kind = QuestionKind.Prompt
                           options = [ "Yes"; "No" ] }
 
                     let session =

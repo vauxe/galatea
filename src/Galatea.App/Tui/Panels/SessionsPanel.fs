@@ -150,7 +150,7 @@ module internal SessionsPanel =
               for id in Option.toList focusedSessionId do
                   if values |> List.exists (fun row -> row.id = id) then
                       yield
-                          button (PanelButton.Detail "delete") "Delete" (fun () ->
+                          button PanelButton.Delete "Delete" (fun () ->
                               dispatch (ClientAction.Detail(DetailAction.ConfirmSessionDelete id)))
 
               for cursor in Option.toList cursor do
@@ -230,9 +230,9 @@ module internal SessionsPanel =
                   Ui.vertical
                       [ mutedNote frame (name + " · " + warning)
                         buttons
-                            [ renderButton frame (PanelButton.Detail "confirm-delete") label (fun () ->
+                            [ renderButton frame PanelButton.ConfirmDelete label (fun () ->
                                   dispatch (ClientAction.Detail DetailAction.DeleteSession))
-                              renderButton frame (PanelButton.Detail "cancel-delete") "Cancel" (fun () ->
+                              renderButton frame PanelButton.CancelDelete "Cancel" (fun () ->
                                   dispatch (ClientAction.Detail DetailAction.CancelSessionDelete)) ] ]
 
           let hint = renderMenuHint frame "↑↓ chats · Enter search or open · Esc back"

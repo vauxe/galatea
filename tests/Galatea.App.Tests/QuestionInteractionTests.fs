@@ -20,6 +20,7 @@ let private ok =
 
 let private question =
     { id = "question-1"
+      kind = QuestionKind.Prompt
       text = "Which implementation should I use?"
       options = [ "Small"; "Full" ] }
 

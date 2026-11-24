@@ -10,30 +10,49 @@ module internal ClientDrafts =
     open ClientRequests
     open ClientState
 
-    let recoverMessage target (message: Message) admission (state: ClientSnapshot) =
-        let id = message.id
+    let private available surface (state: ClientSnapshot) =
+        match surface with
+        | ActiveSurface.Session key -> state.conversations.ContainsKey key
+        | ActiveSurface.Channel cid -> state.channels.ContainsKey cid
 
+    let visibleRecovery (draft: RecoveredDraft) (state: ClientSnapshot) =
+        draft.surface = state.active || not (available draft.surface state)
+
+    let retain id surface editor admission (state: ClientSnapshot) =
+        let draft =
+            { surface = surface
+              editor = editor
+              admission = admission }
+
+        { state with
+            drafts = state.drafts.Add(id, PromptDraft.Recovered draft) }
+
+    let recover id admission (state: ClientSnapshot) =
         match state.drafts.TryFind id with
-        | Some(PromptDraft.Submitted(original, clearedVersion)) ->
-            let editor = original |> Option.defaultWith (fun () -> TextEditor message.text)
-            let key = EditorKey.Message target
+        | Some(PromptDraft.Submitted(surface, submission)) ->
+            let editor, clearedVersion =
+                match submission with
+                | SubmittedPrompt.Text text -> TextEditor text, None
+                | SubmittedPrompt.Editor(editor, version) -> editor, version
+
+            let key = EditorKey.prompt surface
             let current = state.interaction.editor key
 
-            if current.Length = 0 && (clearedVersion |> Option.forall ((=) current.Version)) then
+            if
+                available surface state
+                && current.Length = 0
+                && (clearedVersion |> Option.forall ((=) current.Version))
+            then
                 { ClientEditors.set key editor state with
                     drafts = state.drafts.Remove id }
             else
-                let draft =
-                    { target = target
-                      editor = editor
-                      admission = admission }
-
-                { state with
-                    drafts = state.drafts.Add(id, PromptDraft.Recovered draft) }
-        | Some(PromptDraft.Recovered draft) ->
-            { state with
-                drafts = state.drafts.Add(id, PromptDraft.Recovered { draft with admission = admission }) }
+                retain id surface editor admission state
+        | Some(PromptDraft.Recovered draft) -> retain id draft.surface draft.editor admission state
         | None -> state
+
+    let track id surface submission (state: ClientSnapshot) =
+        { state with
+            drafts = state.drafts.Add(id, PromptDraft.Submitted(surface, submission)) }
 
     let messageReason target (state: ClientSnapshot) =
         if not state.connected then
@@ -116,11 +135,15 @@ module internal ClientDrafts =
                     | None ->
                         MessageTarget.Selector(
                             target,
-                            { view.setup with
-                                workdir = Some view.workdir
-                                provider = view.providerChoice.explicitValue
-                                model = view.modelChoice.explicitValue
-                                reasoning_effort = view.effortChoice.explicitValue }
+                            { workdir = Some view.workdir
+                              provider = view.providerChoice.explicitValue
+                              model = view.modelChoice.explicitValue
+                              reasoning_effort = view.effortChoice.explicitValue
+                              profile = view.setup.profile
+                              raw_prompt = view.setup.rawPrompt
+                              tools = view.setup.tools
+                              instructions = view.setup.instructions
+                              permission_mode = view.setup.permissionMode }
                         )
                   text = text
                   attachments = []
@@ -175,9 +198,7 @@ module internal ClientDrafts =
                                         && condition.target = Some target
                                     )) }
 
-                { next with
-                    feedback = feedback
-                    drafts = next.drafts.Add(id, PromptDraft.Submitted(None, None)) },
+                track id (ActiveSurface.Session target) (SubmittedPrompt.Text text) { next with feedback = feedback },
                 effects
 
     let confirmAdmission id (pending: PendingRequest) (state: ClientSnapshot) =
@@ -216,8 +237,7 @@ module internal ClientDrafts =
                 else
                     next, TextEditor text, None
 
-            { next with
-                drafts = next.drafts.Add(id, PromptDraft.Submitted(Some submittedEditor, clearedVersion)) },
+            track id (ActiveSurface.Session target) (SubmittedPrompt.Editor(submittedEditor, clearedVersion)) next,
             effects
         else
             next, effects
@@ -254,12 +274,32 @@ module internal ClientDrafts =
     let restoreRecovered id (state: ClientSnapshot) =
         match state.drafts.TryFind id with
         | Some(PromptDraft.Recovered draft) ->
-            let key = EditorKey.Message draft.target
+            let surface =
+                if available draft.surface state then
+                    draft.surface
+                else
+                    state.active
+
+            let key = EditorKey.prompt surface
 
             if (state.interaction.editor key).Length = 0 then
-                { ClientEditors.set key draft.editor state with
-                    drafts = state.drafts.Remove id
-                    feedback = ClientFeedback.progress "Recovered message restored." state.feedback },
+                let restored =
+                    { ClientEditors.set key draft.editor state with
+                        drafts = state.drafts.Remove id }
+
+                let feedback =
+                    if
+                        restored.recoveredDrafts
+                        |> List.exists (fun (_, other) -> other.surface = draft.surface)
+                    then
+                        restored.feedback
+                    else
+                        ClientFeedback.resolve
+                            (localOwner draft.surface.target ClientOperation.Recovery)
+                            restored.feedback
+
+                { restored with
+                    feedback = ClientFeedback.progress "Recovered message restored." feedback },
                 []
             else
                 validationFailed
@@ -270,7 +310,7 @@ module internal ClientDrafts =
 
     let copyRecovered id (state: ClientSnapshot) =
         match state.drafts.TryFind id with
-        | Some(PromptDraft.Recovered draft) -> state, [ ClientEffect.Copy(draft.target, draft.editor.Text) ]
+        | Some(PromptDraft.Recovered draft) -> state, [ ClientEffect.Copy(state.active.target, draft.editor.Text) ]
         | _ ->
             { state with
                 feedback = localFeedback ClientOperation.Recovery "Recovered message is unavailable." state },

@@ -59,9 +59,9 @@ Pass `session_id` as a canonical Session ID or root selector (which resolves det
 `host_status` takes only `id` and returns a `status` object containing:
 
 - **Host info**: `instance`, `pid`, `uptime_ms`, connected client count, byte sizes for database, WAL, and Session files, and running/pending/configured leaf task slots.
-- **Open Sessions**: canonical ID, selector, parent, title, working directory, model, run state, `stepping` flag, turn step count, consecutive tool failures, token spend, optional budget, `last_activity` (Unix ms), and any unfinished tasks (`id`, `name`, `state`, and `elapsed_ms` once started). Absent optional fields are omitted.
+- **Open Sessions**: canonical ID, selector, parent, title, working directory, model, run state, `stepping` flag, turn step count, consecutive tool failures, token spend, optional budget, `last_activity` (Unix ms), and any unfinished tasks (`task_id`, `name`, `state`, and `elapsed_ms` once started). Task state is `pending`, `running`, `waiting_for_permission`, or `waiting_for_answer`. Absent optional fields are omitted.
 
-`delete_session` takes `session_id` (canonical ID or root selector) and optional `force` (default `false`). Open or active subtrees are refused unless `force` is `true`. The `deleted` reply carries the canonical `session_id` and `deleted_count` (target plus descendants).
+`delete_session` takes `session_id` (canonical ID or root selector) and optional `force` (default `false`). The host returns `active_subtree` when an open or active subtree requires `force: true`. It returns `not_found` when the target is missing and `unavailable` when the subtree is still stopping. The `deleted` reply carries the canonical `session_id` and `deleted_count` (target plus descendants).
 
 ```json
 {"kind":"host_status","id":"status-1"}
@@ -104,10 +104,10 @@ Use the `input_draft` history view to fetch a rewound user input's text for rest
 
 ### Permission prompts and questions
 
-A Session in `waiting` state exposes the oldest open prompt in `question` (`id`, `text`, `options`):
+A Session in `waiting` state exposes the oldest open prompt in `question` (`id`, `kind`, `text`, and `options`). Clients use `kind` to distinguish the two cases.
 
-- **`ask_user` questions**: Carry the model's `text` and `options`; any nonempty answer settles the question.
-- **Permission prompts**: Show the tool name, reviewed working directory, and arguments (up to 32,768 UTF-8 bytes), with choices `Deny`, `Approve once`, and (when rule generation applies) `Always allow`. Changing `workdir` via `bind` is refused while a permission prompt is open.
+- A **`prompt`** from `ask_user` carries the model's `text` and `options`. Any nonempty answer settles the question.
+- An **`approval`** shows the tool name, reviewed working directory, and arguments, with the text capped at 32,768 UTF-8 bytes. It offers `Deny`, `Approve once`, and `Always allow` when rule generation applies. The host refuses changes to `workdir` via `bind` while a permission prompt is open.
 
 `answer` takes `session_id`, `question_id`, and `text`. For permission prompts, `Approve once` or `yes` approves once, `Always allow` atomically saves suggested rules to `config.json` before approving (both require the working directory to match the reviewed directory), and `Deny` or `no` denies. Invalid replies are refused without closing the prompt.
 
@@ -149,7 +149,7 @@ Send `kind: "channel"` with an `operation` and `id`. The reply carries the same 
 | `post` | `channel_id`, `content`, optional human `handle` | `posted` with `message` |
 | `trigger` | `channel_id`, Session member `handle` | `triggered` with `channel_id` and `handle` |
 | `history` | `channel_id`, optional exclusive `after` sequence and `page_size` | `history` with `page` containing `channel_id`, `messages`, and optional `next_after` |
-| `subscribe` | `channel_id` or `null` to cancel | `subscribed` with `snapshot` when subscribed |
+| `subscribe` | `channel_id`, omitted or `null` to cancel | `subscribed` with `snapshot` when subscribed |
 
 A member spec has its own `kind`. A `human` supplies `handle`. A `session` supplies an open root's canonical `session_id` and can override its default `handle`. A `profile` supplies `profile` and an absolute `workdir` to create a fresh root. It can override `handle`, `provider`, `model`, and `reasoning_effort`. Handles are case-insensitive within the room and reserve `all`. The decoder rejects malformed member specs with `invalid_request`. The host checks Session and profile availability and whether the working directory exists. A group created with an empty or omitted member list starts with human `user`. A DM starts with two members. Posting to an incomplete DM requires adding a second member.
 
@@ -158,7 +158,7 @@ A member spec has its own `kind`. A `human` supplies `handle`. A `session` suppl
 {"kind":"channel","id":"c2","operation":"post","channel_id":"<channel-id>","content":"@reviewer Please review the change."}
 ```
 
-A snapshot includes `channel_id`, `kind`, `title`, `ttl_budget`, `archived`, creation and update times in Unix milliseconds, `latest_seq`, and `members`. Members have `actor_kind`, `actor_id`, `handle`, `muted`, `last_seen_seq`, and `joined_at`. A new membership starts with an unread timeline. Session members also have live `state`. An active channel turn exposes its pending `question` only in the originating channel. The question includes the Session question ID, the text and options from `ask_user`, or the permission prompt with the tool arguments and available decisions. Use `answer` or `control: "cancel"` with that member's Session ID.
+A snapshot includes `channel_id`, `kind`, `title`, `ttl_budget`, `archived`, creation and update times in Unix milliseconds, `latest_seq`, and `members`. Members have `actor_kind`, `actor_id`, `handle`, `muted`, `last_seen_seq`, and `joined_at`. A new membership starts with an unread timeline. Session members also have live `state`. An active channel turn exposes its pending `question` only in the originating channel. The question uses the same `id`, `kind`, `text`, and `options` fields as a private Session question. Use `answer` or `control: "cancel"` with that member's Session ID.
 
 Messages carry `channel_id`, a strictly increasing `seq`, `id`, `sender_kind` (`human`, `session`, or `system`), `sender_id`, optional `session_id`, `handle`, `content`, recognized `mentions`, and `created_at`. Sequence numbers can have gaps. Page forward with `next_after`. A page holds at most 16 results. Content is limited to 16 KiB and groups to 16 members. A `post` without `handle` uses the sole human member.
 
@@ -198,8 +198,10 @@ Problem codes (`problem.code`):
 |---|---|
 | `invalid_request` | Request failed decoding, validation, or incoming socket frame size limits. |
 | `refused` | Declined due to current state or a policy rule. |
+| `not_found` | The Session targeted by deletion does not exist. |
+| `active_subtree` | Deletion of an open or active Session subtree requires force. |
 | `too_large` | An outgoing client request or host notification exceeded its frame size limit. |
-| `unavailable` | Host is stopping, request timed out, or a provider retry is pending. |
+| `unavailable` | Host or Session is stopping, request timed out, or a provider retry is pending. |
 | `internal` | Unexpected host error; other requests continue normally. |
 
 [`protocol.schema.json`](../src/Galatea.App/Protocol/protocol.schema.json) is the generated JSON Schema for every request and notification. A test fails when it drifts; regenerate it with `GALATEA_UPDATE_SCHEMA=1`. Both ends decode strictly and reject unknown fields. Host payloads omit absent members and never emit `null`; requests accept `null` only where documented.

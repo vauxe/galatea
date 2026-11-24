@@ -44,7 +44,7 @@ module internal CommandSuggestions =
         let recoveries =
             snapshot.recoveredDrafts
             |> List.collect (fun (id, recovered) ->
-                if snapshot.activeChannel.IsSome || recovered.target <> snapshot.selected then
+                if not (ClientDrafts.visibleRecovery recovered snapshot) then
                     []
                 else
                     let description =

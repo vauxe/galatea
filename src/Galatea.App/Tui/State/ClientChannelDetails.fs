@@ -23,17 +23,13 @@ module internal ClientChannelDetails =
 
     let private openDetail detail fields state =
         ClientPanels.openPanel (PanelState.ChannelDetail detail) state
-        |> ClientPanels.update (DetailForms.seed fields)
+        |> ClientPanels.update (DetailForms.seedValues fields)
 
     let private add cid (state: ClientSnapshot) =
         openDetail
-            (ChannelDetail.Add(cid, ChannelMemberSource.Human, []))
-            (DetailForms.channelMemberFields ChannelMemberSource.Human (ClientState.conversation state).workdir)
+            (ChannelDetail.Add(cid, ChannelAddSource.Human))
+            (DetailForms.channelMemberSeed ChannelMemberSource.Human (ClientState.conversation state).workdir)
             state
-
-    let private loadProfiles (state: ClientSnapshot) =
-        let id, next = requestId state
-        ClientState.sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
 
     let private addDraftMember spec (state: ClientSnapshot) =
         let next = ClientPanels.pop state
@@ -72,24 +68,24 @@ module internal ClientChannelDetails =
                     state, []
                 else
                     ClientChannels.manage (ChannelRequest.Update(baseline.channel_id, title, ttl, archived)) state
-        | ChannelDetail.Add(Some cid, source, _) ->
+        | ChannelDetail.Add(Some cid, source) ->
             match state.channels.TryFind cid with
             | None -> notice "This channel was deleted." state
             | Some channel when not (hasRoom channel.snapshot.kind channel.snapshot.members.Length) ->
                 notice "This channel is full." state
             | Some _ ->
-                match DetailForms.channelMember source panel state.sessions with
+                match DetailForms.channelMember source.kind panel state.sessions with
                 | Error reason -> notice reason state
                 | Ok spec -> ClientChannels.manage (ChannelRequest.AddMember(cid, spec)) state
-        | ChannelDetail.Add(None, source, _) ->
-            match DetailForms.channelMember source panel state.sessions with
+        | ChannelDetail.Add(None, source) ->
+            match DetailForms.channelMember source.kind panel state.sessions with
             | Error reason -> notice reason state
             | Ok spec -> addDraftMember spec state
         | ChannelDetail.ConfirmDelete cid ->
             if state.channels.ContainsKey cid then
                 ClientChannels.manage (ChannelRequest.Delete cid) state
             else
-                ClientPanels.pop state, []
+                ClientChannels.closeDeletedDetail cid state, []
 
     let private withMember cid sid handle (state: ClientSnapshot) action =
         let request =
@@ -113,14 +109,11 @@ module internal ClientChannelDetails =
             | ChannelAction.Manage cid when List.contains cid browser.ids ->
                 match state.channels.TryFind cid with
                 | Some view ->
-                    openDetail
-                        (ChannelDetail.Manage view.snapshot)
-                        (DetailForms.channelFields (Some view.snapshot))
-                        state
+                    openDetail (ChannelDetail.Manage view.snapshot) (DetailForms.channelSeed (Some view.snapshot)) state
                     |> ClientChannels.manage (ChannelRequest.Get cid)
                 | None -> state, []
             | ChannelAction.Create kind ->
-                openDetail (ChannelDetail.Create(kind, [])) (DetailForms.channelFields None) state, []
+                openDetail (ChannelDetail.Create(kind, [])) (DetailForms.channelSeed None) state, []
             | _ -> state, []
         | Some({ state = PanelState.ChannelDetail detail
                  request = None } as panel) ->
@@ -146,30 +139,39 @@ module internal ClientChannelDetails =
                             state = PanelState.ChannelDetail(ChannelDetail.Create(kind, List.removeAt index members)) })
                     state,
                 []
-            | ChannelAction.MemberSource source, ChannelDetail.Add(cid, current, _) when source <> current ->
+            | ChannelAction.MemberSource source, ChannelDetail.Add(cid, current) when source <> current.kind ->
                 let fields =
-                    DetailForms.channelMemberFields source (ClientState.conversation state).workdir
+                    DetailForms.channelMemberSeed source (ClientState.conversation state).workdir
 
-                let handle = DetailForms.read panel "handle"
+                let handleField = DetailFieldId.ChannelMember ChannelMemberField.Handle
+                let handle = DetailForms.read panel handleField
+
+                let addSource =
+                    match source with
+                    | ChannelMemberSource.Human -> ChannelAddSource.Human
+                    | ChannelMemberSource.Session -> ChannelAddSource.Session
+                    | ChannelMemberSource.Profile -> ChannelAddSource.Profile []
 
                 let next =
                     ClientPanels.update
                         (fun panel ->
                             { panel with
-                                state = PanelState.ChannelDetail(ChannelDetail.Add(cid, source, []))
+                                state = PanelState.ChannelDetail(ChannelDetail.Add(cid, addSource))
                                 notice = None }
-                            |> DetailForms.seed fields)
+                            |> DetailForms.seedValues fields)
                         state
                     |> ClientPanelUpdate.update
                         PanelOwner.Active
-                        (PanelAction.SetFieldText(PanelField.Detail "handle", handle))
+                        (PanelAction.SetFieldText(PanelField.Detail handleField, handle))
 
                 if source = ChannelMemberSource.Profile then
-                    loadProfiles next
+                    ClientState.listProfiles next
                 else
                     next, []
-            | ChannelAction.ChooseDirectory, ChannelDetail.Add(_, ChannelMemberSource.Profile, _) ->
-                ClientPathPicker.openSetting (PanelField.Detail "channel-workdir") state
+            | ChannelAction.ChooseDirectory, ChannelDetail.Add(_, ChannelAddSource.Profile _) ->
+                ClientPathPicker.openSetting
+                    (PanelField.Detail(DetailFieldId.ChannelMember ChannelMemberField.Workdir))
+                    state
             | ChannelAction.ConfirmDelete cid, ChannelDetail.Manage current when
                 cid = current.channel_id && state.channels.ContainsKey cid
                 ->

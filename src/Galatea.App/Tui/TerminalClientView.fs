@@ -421,14 +421,17 @@ module internal TerminalClientView =
               | None -> () ]
         |> Ui.fixedHeight 1
 
-    let private agentLayers (inputs: FrameInputs) (snapshot: ClientSnapshot) columns lines backdropActive =
+    let private conversationPane
+        (inputs: FrameInputs)
+        (snapshot: ClientSnapshot)
+        columns
+        effectiveWorkRows
+        conversationRows
+        showRack
+        scrim
+        conversation
+        =
         let dispatch = inputs.dispatch
-        let escape () = dispatch ClientAction.Escape
-        let framePulse = inputs.pulse
-        let shell = ClientState.shellMode snapshot
-        let reader = snapshot.interaction.reader (snapshot.readerKey)
-        let layout = ClientComposer.layout columns lines snapshot
-
         let channel = snapshot.activeChannel
 
         let childSessions =
@@ -443,11 +446,238 @@ module internal TerminalClientView =
             else
                 ClientState.selectedSession snapshot |> Option.bind _.parent
 
+        let hasRackSignals =
+            showRack
+            && (channel.IsSome || not childSessions.IsEmpty || parentSessionId.IsSome)
+
+        let liveRackVisible =
+            snapshot.panel.IsNone
+            && columns >= 116
+            && effectiveWorkRows >= 8
+            && hasRackSignals
+
+        let subagentStripVisible =
+            not liveRackVisible
+            && hasRackSignals
+            && conversationRows >= (if channel.IsSome then 4 else 8)
+
+        let padding = if conversationRows >= 8 then 1 else 0
+        let padded = Ui.pad 1 1 0 padding conversation |> Ui.fill
+
+        let withRack =
+            if liveRackVisible then
+                let rack =
+                    match channel with
+                    | Some view -> buildMembers inputs.palette dispatch false 28 view
+                    | None -> buildLiveRack inputs.palette dispatch effectiveWorkRows parentSessionId childSessions 28
+
+                Ui.horizontal [ padded |> Ui.fillWidth; rack ] |> Ui.fill
+            else
+                padded
+
+        let content =
+            if subagentStripVisible then
+                Ui.vertical
+                    [ (match channel with
+                       | Some view -> buildMembers inputs.palette dispatch true (max 1 (columns - 2)) view
+                       | None -> buildSubagentStrip inputs.palette parentSessionId childSessions)
+                      withRack |> Ui.fill ]
+                |> Ui.fill
+            else
+                withRack
+
+        if
+            (snapshot.interaction.reader snapshot.readerKey).Entries.IsEmpty
+            && not hasRackSignals
+        then
+            content
+        else
+            scrim content
+
+    let internal questionIsApproval question (snapshot: ClientSnapshot) =
+        let visible =
+            match snapshot.active with
+            | ActiveSurface.Channel _ -> ClientChannels.currentQuestion snapshot |> Option.map (fun (_, _, q) -> q)
+            | ActiveSurface.Session _ -> question
+
+        visible |> Option.exists QuestionSnapshot.isApproval
+
+    let private workPane
+        (inputs: FrameInputs)
+        (snapshot: ClientSnapshot)
+        columns
+        effectiveWorkRows
+        dockedGateRows
+        conversationRows
+        scrim
+        panelWidget
+        drawer
+        conversationView
+        =
+        let escape () = inputs.dispatch ClientAction.Escape
+
+        let renderPanel (panel: ClientPanel) content =
+            let content =
+                if not (TerminalPanels.isSelfScrolling panel.name) then
+                    Ui.scroll content
+                    |> Ui.key (PanelControlKey.scroll panel.name PanelScroll.Content)
+                    |> Ui.fill
+                    |> Ui.bind (fun bindings ->
+                        TerminalKeys.configureNavigation bindings
+                        bindAction bindings KeyActionId.PanelDismiss escape)
+                else
+                    content.Fill()
+
+            Ui.vertical [ content ]
+            |> Ui.inRegion FocusRegion.Panel
+            |> Ui.fill
+            |> Ui.bind (fun bindings ->
+                TerminalKeys.configureNavigation bindings
+                bindAction bindings KeyActionId.PanelDismiss escape)
+
+        match snapshot.panel with
+        | Some gatePanel when TerminalLayout.isDockedGate gatePanel.name ->
+            if effectiveWorkRows >= 10 then
+                let dividerColor =
+                    if gatePanel.name = PanelKind.Question then
+                        let isApproval =
+                            match gatePanel.state with
+                            | PanelState.Question question -> questionIsApproval question snapshot
+                            | _ -> false
+
+                        if isApproval then
+                            inputs.palette.SecondaryAccent
+                        else
+                            inputs.palette.Attention
+                    else
+                        inputs.palette.Hairline
+
+                let divider =
+                    Ui.spans
+                        Clip
+                        [ [ Ui.span (String.replicate (max 1 columns) "─") (TerminalTheme.foreground dividerColor) ] ]
+                    |> Ui.fixedHeight 1
+
+                Ui.vertical
+                    [ conversationView |> Ui.fill
+                      divider
+                      Ui.pad 1 1 0 0 (renderPanel gatePanel (panelWidget gatePanel))
+                      |> Ui.fixedHeight dockedGateRows
+                      |> scrim ]
+                |> Ui.fill
+            else
+                renderPanel gatePanel (panelWidget gatePanel) |> scrim
+        | _ ->
+            match drawer with
+            | Some(active, panel, rows) ->
+                let divider =
+                    Ui.spans
+                        Clip
+                        [ [ Ui.span (String.replicate columns "─") (TerminalTheme.foreground inputs.palette.Hairline) ] ]
+                    |> Ui.key "drawer.divider"
+                    |> Ui.fixedHeight 1
+
+                Ui.vertical
+                    [ if conversationRows > 0 then
+                          conversationView
+                      divider
+                      renderPanel active panel
+                      |> Ui.pad 2 2 0 0
+                      |> Ui.key "inspector.sheet"
+                      |> Ui.focusScope
+                      |> Ui.fixedHeight rows
+                      |> scrim ]
+                |> Ui.fill
+            | None -> conversationView
+
+    let private overlays
+        (inputs: FrameInputs)
+        (snapshot: ClientSnapshot)
+        columns
+        lines
+        (layout: TerminalLayout)
+        cardSurface
+        scrim
+        panelWidget
+        screen
+        =
+        let dispatch = inputs.dispatch
+        let shell = ClientState.shellMode snapshot
+        let frameOmni = snapshot.interaction.omniPalette
+        let frameSlashCompletion = CommandSuggestions.slash snapshot
+        let tooSmall = columns < (if shell then 28 else 20) || lines < layout.minimumRows
+
+        let conversationLayers =
+            if tooSmall then
+                [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
+            elif frameOmni.IsSome then
+                [ Ui.layer screen ]
+            else
+                match (if lines >= 6 then frameSlashCompletion else None) with
+                | Some slashComp ->
+                    [ Ui.layer screen
+                      Ui.layer (
+                          CommandCard.render
+                              inputs.palette
+                              cardSurface
+                              dispatch
+                              (columns, layout.workRows)
+                              (fun height -> max 0 (layout.workRows - height))
+                              None
+                              slashComp
+                              (ClientAction.AcceptSlash >> dispatch)
+                              (ClientAction.MoveSlash >> dispatch)
+                      ) ]
+                | None ->
+                    match snapshot.panel with
+                    | Some panel when TerminalLayout.panelSurface panel.name = PanelSurface.ReferencePopup ->
+                        let popup = panelWidget panel
+
+                        let height = min (max 1 layout.workRows) (UiMeasure.height popup (columns - 2) + 2)
+                        let top = max 0 (layout.workRows - height)
+
+                        [ Ui.layer screen
+                          Ui.layer (
+                              Ui.placed
+                                  1
+                                  top
+                                  (Ui.paint Style.Default popup
+                                   |> Ui.fixedWidth (max 1 (columns - 2))
+                                   |> Ui.fixedHeight height
+                                   |> scrim)
+                          ) ]
+                    | _ -> [ Ui.layer screen ]
+
+
+        [ yield! conversationLayers
+
+          match frameOmni with
+          | Some omni when not tooSmall && lines >= 6 ->
+              yield
+                  Ui.scrimModal
+                      (Some(fun () -> dispatch ClientAction.CloseOmniPalette))
+                      (CommandCard.render
+                          inputs.palette
+                          cardSurface
+                          dispatch
+                          (columns, lines)
+                          (fun height -> max 0 ((lines - height) / 2))
+                          (Some omni.editor)
+                          (CommandSuggestions.omni omni snapshot)
+                          (Some >> ClientAction.AcceptOmni >> dispatch)
+                          (ClientAction.MoveOmni >> dispatch))
+          | _ -> () ]
+
+    let private agentLayers (inputs: FrameInputs) (snapshot: ClientSnapshot) columns lines backdropActive =
+        let dispatch = inputs.dispatch
+        let reader = snapshot.interaction.reader (snapshot.readerKey)
+        let layout = ClientComposer.layout columns lines snapshot
+
         let frameOmni = snapshot.interaction.omniPalette
         let frameSlashCompletion = CommandSuggestions.slash snapshot
 
         let emptyLanding =
-            channel.IsNone
+            snapshot.activeChannel.IsNone
             && reader.Entries.IsEmpty
             && snapshot.panel.IsNone
             && frameOmni.IsNone
@@ -536,131 +766,29 @@ module internal TerminalClientView =
             |> Option.map (fun (_, _, rows) -> lines - layout.headerRows - 1 - rows)
             |> Option.defaultValue effectiveWorkRows
 
-        let hasRackSignals =
-            (not backdropActive || not emptyLanding)
-            && (channel.IsSome || not childSessions.IsEmpty || parentSessionId.IsSome)
-
-        let liveRackVisible =
-            snapshot.panel.IsNone
-            && columns >= 116
-            && effectiveWorkRows >= 8
-            && hasRackSignals
-
-        let subagentStripVisible =
-            not liveRackVisible
-            && hasRackSignals
-            && conversationRows >= (if channel.IsSome then 4 else 8)
-
         let conversationView =
-            let padding = if conversationRows >= 8 then 1 else 0
-            let padded = Ui.pad 1 1 0 padding conversationWidget |> Ui.fill
-
-            let withRack =
-                if liveRackVisible then
-                    let rack =
-                        match channel with
-                        | Some view -> buildMembers inputs.palette dispatch false 28 view
-                        | None ->
-                            buildLiveRack inputs.palette dispatch effectiveWorkRows parentSessionId childSessions 28
-
-                    Ui.horizontal [ padded |> Ui.fillWidth; rack ] |> Ui.fill
-                else
-                    padded
-
-            let content =
-                if subagentStripVisible then
-                    Ui.vertical
-                        [ (match channel with
-                           | Some view -> buildMembers inputs.palette dispatch true (max 1 (columns - 2)) view
-                           | None -> buildSubagentStrip inputs.palette parentSessionId childSessions)
-                          withRack |> Ui.fill ]
-                    |> Ui.fill
-                else
-                    withRack
-
-            if reader.Entries.IsEmpty && not hasRackSignals then
-                content
-            else
-                scrim content
-
-        let renderPanel (panel: ClientPanel) content =
-            let content =
-                if not (TerminalPanels.isSelfScrolling panel.name) then
-                    Ui.scroll content
-                    |> Ui.key (PanelControlKey.scroll panel.name PanelScroll.Content)
-                    |> Ui.fill
-                    |> Ui.bind (fun bindings ->
-                        TerminalKeys.configureNavigation bindings
-                        bindAction bindings KeyActionId.PanelDismiss escape)
-                else
-                    content.Fill()
-
-            Ui.vertical [ content ]
-            |> Ui.inRegion FocusRegion.Panel
-            |> Ui.fill
-            |> Ui.bind (fun bindings ->
-                TerminalKeys.configureNavigation bindings
-                bindAction bindings KeyActionId.PanelDismiss escape)
+            conversationPane
+                inputs
+                snapshot
+                columns
+                effectiveWorkRows
+                conversationRows
+                (not backdropActive || not emptyLanding)
+                scrim
+                conversationWidget
 
         let content =
-            match snapshot.panel with
-            | Some gatePanel when TerminalLayout.isDockedGate gatePanel.name ->
-                if effectiveWorkRows >= 10 then
-                    let dividerColor =
-                        if gatePanel.name = PanelKind.Question then
-                            let isApproval =
-                                match gatePanel.state with
-                                | PanelState.Question(Some q) ->
-                                    (snapshot.activeChannel.IsSome && QuestionSnapshot.isApproval q)
-                                    || (ClientState.userApprovalCall q.id snapshot).IsSome
-                                | _ -> false
-
-                            if isApproval then
-                                inputs.palette.SecondaryAccent
-                            else
-                                inputs.palette.Attention
-                        else
-                            inputs.palette.Hairline
-
-                    let divider =
-                        Ui.spans
-                            Clip
-                            [ [ Ui.span (String.replicate (max 1 columns) "─") (TerminalTheme.foreground dividerColor) ] ]
-                        |> Ui.fixedHeight 1
-
-                    Ui.vertical
-                        [ conversationView |> Ui.fill
-                          divider
-                          Ui.pad 1 1 0 0 (renderPanel gatePanel (panelWidget gatePanel))
-                          |> Ui.fixedHeight dockedGateRows
-                          |> scrim ]
-                    |> Ui.fill
-                else
-                    renderPanel gatePanel (panelWidget gatePanel) |> scrim
-            | _ ->
-                match drawer with
-                | Some(active, panel, rows) ->
-                    let divider =
-                        Ui.spans
-                            Clip
-                            [ [ Ui.span
-                                    (String.replicate columns "─")
-                                    (TerminalTheme.foreground inputs.palette.Hairline) ] ]
-                        |> Ui.key "drawer.divider"
-                        |> Ui.fixedHeight 1
-
-                    Ui.vertical
-                        [ if conversationRows > 0 then
-                              conversationView
-                          divider
-                          renderPanel active panel
-                          |> Ui.pad 2 2 0 0
-                          |> Ui.key "inspector.sheet"
-                          |> Ui.focusScope
-                          |> Ui.fixedHeight rows
-                          |> scrim ]
-                    |> Ui.fill
-                | None -> conversationView
+            workPane
+                inputs
+                snapshot
+                columns
+                effectiveWorkRows
+                dockedGateRows
+                conversationRows
+                scrim
+                panelWidget
+                drawer
+                conversationView
 
         let screen =
             ClientBottomPane.render
@@ -669,7 +797,7 @@ module internal TerminalClientView =
                 layout
                 snapshot
                 reader
-                framePulse
+                inputs.pulse
                 content
                 editorWidget
                 (if backdropActive then Some chrome else None)
@@ -677,68 +805,7 @@ module internal TerminalClientView =
                   reconnect = (fun () -> dispatch ClientAction.Reconnect)
                   jumpToLatest = (fun () -> dispatch ClientAction.JumpToLatest) }
 
-        let tooSmall = columns < (if shell then 28 else 20) || lines < layout.minimumRows
-
-        let conversationLayers =
-            if tooSmall then
-                [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
-            elif frameOmni.IsSome then
-                [ Ui.layer screen ]
-            else
-                match (if lines >= 6 then frameSlashCompletion else None) with
-                | Some slashComp ->
-                    [ Ui.layer screen
-                      Ui.layer (
-                          CommandCard.render
-                              inputs.palette
-                              cardSurface
-                              dispatch
-                              (columns, layout.workRows)
-                              (fun height -> max 0 (layout.workRows - height))
-                              None
-                              slashComp
-                              (ClientAction.AcceptSlash >> dispatch)
-                              (ClientAction.MoveSlash >> dispatch)
-                      ) ]
-                | None ->
-                    match snapshot.panel with
-                    | Some panel when TerminalLayout.panelSurface panel.name = PanelSurface.ReferencePopup ->
-                        let popup = panelWidget panel
-
-                        let height = min (max 1 layout.workRows) (UiMeasure.height popup (columns - 2) + 2)
-                        let top = max 0 (layout.workRows - height)
-
-                        [ Ui.layer screen
-                          Ui.layer (
-                              Ui.placed
-                                  1
-                                  top
-                                  (Ui.paint Style.Default popup
-                                   |> Ui.fixedWidth (max 1 (columns - 2))
-                                   |> Ui.fixedHeight height
-                                   |> scrim)
-                          ) ]
-                    | _ -> [ Ui.layer screen ]
-
-
-        [ yield! conversationLayers
-
-          match frameOmni with
-          | Some omni when not tooSmall && lines >= 6 ->
-              yield
-                  Ui.scrimModal
-                      (Some(fun () -> dispatch ClientAction.CloseOmniPalette))
-                      (CommandCard.render
-                          inputs.palette
-                          cardSurface
-                          dispatch
-                          (columns, lines)
-                          (fun height -> max 0 ((lines - height) / 2))
-                          (Some omni.editor)
-                          (CommandSuggestions.omni omni snapshot)
-                          (Some >> ClientAction.AcceptOmni >> dispatch)
-                          (ClientAction.MoveOmni >> dispatch))
-          | _ -> () ]
+        overlays inputs snapshot columns lines layout cardSurface scrim panelWidget screen
 
     let render (inputs: FrameInputs) (snapshot: ClientSnapshot) =
         let dispatch = inputs.dispatch

@@ -285,6 +285,7 @@ module internal BackendProjection =
             |> Result.toOption
             |> Option.map (fun (text, options) ->
                 { id = questionId task
+                  kind = QuestionKind.Prompt
                   text = text
                   options = options })
         | TaskState.WaitingForPermission directory ->
@@ -305,6 +306,7 @@ module internal BackendProjection =
 
             Some
                 { id = questionId task
+                  kind = QuestionKind.Approval
                   text = fst (capped (int64 ClientLimits.maxQuestionUtf8Bytes) text)
                   options = [ denyAnswer; approveAnswer ] @ (if rules.IsSome then [ alwaysAnswer ] else []) }
         | _ -> None

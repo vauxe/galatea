@@ -86,7 +86,6 @@ type FeedbackOwner =
     | StartupNotice of instance: string * index: int
     | Local of target: string * action: ClientOperation
     | Message of target: string * id: string
-    | ChannelDraft of channelId: string * id: string
     | Request of target: string * operation: ClientOperation * source: RequestSource
 
 /// One unresolved condition per owning operation surface, not a notification history.

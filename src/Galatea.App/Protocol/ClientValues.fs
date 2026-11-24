@@ -130,15 +130,19 @@ type SessionPermissionMode =
         | SessionPermissionMode.Auto -> "auto"
         | SessionPermissionMode.Bypass -> "bypass"
 
+    static member tryOfKey value =
+        match value with
+        | "ask" -> Some SessionPermissionMode.Ask
+        | "auto" -> Some SessionPermissionMode.Auto
+        | "bypass" -> Some SessionPermissionMode.Bypass
+        | _ -> None
+
     interface IWireValue<SessionPermissionMode> with
         member this.key = this.key
 
         static member parse value =
-            match value with
-            | "ask" -> Ok SessionPermissionMode.Ask
-            | "auto" -> Ok SessionPermissionMode.Auto
-            | "bypass" -> Ok SessionPermissionMode.Bypass
-            | _ -> Error "is not a known permission mode."
+            SessionPermissionMode.tryOfKey value
+            |> ofOption "is not a known permission mode."
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type RecordField =

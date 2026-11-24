@@ -1,0 +1,425 @@
+namespace Galatea.Tui
+
+open System
+open System.Globalization
+open System.IO
+open Galatea.App.Common
+open Galatea.App.Common.ResultWorkflow
+open Galatea.Protocol
+open Galatea.Terminal
+
+module internal ConfigForms =
+    open DetailForms
+
+    let private pf = DetailFieldId.Provider
+    let private modelField = DetailFieldId.Model
+    let private mount = DetailFieldId.Mount
+    let private hook = DetailFieldId.Hook
+
+    [<RequireQualifiedAccess>]
+    type private McpTransportKind =
+        | Stdio
+        | Http
+
+        member this.key =
+            match this with
+            | McpTransportKind.Stdio -> "stdio"
+            | McpTransportKind.Http -> "http"
+
+        static member read value =
+            if value = McpTransportKind.Http.key then
+                McpTransportKind.Http
+            else
+                McpTransportKind.Stdio
+
+    [<RequireQualifiedAccess>]
+    type private HttpAuthKind =
+        | None
+        | Environment
+        | File
+
+        member this.key =
+            match this with
+            | HttpAuthKind.None -> "none"
+            | HttpAuthKind.Environment -> "env"
+            | HttpAuthKind.File -> "file"
+
+        static member read value =
+            if value = HttpAuthKind.Environment.key then
+                HttpAuthKind.Environment
+            elif value = HttpAuthKind.File.key then
+                HttpAuthKind.File
+            else
+                HttpAuthKind.None
+
+    let private providerKind read =
+        read (pf ProviderField.Kind)
+        |> ProviderKind.tryParse
+        |> Result.defaultValue ProviderKind.OpenAi
+
+    let emptyPermissions =
+        { mode = None
+          allow = None
+          ask = None
+          deny = None }
+
+    let emptyHooks =
+        { pre_tool_use = None
+          post_tool_use = None
+          stop = None }
+
+    let rules group (permissions: PermissionsDto) =
+        match group with
+        | RuleGroup.Allow -> permissions.allow
+        | RuleGroup.Ask -> permissions.ask
+        | RuleGroup.Deny -> permissions.deny
+
+    let setRules group value (permissions: PermissionsDto) =
+        match group with
+        | RuleGroup.Allow -> { permissions with allow = value }
+        | RuleGroup.Ask -> { permissions with ask = value }
+        | RuleGroup.Deny -> { permissions with deny = value }
+
+    let hooks group (hooks: HooksDto) =
+        match group with
+        | HookGroup.PreToolUse -> hooks.pre_tool_use
+        | HookGroup.PostToolUse -> hooks.post_tool_use
+        | HookGroup.Stop -> hooks.stop
+
+    let setHooks group value (hooks: HooksDto) =
+        match group with
+        | HookGroup.PreToolUse -> { hooks with pre_tool_use = value }
+        | HookGroup.PostToolUse -> { hooks with post_tool_use = value }
+        | HookGroup.Stop -> { hooks with stop = value }
+
+    let providers (config: ConfigDto) = defaultArg config.providers Map.empty
+    let mounts (config: ConfigDto) = defaultArg config.mcp []
+
+    let hookList group (config: ConfigDto) =
+        defaultArg (config.hooks |> Option.bind (hooks group)) []
+
+    let fieldsFor =
+        function
+        | SettingsDetail.Provider _ ->
+            [ text (pf ProviderField.Name) "Provider name"
+              choice
+                  (pf ProviderField.Kind)
+                  "Dialect"
+                  (options
+                      [ for kind in
+                            [ ProviderKind.OpenAi
+                              ProviderKind.OpenAiCompat
+                              ProviderKind.Anthropic
+                              ProviderKind.ChatGpt ] -> kind.key ])
+              text (pf ProviderField.KeyEnvironment) "API key environment variable"
+              text (pf ProviderField.BaseUrl) "Base URL"
+              path (pf ProviderField.AuthFile) "Auth file" ]
+        | SettingsDetail.Model _ ->
+            [ text (modelField ModelField.Provider) "Provider"
+              text (modelField ModelField.Model) "Model"
+              text (modelField ModelField.ReasoningEffort) "Reasoning effort"
+              text (modelField ModelField.ContextWindow) "Context window"
+              text (modelField ModelField.MaxTokens) "Max output tokens" ]
+        | SettingsDetail.PermissionsMode -> [ choice DetailFieldId.PermissionsMode "Permission mode" modeChoices ]
+        | SettingsDetail.Rules _ -> [ multiline DetailFieldId.Rules "Rules · one per line" ]
+        | SettingsDetail.Shell -> [ multiline DetailFieldId.ShellPassEnv "Environment names · one per line" ]
+        | SettingsDetail.Mount _ ->
+            [ text (mount MountField.Prefix) "Prefix"
+              choice
+                  (mount MountField.Transport)
+                  "Transport"
+                  (options [ McpTransportKind.Stdio.key; McpTransportKind.Http.key ])
+              toggle (mount MountField.Required) "Required"
+              text (mount MountField.Command) "Command"
+              multiline (mount MountField.Arguments) "Arguments · one per line"
+              multiline (mount MountField.Environment) "Environment names · one per line"
+              text (mount MountField.Url) "URL"
+              choice
+                  (mount MountField.Auth)
+                  "Authentication"
+                  [ HttpAuthKind.None.key, "None"
+                    HttpAuthKind.Environment.key, "Environment"
+                    HttpAuthKind.File.key, "Token file" ]
+              text (mount MountField.AuthEnvironment) "Token environment variable"
+              path (mount MountField.TokenFile) "Token file" ]
+        | SettingsDetail.Hook(group, _) ->
+            [ text (hook HookField.Command) "Command"
+              text (hook HookField.Timeout) "Timeout (ms)"
+              if group <> HookGroup.Stop then
+                  text (hook HookField.Matcher) "Matcher" ]
+        | SettingsDetail.Instructions -> [ multiline DetailFieldId.Instructions "Instructions" ]
+        | SettingsDetail.SessionTools -> toolsFields DetailFieldId.SessionTools
+        | SettingsDetail.Collection _
+        | SettingsDetail.SessionProfile _ -> []
+
+    let private providerVisible read =
+        let kind = providerKind read
+
+        function
+        | DetailFieldId.Provider(ProviderField.KeyEnvironment | ProviderField.BaseUrl) -> kind <> ProviderKind.ChatGpt
+        | DetailFieldId.Provider ProviderField.AuthFile -> kind = ProviderKind.ChatGpt
+        | _ -> true
+
+    let private mountVisible read =
+        let transport = McpTransportKind.read (read (mount MountField.Transport))
+        let auth = HttpAuthKind.read (read (mount MountField.Auth))
+
+        function
+        | DetailFieldId.Mount(MountField.Command | MountField.Arguments | MountField.Environment) ->
+            transport = McpTransportKind.Stdio
+        | DetailFieldId.Mount(MountField.Url | MountField.Auth) -> transport = McpTransportKind.Http
+        | DetailFieldId.Mount MountField.AuthEnvironment ->
+            transport = McpTransportKind.Http && auth = HttpAuthKind.Environment
+        | DetailFieldId.Mount MountField.TokenFile -> transport = McpTransportKind.Http && auth = HttpAuthKind.File
+        | _ -> true
+
+    let visible detail read =
+        match detail with
+        | SettingsDetail.Provider _ -> providerVisible read
+        | SettingsDetail.Mount _ -> mountVisible read
+        | SettingsDetail.SessionTools -> toolsVisible DetailFieldId.SessionTools read
+        | _ -> fun _ -> true
+
+    let private number value =
+        value |> Option.map string<int64> |> raw
+
+    let private argText (arg: string) =
+        if arg = "" || arg.Contains '\n' || arg.Contains '\r' || arg.StartsWith('"') then
+            HostJson.serialize arg
+        else
+            arg
+
+    let seedValues detail (settings: SettingsSnapshot option) (setup: DraftSetup) =
+        match detail, settings |> Option.map _.config with
+        | SettingsDetail.Provider original, Some config ->
+            let saved = original |> Option.bind (providers config).TryFind
+
+            [ pf ProviderField.Name, raw original
+              pf ProviderField.Kind, (saved |> Option.map _.kind |> Option.defaultValue ProviderKind.OpenAi.key)
+              pf ProviderField.KeyEnvironment, (saved |> Option.bind _.key_env |> raw)
+              pf ProviderField.BaseUrl, (saved |> Option.bind _.base_url |> raw)
+              pf ProviderField.AuthFile, (saved |> Option.bind _.auth_file |> raw) ]
+        | SettingsDetail.Model classifier, Some config ->
+            let value = if classifier then config.classifier_model else config.model
+
+            [ modelField ModelField.Provider, (value |> Option.map _.provider |> raw)
+              modelField ModelField.Model, (value |> Option.map _.model |> raw)
+              modelField ModelField.ReasoningEffort, (value |> Option.bind _.reasoning_effort |> raw)
+              modelField ModelField.ContextWindow, (value |> Option.bind _.context_window |> number)
+              modelField ModelField.MaxTokens, (value |> Option.bind _.max_tokens |> number) ]
+        | SettingsDetail.PermissionsMode, Some config ->
+            [ DetailFieldId.PermissionsMode,
+              (config.permissions
+               |> Option.bind _.mode
+               |> Option.defaultValue SessionPermissionMode.Auto.key) ]
+        | SettingsDetail.Rules group, Some config ->
+            [ DetailFieldId.Rules, (config.permissions |> Option.bind (rules group) |> listText) ]
+        | SettingsDetail.Shell, Some config ->
+            [ DetailFieldId.ShellPassEnv, (config.shell |> Option.bind _.pass_env |> listText) ]
+        | SettingsDetail.Mount index, Some config ->
+            let saved = index |> Option.bind (fun index -> List.tryItem index (mounts config))
+            let auth = saved |> Option.bind _.auth
+
+            let transport =
+                if (saved |> Option.bind _.url).IsSome then
+                    McpTransportKind.Http
+                else
+                    McpTransportKind.Stdio
+
+            let authKind =
+                match auth with
+                | Some { env = Some _ } -> HttpAuthKind.Environment
+                | Some { file = Some _ } -> HttpAuthKind.File
+                | _ -> HttpAuthKind.None
+
+            [ mount MountField.Prefix, (saved |> Option.map _.prefix |> raw)
+              mount MountField.Transport, transport.key
+              mount MountField.Required, (saved |> Option.bind _.required |> Option.defaultValue false |> boolText)
+              mount MountField.Command, (saved |> Option.bind _.command |> raw)
+              mount MountField.Arguments, (saved |> Option.bind _.args |> Option.map (List.map argText) |> listText)
+              mount MountField.Environment, (saved |> Option.bind _.env |> listText)
+              mount MountField.Url, (saved |> Option.bind _.url |> raw)
+              mount MountField.Auth, authKind.key
+              mount MountField.AuthEnvironment, (auth |> Option.bind _.env |> raw)
+              mount MountField.TokenFile, (auth |> Option.bind _.file |> raw) ]
+        | SettingsDetail.Hook(group, index), Some config ->
+            let value =
+                index |> Option.bind (fun index -> List.tryItem index (hookList group config))
+
+            [ hook HookField.Command, (value |> Option.map _.command |> raw)
+              hook HookField.Timeout, (value |> Option.bind _.timeout_ms |> number)
+              if group <> HookGroup.Stop then
+                  hook HookField.Matcher, (value |> Option.bind _.matcher |> raw) ]
+        | SettingsDetail.Instructions, _ -> [ DetailFieldId.Instructions, raw setup.instructions ]
+        | SettingsDetail.SessionTools, _ -> toolsValues DetailFieldId.SessionTools setup.tools
+        | _ -> []
+
+    let private providerDto read =
+        match providerKind read with
+        | ProviderKind.ChatGpt ->
+            { kind = ProviderKind.ChatGpt.key
+              key_env = None
+              base_url = None
+              auth_file = optional (read (pf ProviderField.AuthFile)) }
+        | kind ->
+            { kind = kind.key
+              key_env = Some(read (pf ProviderField.KeyEnvironment))
+              base_url = optional (read (pf ProviderField.BaseUrl))
+              auth_file = None }
+
+    let private mountDto read =
+        let draft =
+            { prefix = read (mount MountField.Prefix)
+              required = Some(read (mount MountField.Required) = "true")
+              auth = None
+              command = None
+              args = None
+              env = None
+              url = None }
+
+        match McpTransportKind.read (read (mount MountField.Transport)) with
+        | McpTransportKind.Http ->
+            let auth =
+                match HttpAuthKind.read (read (mount MountField.Auth)) with
+                | HttpAuthKind.None -> None
+                | HttpAuthKind.Environment ->
+                    Some
+                        { env = Some(read (mount MountField.AuthEnvironment))
+                          file = None }
+                | HttpAuthKind.File ->
+                    Some
+                        { env = None
+                          file = Some(read (mount MountField.TokenFile)) }
+
+            Ok
+                { draft with
+                    url = Some(read (mount MountField.Url))
+                    auth = auth }
+        | McpTransportKind.Stdio ->
+            let argument (value: string) =
+                if value.StartsWith('"') then
+                    StrictJson.decode<string> value
+                else
+                    Ok value
+
+            let args = read (mount MountField.Arguments)
+            let args = if args = "" then [] else lines args
+
+            traverse argument args
+            |> Result.map (fun args ->
+                { draft with
+                    command = Some(read (mount MountField.Command))
+                    args = Some args
+                    env = Some(entries (read (mount MountField.Environment))) })
+
+    let private integer read key label =
+        match read key |> optional with
+        | None -> Ok None
+        | Some value ->
+            match Int64.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+            | true, parsed when parsed > 0L -> Ok(Some parsed)
+            | _ -> Error(label + " must be a positive integer.")
+
+    let modelSection classifier =
+        if classifier then
+            ConfigurationSection.ClassifierModel
+        else
+            ConfigurationSection.Model
+
+    let private model config read =
+        result {
+            let provider = read (modelField ModelField.Provider)
+            do! check ((providers config).ContainsKey provider) "Choose a configured provider."
+            do! check (not (String.IsNullOrWhiteSpace(read (modelField ModelField.Model)))) "Enter a model ID."
+            let! window = integer read (modelField ModelField.ContextWindow) "Context window"
+            let! tokens = integer read (modelField ModelField.MaxTokens) "Max output tokens"
+
+            match tokens, window with
+            | Some tokens, Some window ->
+                do! check (tokens < window) "Max output tokens must be below the context window."
+            | _ -> ()
+
+            return
+                { provider = provider
+                  model = read (modelField ModelField.Model)
+                  reasoning_effort = optional (read (modelField ModelField.ReasoningEffort))
+                  context_window = window
+                  max_tokens = tokens }
+        }
+
+    let replace index value items =
+        match index with
+        | Some index when index >= 0 && index < List.length items -> List.updateAt index value items
+        | Some _ -> items
+        | None -> items @ [ value ]
+
+    let providerChanges config original replacement =
+        let existing = providers config
+        let updated = original |> Option.map existing.Remove |> Option.defaultValue existing
+
+        let updated =
+            replacement
+            |> Option.map (fun (name, dto) -> updated.Add(name, dto))
+            |> Option.defaultValue updated
+
+        let repair (value: ModelDto option) section =
+            match value, original with
+            | Some value, Some name when value.provider = name ->
+                let next = replacement |> Option.map (fun (key, _) -> { value with provider = key })
+                if next <> Some value then Some(section next) else None
+            | _ -> None
+
+        [ ConfigurationSection.Providers(Some updated)
+          yield! repair config.model ConfigurationSection.Model |> Option.toList
+          yield!
+              repair config.classifier_model ConfigurationSection.ClassifierModel
+              |> Option.toList ]
+
+    let hookSection group config items =
+        ConfigurationSection.Hooks(Some(setHooks group (Some items) (defaultArg config.hooks emptyHooks)))
+
+    let sections detail config read =
+        let single make value = Ok [ make (Some value) ]
+
+        match detail with
+        | SettingsDetail.Provider original ->
+            let name = read (pf ProviderField.Name)
+
+            if original <> Some name && (providers config).ContainsKey name then
+                Error "That provider name is already in use."
+            else
+                Ok(providerChanges config original (Some(name, providerDto read)))
+        | SettingsDetail.Model classifier ->
+            model config read
+            |> Result.map (fun dto -> [ modelSection classifier (Some dto) ])
+        | SettingsDetail.PermissionsMode ->
+            single
+                ConfigurationSection.Permissions
+                { defaultArg config.permissions emptyPermissions with
+                    mode = Some(read DetailFieldId.PermissionsMode) }
+        | SettingsDetail.Rules group ->
+            single
+                ConfigurationSection.Permissions
+                (setRules
+                    group
+                    (Some(entries (read DetailFieldId.Rules)))
+                    (defaultArg config.permissions emptyPermissions))
+        | SettingsDetail.Shell ->
+            single ConfigurationSection.Shell { pass_env = Some(entries (read DetailFieldId.ShellPassEnv)) }
+        | SettingsDetail.Mount index ->
+            mountDto read
+            |> Result.map (fun value -> [ ConfigurationSection.Mcp(Some(replace index value (mounts config))) ])
+        | SettingsDetail.Hook(group, index) ->
+            integer read (hook HookField.Timeout) "Timeout"
+            |> Result.map (fun timeout ->
+                let value =
+                    { command = read (hook HookField.Command)
+                      timeout_ms = timeout
+                      matcher =
+                        if group = HookGroup.Stop then
+                            None
+                        else
+                            optional (read (hook HookField.Matcher)) }
+
+                [ hookSection group config (replace index value (hookList group config)) ])
+        | _ -> Error "This page has no global settings to save."

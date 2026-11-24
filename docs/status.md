@@ -32,7 +32,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 - The terminal edits profiles and manages groups and DMs through the client protocol. The terminal channel view supports member streams, scoped questions and approvals, and navigation into private Sessions. See [Channels](terminal-client.md#channels).
 - Committed channel messages and cursors survive restart. Pending channel wakes and reply scopes are held in memory and do not replay after restart. Startup removes any isolated input that was still waiting to attach.
 
-- The TUI edits all seven backend configuration sections through versioned settings requests. Session snapshots include the profile name. They do not carry the raw prompt flag or original instructions, so the Settings drawer displays known local creation values or marks the fields as set at creation. WebUI and separately packaged clients are not implemented.
+- The TUI edits all seven backend configuration sections through versioned settings requests. Session snapshots include the profile name. They do not carry the raw prompt flag or original instructions, so the Settings drawer marks both fields as set at creation once the Session is live. WebUI and separately packaged clients are not implemented.
 - Attachments without displayable text appear as references; the terminal loads full retained text incrementally.
 - `@path` completion reads the local working directory, so it assumes the client runs on the same machine as the host.
 - Ordinary terminal key events carry no reliable paste identity; timing-based paste detection is out of scope.

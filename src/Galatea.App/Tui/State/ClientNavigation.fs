@@ -1,5 +1,6 @@
 namespace Galatea.Tui
 
+open Galatea.Protocol
 open Galatea.Terminal
 
 /// Pure focus policy. UiApp resolves the requested key or region against the next frame.
@@ -77,43 +78,58 @@ module ClientNavigation =
                     PanelControlKey.entry panel.name (PanelField.Detail key)
 
                 match panel.state with
-                | PanelState.SettingsDetail(SettingsDetail.Instructions, _) -> Some(entry "instructions")
-                | PanelState.SettingsDetail(SettingsDetail.Rules _, _) -> Some(entry "rules")
-                | PanelState.SettingsDetail(SettingsDetail.Shell, _) -> Some(entry "pass-env")
+                | PanelState.SettingsDetail(SettingsDetail.Instructions, _) -> Some(entry DetailFieldId.Instructions)
+                | PanelState.SettingsDetail(SettingsDetail.Rules _, _) -> Some(entry DetailFieldId.Rules)
+                | PanelState.SettingsDetail(SettingsDetail.Shell, _) -> Some(entry DetailFieldId.ShellPassEnv)
                 | PanelState.SettingsDetail(SettingsDetail.PermissionsMode, _) ->
-                    Some(PanelControlKey.button panel.name (PanelButton.Detail "permission-mode"))
+                    Some(PanelControlKey.button panel.name (PanelButton.CycleChoice(DetailFieldId.PermissionsMode)))
                 | PanelState.SettingsDetail(SettingsDetail.SessionTools, _) ->
-                    Some(PanelControlKey.button panel.name (PanelButton.Detail "tools-mode"))
+                    Some(
+                        PanelControlKey.button
+                            panel.name
+                            (PanelButton.CycleChoice(DetailFieldId.SessionTools ToolSelectionField.Mode))
+                    )
                 | PanelState.SettingsDetail((SettingsDetail.Collection _ | SettingsDetail.SessionProfile _), _) ->
                     Some(PanelControlKey.list panel.name PanelListSlot.Main)
                 | PanelState.SettingsDetail(detail, _) ->
-                    DetailForms.settingsFields detail panel.settings (ClientState.conversation state).setup
+                    ConfigForms.fieldsFor detail
                     |> List.tryHead
-                    |> Option.map (fun field -> entry field.key)
+                    |> Option.map (fun field -> entry field.id)
                 | _ -> None)
         | PanelKind.Channels ->
             match state.panel |> Option.map _.state with
             | Some(PanelState.Channels browser) when not browser.ids.IsEmpty ->
                 Some(PanelControlKey.list PanelKind.Channels PanelListSlot.Main)
-            | _ -> Some(PanelControlKey.button PanelKind.Channels (PanelButton.Detail "new-group"))
+            | _ -> Some(PanelControlKey.button PanelKind.Channels (PanelButton.NewChannel ChannelKind.Group))
         | PanelKind.ChannelDetail ->
             let entry field =
                 PanelControlKey.entry PanelKind.ChannelDetail (PanelField.Detail field)
 
             match state.panel |> Option.map _.state with
-            | Some(PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _)) -> Some(entry "title")
+            | Some(PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _)) ->
+                Some(entry (DetailFieldId.Channel ChannelField.Title))
             | Some(PanelState.ChannelDetail(ChannelDetail.Add _)) ->
-                Some(PanelControlKey.button PanelKind.ChannelDetail (PanelButton.Detail "source-Human"))
+                Some(
+                    PanelControlKey.button PanelKind.ChannelDetail (PanelButton.MemberSource ChannelMemberSource.Human)
+                )
             | Some(PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _)) ->
-                Some(PanelControlKey.button PanelKind.ChannelDetail (PanelButton.Detail "cancel-delete"))
+                Some(PanelControlKey.button PanelKind.ChannelDetail PanelButton.CancelDelete)
             | _ -> None
         | PanelKind.Profiles -> Some(PanelControlKey.list PanelKind.Profiles PanelListSlot.Main)
         | PanelKind.ProfileDetail ->
             match state.panel |> Option.map _.state with
             | Some(PanelState.ProfileDetail ProfileDetail.New) ->
-                Some(PanelControlKey.entry PanelKind.ProfileDetail (PanelField.Detail "name"))
+                Some(
+                    PanelControlKey.entry
+                        PanelKind.ProfileDetail
+                        (PanelField.Detail(DetailFieldId.Profile ProfileField.Name))
+                )
             | Some(PanelState.ProfileDetail(ProfileDetail.Edit _)) ->
-                Some(PanelControlKey.entry PanelKind.ProfileDetail (PanelField.Detail "display-name"))
+                Some(
+                    PanelControlKey.entry
+                        PanelKind.ProfileDetail
+                        (PanelField.Detail(DetailFieldId.Profile ProfileField.DisplayName))
+                )
             | _ -> None
         | PanelKind.Status -> Some(PanelControlKey.button PanelKind.Status (PanelButton.Tab PanelKind.Status))
         | PanelKind.ModelPicker -> Some(PanelControlKey.list PanelKind.ModelPicker PanelListSlot.Main)
@@ -283,7 +299,7 @@ module ClientNavigation =
                 && request = id
                 && previous.ids.IsEmpty
                 && not browser.ids.IsEmpty
-                && [ PanelButton.Detail "new-group"; PanelButton.Back ]
+                && [ PanelButton.NewChannel ChannelKind.Group; PanelButton.Back ]
                    |> List.exists (fun button ->
                        (origin before).key = Some(PanelControlKey.button PanelKind.Channels button))
                 ->
@@ -403,11 +419,11 @@ module ClientNavigation =
                    Some { deletion = Some(SessionDeletion.ForceSubtree _) } -> true
                  | _ -> false)
                 ->
-                panelFocus (PanelControlKey.button PanelKind.Sessions (PanelButton.Detail "cancel-delete")) result
+                panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
             | Some(ClientAction.Detail(DetailAction.ConfirmSessionDelete _)) ->
-                panelFocus (PanelControlKey.button PanelKind.Sessions (PanelButton.Detail "cancel-delete")) result
+                panelFocus (PanelControlKey.button PanelKind.Sessions PanelButton.CancelDelete) result
             | Some(ClientAction.Detail DetailAction.ConfirmProfileDelete) ->
-                panelFocus (PanelControlKey.button PanelKind.ProfileDetail (PanelButton.Detail "cancel-delete")) result
+                panelFocus (PanelControlKey.button PanelKind.ProfileDetail PanelButton.CancelDelete) result
             | Some(ClientAction.SwitchPanel(PanelKind.Status | PanelKind.Settings as name)) when newPanel = Some name ->
                 panelFocus (PanelControlKey.button name (PanelButton.Tab name)) result
             | Some(ClientAction.OpenPanel name | ClientAction.SwitchPanel name) when
@@ -477,7 +493,7 @@ module ClientNavigation =
                  |> Option.orElseWith (fun () -> targets |> List.tryFind (fun target -> target.Key = toolsSearchKey))
              | Some PanelKind.Profiles ->
                  let listKey = PanelControlKey.list PanelKind.Profiles PanelListSlot.Main
-                 let newKey = PanelControlKey.button PanelKind.Profiles (PanelButton.Detail "new")
+                 let newKey = PanelControlKey.button PanelKind.Profiles PanelButton.NewProfile
 
                  targets
                  |> List.tryFind (fun target -> target.Key = listKey)
@@ -485,8 +501,7 @@ module ClientNavigation =
              | Some PanelKind.SettingsDetail ->
                  let listKey = PanelControlKey.list PanelKind.SettingsDetail PanelListSlot.Main
 
-                 let addKey =
-                     PanelControlKey.button PanelKind.SettingsDetail (PanelButton.Detail "add")
+                 let addKey = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Add
 
                  let backKey = PanelControlKey.button PanelKind.SettingsDetail PanelButton.Back
 

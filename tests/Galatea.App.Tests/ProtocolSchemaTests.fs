@@ -297,4 +297,31 @@ let tests =
               let codes =
                   definitions.GetProperty("ProtocolProblem").GetProperty("properties").GetProperty("code")
 
-              Expect.equal (codes.GetProperty("enum").GetArrayLength()) 5 "problem codes are an enumeration" ]
+              let values (schema: JsonElement) =
+                  schema.GetProperty("enum").EnumerateArray()
+                  |> Seq.map _.GetString()
+                  |> Seq.toList
+
+              Expect.equal
+                  (values codes)
+                  [ "invalid_request"
+                    "refused"
+                    "not_found"
+                    "active_subtree"
+                    "too_large"
+                    "unavailable"
+                    "internal" ]
+                  "problem codes are a closed enumeration"
+
+              let property (name: string) (field: string) =
+                  definitions.GetProperty(name).GetProperty("properties").GetProperty(field)
+
+              Expect.equal
+                  (values (property "QuestionSnapshot" "kind"))
+                  [ "prompt"; "approval" ]
+                  "the question kind identifies prompts and approvals"
+
+              Expect.equal
+                  (values (property "HostTaskStatus" "state"))
+                  [ "pending"; "running"; "waiting_for_permission"; "waiting_for_answer" ]
+                  "host task state uses the declared wire values" ]

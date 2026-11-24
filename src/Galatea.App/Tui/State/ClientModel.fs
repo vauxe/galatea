@@ -34,200 +34,6 @@ type HistoryPage =
       cursor: string option }
 
 [<RequireQualifiedAccess>]
-type ModelStep =
-    | Inactive
-    | Streaming of after: string option
-
-/// The messages and tasks read for one Session, with its streaming model step.
-type SessionRecords =
-    { messages: Map<string, MessageSnapshot>
-      tasks: Map<string, TaskSnapshot>
-      liveTasks: Set<string>
-      step: ModelStep
-      timeline: Lazy<MessageSnapshot list * Set<string> * MessageSnapshot list>
-      issuingTurns: Lazy<Map<string, MessageSnapshot> * Map<string, MessageSnapshot>>
-      position: int64 }
-
-module SessionRecords =
-    let private timeline (messages: Map<string, MessageSnapshot>) =
-        let attached, queued =
-            messages
-            |> Map.values
-            |> List.ofSeq
-            |> List.partition (fun message -> not message.queued)
-
-        let parents = attached |> List.choose _.parent |> Set.ofList
-
-        let ancestry =
-            System.Collections.Generic.Dictionary<string, bool>(StringComparer.Ordinal)
-
-        let parentOf (message: MessageSnapshot) =
-            message.parent
-            |> Option.bind messages.TryFind
-            |> Option.filter (fun parent -> not parent.queued)
-
-        let rec walk (message: MessageSnapshot) acc =
-            if ancestry.TryAdd(message.id, true) then
-                let acc = message :: acc
-
-                match parentOf message with
-                | Some parent -> walk parent acc
-                | None -> acc
-            else
-                acc
-
-        // Sequence orders arrivals. Parent links order the path even when earlier input was attached later.
-        let path =
-            attached
-            |> List.fold
-                (fun latest message ->
-                    if parents.Contains message.id then
-                        latest
-                    else
-                        match latest with
-                        | Some prior when (prior.sequence, prior.id) >= (message.sequence, message.id) -> latest
-                        | _ -> Some message)
-                None
-            |> Option.map (fun tip -> walk tip [])
-            |> Option.defaultValue []
-
-        let onPath = path |> List.map _.id |> Set.ofList
-
-        let rec joinsPath (message: MessageSnapshot) seen =
-            match ancestry.TryGetValue message.id with
-            | true, reachesPath -> reachesPath, seen
-            | _ ->
-                ancestry[message.id] <- false
-
-                match parentOf message with
-                | Some parent -> joinsPath parent (message.id :: seen)
-                | None -> false, message.id :: seen
-
-        let abandoned, detached =
-            ((Set.empty, []), attached)
-            ||> List.fold (fun (abandoned, detached) message ->
-                if onPath.Contains message.id then
-                    abandoned, detached
-                else
-                    let reachesPath, seen = joinsPath message []
-
-                    for id in seen do
-                        ancestry[id] <- reachesPath
-
-                    if reachesPath then
-                        Set.add message.id abandoned, detached
-                    else
-                        abandoned, message :: detached)
-
-        let rec merge (path: MessageSnapshot list) (detached: MessageSnapshot list) acc =
-            match path, detached with
-            | next :: _, earlier :: rest when earlier.sequence < next.sequence -> merge path rest (earlier :: acc)
-            | next :: rest, _ -> merge rest detached (next :: acc)
-            | [], remaining -> List.rev acc @ remaining
-
-        let order (message: MessageSnapshot) = message.sequence, message.id
-        let chain = merge path (List.sortBy order detached) [] @ List.sortBy order queued
-
-        path, abandoned, chain
-
-    let private issuingTurns (chain: MessageSnapshot list) =
-        let mutable assistant = None
-        let mutable calls = Map.empty
-        let mutable tasks = Map.empty
-
-        for message in chain do
-            match message.body with
-            | MessageContent.Assistant(_, _, toolCalls) ->
-                assistant <- Some message
-
-                for call in toolCalls do
-                    calls <- Map.add call.id message calls
-            | MessageContent.Result(call, ToolReply.Started task) ->
-                match calls.TryFind call, assistant with
-                | Some issuer, Some turn when issuer.id = turn.id -> tasks <- Map.add task issuer tasks
-                | _ -> ()
-            | _ -> ()
-
-        calls, tasks
-
-    let empty =
-        { messages = Map.empty
-          tasks = Map.empty
-          liveTasks = Set.empty
-          step = ModelStep.Inactive
-          timeline = lazy ([], Set.empty, [])
-          issuingTurns = lazy (Map.empty, Map.empty)
-          position = 0L }
-
-    let chain (records: SessionRecords) =
-        let _, _, chain = records.timeline.Value
-        chain
-
-    let abandoned (records: SessionRecords) =
-        let _, abandoned, _ = records.timeline.Value
-        abandoned
-
-    let addMessages (messages: MessageSnapshot list) (records: SessionRecords) =
-        if messages.IsEmpty then
-            records
-        else
-            let updated =
-                (records.messages, messages)
-                ||> List.fold (fun known message ->
-                    match known.TryFind message.id with
-                    | Some previous when not previous.queued && message.queued -> known
-                    | _ -> known.Add(message.id, message))
-
-            let view = lazy (timeline updated)
-
-            { records with
-                messages = updated
-                timeline = view
-                issuingTurns = lazy (let _, _, chain = view.Value in issuingTurns chain)
-                position =
-                    (records.position, messages)
-                    ||> List.fold (fun latest message -> max latest message.sequence) }
-
-    /// A task's states only advance; a history page read before a live update cannot move it back.
-    let private progress =
-        function
-        | TaskRunState.Pending -> 0
-        | TaskRunState.Waiting -> 1
-        | TaskRunState.Running -> 2
-        | TaskRunState.Done _ -> 3
-
-    let addTasks (tasks: TaskSnapshot list) (records: SessionRecords) =
-        let known, live =
-            ((records.tasks, records.liveTasks), tasks)
-            ||> List.fold (fun (known, live) task ->
-                match known.TryFind task.id with
-                | Some current when progress current.state > progress task.state -> known, live
-                | _ ->
-                    let live =
-                        if task.state.settled then
-                            live.Remove task.id
-                        else
-                            live.Add task.id
-
-                    known.Add(task.id, task), live)
-
-        { records with
-            tasks = known
-            liveTasks = live }
-
-    let items (records: SessionRecords) =
-        RecordProjection.items (chain records) (records.tasks |> Map.values |> List.ofSeq)
-
-    let call (records: SessionRecords) (task: TaskSnapshot) =
-        let byCall, byTask = records.issuingTurns.Value
-
-        let issuing =
-            byTask.TryFind task.id
-            |> Option.orElseWith (fun () -> byCall.TryFind task.call_id)
-
-        RecordProjection.taskCall issuing task
-
-[<RequireQualifiedAccess>]
 type BindingChoice =
     | Inherited of string option
     | Explicit of string
@@ -304,18 +110,6 @@ type ModelPickerAction =
     | ApplyProvider of provider: string option * model: string
 
 [<RequireQualifiedAccess>]
-type RuleGroup =
-    | Allow
-    | Ask
-    | Deny
-
-[<RequireQualifiedAccess>]
-type HookGroup =
-    | PreToolUse
-    | PostToolUse
-    | Stop
-
-[<RequireQualifiedAccess>]
 type SettingsCollection =
     | Providers
     | Mcp
@@ -382,16 +176,22 @@ type ChannelBrowser =
       next: string option }
 
 [<RequireQualifiedAccess>]
-type ChannelMemberSource =
+type ChannelAddSource =
     | Human
     | Session
-    | Profile
+    | Profile of profiles: string list
+
+    member this.kind =
+        match this with
+        | ChannelAddSource.Human -> ChannelMemberSource.Human
+        | ChannelAddSource.Session -> ChannelMemberSource.Session
+        | ChannelAddSource.Profile _ -> ChannelMemberSource.Profile
 
 [<RequireQualifiedAccess>]
 type ChannelDetail =
     | Create of ChannelKind * ChannelMemberSpec list
     | Manage of baseline: ChannelSnapshot
-    | Add of channelId: string option * ChannelMemberSource * profiles: string list
+    | Add of channelId: string option * ChannelAddSource
     | ConfirmDelete of string
 
 [<RequireQualifiedAccess>]
@@ -465,32 +265,32 @@ type PanelState =
         | PanelState.Leave -> PanelKind.Leave
 
 module PanelState =
-    let create =
+    let tryCreate =
         function
-        | PanelKind.Settings -> PanelState.Settings(None, None, false)
-        | PanelKind.Profiles -> PanelState.Profiles []
-        | PanelKind.Channels -> PanelState.Channels { ids = []; next = None }
-        | PanelKind.ChannelDetail -> invalidArg "kind" "A channel detail requires a target."
+        | PanelKind.Settings -> Some(PanelState.Settings(None, None, false))
+        | PanelKind.Profiles -> Some(PanelState.Profiles [])
+        | PanelKind.Channels -> Some(PanelState.Channels { ids = []; next = None })
+        | PanelKind.ChannelDetail
         | PanelKind.SettingsDetail
-        | PanelKind.ProfileDetail -> invalidArg "kind" "A detail page requires a target."
-        | PanelKind.ModelPicker -> PanelState.ModelPicker(None, None, None)
-        | PanelKind.PathPicker -> invalidArg "kind" "A path picker requires a setting target."
-        | PanelKind.Reference -> PanelState.Reference None
-        | PanelKind.Search -> PanelState.Search None
-        | PanelKind.PromptHistory -> PanelState.PromptHistory
-        | PanelKind.Rewind -> PanelState.Rewind
-        | PanelKind.Question -> PanelState.Question None
-        | PanelKind.Sessions -> PanelState.Sessions SessionBrowserState.Empty
-        | PanelKind.Status -> PanelState.Status
-        | PanelKind.Tools -> PanelState.Tools
-        | PanelKind.Call -> PanelState.Call ""
-        | PanelKind.Item -> PanelState.Item ItemInspectionState.empty
-        | PanelKind.Diagnostics -> PanelState.Diagnostics ItemInspectionState.empty
-        | PanelKind.Help -> PanelState.Help
-        | PanelKind.Notice -> PanelState.Notice
-        | PanelKind.Rename -> PanelState.Rename
-        | PanelKind.Close -> PanelState.Close
-        | PanelKind.Leave -> PanelState.Leave
+        | PanelKind.ProfileDetail
+        | PanelKind.PathPicker -> None
+        | PanelKind.ModelPicker -> Some(PanelState.ModelPicker(None, None, None))
+        | PanelKind.Reference -> Some(PanelState.Reference None)
+        | PanelKind.Search -> Some(PanelState.Search None)
+        | PanelKind.PromptHistory -> Some(PanelState.PromptHistory)
+        | PanelKind.Rewind -> Some(PanelState.Rewind)
+        | PanelKind.Question -> Some(PanelState.Question None)
+        | PanelKind.Sessions -> Some(PanelState.Sessions SessionBrowserState.Empty)
+        | PanelKind.Status -> Some(PanelState.Status)
+        | PanelKind.Tools -> Some(PanelState.Tools)
+        | PanelKind.Call -> Some(PanelState.Call "")
+        | PanelKind.Item -> Some(PanelState.Item ItemInspectionState.empty)
+        | PanelKind.Diagnostics -> Some(PanelState.Diagnostics ItemInspectionState.empty)
+        | PanelKind.Help -> Some(PanelState.Help)
+        | PanelKind.Notice -> Some(PanelState.Notice)
+        | PanelKind.Rename -> Some(PanelState.Rename)
+        | PanelKind.Close -> Some(PanelState.Close)
+        | PanelKind.Leave -> Some(PanelState.Leave)
 
 /// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
@@ -610,240 +410,6 @@ module ClientPanel =
 
             { browser with
                 page = Some(defaultArg query.query "", { page with entries = entries }) })
-
-/// Each edit carries the value type accepted by its configuration field.
-/// None removes the saved field and restores its configured default.
-[<RequireQualifiedAccess>]
-type internal SettingEdit =
-    | Provider of string option
-    | Model of string option
-    | BaseUrl of string option
-    | KeyEnvironment of string option
-    | AuthFile of string option
-    | ContextWindow of int64 option
-    | MaxTokens of int64 option
-    | ReasoningEffort of string option
-
-module internal SettingFields =
-    let private presets =
-        [ "anthropic", "claude-sonnet-4-6", Some "ANTHROPIC_API_KEY"
-          "openai", "gpt-5.4", Some "OPENAI_API_KEY"
-          "openai-compat", "gpt-4o-mini", Some "OPENAI_API_KEY"
-          "chatgpt", "gpt-5.4", None ]
-
-    let private preset name =
-        presets
-        |> List.tryPick (fun (key, model, env) ->
-            if name = key then
-                Some(
-                    { kind = key
-                      base_url = None
-                      key_env = env
-                      auth_file = None },
-                    model
-                )
-            else
-                None)
-
-    let providerChoices settings =
-        settings
-        |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
-        |> Option.map (Map.keys >> Seq.toList)
-        |> Option.defaultValue []
-
-    let providerModels (settings: SettingsSnapshot option) name =
-        settings
-        |> Option.bind (fun snapshot -> snapshot.provider_models.TryFind name)
-        |> Option.defaultValue []
-
-    let suggestedModel (settings: SettingsSnapshot option) name =
-        providerModels settings name
-        |> List.tryHead
-        |> Option.orElseWith (fun () ->
-            settings
-            |> Option.bind (fun snapshot -> snapshot.config.providers)
-            |> Option.bind (Map.tryFind name)
-            |> Option.bind (fun definition -> preset definition.kind)
-            |> Option.map snd)
-
-    let patch (settings: SettingsSnapshot) (edits: SettingEdit list) =
-        let initial = settings.config
-        let initialProviders = defaultArg initial.providers Map.empty
-
-        let apply edit (state: ModelDto option * Map<string, ProviderDto>) =
-            let model, providers = state
-
-            match edit with
-            | SettingEdit.Provider None -> Ok(None, providers)
-            | SettingEdit.Provider(Some name) ->
-                match model with
-                | Some selected when selected.provider = name -> Ok state
-                | _ ->
-                    let select definition suggested =
-                        let nameOfModel =
-                            suggestedModel (Some settings) name
-                            |> Option.orElse suggested
-                            |> Option.orElseWith (fun () -> model |> Option.map _.model)
-
-                        match nameOfModel with
-                        | None -> Error "Choose a model for this provider in config.json."
-                        | Some model ->
-                            Ok(
-                                Some
-                                    { provider = name
-                                      model = model
-                                      reasoning_effort = None
-                                      context_window = None
-                                      max_tokens = None },
-                                Map.add name definition providers
-                            )
-
-                    match Map.tryFind name providers, preset name with
-                    | Some definition, _ -> select definition None
-                    | None, Some(definition, suggested) -> select definition (Some suggested)
-                    | _ -> Error "Choose a configured provider."
-
-            | _ ->
-                match model with
-                | None -> Error "Choose a provider first."
-                | Some selected ->
-                    let definition = providers[selected.provider]
-
-                    let model, definition =
-                        match edit with
-                        | SettingEdit.Model(Some value) -> { selected with model = value }, definition
-                        | SettingEdit.ContextWindow value -> { selected with context_window = value }, definition
-                        | SettingEdit.MaxTokens value -> { selected with max_tokens = value }, definition
-                        | SettingEdit.ReasoningEffort value ->
-                            { selected with
-                                reasoning_effort = value },
-                            definition
-                        | SettingEdit.BaseUrl value -> selected, { definition with base_url = value }
-                        | SettingEdit.KeyEnvironment value -> selected, { definition with key_env = value }
-                        | SettingEdit.AuthFile value -> selected, { definition with auth_file = value }
-                        | _ -> selected, definition
-
-                    match edit with
-                    | SettingEdit.Model None -> Error "Enter a model ID."
-                    | _ -> Ok(Some model, Map.add selected.provider definition providers)
-
-        (Ok(initial.model, initialProviders), edits)
-        ||> List.fold (fun state edit -> Result.bind (apply edit) state)
-        |> Result.map (fun (model, providers) ->
-            [ if model <> initial.model then
-                  ConfigurationSection.Model model
-              if providers <> initialProviders then
-                  ConfigurationSection.Providers(Some providers) ])
-
-    let field name (value: ProviderSettings option) =
-        match value with
-        | None -> ""
-        | Some value ->
-            match name with
-            | SettingField.Provider -> value.provider
-            | SettingField.Model -> value.model
-            | SettingField.BaseUrl -> value.base_url
-            | SettingField.KeyEnvironment -> defaultArg value.key_env ""
-            | SettingField.AuthFile -> defaultArg value.auth_file ""
-            | SettingField.ContextWindow -> string<int64> value.context_window
-            | SettingField.MaxTokens -> string<int64> value.max_tokens
-            | SettingField.ReasoningEffort -> defaultArg value.reasoning_effort ""
-            | _ -> ""
-
-    let savedField name settings =
-        field name (settings |> Option.bind _.saved)
-
-    let modelChoices settings =
-        settings |> Option.map _.model_choices |> Option.defaultValue []
-
-    let modelChoicesFor provider settings =
-        match provider with
-        | Some name -> providerModels settings name
-        | None -> modelChoices settings
-
-    let reasoningChoices settings =
-        match
-            settings
-            |> Option.map _.reasoning_choices
-            |> Option.defaultValue []
-            |> List.filter ((<>) "")
-        with
-        | [] -> [ "low"; "medium"; "high" ]
-        | choices -> choices
-
-    let choices settings =
-        function
-        | PanelField.Default SettingField.Provider ->
-            providerChoices settings @ (presets |> List.map (fun (name, _, _) -> name))
-            |> List.distinct
-        | PanelField.Session SettingField.Provider -> providerChoices settings
-        | PanelField.Default SettingField.Model
-        | PanelField.Session SettingField.Model -> modelChoices settings
-        | PanelField.Default SettingField.ReasoningEffort
-        | PanelField.Session SettingField.ReasoningEffort -> "" :: reasoningChoices settings
-        | _ -> []
-
-    let defaultEdit (name: SettingField) (draft: string) =
-        let value = if draft = "" then None else Some draft
-
-        let integer create =
-            match value with
-            | None -> Ok(create None)
-            | Some text ->
-                match
-                    Int64.TryParse(text, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture)
-                with
-                | true, number -> Ok(create (Some number))
-                | _ -> Error(name.key + " must be an integer.")
-
-        match name with
-        | SettingField.Provider -> Ok(SettingEdit.Provider value)
-        | SettingField.Model -> Ok(SettingEdit.Model value)
-        | SettingField.BaseUrl -> Ok(SettingEdit.BaseUrl value)
-        | SettingField.KeyEnvironment -> Ok(SettingEdit.KeyEnvironment value)
-        | SettingField.AuthFile -> Ok(SettingEdit.AuthFile value)
-        | SettingField.ReasoningEffort -> Ok(SettingEdit.ReasoningEffort value)
-        | SettingField.ContextWindow -> integer SettingEdit.ContextWindow
-        | SettingField.MaxTokens -> integer SettingEdit.MaxTokens
-        | _ -> Error "This setting only applies to the current chat."
-
-module internal AvatarSettingFields =
-    let defaultsForModel model : AvatarOptions =
-        { Model = model
-          Display = AvatarDisplay.Auto }
-
-    let rawValue field (avatar: AvatarOptions option) =
-        match avatar with
-        | None -> ""
-        | Some options ->
-            match field with
-            | AvatarSettingField.Model -> options.Model
-            | AvatarSettingField.Display -> AvatarOptions.displayKey options.Display
-
-    let displayValue field avatar =
-        match avatar, field with
-        | None, AvatarSettingField.Model -> "disabled"
-        | None, _ -> "not set"
-        | _ -> rawValue field avatar
-
-    let choices field =
-        match field with
-        | AvatarSettingField.Model -> []
-        | AvatarSettingField.Display -> [ "auto"; "chars"; "braille"; "kitty"; "sixel" ]
-
-    let apply field (draft: string) (preferences: ClientPreferences) =
-        let validate options =
-            AvatarOptions.tryValidate options
-            |> Result.map (fun valid -> { avatar = Some valid })
-
-        match field, preferences.avatar with
-        | AvatarSettingField.Model, _ when draft = "" -> Ok { avatar = None }
-        | AvatarSettingField.Model, None -> validate (defaultsForModel draft)
-        | AvatarSettingField.Model, Some options -> validate { options with Model = draft }
-        | AvatarSettingField.Display, None -> Error "Choose a PMX file in the Avatar Model row first."
-        | AvatarSettingField.Display, Some options ->
-            AvatarOptions.parseDisplay draft
-            |> Result.map (fun display -> { avatar = Some { options with Display = display } })
 
 [<RequireQualifiedAccess>]
 type PanelAction =
@@ -973,13 +539,18 @@ type PendingRequest =
         | _ -> None
 
 type RecoveredDraft =
-    { target: string
+    { surface: ActiveSurface
       editor: TextEditor
       admission: AdmissionState }
 
 [<RequireQualifiedAccess>]
+type SubmittedPrompt =
+    | Text of string
+    | Editor of editor: TextEditor * clearedVersion: int64 option
+
+[<RequireQualifiedAccess>]
 type PromptDraft =
-    | Submitted of editor: TextEditor option * clearedVersion: int64 option
+    | Submitted of surface: ActiveSurface * SubmittedPrompt
     | Recovered of RecoveredDraft
 
 type CapabilityView =
@@ -990,13 +561,28 @@ type CapabilityView =
       status: CapabilityStatus
       notice: string option }
 
+type DraftSetup =
+    { profile: string option
+      rawPrompt: bool option
+      instructions: string option
+      tools: string list option
+      permissionMode: SessionPermissionMode option }
+
+module DraftSetup =
+    let empty =
+        { profile = None
+          rawPrompt = None
+          instructions = None
+          tools = None
+          permissionMode = None }
+
 /// Focus and reading state are client values, independent of rendered controls.
 type Conversation =
     { session: string option
       workdir: string
       gitBranchCache: (string * string option * string option) option
       gitBranchRequest: (string * string * string option) option
-      setup: SessionSetup
+      setup: DraftSetup
       providerChoice: BindingChoice
       modelChoice: BindingChoice
       effortChoice: BindingChoice
@@ -1280,7 +866,7 @@ type ClientAction =
     | SetShellSharing of bool
     | StopAgent
     | CompactContext
-    /// Switches the selected Session to the next permission mode: default, accept edits, plan, auto.
+    /// Toggle Auto and Ask. Cycling from Bypass selects Auto.
     | CyclePermissionMode
     /// Replaces the `@query` being typed with `@path `.
     | CompleteReference of path: string
@@ -1624,90 +1210,3 @@ module internal ClientPanels =
 
     let complete pending id state =
         reply pending id (fun panel -> { panel with request = None }) state
-
-type ClientCommand =
-    { name: string
-      purpose: string
-      action: ClientAction }
-
-module ClientCommands =
-    let root =
-        [ { name = "clear"
-            purpose = "Start a new chat"
-            action = ClientAction.NewSession "" }
-          { name = "resume"
-            purpose = "Resume a previous chat"
-            action = ClientAction.OpenPanel PanelKind.Sessions }
-          { name = "model"
-            purpose = "Switch model & effort"
-            action = ClientAction.OpenModelSettings }
-          { name = "config"
-            purpose = "Edit settings"
-            action = ClientAction.OpenPanel PanelKind.Settings }
-          { name = "profiles"
-            purpose = "Manage session profiles"
-            action = ClientAction.OpenPanel PanelKind.Profiles }
-          { name = "channels"
-            purpose = "Manage group chats and DMs"
-            action = ClientAction.OpenPanel PanelKind.Channels }
-          { name = "tools"
-            purpose = "Manage allowed tools"
-            action = ClientAction.OpenPanel PanelKind.Tools }
-          { name = "avatar"
-            purpose = "Configure 3D character"
-            action = ClientAction.OpenAvatarSettings AvatarSettingField.Model }
-          { name = "status"
-            purpose = "Show session & model info"
-            action = ClientAction.OpenPanel PanelKind.Status }
-          { name = "compact"
-            purpose = "Summarize chat to free context"
-            action = ClientAction.CompactContext }
-          { name = "rewind"
-            purpose = "Jump back to an earlier prompt"
-            action = ClientAction.OpenPanel PanelKind.Rewind }
-          { name = "cd"
-            purpose = "Change working directory"
-            action = ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir) }
-          { name = "copy"
-            purpose = "Copy last reply"
-            action = ClientAction.CopyLatest }
-          { name = "search"
-            purpose = "Find text in this chat"
-            action = ClientAction.OpenPanel PanelKind.Search }
-          { name = "exit"
-            purpose = "Exit Galatea"
-            action = ClientAction.Quit } ]
-
-    let secondary =
-        [ { name = "back"
-            purpose = "Return to the channel"
-            action = ClientAction.ReturnToChannel }
-          { name = "rename"
-            purpose = "Edit the session title"
-            action = ClientAction.OpenPanel PanelKind.Rename }
-          { name = "fork"
-            purpose = "Branch into a new chat"
-            action = ClientAction.ForkConversation }
-          { name = "warnings"
-            purpose = "Review alerts"
-            action = ClientAction.OpenPanel PanelKind.Notice }
-          { name = "stop"
-            purpose = "Stop the current reply"
-            action = ClientAction.StopAgent }
-          { name = "close"
-            purpose = "End this chat"
-            action = ClientAction.OpenPanel PanelKind.Close }
-          { name = "help"
-            purpose = "Show keyboard shortcuts"
-            action = ClientAction.OpenPanel PanelKind.Help }
-          { name = "stop-host"
-            purpose = "Stop work in all chats"
-            action = ClientAction.QuitAgent }
-          { name = "answer"
-            purpose = "Answer a question or approval"
-            action = ClientAction.OpenPanel PanelKind.Question }
-          { name = "permission-mode"
-            purpose = "Cycle the permission mode"
-            action = ClientAction.CyclePermissionMode } ]
-
-    let registry = root @ secondary

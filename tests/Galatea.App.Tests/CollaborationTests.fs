@@ -7,6 +7,7 @@ open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Microsoft.Data.Sqlite
 open Galatea.Agent
 open Galatea.App.Backend
 open Galatea.App.Common
@@ -49,6 +50,13 @@ let private profileTests =
                   Expect.equal (Profiles.list root |> ok) [ "editor" ] "lists the safe filename"
 
                   let file = Path.Combine(root, "profiles", "editor.md")
+
+                  if not (OperatingSystem.IsWindows()) then
+                      Expect.equal
+                          (File.GetUnixFileMode file)
+                          (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                          "saved profile is private"
+
                   File.WriteAllText(file, "---\r\nname: editor\r\ntools: [read]\r\n---\r\nexternal\r\n")
                   let edited = Profiles.get root "editor" |> ok
                   Expect.equal edited.system_prompt "external\r\n" "do not normalize the prompt"
@@ -56,6 +64,13 @@ let private profileTests =
                   Expect.isNone edited.raw_prompt "omitting raw mode leaves the default"
                   Expect.equal (Profiles.delete root "editor" |> ok) "editor" "deletes the template"
                   Expect.isError (Profiles.get root "editor") "template no longer exists")
+          testCase "YAML refuses duplicate frontmatter keys with distinct values"
+          <| fun () ->
+              let raw =
+                  "---\nname: editor\npermission_mode: ask\npermission_mode: bypass\n---\nbody"
+
+              Expect.isError (Profiles.parse "editor" raw) "one permission mode per profile"
+
           testCase "YAML and filenames reject invalid input with no side effect"
           <| fun () ->
               withDirectorySync "bad-roles-" (fun root ->
@@ -186,6 +201,13 @@ let private wireTests =
                                 permission_mode = Some SessionPermissionMode.Bypass }
                         ))
                         "hello" ]
+
+              let unsubscribe =
+                  ClientProtocol.encode (Request.Channel("z", ChannelRequest.Subscribe None))
+
+              Expect.isFalse
+                  ((JsonNode.Parse unsubscribe |> nonNull).AsObject().ContainsKey "channel_id")
+                  "unsubscribe omits its target"
 
               let decode = Protocol.decode ClientLimits.maxObjectUtf8Bytes
 
@@ -399,9 +421,7 @@ type private RoutingFixture(directory, sessions: string list) =
             fun session ->
                 match states.TryGetValue session with
                 | true, status -> Some status
-                | _ -> None
-          cancel = ignore
-          answer = fun _ _ _ -> Ok() }
+                | _ -> None }
 
     let router =
         new ChannelRouter(
@@ -442,9 +462,9 @@ type private RoutingFixture(directory, sessions: string list) =
             request,
             (function
             | ChannelMemberSpec.Human handle ->
-                Ok(ChannelRouting.memberOf ChannelActorKind.Human handle handle, (fun () -> Ok()))
+                Ok(ExistingMember(ChannelRouting.memberOf ChannelActorKind.Human handle handle))
             | ChannelMemberSpec.Session(id, handle) ->
-                Ok(ChannelRouting.memberOf ChannelActorKind.Session id (defaultArg handle id), (fun () -> Ok()))
+                Ok(ExistingMember(ChannelRouting.memberOf ChannelActorKind.Session id (defaultArg handle id)))
             | ChannelMemberSpec.Profile _ -> failtest "unexpected profile in routing fixture")
         )
         |> ok
@@ -647,6 +667,63 @@ let private routerTests =
                                | _ -> false))
                           "revoked DM cannot stream"
                   })
+          testCaseTask "membership preparation releases the publication gate and rechecks the channel"
+          <| fun () ->
+              withDirectory "channel-member-preparation-" (fun root ->
+                  task {
+                      use f = new RoutingFixture(root, [])
+                      use preparing = new ManualResetEventSlim()
+                      use resume = new ManualResetEventSlim()
+                      let limit = TimeSpan.FromSeconds 3.
+
+                      let cid = create f ChannelKind.Dm "Room" 1 [ human "first"; human "second" ]
+
+                      f.Request(ChannelRequest.RemoveMember(cid, "second")) |> ignore
+
+                      let member_ = ChannelRouting.memberOf ChannelActorKind.Human "late" "late"
+
+                      let preparingAdd =
+                          Task.Run(fun () ->
+                              f.Router.Request(
+                                  ChannelRequest.AddMember(cid, ChannelMemberSpec.Human "late"),
+                                  fun _ ->
+                                      preparing.Set()
+
+                                      if not (resume.Wait limit) then
+                                          failtest "Test did not resume member preparation."
+
+                                      Ok(ExistingMember member_)
+                              ))
+
+                      try
+                          Expect.isTrue (preparing.Wait limit) "preparation entered"
+
+                          let update =
+                              Task.Run(fun () ->
+                                  f.Request(ChannelRequest.AddMember(cid, ChannelMemberSpec.Human "replacement")))
+
+                          let! added = update.WaitAsync limit
+
+                          match added with
+                          | ChannelReply.MemberAdded snapshot ->
+                              Expect.hasLength snapshot.members 2 "competing add fills the DM"
+                          | _ -> failtest "Expected the competing add to succeed."
+                      finally
+                          resume.Set()
+
+                      let! refused = preparingAdd.WaitAsync limit
+
+                      Expect.equal
+                          refused
+                          (Error "The channel is full.")
+                          "prepared request rechecks capacity at commit"
+
+                      Expect.equal
+                          (f.Store.Get(cid).Value.members |> List.map _.handle |> Set.ofList)
+                          (set [ "first"; "replacement" ])
+                          "the late add never writes"
+                  })
+
           testCaseTask "truncation drops whitespace-only output and shutdown rejects further work"
           <| fun () ->
               withDirectory "channel-shutdown-" (fun root ->
@@ -764,6 +841,155 @@ let private factory tools responder : ServiceFactory =
                   notices = []
                   close = fun () -> Task.CompletedTask }
         )
+
+let private withProfileService body =
+    withDirectorySync "profile-service-" (fun root ->
+        let config = Config.parse "{}" |> ok
+        File.WriteAllText(Path.Combine(root, "config.json"), "{}")
+        use store = Store.Open(Config.storeDirectory root)
+        use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+        let configuration = ClientSettings.State(root, config)
+
+        let services =
+            factory
+                []
+                (fun _ _ _ -> failtest "These requests do not run the model.")
+                root
+                configuration
+                CancellationToken.None
+            |> fun created -> created.GetAwaiter().GetResult() |> ok
+
+        use service =
+            new AgentService(root, configuration, store, transport, services, raise)
+
+        body service transport)
+
+let private profileServiceTests =
+    testList
+        "profile service/unit"
+        [ testCase "profile CRUD progresses while another thread owns the publication gate"
+          <| fun () ->
+              withProfileService (fun service transport ->
+                  let role = profile "editor" "Review changes."
+
+                  let replies =
+                      lock transport.PublicationGate (fun () ->
+                          let request =
+                              Task.Run(fun () ->
+                                  [ ProfileRequest.Save role
+                                    ProfileRequest.List
+                                    ProfileRequest.Get role.name
+                                    ProfileRequest.Delete role.name
+                                    ProfileRequest.List ]
+                                  |> List.map (service.ProfileRequest >> ok))
+
+                          Expect.isTrue
+                              (request.Wait(TimeSpan.FromSeconds 3.))
+                              "profile requests do not wait for publication"
+
+                          request.Result)
+
+                  Expect.equal
+                      replies
+                      [ ProfileReply.Saved role
+                        ProfileReply.Listed [ role.name ]
+                        ProfileReply.Found role
+                        ProfileReply.Deleted role.name
+                        ProfileReply.Listed [] ]
+                      "profile CRUD preserves the existing replies")
+
+          testCase "failed channel member creation rolls back new Sessions and profile bindings"
+          <| fun () ->
+              withProfileService (fun service _ ->
+                  use channels = ChannelStore.Open service.Store.Directory
+                  let database = Path.Combine(service.Store.Directory, "agent.sqlite")
+                  use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
+                  connection.Open()
+                  use command = connection.CreateCommand()
+
+                  command.CommandText <-
+                      """CREATE TRIGGER refuse_session BEFORE INSERT ON sessions
+                         WHEN NEW.id = 'fault' BEGIN SELECT RAISE(ABORT, 'refuse'); END;"""
+
+                  command.ExecuteNonQuery() |> ignore
+
+                  let settings =
+                      { providerProfile = None
+                        instructions = Some "Review changes."
+                        model = ""
+                        effort = None
+                        directory = service.Directory
+                        tools = Set.empty
+                        mode = PermissionMode.Ask }
+
+                  let binding =
+                      Some
+                          { name = Some "editor"
+                            rawPrompt = true }
+
+                  let published = ResizeArray<string>()
+
+                  let prepare =
+                      function
+                      | ChannelMemberSpec.Profile(_, _, Some handle, _, _, _) ->
+                          let id = SessionId handle
+
+                          let create, publish =
+                              service.PrepareRootSession(
+                                  settings,
+                                  binding,
+                                  id,
+                                  handle,
+                                  None,
+                                  (fun _ -> Error "Exists."),
+                                  publishImmediately = false
+                              )
+
+                          Ok(
+                              NewSession(
+                                  ChannelRouting.memberOf ChannelActorKind.Session handle handle,
+                                  create
+                                  >> Result.map (fun _ ->
+                                      { publish =
+                                          fun () ->
+                                              published.Add handle
+                                              publish ()
+                                        rollback = fun () -> service.DiscardNewRootSession id })
+                              )
+                          )
+                      | _ -> failtest "Expected profile member."
+
+                  let create second =
+                      let memberSpec handle =
+                          ChannelMemberSpec.Profile("editor", service.Directory, Some handle, None, None, None)
+
+                      let request =
+                          ChannelRequest.Create(
+                              ChannelKind.Group,
+                              "Review",
+                              1,
+                              List.map memberSpec [ "first"; second ]
+                          )
+
+                      service.ChangeSession((fun () -> service.ChannelRequest(request, prepare)), exclusive = true)
+
+                  let verifyRollback () =
+                      Expect.isEmpty (service.Store.Sessions()) "the earlier Session was removed"
+                      Expect.isEmpty (channels.MemberSessions()) "all profile bindings were removed"
+                      Expect.isEmpty (channels.List(None, 10)) "no incomplete channel was stored"
+                      Expect.isEmpty published "no rolled-back Session was published"
+
+                  Expect.isError (create ".invalid") "the later Session was refused"
+                  verifyRollback ()
+
+                  Expect.throwsT<SqliteException>
+                      (fun () -> create "fault" |> ignore)
+                      "the storage exception propagates"
+
+                  verifyRollback ()
+
+                  Expect.isOk (create "second") "a retry can reuse the rolled-back identity"
+                  Expect.equal (List.ofSeq published) [ "first"; "second" ] "successful Sessions are published") ]
 
 let private withHostTools directory tools responder body =
     task {
@@ -1853,4 +2079,12 @@ let private terminalTests =
                       })) ]
 
 let tests =
-    testList "collaboration" [ profileTests; wireTests; targetTests; routerTests; groupTests; terminalTests ]
+    testList
+        "collaboration"
+        [ profileTests
+          wireTests
+          targetTests
+          routerTests
+          groupTests
+          terminalTests
+          profileServiceTests ]

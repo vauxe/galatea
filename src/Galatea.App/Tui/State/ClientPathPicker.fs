@@ -47,8 +47,7 @@ module internal ClientPathPicker =
         | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) }, Some target, PanelField.ProfileDirectory ->
             openPicker target workdir "" state
         | Some({ state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Add(_,
-                                                                                                  ChannelMemberSource.Profile,
-                                                                                                  _))
+                                                                                                  ChannelAddSource.Profile _))
                  request = None } as origin),
           Some target,
           PanelField.Detail _ -> openPicker target (ClientEditors.pageText origin field "") "" state

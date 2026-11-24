@@ -31,13 +31,16 @@ module SessionSetup =
           tools = None
           permission_mode = None }
 
-    let validate setup =
+    let internal validateDetails instructions profile tools =
         result {
-            do! RequestChecks.modelOptions setup.provider setup.model setup.reasoning_effort
-            let! _ = RequestChecks.instructions setup.instructions
-            let! _ = traverseOption (CollaborationChecks.profileName "$.profile") setup.profile
-            do! CollaborationChecks.tools setup.tools
+            let! _ = RequestChecks.instructions instructions
+            let! _ = traverseOption (CollaborationChecks.profileName "$.profile") profile
+            do! CollaborationChecks.tools tools
         }
+
+    let validate setup =
+        RequestChecks.modelOptions setup.provider setup.model setup.reasoning_effort
+        |> Result.bind (fun () -> validateDetails setup.instructions setup.profile setup.tools)
 
 /// Where a message goes. A selector names a root Session; a new Session needs a working directory.
 [<RequireQualifiedAccess>]
@@ -91,6 +94,21 @@ type Request =
     | DeleteSession of id: string * session: string * force: bool
     | QuitAgent of id: string
 
+[<RequireQualifiedAccess>]
+type ResponseKind =
+    | Accepted
+    | History
+    | Capabilities
+    | Settings
+    | Sessions
+    | Renamed
+    | Profile
+    | Channel
+    | Subscribed
+    | HostStatus
+    | Deleted
+    | Quitting
+
 module Request =
     let id =
         function
@@ -112,18 +130,18 @@ module Request =
         function
         | Request.Answer _
         | Request.Control _
-        | Request.Message _ -> "accepted"
-        | Request.ReadHistory _ -> "history"
-        | Request.Settings(_, SettingsRequest.Capabilities _) -> "capabilities"
-        | Request.Settings _ -> "settings"
-        | Request.Sessions _ -> "sessions"
-        | Request.Rename _ -> "renamed"
-        | Request.Profile _ -> "profile"
-        | Request.Channel _ -> "channel"
-        | Request.Subscribe _ -> "subscribed"
-        | Request.HostStatus _ -> "host_status"
-        | Request.DeleteSession _ -> "deleted"
-        | Request.QuitAgent _ -> "quitting"
+        | Request.Message _ -> ResponseKind.Accepted
+        | Request.ReadHistory _ -> ResponseKind.History
+        | Request.Settings(_, SettingsRequest.Capabilities _) -> ResponseKind.Capabilities
+        | Request.Settings _ -> ResponseKind.Settings
+        | Request.Sessions _ -> ResponseKind.Sessions
+        | Request.Rename _ -> ResponseKind.Renamed
+        | Request.Profile _ -> ResponseKind.Profile
+        | Request.Channel _ -> ResponseKind.Channel
+        | Request.Subscribe _ -> ResponseKind.Subscribed
+        | Request.HostStatus _ -> ResponseKind.HostStatus
+        | Request.DeleteSession _ -> ResponseKind.Deleted
+        | Request.QuitAgent _ -> ResponseKind.Quitting
 
 /// What kind of failure a `problem` reports. Clients branch on the code; `text` is for people.
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
@@ -132,6 +150,10 @@ type ProblemCode =
     | InvalidRequest
     /// The host declined the request because of current state, ownership, or a rule.
     | Refused
+    /// The requested Session does not exist.
+    | NotFound
+    /// Deleting an open or active Session subtree requires force.
+    | ActiveSubtree
     /// A request or a reply exceeds a size limit.
     | TooLarge
     /// The host is stopping, or the request did not arrive in time.
@@ -143,6 +165,8 @@ type ProblemCode =
         match this with
         | ProblemCode.InvalidRequest -> "invalid_request"
         | ProblemCode.Refused -> "refused"
+        | ProblemCode.NotFound -> "not_found"
+        | ProblemCode.ActiveSubtree -> "active_subtree"
         | ProblemCode.TooLarge -> "too_large"
         | ProblemCode.Unavailable -> "unavailable"
         | ProblemCode.Internal -> "internal"
@@ -154,6 +178,8 @@ type ProblemCode =
             match value with
             | "invalid_request" -> Ok ProblemCode.InvalidRequest
             | "refused" -> Ok ProblemCode.Refused
+            | "not_found" -> Ok ProblemCode.NotFound
+            | "active_subtree" -> Ok ProblemCode.ActiveSubtree
             | "too_large" -> Ok ProblemCode.TooLarge
             | "unavailable" -> Ok ProblemCode.Unavailable
             | "internal" -> Ok ProblemCode.Internal
@@ -197,46 +223,42 @@ type Notification =
 module Response =
     let key =
         function
-        | Notification.History(id, _) -> Some(id, Some "history")
-        | Notification.Accepted(id, _, _, _) -> Some(id, Some "accepted")
-        | Notification.Settings(id, _) -> Some(id, Some "settings")
-        | Notification.Sessions(id, _) -> Some(id, Some "sessions")
-        | Notification.Capabilities(id, _) -> Some(id, Some "capabilities")
-        | Notification.Renamed(id, _) -> Some(id, Some "renamed")
-        | Notification.Profile(id, _) -> Some(id, Some "profile")
-        | Notification.Channel(id, _) -> Some(id, Some "channel")
-        | Notification.Subscribed(id, _) -> Some(id, Some "subscribed")
-        | Notification.HostStatus(id, _) -> Some(id, Some "host_status")
-        | Notification.Deleted(id, _, _) -> Some(id, Some "deleted")
-        | Notification.Quitting id -> Some(id, Some "quitting")
+        | Notification.History(id, _) -> Some(id, Some ResponseKind.History)
+        | Notification.Accepted(id, _, _, _) -> Some(id, Some ResponseKind.Accepted)
+        | Notification.Settings(id, _) -> Some(id, Some ResponseKind.Settings)
+        | Notification.Sessions(id, _) -> Some(id, Some ResponseKind.Sessions)
+        | Notification.Capabilities(id, _) -> Some(id, Some ResponseKind.Capabilities)
+        | Notification.Renamed(id, _) -> Some(id, Some ResponseKind.Renamed)
+        | Notification.Profile(id, _) -> Some(id, Some ResponseKind.Profile)
+        | Notification.Channel(id, _) -> Some(id, Some ResponseKind.Channel)
+        | Notification.Subscribed(id, _) -> Some(id, Some ResponseKind.Subscribed)
+        | Notification.HostStatus(id, _) -> Some(id, Some ResponseKind.HostStatus)
+        | Notification.Deleted(id, _, _) -> Some(id, Some ResponseKind.Deleted)
+        | Notification.Quitting id -> Some(id, Some ResponseKind.Quitting)
         | Notification.Problem { id = Some id } -> Some(id, None)
         | _ -> None
 
     let matches request notification =
         match key notification with
-        | None -> false
-        | Some(id, kind) ->
-            let bodyMatches =
-                match request, notification with
-                | _, Notification.Problem _ -> true
-                | Request.Settings(_, SettingsRequest.Capabilities _), Notification.Capabilities _ -> true
-                | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _)), Notification.Settings _ ->
-                    true
-                | Request.Settings _, _
-                | _, Notification.Settings _ -> false
-                | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
-                | Request.ReadHistory _, _
-                | _, Notification.History _ -> false
-                | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
-                | Request.Channel(_, req), Notification.Channel(_, reply) -> ChannelRequest.matches req reply
-                | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
-                | Request.Rename(_, req), Notification.Renamed(_, session) -> req.session_id = session
-                | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
-                | _ -> true
-
-            id = Request.id request
-            && (kind.IsNone || kind = Some(Request.responseKind request))
-            && bodyMatches
+        | Some(id, _) when id = Request.id request ->
+            match request, notification with
+            | _, Notification.Problem _ -> true
+            | Request.Message _, Notification.Accepted _
+            | Request.Control _, Notification.Accepted _
+            | Request.Settings(_, SettingsRequest.Capabilities _), Notification.Capabilities _
+            | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _)), Notification.Settings _
+            | Request.Sessions _, Notification.Sessions _
+            | Request.HostStatus _, Notification.HostStatus _
+            | Request.DeleteSession _, Notification.Deleted _
+            | Request.QuitAgent _, Notification.Quitting _ -> true
+            | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
+            | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
+            | Request.Channel(_, req), Notification.Channel(_, reply) -> ChannelRequest.matches req reply
+            | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
+            | Request.Rename(_, req), Notification.Renamed(_, session) -> req.session_id = session
+            | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
+            | _ -> false
+        | _ -> false
 
 type IClientConnection =
     abstract Read: CancellationToken -> Task<Result<Notification, string> option>

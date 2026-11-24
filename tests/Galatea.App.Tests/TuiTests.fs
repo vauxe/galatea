@@ -716,7 +716,7 @@ let tests =
 
                     let editing =
                         bound
-                        |> ClientPanels.openPanel (PanelState.create PanelKind.Settings)
+                        |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
                         |> ClientPanelUpdate.update
                             PanelOwner.Active
                             (PanelAction.EditSetting(PanelField.Session SettingField.ReasoningEffort, ""))
@@ -937,7 +937,7 @@ let tests =
 
                     let cleared, effects =
                         explicit
-                        |> ClientPanels.openPanel (PanelState.create PanelKind.Settings)
+                        |> ClientPanels.openPanel ((PanelState.tryCreate PanelKind.Settings |> Option.get))
                         |> ClientPanelUpdate.update
                             PanelOwner.Active
                             (PanelAction.EditSetting(PanelField.Session SettingField.ReasoningEffort, ""))

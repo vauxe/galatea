@@ -1,0 +1,557 @@
+namespace Galatea.App.Backend
+
+open System
+open System.IO
+open System.Threading
+open System.Threading.Tasks
+open Galatea.Protocol
+open Galatea.Agent
+open Galatea.App
+open Galatea.App.Common
+open Galatea.App.Transport
+open Galatea.App.Tools
+open Galatea.App.Common.ResultWorkflow
+
+/// Owns the core host for one transport and the backend's presentation state. The state is one immutable
+/// `Presentation` value in a single cell; every change is a pure transition applied under the publication
+/// gate, so samples and publications keep their order. Every durable fact is read from the store.
+type internal AgentService
+    (
+        directory: string,
+        configuration: ClientSettings.State,
+        store: Store,
+        transport: ClientTransport,
+        services: Services,
+        failed: exn -> unit
+    ) as this =
+    let channels = ChannelStore.Open store.Directory
+
+    let channelTool =
+        ChannelTool.create (fun session target contents -> this.SendChannel(session, target, contents))
+
+    let model, tools = services.model, channelTool :: services.tools
+    let gate = transport.PublicationGate
+    let profileGate = obj ()
+    let sessionChanges = new ReaderWriterLockSlim()
+    let mutable presentation = Presentation.empty
+
+    /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
+    let suggest (session, directory) name arguments =
+        tools
+        |> List.tryFind (fun adapter -> adapter.spec.name = name)
+        |> Option.bind (fun adapter ->
+            adapter.target
+                { directory = directory
+                  sessionDirectory = store.SessionDirectory session }
+                arguments
+            |> Result.toOption
+            |> Option.bind (fun target ->
+                Permissions.suggest
+                    { tool = name
+                      kind = adapter.kind
+                      target = target }))
+        |> Option.map (List.map Permissions.format)
+
+    let catalog adapters =
+        [ for tool in adapters do
+              tool.spec.name, (tool.spec, tool.source)
+          for spec in Host.BuiltInTools do
+              spec.name, (spec, "Galatea") ]
+        |> Map.ofList
+
+    let rootCatalog = catalog tools
+    let childCatalog = catalog services.childTools
+    let writableChildCatalog = catalog services.writableChildTools
+    let toolNames catalog = catalog |> Map.keys |> Set.ofSeq
+
+    let stateOf (agent: Host) id =
+        agent.State id |> Option.defaultValue SessionState.Idle
+
+    let observeActive (agent: Host) id =
+        store.ObserveActive id
+        |> Option.map (fun (summary, activePath) ->
+            let stepping = agent.IsStepping id
+
+            { summary = summary
+              activePath = activePath
+              state = Loop.sessionState summary.session summary.unfinishedTasks stepping
+              stepping = stepping })
+
+    let fileLength id =
+        let folder = store.SessionDirectory id
+        fun (FileRef relative) -> BackendFiles.length (Path.Combine(folder, relative))
+
+    /// Applies a pure transition to the presentation state.
+    let transition (change: Presentation -> 'Result * Presentation) =
+        lock gate (fun () ->
+            let result, next = change presentation
+            presentation <- next
+            result)
+
+    let publishAll notifications =
+        notifications |> List.iter transport.Publish
+
+    let modelProfile = Config.sessionModel
+
+    let contextWindow settings =
+        modelProfile settings
+        |> Option.map _.contextWindow
+        |> Option.defaultValue 128_000L
+
+    let reservedOutput settings =
+        modelProfile settings
+        |> Option.map _.maxOutputTokens
+        |> Option.defaultValue 8_192L
+
+    let classify =
+        let review = AutoClassifier.ofModel model
+
+        fun (request: ClassifyRequest) cancellation ->
+            let binding =
+                match configuration.Current.classifierModel with
+                | Some classifier ->
+                    { request.settings with
+                        providerProfile = Config.snapshotModel (Some classifier)
+                        model = classifier.model
+                        effort = classifier.reasoningEffort }
+                | None -> { request.settings with effort = None }
+
+            match binding.providerProfile with
+            | Some _ -> review { request with settings = binding } cancellation
+            | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
+
+    let instructions (settings: Settings) profile =
+        AgentInstructions.build directory settings.directory settings.tools profile settings.instructions
+
+    let hostConfig =
+        { HostConfig.defaults model tools with
+            instructions =
+                fun session ->
+                    instructions session.settings (channels.Profile(BackendProjection.sessionText session.root))
+            childTools = services.childTools
+            writableChildTools = services.writableChildTools
+            childDirectory = HostFilePath.childDirectory directory
+            stop = services.stop
+            onSessionCleared = services.onSessionCleared
+            permissionScope =
+                fun scope ->
+                    result {
+                        let! workdir = HostFilePath.resolveRealPath scope.directory
+                        let! sessionDirectory = HostFilePath.resolveRealPath scope.sessionDirectory
+                        let! home = HostFilePath.resolveRealPath scope.home
+                        let! protectedPaths = Sandbox.protectedPaths directory workdir
+
+                        let readablePaths =
+                            AgentInstructions.resolveMemoryDirectory directory workdir
+                            |> Result.toOption
+                            |> Option.toList
+
+                        return
+                            { directory = workdir
+                              sessionDirectory = sessionDirectory
+                              readablePaths = readablePaths
+                              home = home
+                              protectedPaths = protectedPaths }
+                    }
+            rules = fun () -> configuration.Current.permissions.rules
+            classifier = Some classify
+            contextWindow = contextWindow
+            reservedOutput = reservedOutput
+            publish = fun event -> this.OnEvent event }
+
+    let agent = new Host(store, hostConfig)
+    let mutable disposed = false
+
+    let context: ProjectionContext =
+        { instance = transport.Instance
+          profile = BackendProjection.sessionText >> channels.Profile >> Option.bind _.name
+          // A display subject: the command or path exactly as the call wrote it.
+          subject = fun _ arguments -> CallArguments.displaySubject arguments
+          suggest = suggest
+          estimateContext = fun session path -> agent.EstimateContext(session, path)
+          // Compaction runs when the request plus the reserved output reaches the window, so clients
+          // measure context against the input budget that remains.
+          contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings }
+
+    let memberStatus key =
+        let id = SessionId key
+
+        store.Session id
+        |> Option.filter (fun session -> session.parent.IsNone)
+        |> Option.bind (fun _ -> agent.State id)
+        |> Option.map (fun state ->
+            let question =
+                match state with
+                | SessionState.WaitingForUser tasks ->
+                    presentation.presented.TryFind id
+                    |> Option.bind _.question
+                    |> Option.filter (fun question ->
+                        tasks
+                        |> List.exists (fun task ->
+                            store.Task task
+                            |> Option.exists (fun current -> BackendProjection.questionId current = question.id)))
+                | _ -> None
+
+            { state = BackendProjection.runState state
+              stepping = agent.IsStepping id
+              isolatedInput = agent.IsolatedInput id |> Option.map BackendProjection.messageText
+              question = question })
+
+    let driver =
+        { send =
+            fun session contents ->
+                agent.SendIsolated(SessionId session, [ Part.Text contents ])
+                |> Result.map (fun receipt -> BackendProjection.messageText receipt.message.id)
+          status = memberStatus }
+
+    let primaryHandle (session: Session) =
+        let id = BackendProjection.sessionText session.id
+
+        (channels.Profile id |> Option.bind _.name)
+        |> Option.orElseWith (fun () ->
+            session.selector
+            |> Option.filter (fun name -> Result.isOk (CollaborationChecks.handle "$.handle" name)))
+        |> Option.defaultValue id
+
+    let router =
+        new ChannelRouter(
+            channels,
+            gate,
+            driver,
+            transport.Publish,
+            (fun id ->
+                store.Session(SessionId id)
+                |> Option.filter (fun session -> session.parent.IsNone && not session.closed)
+                |> Option.map primaryHandle),
+            (fun handle ->
+                store.Sessions()
+                |> List.choose (fun session ->
+                    if
+                        session.parent.IsNone
+                        && not session.closed
+                        && (ChannelRouting.sameHandle handle (primaryHandle session)
+                            || Option.exists (ChannelRouting.sameHandle handle) session.selector)
+                    then
+                        Some(BackendProjection.sessionText session.id)
+                    else
+                        None)),
+            failed
+        )
+
+    do router.Reconcile()
+
+    let publishSessionFrom projection id =
+        lock gate (fun () ->
+            observeActive agent id
+            |> Option.iter (fun observed -> transition (Presentation.session projection observed) |> publishAll))
+
+    let publishSession id = publishSessionFrom context id
+
+    member private _.OnEvent event =
+        lock gate (fun () ->
+            let id = Presentation.sessionOf event
+
+            let observed =
+                if Presentation.observes event presentation then
+                    observeActive agent id
+                else
+                    None
+
+            transition (Presentation.event context (fileLength id) event observed)
+            |> publishAll
+
+            let channelEvent =
+                match event with
+                | Event.MessageAppended stored ->
+                    match stored.message.body with
+                    | MessageBody.Input(Source.Harness "hook:stop", _) -> None
+                    | MessageBody.Input _ ->
+                        Some(ChannelMemberEvent.Input(BackendProjection.messageText stored.message.id))
+                    | MessageBody.Assistant turn ->
+                        let text =
+                            if turn.calls.IsEmpty then
+                                Some(BackendProjection.textOf turn.parts)
+                            else
+                                None
+
+                        Some(ChannelMemberEvent.Assistant text)
+                    | MessageBody.Notice _ -> Some ChannelMemberEvent.Notice
+                    | _ -> None
+                | Event.Delta(_, false, text) -> Some(ChannelMemberEvent.Delta text)
+                | Event.TaskChanged _
+                | Event.PermissionRequested _ -> Some ChannelMemberEvent.TaskChanged
+                | Event.SessionChanged _ -> Some ChannelMemberEvent.StateChanged
+                | _ -> None
+
+            channelEvent
+            |> Option.iter (fun event -> router.OnEvent(BackendProjection.sessionText id, event)))
+
+    member _.Host = agent
+
+    member _.Store = store
+
+    member _.Configuration = configuration
+
+    member _.Directory = directory
+
+    member _.Context = context
+
+    member _.SessionProfile id =
+        channels.Profile(BackendProjection.sessionText id)
+
+    member _.PrimaryHandle session = primaryHandle session
+
+    member _.SendChannel(session, target, contents) : Result<ChannelMessage, string> =
+        router.Send(BackendProjection.sessionText session, target, contents)
+
+    member _.ChannelRequest(request, prepareMember) = router.Request(request, prepareMember)
+
+    member _.ChannelWorkReady = router.HasReadyWork
+
+    member _.GetProfile name =
+        lock profileGate (fun () -> Profiles.get directory name)
+
+    member _.ProfileRequest request =
+        lock profileGate (fun () ->
+            match request with
+            | ProfileRequest.List -> Profiles.list directory |> Result.map ProfileReply.Listed
+            | ProfileRequest.Get name -> Profiles.get directory name |> Result.map ProfileReply.Found
+            | ProfileRequest.Save profile -> Profiles.save directory profile |> Result.map ProfileReply.Saved
+            | ProfileRequest.Delete name -> Profiles.delete directory name |> Result.map ProfileReply.Deleted)
+
+    member _.CancelSession id = agent.Interrupt id
+
+    member _.Answer(task, approval) =
+        match approval with
+        | Approval.Reply text -> agent.Respond(task, text)
+        | Approval.Always rules -> agent.Answer(task, true, beforeApprove = (fun () -> configuration.AllowAlways rules))
+        | Approval.Once -> agent.Answer(task, true)
+        | Approval.Deny -> agent.Answer(task, false)
+
+    member _.RootToolNames = toolNames rootCatalog
+
+    member _.ToolCatalog(session: Session) =
+        match session.parent, session.workspaceWrite with
+        | None, _ -> rootCatalog
+        | Some _, false -> childCatalog
+        | Some _, true -> writableChildCatalog
+
+    member _.Notices =
+        [ if configuration.Current.model.IsNone then
+              SettingsSnapshot.noModelNotice
+          yield! services.notices ]
+
+    member _.CloseSession id =
+        agent.Close id
+        router.RemoveSession(BackendProjection.sessionText id, false)
+
+    member _.ChangeSession(write: unit -> 'T, ?exclusive: bool) =
+        let exclusive = defaultArg exclusive false
+
+        if exclusive then
+            sessionChanges.EnterWriteLock()
+        else
+            sessionChanges.EnterReadLock()
+
+        try
+            write ()
+        finally
+            if exclusive then
+                sessionChanges.ExitWriteLock()
+            else
+                sessionChanges.ExitReadLock()
+
+    member this.DeleteSession(target, force) =
+        sessionChanges.EnterWriteLock()
+
+        try
+            this.Resolve target
+            |> Result.mapError (fun _ -> DeleteSessionError.NotFound)
+            |> Result.bind (fun session ->
+                agent.Delete(session.id, force)
+                |> Result.map (fun ids ->
+                    transition (fun current -> (), Presentation.removeSessions ids current)
+
+                    ids
+                    |> List.iter (fun id -> router.RemoveSession(BackendProjection.sessionText id, true))
+
+                    session.id, ids.Length))
+        finally
+            sessionChanges.ExitWriteLock()
+
+    member _.Observe(id) =
+        store.Observe id
+        |> Option.map (fun (session, log, tasks) -> BackendProjection.ofLog session log tasks)
+        |> ofOption "Session is unavailable."
+
+    member _.SendInput(id, parts, client, contextOnly) =
+        lock gate (fun () ->
+            if contextOnly then
+                agent.SendContext(id, parts, client)
+            else
+                agent.Send(id, parts, client))
+
+    member _.PublishSession id = publishSession id
+
+    member _.ObserveSession id =
+        observeActive agent id
+        |> Option.map (fun observed -> Listing.row (observed.Snapshot context) observed.state observed.summary)
+
+    /// Current snapshots share one store transaction.
+    member _.Snapshots(?includeClosed: bool) =
+        let summaries = store.ObserveSummaries(?includeClosed = includeClosed)
+
+        summaries
+        |> List.map (fun summary ->
+            let session = summary.session
+            let stepping = agent.IsStepping session.id
+            let state = Loop.sessionState session summary.unfinishedTasks stepping
+
+            let snapshot = BackendProjection.snapshotSummary context state stepping summary
+
+            Listing.row snapshot state summary)
+
+    member _.HostStatus(cancellation) =
+        result {
+            let now = DateTimeOffset.UtcNow
+            let started, running, pending, limit = agent.RuntimeMetrics()
+
+            let elapsed (since: DateTimeOffset) =
+                max 0L (int64 (now - since).TotalMilliseconds)
+
+            let length file =
+                BackendFiles.observedLength (Path.Combine(store.Directory, file))
+
+            let! sessionsBytes = BackendFiles.treeLength (Path.Combine(store.Directory, "sessions")) cancellation
+
+            let sessions =
+                [ for summary in store.ObserveSummaries(includeClosed = false) do
+                      let session = summary.session
+                      let id = BackendProjection.sessionText session.id
+                      let stepping = agent.IsStepping session.id
+                      let steps, failures = agent.SessionMetrics session.id
+
+                      let tasks =
+                          summary.unfinishedTasks
+                          |> List.map (fun task ->
+                              let state =
+                                  match task.state with
+                                  | (TaskState.Pending | TaskState.Approved) -> HostTaskState.Pending
+                                  | TaskState.Running -> HostTaskState.Running
+                                  | TaskState.WaitingForPermission _ -> HostTaskState.WaitingForPermission
+                                  | TaskState.WaitingForAnswer -> HostTaskState.WaitingForAnswer
+                                  | TaskState.Done _ -> invalidOp "Expected an unfinished task."
+
+                              { task_id = BackendProjection.taskText task.id
+                                name = task.name
+                                state = state
+                                elapsed_ms = task.startedAt |> Option.map elapsed })
+
+                      yield
+                          { session = id
+                            selector = defaultArg session.selector id
+                            parent = session.parent |> Option.map BackendProjection.sessionText
+                            title = session.title
+                            workdir = session.settings.directory
+                            model = session.settings.model
+                            state =
+                              Loop.sessionState session summary.unfinishedTasks stepping
+                              |> BackendProjection.runState
+                            stepping = stepping
+                            turn_steps = steps
+                            consecutive_tool_failures = failures
+                            tokens_charged = Usage.spent session.spent
+                            budget_limit = session.budget
+                            last_activity = summary.lastActivityAt.ToUnixTimeMilliseconds()
+                            tasks = tasks } ]
+
+            return
+                { instance = transport.Instance
+                  pid = Environment.ProcessId
+                  uptime_ms = elapsed started
+                  connected_clients = transport.Clients
+                  db_bytes = length "agent.sqlite"
+                  wal_bytes = length "agent.sqlite-wal"
+                  sessions_dir_bytes = sessionsBytes
+                  leaf_tasks_running = running
+                  leaf_tasks_pending = pending
+                  leaf_tasks_limit = limit
+                  sessions = sessions }
+        }
+
+    member _.FileLength id = fileLength id
+
+    member _.State id = stateOf agent id
+
+    /// Reads the instructions before the commit so the initial snapshot can estimate context inside the publication gate.
+    member _.PrepareRootSession
+        (settings, profile, id, selector, title, existing: Session -> Result<Session, string>, ?publishImmediately: bool) =
+        let length = instructions settings profile |> String.length
+
+        let projection =
+            { context with
+                estimateContext =
+                    fun session path -> agent.EstimateContext(session, path, preparedInstructionLength = length) }
+
+        let publish () = publishSessionFrom projection id
+
+        let create () =
+            lock gate (fun () ->
+                match store.Session id with
+                | Some session -> existing session
+                | None ->
+                    let key = BackendProjection.sessionText id
+                    profile |> Option.iter (fun binding -> channels.BindProfile(key, binding))
+
+                    let removeBinding () =
+                        if profile.IsSome then
+                            channels.RemoveSession(key, true) |> ignore
+
+                    let created =
+                        try
+                            agent.CreateSession(settings, id = id, selector = selector, ?title = title)
+                        with _ ->
+                            removeBinding ()
+                            reraise ()
+
+                    match created with
+                    | Ok session ->
+                        if defaultArg publishImmediately true then
+                            publish ()
+
+                        Ok session
+                    | Error detail ->
+                        removeBinding ()
+                        Error detail)
+
+        create, publish
+
+    member _.DiscardNewRootSession id =
+        agent.DiscardNewSession id
+        channels.RemoveSession(BackendProjection.sessionText id, true) |> ignore
+
+    /// Resolves a stored ID or derives the ID of a root selector, even before creation.
+    member _.SubscriptionTarget(text: string) =
+        match store.Session(SessionId text) with
+        | Some session -> session.id
+        | None -> Selectors.session text
+
+    member _.Resolve(text: string) =
+        match store.Session(SessionId text) with
+        | Some session -> Ok session
+        | None -> store.Session(Selectors.session text) |> ofOption "Session is unavailable."
+
+    interface IDisposable with
+        member _.Dispose() =
+            if not disposed then
+                disposed <- true
+
+                try
+                    router.Stop()
+                    (agent :> IDisposable).Dispose()
+                finally
+                    try
+                        (router :> IDisposable).Dispose()
+                    finally
+                        (channels :> IDisposable).Dispose()
+                        sessionChanges.Dispose()

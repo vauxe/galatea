@@ -91,18 +91,13 @@ type internal ChannelStore private (connection: SqliteConnection) =
 
     let id channel = parameter "@channel" channel
 
-    let actor =
-        function
-        | "human" -> ChannelActorKind.Human
-        | "session" -> ChannelActorKind.Session
-        | "system" -> ChannelActorKind.System
-        | _ -> invalidOp "Unknown channel actor kind in storage."
+    let actor value =
+        ChannelActorKind.parse value
+        |> Result.defaultWith (fun _ -> invalidOp "Unknown channel actor kind in storage.")
 
-    let kind =
-        function
-        | "group" -> ChannelKind.Group
-        | "dm" -> ChannelKind.Dm
-        | _ -> invalidOp "Unknown channel kind in storage."
+    let kind value =
+        ChannelKind.parse value
+        |> Result.defaultWith (fun _ -> invalidOp "Unknown channel kind in storage.")
 
     let readMember (reader: SqliteDataReader) =
         { actor_kind = actor (reader.GetString 0)
@@ -216,13 +211,17 @@ type internal ChannelStore private (connection: SqliteConnection) =
                 "SELECT id FROM channels WHERE id > @after ORDER BY id LIMIT @limit;"
                 [ parameter "@after" (defaultArg after ""); parameter "@limit" limit ]
                 (fun reader -> reader.GetString 0)
-            |> List.map (fun channel -> snapshot tx channel |> Option.get))
+            |> List.map (fun channel ->
+                snapshot tx channel
+                |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot.")))
 
     member _.Create(kind, title, ttl, entries) =
         transaction true (fun tx ->
             let channel = Guid.NewGuid().ToString("N")
             insertChannel tx channel kind title ttl (now ()) entries
-            snapshot tx channel |> Option.get)
+
+            snapshot tx channel
+            |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot."))
 
     member _.EnsureDm(first: ChannelMember, second: ChannelMember, maximumMemberships) =
         transaction true (fun tx ->
@@ -239,7 +238,12 @@ type internal ChannelStore private (connection: SqliteConnection) =
                 |> List.tryHead
 
             match known with
-            | Some channel -> Ok(snapshot tx channel |> Option.get, false)
+            | Some channel ->
+                Ok(
+                    snapshot tx channel
+                    |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot."),
+                    false
+                )
             | None when
                 (affected tx first.actor_id).Length >= maximumMemberships
                 || (affected tx second.actor_id).Length >= maximumMemberships
@@ -249,7 +253,12 @@ type internal ChannelStore private (connection: SqliteConnection) =
                 let channel = Guid.NewGuid().ToString("N")
                 let title = first.handle + " / " + second.handle
                 insertChannel tx channel ChannelKind.Dm title ChannelLimits.defaultTtl (now ()) [ first; second ]
-                Ok(snapshot tx channel |> Option.get, true))
+
+                Ok(
+                    snapshot tx channel
+                    |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot."),
+                    true
+                ))
 
     member _.Update(channel, title, ttl, archived) =
         transaction true (fun tx ->
@@ -273,7 +282,9 @@ type internal ChannelStore private (connection: SqliteConnection) =
             let stamp = now ()
             insertMember tx channel.channel_id stamp member_
             touch tx channel.channel_id stamp
-            snapshot tx channel.channel_id |> Option.get)
+
+            snapshot tx channel.channel_id
+            |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot."))
 
     member _.Remove(channel, handle) =
         transaction true (fun tx ->
@@ -283,7 +294,9 @@ type internal ChannelStore private (connection: SqliteConnection) =
                 [ id channel; parameter "@handle" handle ]
 
             touch tx channel (now ())
-            snapshot tx channel |> Option.get)
+
+            snapshot tx channel
+            |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot."))
 
     member _.SetMuted(channel, handle, muted) =
         transaction true (fun tx ->
@@ -293,7 +306,9 @@ type internal ChannelStore private (connection: SqliteConnection) =
                 [ id channel; parameter "@handle" handle; parameter "@muted" muted ]
 
             touch tx channel (now ())
-            snapshot tx channel |> Option.get)
+
+            snapshot tx channel
+            |> Option.defaultWith (fun () -> invalidOp "Expected a stored channel snapshot."))
 
     member _.RemoveSession(session, deleteBinding) =
         transaction true (fun tx ->

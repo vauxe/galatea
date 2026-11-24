@@ -89,7 +89,9 @@ let tests =
                                     { ClientPanel.create ready.selected PanelState.Status with
                                         notice = Some "existing panel note" }
                             coveredPanels =
-                                [ ClientPanel.create ready.selected (PanelState.create PanelKind.Settings),
+                                [ ClientPanel.create
+                                      ready.selected
+                                      ((PanelState.tryCreate PanelKind.Settings |> Option.get)),
                                   { key = None
                                     region = FocusRegion.Panel } ] }
 

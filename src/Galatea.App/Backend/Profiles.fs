@@ -53,18 +53,15 @@ module internal Profiles =
                         })
                     |> Seq.toList
                     |> traverse id
-                    |> Result.map Map.ofList
+                    |> Result.bind (fun entries ->
+                        let fields = Map.ofList entries
+
+                        check (entries.Length = fields.Count) "Duplicate profile field."
+                        |> Result.map (fun () -> fields))
                 | _ -> Error "Profile frontmatter must be a mapping."
             | _ -> Error "Profile frontmatter must contain one YAML document."
         with :? YamlException as failure ->
             Error("Invalid profile frontmatter: " + failure.Message)
-
-    let private parseMode =
-        function
-        | "auto" -> Ok SessionPermissionMode.Auto
-        | "ask" -> Ok SessionPermissionMode.Ask
-        | "bypass" -> Ok SessionPermissionMode.Bypass
-        | _ -> Error "Profile permission_mode must be auto, ask, or bypass."
 
     let private parseRaw =
         function
@@ -94,7 +91,15 @@ module internal Profiles =
             let! provider = field "provider"
             let! model = field "model"
             let! effort = field "reasoning_effort"
-            let! mode = optional "permission_mode" (fun node -> scalar "permission_mode" node |> Result.bind parseMode)
+
+            let! mode =
+                optional "permission_mode" (fun node ->
+                    scalar "permission_mode" node
+                    |> Result.bind (
+                        SessionPermissionMode.tryOfKey
+                        >> ofOption "Profile permission_mode must be auto, ask, or bypass."
+                    ))
+
             let! raw = optional "raw_prompt" (fun node -> scalar "raw_prompt" node |> Result.bind parseRaw)
 
             let! tools =
@@ -241,8 +246,17 @@ module internal Profiles =
 
                 try
                     do
-                        use output =
-                            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+                        let options =
+                            FileStreamOptions(
+                                Mode = FileMode.CreateNew,
+                                Access = FileAccess.Write,
+                                Share = FileShare.None
+                            )
+
+                        if not (OperatingSystem.IsWindows()) then
+                            options.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+
+                        use output = new FileStream(temporary, options)
 
                         output.Write(encoding.GetBytes content)
                         output.Flush(true)

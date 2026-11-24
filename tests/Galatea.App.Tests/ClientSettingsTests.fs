@@ -704,11 +704,11 @@ let private unitTests =
                                   do! expectSelection lastSession
 
                                   for key in
-                                      [ "session-permission-mode"
-                                        "session-profile"
-                                        "session-raw-prompt"
-                                        "session-instructions" ] do
-                                      do! expectSelection (PanelField.Detail key)
+                                      [ SettingsRowId.SessionPermissionMode
+                                        SettingsRowId.SessionProfile
+                                        SettingsRowId.SessionRawPrompt
+                                        SettingsRowId.SessionInstructions ] do
+                                      do! expectSelection (PanelField.SettingsRow key)
 
                                   do! expectSelection provider
                                   do! expectAction (ClientAction.StepSetting(provider, 1))
@@ -733,21 +733,21 @@ let private unitTests =
                                   do! activate "Provider" provider
 
                                   let details =
-                                      [ "providers"
-                                        "default-model"
-                                        "classifier-model"
-                                        "global-permission-mode"
-                                        "permissions-allow"
-                                        "permissions-ask"
-                                        "permissions-deny"
-                                        "shell-pass-env"
-                                        "mcp"
-                                        "hooks-pre_tool_use"
-                                        "hooks-post_tool_use"
-                                        "hooks-stop" ]
+                                      [ SettingsRowId.Providers
+                                        SettingsRowId.DefaultModel
+                                        SettingsRowId.ClassifierModel
+                                        SettingsRowId.GlobalPermissionMode
+                                        SettingsRowId.Permissions RuleGroup.Allow
+                                        SettingsRowId.Permissions RuleGroup.Ask
+                                        SettingsRowId.Permissions RuleGroup.Deny
+                                        SettingsRowId.ShellPassEnv
+                                        SettingsRowId.Mcp
+                                        SettingsRowId.Hooks HookGroup.PreToolUse
+                                        SettingsRowId.Hooks HookGroup.PostToolUse
+                                        SettingsRowId.Hooks HookGroup.Stop ]
 
                                   device.Push(up + String.replicate (7 + details.Length) down + "\u001b[D")
-                                  do! expectSelection (PanelField.Detail "session-instructions")
+                                  do! expectSelection (PanelField.SettingsRow SettingsRowId.SessionInstructions)
                                   do! expectSelection provider
                                   do! expectSelection (PanelField.Default SettingField.Model)
                                   do! expectSelection (PanelField.Default SettingField.ReasoningEffort)
@@ -755,7 +755,7 @@ let private unitTests =
                                   do! expectSelection (PanelField.Default SettingField.BaseUrl)
 
                                   for key in details do
-                                      do! expectSelection (PanelField.Detail key)
+                                      do! expectSelection (PanelField.SettingsRow key)
 
                                   do! expectSelection (PanelField.Avatar AvatarSettingField.Model)
                                   do! expectSelection display

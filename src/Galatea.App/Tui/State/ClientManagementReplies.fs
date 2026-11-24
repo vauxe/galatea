@@ -37,12 +37,10 @@ module internal ClientManagementReplies =
                 complete
                     (fun panel ->
                         match panel.state with
-                        | PanelState.ChannelDetail(ChannelDetail.Add(cid, ChannelMemberSource.Profile, _)) ->
+                        | PanelState.ChannelDetail(ChannelDetail.Add(cid, ChannelAddSource.Profile _)) ->
                             { panel with
                                 state =
-                                    PanelState.ChannelDetail(
-                                        ChannelDetail.Add(cid, ChannelMemberSource.Profile, names)
-                                    ) }
+                                    PanelState.ChannelDetail(ChannelDetail.Add(cid, ChannelAddSource.Profile names)) }
                         | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) ->
                             { panel with
                                 state = PanelState.SettingsDetail(SettingsDetail.SessionProfile names, None) }
@@ -56,7 +54,7 @@ module internal ClientManagementReplies =
                     (fun panel ->
                         { panel with
                             state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
-                        |> DetailForms.seed (DetailForms.profileFields (Some profile)))
+                        |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                     next,
                 []
             | ProfileReply.Saved profile ->
@@ -65,7 +63,7 @@ module internal ClientManagementReplies =
                         (fun panel ->
                             { panel with
                                 state = PanelState.ProfileDetail(ProfileDetail.Edit profile.name) }
-                            |> DetailForms.seed (DetailForms.profileFields (Some profile)))
+                            |> DetailForms.seedValues (DetailForms.profileValues (Some profile)))
                         next
                     |> updateList (fun names -> profile.name :: names |> List.distinct |> List.sort)
 
@@ -78,7 +76,7 @@ module internal ClientManagementReplies =
                         (fun panel ->
                             { panel with
                                 state = PanelState.ProfileDetail ProfileDetail.New }
-                            |> DetailForms.seed (DetailForms.profileFields None))
+                            |> DetailForms.seedValues (DetailForms.profileValues None))
                         next
                     |> updateList (List.filter ((<>) name))
 
@@ -96,10 +94,7 @@ module internal ClientManagementReplies =
 
     let deleteRefusal (problem: ProtocolProblem) (pending: PendingRequest) panel =
         match pending.request with
-        | Request.DeleteSession(_, session, false) when
-            problem.code = ProblemCode.Refused
-            && problem.text.Contains("descendant is still open or active", System.StringComparison.Ordinal)
-            ->
+        | Request.DeleteSession(_, session, false) when problem.code = ProblemCode.ActiveSubtree ->
             ClientPanel.updateSessions
                 (fun browser ->
                     { browser with
@@ -193,7 +188,6 @@ module internal ClientManagementReplies =
 
         let channelFeedback =
             function
-            | FeedbackOwner.ChannelDraft _ -> true
             | FeedbackOwner.Local(_, operation)
             | FeedbackOwner.Request(_, operation, _) -> operation.isChannel
             | _ -> false
@@ -212,8 +206,9 @@ module internal ClientManagementReplies =
                     |> Map.filter (fun id draft ->
                         not (retired.ContainsKey id)
                         && (match draft with
-                            | PromptDraft.Recovered recovered -> keep recovered.target
-                            | PromptDraft.Submitted _ -> true))
+                            | PromptDraft.Submitted(ActiveSurface.Session key, _)
+                            | PromptDraft.Recovered { surface = ActiveSurface.Session key } -> keep key
+                            | _ -> true))
                 pendingCopy = state.pendingCopy |> Option.filter (fun copy -> keep copy.target)
                 metadataRefresh = List.filter keep state.metadataRefresh
                 recordProgress = state.recordProgress |> Map.filter (fun (target, _, _) _ -> keep target)
@@ -289,9 +284,9 @@ module internal ClientManagementReplies =
                 feedback = ClientFeedback.progress (sprintf "Deleted %d session(s)." count) next.feedback }
 
         match next.panel with
-        | Some { state = PanelState.Sessions _
-                 request = None } when next.connected ->
-            let query = sessionQuery next.panel.Value
+        | Some({ state = PanelState.Sessions _
+                 request = None } as panel) when next.connected ->
+            let query = sessionQuery panel
             let id, next = requestId next
 
             let next, refreshed =

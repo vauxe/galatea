@@ -290,7 +290,10 @@ let tests =
                           PanelKind.Help ] do
                         let snapshot =
                             { initial with
-                                panel = Some(ClientPanel.create initial.selected (PanelState.create name)) }
+                                panel =
+                                    Some(
+                                        ClientPanel.create initial.selected ((PanelState.tryCreate name |> Option.get))
+                                    ) }
 
                         ClientPresentationFixture.renderPanels panels snapshot 80 20 |> ignore
                         ClientPresentationFixture.renderPanels panels snapshot 30 8 |> ignore

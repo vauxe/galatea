@@ -626,7 +626,7 @@ let tests =
                         current <- TerminalPanelState.commitPrepared prepared current
 
                     let recovered =
-                        { target = "main"
+                        { surface = ActiveSurface.Session "main"
                           editor = Galatea.Terminal.TextEditor("same text")
                           admission = AdmissionState.Unknown }
 

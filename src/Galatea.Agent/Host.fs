@@ -18,6 +18,12 @@ type private SuspendedTurn =
       settled: TaskCompletionSource<unit> }
 
 [<RequireQualifiedAccess>]
+type DeleteSessionError =
+    | NotFound
+    | ActiveSubtree
+    | Stopping
+
+[<RequireQualifiedAccess>]
 type IsolatedSendError =
     | Busy
     | Unavailable of string
@@ -199,10 +205,15 @@ type Host(store: Store, config: HostConfig) as this =
         |> Option.defaultWith (fun () -> config.instructions current)
         |> String.length
 
-    let estimateContext (current: Session) path =
+    let estimateContext preparedInstructionLength (current: Session) path =
         let cutoff = currentCutoff current.id
         let messages = Context.applyMicrocompact cutoff path
-        Context.estimateInput cutoff.IsNone (instructionLength current) (offeredTools current) messages
+
+        let length =
+            preparedInstructionLength
+            |> Option.defaultWith (fun () -> instructionLength current)
+
+        Context.estimateInput cutoff.IsNone length (offeredTools current) messages
 
     let estimate cutoff (request: ModelRequest) =
         // The last reported usage may include tool results that the pinned view has replaced.
@@ -473,7 +484,7 @@ type Host(store: Store, config: HostConfig) as this =
                         store
                         config
                         (fun () -> lock gate (fun () -> state.stepping))
-                        estimateContext
+                        (estimateContext None)
                         current
                         task.arguments
                 )
@@ -1281,7 +1292,8 @@ type Host(store: Store, config: HostConfig) as this =
 
     member _.InstructionLength(current: Session) = instructionLength current
 
-    member _.EstimateContext(current: Session, path: Message list) = estimateContext current path
+    member _.EstimateContext(current: Session, path: Message list, ?preparedInstructionLength: int) =
+        estimateContext preparedInstructionLength current path
 
     member _.IsStepping(id: SessionId) : bool = isStepping id
 
@@ -1296,6 +1308,10 @@ type Host(store: Store, config: HostConfig) as this =
 
     member _.CreateSession(settings: Settings, ?title: string, ?id: SessionId, ?selector: string) =
         lock gate (fun () -> store.CreateSession(settings, None, title, now (), ?id = id, ?selector = selector))
+
+    /// Rolls back creation while the caller still holds exclusive access to the new Session.
+    member _.DiscardNewSession(id: SessionId) =
+        lock gate (fun () -> store.Delete id |> ignore)
 
     member _.Send(id, parts: Part list, ?client: ClientRequest) =
         lock gate (fun () ->
@@ -1458,16 +1474,15 @@ type Host(store: Store, config: HostConfig) as this =
 
             stopping |> List.iter stopClosed)
 
-    member this.Delete(id: SessionId, force: bool) : Result<SessionId list, string> =
+    member this.Delete(id: SessionId, force: bool) : Result<SessionId list, DeleteSessionError> =
         let result =
             lock closing (fun () ->
                 let target =
                     lock gate (fun () -> store.Session id |> Option.map (subtree >> List.exists openOrActive))
 
                 match target with
-                | None -> Error "No Session with that ID exists."
-                | Some true when not force ->
-                    Error "The Session or a descendant is still open or active. Stop it first or pass --force."
+                | None -> Error DeleteSessionError.NotFound
+                | Some true when not force -> Error DeleteSessionError.ActiveSubtree
                 | Some active ->
                     if active then
                         this.Close id
@@ -1484,7 +1499,7 @@ type Host(store: Store, config: HostConfig) as this =
                     if (waitForIdle (TimeSpan.FromSeconds 5.) pending).GetAwaiter().GetResult() then
                         Ok(lock gate (fun () -> store.DeleteRows id))
                     else
-                        Error "The Session is still stopping. Retry deletion once its work exits.")
+                        Error DeleteSessionError.Stopping)
 
         result
         |> Result.map (fun deleted ->

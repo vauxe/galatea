@@ -187,7 +187,7 @@ module internal StatusPanel =
                           task.elapsed_ms |> Option.map (sprintf " · %d ms") |> Option.defaultValue ""
 
                       session.session + ":" + task.task_id,
-                      ("  " + task.name, plain (task.state + elapsed)),
+                      ("  " + task.name, plain (task.state.key + elapsed)),
                       jump session.session (SessionDestination.Call("task/" + task.task_id)) ]
 
         [ yield renderSectionHeader frame "Host"

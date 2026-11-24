@@ -248,7 +248,7 @@ let private printHostStatus (status: HostStatusSnapshot) =
                 |> Option.map (fun value -> $" | %d{value} ms")
                 |> Option.defaultValue ""
 
-            printfn "%s%s | %s | %s%s" childIndent task.task_id task.name task.state elapsed
+            printfn "%s%s | %s | %s%s" childIndent task.task_id task.name task.state.key elapsed
 
         for child in Map.tryFind (Some session.session) byParent |> Option.defaultValue [] do
             print childIndent child

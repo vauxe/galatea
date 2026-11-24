@@ -68,7 +68,11 @@ module internal AgentInstructions =
                          section
 
                  let header = section.IndexOf '\n'
-                 section.Substring(0, header), section.Substring(header + 1).Trim())
+
+                 if header < 0 then
+                     section, ""
+                 else
+                     section.Substring(0, header), section.Substring(header + 1).Trim())
              |> Map.ofArray)
 
     /// A regular instruction file as text, or a note explaining why it was left out.
