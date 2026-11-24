@@ -159,8 +159,14 @@ let private fixture (change: HostConfig -> HostConfig) =
     let release =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+    let pathTool name kind =
+        { tool name kind TimeSpan.Zero (fun _ _ -> returned "historical file") with
+            target = fun _ arguments -> Ok(Target.Path arguments) }
+
     let tools =
-        [ tool "probe" ToolKind.Read (TimeSpan.FromSeconds 5.) (fun arguments _ -> returned ("probed " + arguments))
+        [ pathTool "fixture_read" ToolKind.Read
+          pathTool "fixture_edit" ToolKind.Edit
+          tool "probe" ToolKind.Read (TimeSpan.FromSeconds 5.) (fun arguments _ -> returned ("probed " + arguments))
           tool "slow" ToolKind.Read (TimeSpan.FromMilliseconds 50.) (fun _ cancellation ->
               task {
                   do! release.Task.WaitAsync cancellation
@@ -356,12 +362,12 @@ let private seedCompaction (f: Fixture) id recentSize =
 
     append (MessageBody.Input(Source.User, [ Part.Text "Inspect files" ])) |> ignore
 
-    append (MessageBody.Assistant(turn "" [ call "first" "read" """{"path":"first.fs"}""" ]))
+    append (MessageBody.Assistant(turn "" [ call "first" "fixture_read" "first.fs" ]))
     |> ignore
 
     let old = append (result "first" oldToolOutput)
 
-    append (MessageBody.Assistant(turn "" [ call "second" "edit" """{"path":"second.fs"}""" ]))
+    append (MessageBody.Assistant(turn "" [ call "second" "fixture_edit" "second.fs" ]))
     |> ignore
 
     let recent = append (result "second" (String('b', recentSize)))
@@ -1875,10 +1881,539 @@ let private hookTests =
               Expect.equal (HostState.stopBlockCount s.id state) 0 "interrupt resets the counter"
           } ]
 
+let private inlineDeadlineTest =
+    let check =
+        testCaseTask "finished inline waits release their long deadline timers"
+        <| fun () ->
+            task {
+                let record: TaskRecord =
+                    { id = TaskId "inline"
+                      session = SessionId "session"
+                      origin = TaskOrigin.Unrecorded
+                      callId = "call"
+                      name = "probe"
+                      arguments = "{}"
+                      state = TaskState.Running
+                      output = FileRef "tasks/inline.out"
+                      startedAt = None
+                      finishedAt = None }
+
+                let outcome = Outcome.Returned []
+
+                let completion =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let before = Timer.ActiveCount
+
+                let waits =
+                    [| for _ in 1..64 ->
+                           HostTools.reply
+                               (fun _ -> Report.Inline outcome)
+                               record
+                               completion.Task
+                               (TimeSpan.FromMinutes 10.)
+                               CancellationToken.None |]
+
+                Expect.isGreaterThanOrEqual (Timer.ActiveCount - before) 64L "each pending wait armed a timer"
+                completion.SetResult()
+                let! replies = Task.WhenAll waits
+
+                Expect.isTrue
+                    (replies |> Array.forall ((=) (TaskReply.Finished outcome)))
+                    "each wait returns its result"
+
+                Expect.isLessThan (Timer.ActiveCount - before) 32L "finished waits did not retain their deadlines"
+            }
+
+    testSequenced check
+
+let private lifecycleRegressions =
+    [ testCaseTask "an interrupt sees a scheduled step before the worker can enter"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "should stay queued" [])
+
+              f.host.Bind(
+                  s.id,
+                  fun settings ->
+                      send f s.id "queued before the worker enters"
+                      f.host.Interrupt s.id
+                      Ok settings
+              )
+              |> Result.defaultWith failtest
+
+              do! settle f
+              Expect.isEmpty f.model.Requests "the scheduled step was cancelled"
+              Expect.isTrue (f.store.HasQueued s.id) "the cancelled step did not attach input"
+              Expect.contains (f.Bodies s.id) (MessageBody.Notice "Interrupted.") "the interrupt is recorded"
+          }
+
+      testCaseTask "interrupting a parked turn pairs its question and leaves queued input alone"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "" [ call "question" "ask_user" """{"question":"Proceed?"}""" ])
+              send f s.id "ask"
+              do! settle f
+
+              f.host.SendContext(s.id, [ Part.Text "queued context" ])
+              |> Result.defaultWith failtest
+              |> ignore
+
+              Expect.hasLength f.model.Requests 1 "context alone does not start a step"
+              f.host.Interrupt s.id
+              do! settle f
+
+              Expect.hasLength f.model.Requests 1 "an interrupted turn does not take the queued input"
+              Expect.isTrue (f.store.HasQueued s.id) "context stays queued"
+
+              Expect.equal
+                  (List.skip 2 (f.Bodies s.id))
+                  [ MessageBody.Result("question", TaskReply.Finished Outcome.Cancelled)
+                    MessageBody.Notice "Interrupted." ]
+                  "the cancelled question is paired before the notice"
+
+              f.model.Reply(fun _ -> turn "continued" [])
+              send f s.id "continue"
+              do! settle f
+              Expect.isFalse (f.store.HasQueued s.id) "a new turn attaches the queued context"
+          }
+
+      testCaseTask "a waiting prompt cannot hide an approved task from step-idle waits"
+      <| fun () ->
+          task {
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              use f =
+                  fixture (fun c ->
+                      let adapter =
+                          tool "run" ToolKind.External Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                              task {
+                                  entered.SetResult()
+                                  do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
+                                  return Outcome.Cancelled
+                              })
+
+                      { c with tools = [ adapter ] })
+
+              let s = createdIn f (settings PermissionMode.Ask)
+
+              f.model.Reply(fun _ -> turn "" [ call "approved" "run" "first"; call "waiting" "run" "second" ])
+
+              send f s.id "two calls"
+              do! settle f
+              let approved = f.store.Tasks s.id |> List.find (fun t -> t.callId = "approved")
+              f.host.Answer(approved.id, true) |> Result.defaultWith failtest
+              do! entered.Task.WaitAsync within
+              do! eventually (fun () -> not (f.host.IsStepping s.id)) "the loop parks behind the approved task"
+
+              let! idle = f.host.WhenStepsIdle(TimeSpan.FromMilliseconds 30.)
+              Expect.isFalse idle "a running approved call still counts"
+              f.host.StopTask approved.id
+              let! idle = f.host.WhenStepsIdle within
+              Expect.isTrue idle "the remaining user prompt is allowed to stay parked"
+              Expect.hasLength f.model.Requests 1 "the waiting prompt keeps the turn suspended"
+          }
+
+      testCaseTask "tool admission failures cancel uncommitted prompts and pair every call"
+      <| fun () ->
+          task {
+              for boundary in [ "target"; "scope"; "rules"; "inlineWait"; "assistant event"; "prompt event" ] do
+                  let mutable scopes = 0
+                  let mutable rules = 0
+                  let mutable ran = false
+                  let fail name = invalidOp ("failed " + name)
+
+                  use f =
+                      fixture (fun c ->
+                          let probe =
+                              tool "run" ToolKind.External TimeSpan.Zero (fun _ _ ->
+                                  ran <- true
+                                  returned "unexpected")
+
+                          { c with
+                              tools =
+                                  [ { probe with
+                                        target =
+                                            fun scope args ->
+                                                if boundary = "target" then
+                                                    fail boundary
+
+                                                probe.target scope args
+                                        inlineWait =
+                                            fun args ->
+                                                if boundary = "inlineWait" then
+                                                    fail boundary
+
+                                                probe.inlineWait args } ]
+                              permissionScope =
+                                  fun scope ->
+                                      if boundary = "scope" && Interlocked.Increment(&scopes) = 2 then
+                                          fail boundary
+
+                                      Ok scope
+                              rules =
+                                  fun () ->
+                                      if boundary = "rules" && Interlocked.Increment(&rules) = 2 then
+                                          fail boundary
+
+                                      Permissions.empty
+                              publish =
+                                  fun event ->
+                                      match event with
+                                      | Event.MessageAppended { message = { body = MessageBody.Assistant _ } } when
+                                          boundary = "assistant event"
+                                          ->
+                                          fail boundary
+                                      | Event.TaskChanged { state = TaskState.WaitingForAnswer } when
+                                          boundary = "prompt event"
+                                          ->
+                                          fail boundary
+                                      | _ -> c.publish event })
+
+                  let s = createdIn f (settings PermissionMode.Bypass)
+
+                  f.model.Reply(fun _ ->
+                      turn
+                          ""
+                          [ call "question" "ask_user" """{"question":"Ready?"}"""
+                            call "work" "run" "{}" ])
+
+                  send f s.id "go"
+                  do! settle f
+
+                  match List.skip 2 (f.Bodies s.id) with
+                  | [ MessageBody.Result("question", TaskReply.Finished question)
+                      MessageBody.Result("work", TaskReply.Finished(Outcome.Failed _))
+                      MessageBody.Notice reason ] ->
+                      Expect.stringContains reason ("failed " + boundary) "the notice names the admission failure"
+
+                      if boundary <> "assistant event" then
+                          Expect.equal question Outcome.Cancelled "the waiting prompt was cancelled"
+                          let prompt = f.store.Tasks s.id |> List.exactlyOne
+
+                          Expect.equal
+                              prompt.state
+                              (TaskState.Done Outcome.Cancelled)
+                              "the task is cancelled in storage"
+                  | actual -> failtestf "Expected paired results and a notice for %s, received %A" boundary actual
+
+                  Expect.isEmpty (f.store.UnfinishedTasks s.id) "no orphaned prompt or task"
+                  Expect.isFalse ran "a failed admission cannot run"
+                  Expect.hasLength f.model.Requests 1 "the failed turn stops"
+          }
+
+      testCaseTask "a concurrent admission failure settles while a started sibling keeps running"
+      <| fun () ->
+          task {
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let adapter =
+                  { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                        task {
+                            entered.SetResult()
+                            do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
+                            return Outcome.Cancelled
+                        }) with
+                      target =
+                          fun _ args ->
+                              if args = "broken" then
+                                  entered.Task.WaitAsync(within).GetAwaiter().GetResult()
+                                  invalidOp "broken sibling target"
+
+                              Ok(Target.Path "/work/file") }
+
+              use f = fixture (fun c -> { c with tools = [ adapter ] })
+              let s = createdIn f (settings PermissionMode.Ask)
+
+              f.model.Reply(fun _ ->
+                  turn
+                      ""
+                      [ call "question" "ask_user" """{"question":"Ready?"}"""
+                        call "started" "probe" "first"
+                        call "failed" "probe" "broken" ])
+
+              send f s.id "go"
+              let! idle = f.host.WhenStepsIdle(TimeSpan.FromSeconds 3.)
+              Expect.isTrue idle "the failing admission releases the sibling inline wait"
+
+              let started = f.store.Tasks s.id |> List.find (fun task -> task.callId = "started")
+              Expect.equal started.state TaskState.Running "the started tool still runs as background work"
+
+              match List.skip 2 (f.Bodies s.id) with
+              | [ MessageBody.Result("question", TaskReply.Finished Outcome.Cancelled)
+                  MessageBody.Result("started", TaskReply.Started(id, _))
+                  MessageBody.Result("failed", TaskReply.Finished(Outcome.Failed _))
+                  MessageBody.Notice reason ] ->
+                  Expect.equal id started.id "the original call keeps its background handle"
+                  Expect.stringContains reason "broken sibling target" "the failed call is reported"
+              | bodies -> failtestf "Unexpected turn settlement %A" bodies
+
+              f.model.Reply(fun _ -> turn "reported" [])
+              f.host.StopTask started.id
+              do! settle f
+              Expect.equal (notifications (f.Bodies s.id) |> List.map fst) [ started.id ] "the sibling reports once"
+          }
+
+      testCaseTask "a failing completion publisher still releases the inline result"
+      <| fun () ->
+          task {
+              use f =
+                  fixture (fun c ->
+                      let adapter =
+                          tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ _ -> returned "worked")
+
+                      { c with
+                          tools = [ adapter ]
+                          publish =
+                              fun event ->
+                                  match event with
+                                  | Event.TaskChanged { state = TaskState.Done _ } -> invalidOp "subscriber failed"
+                                  | _ -> c.publish event })
+
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "" [ call "read" "probe" "{}" ])
+              f.model.Reply(fun _ -> turn "done" [])
+              send f s.id "go"
+              do! settle f
+
+              Expect.contains
+                  (f.Bodies s.id)
+                  (MessageBody.Result("read", TaskReply.Finished(Outcome.Returned [ Part.Text "worked" ])))
+                  "the inline waiter received its persisted outcome"
+
+              Expect.hasLength f.model.Requests 2 "the model continued with the result"
+              Expect.isFalse (f.host.Busy()) "no task or step is left busy"
+          }
+
+      testCaseTask "duplicate sends and a no-op wake cannot report an idle child twice"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let parent = createdIn f (settings PermissionMode.Ask)
+              let child = childOf f parent
+              let client = { id = "send"; digest = "same" }
+              let parts = [ Part.Text "child work" ]
+              f.model.Reply(fun _ -> turn "child result" [])
+              f.model.Reply(fun _ -> turn "parent handled it" [])
+
+              let send () =
+                  f.host.Send(child.id, parts, client) |> Result.defaultWith failtest
+
+              let mutable first = None
+
+              f.host.Bind(
+                  child.id,
+                  fun settings ->
+                      first <- Some(send ())
+                      Expect.isTrue (send ()).queued "redelivery during the first step requests one rerun"
+                      Ok settings
+              )
+              |> Result.defaultWith failtest
+
+              do! settle f
+
+              let retried = send ()
+
+              Expect.equal
+                  (Some retried.message.id)
+                  (first |> Option.map (fun first -> first.message.id))
+                  "the same request returns its original receipt"
+
+              Expect.isFalse retried.queued "the first request is already attached"
+
+              do! settle f
+
+              let reports =
+                  f.Bodies parent.id
+                  |> List.choose (function
+                      | MessageBody.Input(Source.Agent id, _) -> Some id
+                      | _ -> None)
+
+              Expect.equal reports [ child.id ] "the completed child reports only once"
+              Expect.hasLength f.model.Requests 2 "no replay or redundant parent step"
+          }
+
+      testCaseTask "a rejected microcompaction cutoff does not survive failed or interrupted full compaction"
+      <| fun () ->
+          task {
+              for interrupt in [ false; true ] do
+                  use f =
+                      fixture (fun c ->
+                          { c with
+                              contextWindow = fun _ -> 1_000L
+                              reservedOutput = fun _ -> 100L })
+
+                  let s =
+                      createdIn
+                          f
+                          { settings PermissionMode.Ask with
+                              tools = Set.empty }
+
+                  seedCompaction f s.id 2_500 |> ignore
+
+                  if interrupt then
+                      f.model.Block()
+                  else
+                      f.model.Fail
+                          { kind = ProviderErrorKind.Other
+                            message = "summary failed"
+                            started = false
+                            retryAfter = None }
+
+                  send f s.id "pending question"
+
+                  if interrupt then
+                      do! eventually (fun () -> f.model.Requests.Length = 1) "full compaction is running"
+                      f.host.Interrupt s.id
+
+                  do! settle f
+                  let current, path = (f.store.Session s.id).Value, f.store.Path s.id
+                  let expected = Context.estimateInput true 0 [] path
+
+                  Expect.equal
+                      (f.host.EstimateContext(current, path))
+                      expected
+                      "the original result remains in the view"
+          }
+
+      testCaseTask "same-name saves in one invocation return distinct files and retain their bytes"
+      <| fun () ->
+          task {
+              let adapter =
+                  { tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ _ -> returned "") with
+                      run =
+                          fun context _ _ ->
+                              task {
+                                  let! files =
+                                      [| for i in 1uy .. 12uy do
+                                             yield Task.Run(fun () -> context.save "image.png" [| i |]) |]
+                                      |> Task.WhenAll
+
+                                  return
+                                      Outcome.Returned(
+                                          files |> Array.map (fun file -> Part.Image(file, "image/png")) |> List.ofArray
+                                      )
+                              } }
+
+              use f = fixture (fun c -> { c with tools = [ adapter ] })
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "" [ call "images" "probe" "{}" ])
+              f.model.Reply(fun _ -> turn "done" [])
+              send f s.id "get images"
+              do! settle f
+
+              let paths =
+                  f.Bodies s.id
+                  |> List.pick (function
+                      | MessageBody.Result("images", TaskReply.Finished(Outcome.Returned parts)) ->
+                          parts
+                          |> List.choose (function
+                              | Part.Image(FileRef path, _) -> Some path
+                              | _ -> None)
+                          |> Some
+                      | _ -> None)
+
+              Expect.equal (Set.ofList paths |> Set.count) 12 "each save reserves its own name"
+
+              let contents =
+                  paths
+                  |> List.map (fun path -> File.ReadAllBytes(Path.Combine(f.store.SessionDirectory s.id, path)))
+
+              Expect.equal contents [ for i in 1uy .. 12uy -> [| i |] ] "no image has overwritten another"
+          }
+
+      testCaseTask "closing a running task publishes the settled task and paired result"
+      <| fun () ->
+          task {
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let adapter =
+                  tool "probe" ToolKind.Read Timeout.InfiniteTimeSpan (fun _ cancellation ->
+                      task {
+                          entered.SetResult()
+                          do! Task.Delay(Timeout.InfiniteTimeSpan, cancellation)
+                          return Outcome.Cancelled
+                      })
+
+              use f = fixture (fun c -> { c with tools = [ adapter ] })
+              let s = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "" [ call "closing" "probe" "{}" ])
+              send f s.id "go"
+              do! entered.Task.WaitAsync within
+              f.host.Close s.id
+              do! settle f
+
+              let outcome = Outcome.Unknown "The Session closed before this task finished."
+              let result = MessageBody.Result("closing", TaskReply.Finished outcome)
+              Expect.contains (f.Bodies s.id) result "close pairs the in-flight tool"
+
+              Expect.isTrue
+                  (f.events
+                   |> Seq.exists (function
+                       | Event.TaskChanged { state = TaskState.Done actual } when actual = outcome -> true
+                       | _ -> false))
+                  "the closed task state is published"
+
+              Expect.isTrue
+                  (f.events
+                   |> Seq.exists (function
+                       | Event.MessageAppended message when message.message.body = result -> true
+                       | _ -> false))
+                  "the paired result is published"
+
+              Expect.isError
+                  (f.host.SendContext(s.id, [ Part.Text "late" ]))
+                  "a closed Session rejects context-only input"
+          }
+
+      testCaseTask "rendering instructions leaves the host gate available to another Session"
+      <| fun () ->
+          task {
+              let entered =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let release =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              use f =
+                  fixture (fun c ->
+                      { c with
+                          instructions =
+                              fun _ ->
+                                  entered.SetResult()
+                                  release.Task.WaitAsync(within).GetAwaiter().GetResult()
+                                  "instructions" })
+
+              let s = createdIn f (settings PermissionMode.Ask)
+              let other = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "done" [])
+              send f s.id "go"
+              do! entered.Task.WaitAsync within
+
+              try
+                  let accepted =
+                      Task.Run(fun () -> f.host.SendContext(other.id, [ Part.Text "other context" ]))
+
+                  let! result = accepted.WaitAsync(TimeSpan.FromSeconds 2.)
+                  Expect.isOk result "admission is independent of instruction I/O"
+              finally
+                  release.SetResult()
+
+              do! settle f
+          } ]
+
 let tests =
     testList
         "host"
         [ testList "cache and hooks/unit" (compactionTests @ hookTests)
+          testList "lifecycle/e2e" (inlineDeadlineTest :: lifecycleRegressions)
           testList "compaction/e2e" compactionFallbackTests
           testList "session history/e2e" historyTests
           testList "session history/integration" searchStoreTests
@@ -2327,7 +2862,7 @@ let tests =
                                         (if request.call.arguments = "make" then
                                              Verdict.Allow
                                          else
-                                             Verdict.Block "risky"),
+                                             Verdict.Block),
                                         { Usage.zero with input = 5L }
                                     )
                                 )

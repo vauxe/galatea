@@ -497,13 +497,7 @@ module internal AgentRequests =
 
             let! stored =
                 if request.context_only then
-                    // Context-only input waits for the next step without starting one.
-                    service.Store.Queue(
-                        session.id,
-                        MessageBody.Input(Source.Harness "user-shell", parts),
-                        DateTimeOffset.UtcNow,
-                        client
-                    )
+                    service.Host.SendContext(session.id, parts, client)
                 else
                     service.Host.Send(session.id, parts, client)
 

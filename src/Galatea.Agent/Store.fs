@@ -2,241 +2,17 @@ namespace Galatea.Agent
 
 open System
 open System.IO
-open System.Text
-open System.Text.Json
-open System.Text.Json.Serialization
+open System.Collections.Generic
 open Microsoft.Data.Sqlite
+open StoreSchema
 
-/// A task record. `output` names the file its output streams to, relative to the Session directory.
-type TaskRecord =
-    { id: TaskId
-      session: SessionId
-      turn: MessageId option
-      callId: string
-      name: string
-      arguments: string
-      state: TaskState
-      output: FileRef
-      startedAt: DateTimeOffset option
-      finishedAt: DateTimeOffset option }
-
-/// What recovery does for one Session.
-type RecoveryPlan =
-    { settle: (TaskId * Outcome) list
-      results: (string * TaskReply) list
-      notices: (TaskId * Part list) list }
-
-/// A client's request identity and a digest of its content. Redelivering the same identity with the
-/// same digest returns the original message; a different digest is a conflict the caller reports.
-type ClientRequest = { id: string; digest: string }
-
-/// A message with its storage sequence. Sequences increase in arrival order across the store;
-/// queued input has a sequence from its arrival but no place in the tree until it is attached.
-type StoredMessage =
-    { sequence: int64
-      queued: bool
-      message: Message }
-
-type SessionSummaryRecord =
-    { session: Session
-      firstUserParts: Part list option
-      lastActivityAt: DateTimeOffset
-      unfinishedTasks: TaskRecord list }
-
-type MessageSearchFilter =
-    { sessionFilter: Session -> bool
-      includeClosed: bool
-      rootsOnly: bool
-      kinds: string list option
-      errorsOnly: bool
-      since: DateTimeOffset option
-      until: DateTimeOffset option
-      query: string }
-
-module internal MessageClassification =
-    let kind =
-        function
-        | MessageBody.Input(Source.User, _) -> "user"
-        | MessageBody.Input(Source.Agent _, _) -> "agent"
-        | MessageBody.Input(Source.Task _, _) -> "task"
-        | MessageBody.Assistant _ -> "assistant"
-        | MessageBody.Summary _ -> "summary"
-        | MessageBody.Input(Source.Harness _, _) -> "harness"
-        | MessageBody.Result _ -> "result"
-        | MessageBody.Notice _ -> "notice"
-
-    let hasError =
-        function
-        | MessageBody.Result(_, TaskReply.Finished(Outcome.Failed _ | Outcome.Denied _ | Outcome.Unknown _)) -> true
-        | _ -> false
-
-module internal MessageSearch =
-    let private quote (text: string) =
-        "\"" + text.Replace("\"", "\"\"") + "\""
-
-    // FTS5 folds an older Unicode repertoire. Include every ordinal casing of a seed
-    // trigram when a literal contains non-ASCII cased text; tryMatch checks the full body.
-    let private casings =
-        lazy
-            ([ for code in 0..0x10FFFF do
-                   if Rune.IsValid code then
-                       let rune = Rune code
-                       let upper = Rune.ToUpperInvariant rune
-
-                       if rune <> upper then
-                           yield upper, rune ]
-             |> List.groupBy fst
-             |> List.map (fun (upper, forms) -> upper, upper :: List.map snd forms)
-             |> Map.ofList)
-
-    let private phrase (query: string) =
-        let seed = query.EnumerateRunes() |> Seq.truncate 3 |> Seq.toList
-
-        if seed.Length < 3 || query.Contains '\000' then
-            None
-        elif
-            query.EnumerateRunes()
-            |> Seq.exists (fun r -> not r.IsAscii && (Rune.ToUpperInvariant r <> r || Rune.ToLowerInvariant r <> r))
-        then
-            let forms rune =
-                casings.Value
-                |> Map.tryFind (Rune.ToUpperInvariant rune)
-                |> Option.defaultValue [ rune ]
-
-            let alternatives =
-                seed
-                |> List.fold
-                    (fun prefixes rune ->
-                        [ for prefix: string in prefixes do
-                              for form in forms rune -> prefix + form.ToString() ])
-                    [ "" ]
-
-            query :: alternatives
-            |> List.distinct
-            |> List.map quote
-            |> String.concat " OR "
-            |> Some
-        else
-            Some(quote query)
-
-    let sql (filter: MessageSearchFilter) =
-        let candidate = phrase filter.query
-
-        let conditions =
-            [ "m.queued = 0"
-              "m.session_id IN (SELECT value FROM json_each(@sessions))"
-              if candidate.IsSome then
-                  "messages_fts MATCH @ftsQuery"
-              if filter.kinds.IsSome then
-                  "m.kind IN (SELECT value FROM json_each(@kinds))"
-              if filter.errorsOnly then
-                  "m.has_error = 1"
-              if filter.since.IsSome then
-                  "m.created_at >= @since"
-              if filter.until.IsSome then
-                  "m.created_at <= @until" ]
-            |> String.concat " AND "
-
-        let source, sequence =
-            if candidate.IsSome then
-                "messages_fts CROSS JOIN messages m ON m.seq = messages_fts.rowid", "messages_fts.rowid"
-            else
-                "messages m NOT INDEXED", "m.seq"
-
-        candidate,
-        $"SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body FROM %s{source} WHERE %s{conditions} ORDER BY %s{sequence} DESC;"
-
-module internal Json =
-    let options =
-        let options = JsonSerializerOptions()
-
-        JsonFSharpOptions.Default().WithUnionExternalTag().WithUnionUnwrapFieldlessTags().AddToJsonSerializerOptions
-            options
-
-        options
-
-    let write value =
-        JsonSerializer.Serialize(value, options)
-
-    let read<'T> (text: string) =
-        match JsonSerializer.Deserialize(text, typeof<'T>, options) with
-        | null -> raise (JsonException "A stored value is null.")
-        | value -> unbox<'T> value
-
-/// Shared persistent storage: the only source of truth for Sessions, messages, and tasks.
-/// It holds no policy. Each store owns a reader and a writer over the same WAL database.
+/// Shared persistent storage for Sessions, messages, and tasks.
 type Store
     private (directory: string, writeConnection: SqliteConnection, readConnection: SqliteConnection, shared: FileStream)
     =
     let writeGate = obj ()
     let readGate = obj ()
-
-    static let schemaVersion = 6L
-
-    static let workspaceWriteColumn =
-        "workspace_write INTEGER NOT NULL DEFAULT 0 CHECK (workspace_write IN (0, 1) AND (workspace_write = 0 OR parent_id IS NOT NULL))"
-
-    static let schema =
-        $"""
-        CREATE TABLE sessions (
-            id TEXT PRIMARY KEY NOT NULL,
-            parent_id TEXT REFERENCES sessions(id),
-            root_id TEXT NOT NULL,
-            title TEXT,
-            selector TEXT,
-            head_id TEXT,
-            settings TEXT NOT NULL,
-            spent TEXT NOT NULL,
-            budget INTEGER,
-            closed INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            needs_recovery INTEGER NOT NULL DEFAULT 0,
-            last_activity_at INTEGER NOT NULL,
-            %s{workspaceWriteColumn}
-        ) STRICT;
-        CREATE INDEX sessions_root ON sessions(root_id);
-        CREATE INDEX sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
-        CREATE INDEX sessions_recovery ON sessions(id) WHERE needs_recovery = 1;
-        CREATE INDEX sessions_activity ON sessions(closed, last_activity_at DESC);
-        CREATE INDEX sessions_roots_activity ON sessions(closed, last_activity_at DESC) WHERE parent_id IS NULL;
-        CREATE TABLE messages (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            id TEXT NOT NULL UNIQUE,
-            session_id TEXT NOT NULL REFERENCES sessions(id),
-            parent_id TEXT,
-            client_id TEXT,
-            client_digest TEXT,
-            origin_id TEXT,
-            queued INTEGER NOT NULL DEFAULT 0,
-            kind TEXT NOT NULL,
-            has_error INTEGER NOT NULL DEFAULT 0,
-            body TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            UNIQUE (session_id, client_id)
-        ) STRICT;
-        CREATE INDEX messages_session ON messages(session_id, seq);
-        CREATE INDEX messages_session_queued ON messages(session_id, seq) WHERE queued = 1;
-        CREATE INDEX messages_kind_seq ON messages(kind, seq DESC) WHERE queued = 0;
-        CREATE INDEX messages_created_at ON messages(created_at DESC) WHERE queued = 0;
-        CREATE INDEX messages_errors ON messages(session_id, seq DESC) WHERE queued = 0 AND has_error = 1;
-        CREATE INDEX messages_session_time ON messages(session_id, created_at) WHERE queued = 0;
-        CREATE VIRTUAL TABLE messages_fts USING fts5(body_text, tokenize='trigram');
-        CREATE TABLE tasks (
-            id TEXT PRIMARY KEY NOT NULL,
-            session_id TEXT NOT NULL REFERENCES sessions(id),
-            turn_id TEXT REFERENCES messages(id),
-            call_id TEXT NOT NULL,
-            name TEXT NOT NULL,
-            arguments TEXT NOT NULL,
-            state TEXT NOT NULL,
-            done INTEGER NOT NULL DEFAULT 0,
-            output TEXT NOT NULL,
-            started_at INTEGER,
-            finished_at INTEGER
-        ) STRICT;
-        CREATE INDEX tasks_session ON tasks(session_id);
-        CREATE INDEX tasks_unfinished ON tasks(session_id) WHERE done = 0;
-        """
+    let deleting = HashSet<SessionId>()
 
     static let newId () = Guid.NewGuid().ToString("N")
 
@@ -303,18 +79,27 @@ type Store
             Some(reader.GetInt64 index)
 
     let readSession (reader: SqliteDataReader) : Session =
-        { id = SessionId(reader.GetString 0)
-          parent = text reader 1 |> Option.map SessionId
-          root = SessionId(reader.GetString 2)
+        let id = SessionId(reader.GetString 0)
+        let root = SessionId(reader.GetString 2)
+        let selector = text reader 10
+        let writable = reader.GetInt64 11
+
+        let lineage =
+            match text reader 1 with
+            | None when root = id && writable = 0L -> SessionLineage.Root selector
+            | Some parent when selector.IsNone && root <> id && (writable = 0L || writable = 1L) ->
+                SessionLineage.Child(SessionId parent, root, writable = 1L)
+            | _ -> raise (InvalidDataException "Invalid stored Session lineage.")
+
+        { id = id
+          lineage = lineage
           title = text reader 3
           head = text reader 4 |> Option.map MessageId
           settings = Json.read<Settings> (reader.GetString 5)
           spent = Json.read<Usage> (reader.GetString 6)
           budget = integer reader 7
           closed = reader.GetInt64 8 <> 0L
-          createdAt = ofUnix (reader.GetInt64 9)
-          selector = text reader 10
-          workspaceWrite = reader.GetInt64 11 = 1L }
+          createdAt = ofUnix (reader.GetInt64 9) }
 
     let sessionColumns =
         "id, parent_id, root_id, title, head_id, settings, spent, budget, closed, created_at, selector, workspace_write"
@@ -345,7 +130,10 @@ type Store
           output = FileRef(reader.GetString 6)
           startedAt = integer reader 7 |> Option.map ofUnix
           finishedAt = integer reader 8 |> Option.map ofUnix
-          turn = text reader 9 |> Option.map MessageId }
+          origin =
+            match text reader 9 with
+            | Some turn -> TaskOrigin.IssuedBy(MessageId turn)
+            | None -> TaskOrigin.Unrecorded }
 
     let taskColumns =
         "id, session_id, call_id, name, arguments, state, output, started_at, finished_at, turn_id"
@@ -402,7 +190,7 @@ type Store
                   "@digest", optional (client |> Option.map _.digest)
                   "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                   "@queued", box (if queued then 1L else 0L)
-                  "@kind", box (MessageClassification.kind body)
+                  "@kind", box (MessageClassification.kind body |> MessageKind.name)
                   "@error", box (MessageClassification.hasError body)
                   "@body", box (Json.write body)
                   "@at", box (toUnix at) ]
@@ -459,7 +247,23 @@ type Store
             (fun reader -> readStoredMessage reader, text reader 7)
         |> List.tryHead
 
-    let moveHead transaction (SessionId id) head detached =
+    let validHead transaction (SessionId id) head =
+        head
+        |> Option.forall (fun (MessageId message) ->
+            query
+                transaction
+                "SELECT 1 FROM messages WHERE id = @head AND session_id = @session AND queued = 0;"
+                [ "@head", box message; "@session", box id ]
+                ignore
+            |> List.isEmpty
+            |> not)
+
+    let invalidHead = "The rewind target must be an attached message in this Session."
+
+    let moveHead transaction (SessionId id as session) head detached =
+        if not (validHead transaction session head) then
+            invalidArg (nameof head) invalidHead
+
         for MessageId message in detached do
             execute
                 transaction
@@ -558,44 +362,31 @@ type Store
     let branch =
         """WITH RECURSIVE branch(id, parent_id, depth, kind, seq) AS (
             SELECT id, parent_id, 0, kind, seq FROM messages
-            WHERE id = @head AND session_id = @session AND queued = 0
+            WHERE id = CASE WHEN @active = 1 THEN (SELECT head_id FROM sessions WHERE id = @session) ELSE @head END
+              AND session_id = @session AND queued = 0
             UNION ALL
             SELECT m.id, m.parent_id, b.depth + 1, m.kind, m.seq
             FROM branch b JOIN messages m ON m.id = b.parent_id
             WHERE (@through_summary = 1 OR b.kind <> 'summary') AND m.session_id = @session AND m.queued = 0
         )"""
 
-    let branchParameters (SessionId id) head throughSummary =
+    let branchParameters (SessionId id) head throughSummary active =
         [ "@session", box id
           "@head", optional (head |> Option.map (fun (MessageId message) -> message))
-          "@through_summary", box (if throughSummary then 1L else 0L) ]
+          "@through_summary", box (if throughSummary then 1L else 0L)
+          "@active", box (if active then 1L else 0L) ]
 
-    let pathIn transaction session head throughSummary =
+    let pathIn transaction session head throughSummary active =
         query
             transaction
             (branch
              + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
                    FROM branch b CROSS JOIN messages m ON m.id = b.id ORDER BY b.depth DESC;""")
-            (branchParameters session head throughSummary)
+            (branchParameters session head throughSummary active)
             readMessage
 
-    let activeBranch =
-        """WITH RECURSIVE branch(id, parent_id, depth) AS (
-            SELECT m.id, m.parent_id, 0 FROM sessions s JOIN messages m ON m.id = s.head_id
-            WHERE s.id = @session AND m.session_id = @session AND m.queued = 0
-            UNION ALL
-            SELECT m.id, m.parent_id, b.depth + 1 FROM branch b JOIN messages m ON m.id = b.parent_id
-            WHERE m.session_id = @session AND m.queued = 0
-        )"""
-
-    let activeBranchIn transaction (SessionId id) =
-        query
-            transaction
-            (activeBranch
-             + """ SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
-                FROM branch b CROSS JOIN messages m ON m.id = b.id ORDER BY b.depth DESC;""")
-            [ "@session", box id ]
-            readMessage
+    let activeBranchIn transaction session =
+        pathIn transaction session None true true
 
     let attachedIn transaction (SessionId session) anchor around =
         let parameters = [ "@session", box session ]
@@ -637,7 +428,8 @@ type Store
                     (SELECT id FROM branch WHERE kind = 'user' ORDER BY depth DESC LIMIT 1),
                     (SELECT id FROM messages WHERE session_id = @session AND queued = 1 AND kind = 'user'
                      ORDER BY seq LIMIT 1));""")
-            (("@parts", box inputPartsPath) :: branchParameters session.id session.head true)
+            (("@parts", box inputPartsPath)
+             :: branchParameters session.id session.head true false)
             (fun reader -> Json.read<Part list> (reader.GetString 0))
         |> List.tryHead
 
@@ -689,7 +481,7 @@ type Store
                 [ "@session", box id ]
                 readMessage
 
-        let path = pathIn transaction current.id current.head true @ queuedReports
+        let path = pathIn transaction current.id current.head true false @ queuedReports
         plan (tasksIn transaction current.id) path
 
     let isEmpty (plan: RecoveryPlan) =
@@ -711,13 +503,16 @@ type Store
                   for task, parts in plan.notices do
                       MessageBody.Input(Source.Task task, parts), None, now ]
 
-        if not messages.IsEmpty then
-            appendAfter transaction current.id current.head messages |> ignore
+        if messages.IsEmpty then
+            []
+        else
+            appendAfter transaction current.id current.head messages
 
     let createSession transaction settings parent title now chosenId selector workspaceWrite =
         let root =
             match parent with
             | None -> Ok None
+            | Some _ when Option.isSome selector -> Error "Only a root Session can have a selector."
             | Some parentId ->
                 match sessionIn transaction parentId with
                 | Some parentSession -> Ok(Some parentSession.root)
@@ -733,7 +528,10 @@ type Store
                 || chosen.StartsWith(".", StringComparison.Ordinal)
                 ->
                 Error "A Session ID must be a plain file name."
-            | Some(SessionId chosen) when (sessionIn transaction (SessionId chosen)).IsSome ->
+            | Some(SessionId chosen) when
+                deleting.Contains(SessionId chosen)
+                || (sessionIn transaction (SessionId chosen)).IsSome
+                ->
                 Error "A Session with that ID already exists."
             | Some(SessionId chosen) -> Ok chosen
 
@@ -761,7 +559,7 @@ type Store
         let body = MessageBody.Input(Source.Agent parent, [ Part.Text prompt ])
         queueMessage transaction child None (Some origin) body now
 
-    let createTask transaction session turn (call: ToolCall) state =
+    let createTask transaction session origin (call: ToolCall) state =
         let id = newId ()
         let output = FileRef(Path.Combine("tasks", id + ".out"))
         let (SessionId sessionText) = session
@@ -773,7 +571,10 @@ type Store
             "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @done, @output);"
             [ "@id", box id
               "@session", box sessionText
-              "@turn", optional (turn |> Option.map (fun (MessageId id) -> id))
+              "@turn",
+              (match origin with
+               | TaskOrigin.IssuedBy(MessageId turn) -> box turn
+               | TaskOrigin.Unrecorded -> box DBNull.Value)
               "@call", box call.id
               "@name", box call.name
               "@arguments", box call.arguments
@@ -791,7 +592,7 @@ type Store
 
         { id = TaskId id
           session = session
-          turn = turn
+          origin = origin
           callId = call.id
           name = call.name
           arguments = call.arguments
@@ -858,18 +659,20 @@ type Store
                 let found = version.ExecuteScalar() :?> int64
                 checkVersion found
 
-                if found <> schemaVersion then
-                    use create = writeConnection.CreateCommand()
-                    create.Transaction <- transaction
+                use create = writeConnection.CreateCommand()
+                create.Transaction <- transaction
 
-                    let update =
-                        if found = 0L then
-                            schema
-                        else
-                            $"ALTER TABLE sessions ADD COLUMN %s{workspaceWriteColumn};"
+                create.CommandText <-
+                    if found = 0L then
+                        schema + $"PRAGMA user_version = %d{schemaVersion};"
+                    elif found = 5L then
+                        $"ALTER TABLE sessions ADD COLUMN %s{workspaceWriteColumn};"
+                        + removeUnusedIndexes
+                        + $"PRAGMA user_version = %d{schemaVersion};"
+                    else
+                        removeUnusedIndexes
 
-                    create.CommandText <- update + $"PRAGMA user_version = %d{schemaVersion};"
-                    create.ExecuteNonQuery() |> ignore
+                create.ExecuteNonQuery() |> ignore
 
                 transaction.Commit()
 
@@ -962,6 +765,23 @@ type Store
 
                 Some next)
 
+    member internal _.AddSpend(SessionId id, usage) =
+        write (fun transaction ->
+            let targets =
+                query
+                    transaction
+                    """SELECT id, spent FROM sessions
+                       WHERE id = @id OR id = (SELECT root_id FROM sessions WHERE id = @id);"""
+                    [ "@id", box id ]
+                    (fun reader -> reader.GetString 0, Json.read<Usage> (reader.GetString 1))
+
+            for target, spent in targets do
+                execute
+                    transaction
+                    "UPDATE sessions SET spent = @spent WHERE id = @id;"
+                    [ "@id", box target; "@spent", box (Json.write (Usage.add spent usage)) ]
+                |> ignore)
+
     member internal _.Bind(SessionId id as session, change: Settings -> Settings) =
         write (fun transaction ->
             match sessionIn transaction session with
@@ -1001,7 +821,7 @@ type Store
             |> Option.iter (fun (session, head, detached) -> moveHead transaction session head detached))
 
     /// Points the Session at an earlier message and can detach queued reports without deleting them.
-    member _.MoveHead(session, head: MessageId option, ?detachQueued: MessageId list) =
+    member internal _.MoveHead(session, head: MessageId option, ?detachQueued: MessageId list) =
         write (fun transaction -> moveHead transaction session head (defaultArg detachQueued []))
 
     /// Appends a message after the current head and moves the head to it.
@@ -1014,16 +834,20 @@ type Store
             appendAfter transaction session current.head [ body, None, now ]
             |> List.exactlyOne)
 
-    member internal _.AppendTurnResults(session, replies, now) =
+    member internal _.AppendTurnResults(session, replies, now, ?cancelled, ?notice) =
         write (fun transaction ->
             let current = sessionIn transaction session |> Option.get
 
-            appendAfter
-                transaction
-                session
-                current.head
-                (replies
-                 |> List.map (fun (call, reply) -> MessageBody.Result(call, reply), None, now)))
+            for id in defaultArg cancelled [] do
+                setTaskState transaction id (TaskState.Done Outcome.Cancelled) now
+
+            let bodies =
+                [ for call, reply in replies do
+                      MessageBody.Result(call, reply), None, now
+                  for reason in Option.toList notice do
+                      MessageBody.Notice reason, None, now ]
+
+            appendAfter transaction session current.head bodies)
 
     /// Appends a fork's message prefix and advances its head in one transaction.
     member _.AppendBatch(session, messages: Message list) =
@@ -1126,7 +950,7 @@ type Store
                 setHead transaction session last.message dirty
                 attached)
 
-    member _.HasQueued(SessionId id) =
+    member internal _.HasQueued(SessionId id) =
         read (fun transaction ->
             query
                 transaction
@@ -1136,7 +960,7 @@ type Store
             |> List.isEmpty
             |> not)
 
-    member _.HasObservedMessages(SessionId id) =
+    member internal _.HasObservedMessages(SessionId id) =
         read (fun transaction ->
             query transaction """SELECT EXISTS(
                     SELECT 1 FROM messages WHERE session_id = @session AND kind NOT IN ('summary', 'notice')
@@ -1144,7 +968,7 @@ type Store
             |> List.exactlyOne)
 
     /// Every attached message of a Session, keyed by ID, for path walks.
-    member _.Messages(session) =
+    member internal _.Messages(session) =
         read (fun transaction -> messagesIn transaction session)
 
     member _.SearchMessages<'Hit>
@@ -1198,7 +1022,7 @@ type Store
                         parameter command "@until" (box (toUnix at))
 
                     for kinds in Option.toList filter.kinds do
-                        parameter command "@kinds" (box (Json.write kinds))
+                        parameter command "@kinds" (box (Json.write (List.map MessageKind.name kinds)))
 
                     use reader = command.ExecuteReader()
                     let hits = ResizeArray<Session * Message * 'Hit>()
@@ -1212,25 +1036,27 @@ type Store
 
                     hits |> Seq.truncate limit |> List.ofSeq, hits.Count > limit)
 
-    member _.ActiveBranch(id: SessionId) =
+    member internal _.ActiveBranch(id: SessionId) =
         read (fun transaction -> activeBranchIn transaction id)
 
-    member internal _.ReadHistory(id, activeBranchOnly, anchor, around) =
+    member internal _.ReadHistory(id, activeBranchOnly, anchor) =
         read (fun transaction ->
             sessionIn transaction id
             |> Option.map (fun _ ->
                 if activeBranchOnly then
                     activeBranchIn transaction id
                 else
-                    attachedIn transaction id anchor around))
+                    match anchor with
+                    | Some(message, radius) -> attachedIn transaction id (Some message) radius
+                    | None -> attachedIn transaction id None 0))
 
     /// Whether an attached message is on the Session's active head-to-root path.
     member _.IsOnBranch(SessionId session, MessageId message) : bool =
         read (fun transaction ->
             query
                 transaction
-                (activeBranch + " SELECT 1 FROM branch WHERE id = @message LIMIT 1;")
-                [ "@session", box session; "@message", box message ]
+                (branch + " SELECT 1 FROM branch WHERE id = @message LIMIT 1;")
+                (("@message", box message) :: branchParameters (SessionId session) None true true)
                 ignore
             |> List.isEmpty
             |> not)
@@ -1266,25 +1092,28 @@ type Store
                         reader.GetInt64 0, reader.GetInt64 1)
                     |> List.exactlyOne
 
-                current, counts, pathIn transaction session current.head false, tasksIn transaction session))
+                current, counts, pathIn transaction session current.head false false, tasksIn transaction session))
 
     member internal _.RewindInputs(SessionId id as session, head) =
         read (fun transaction ->
-            let kept =
-                query
-                    transaction
-                    (branch + " SELECT id, seq FROM branch;")
-                    (branchParameters session head true)
-                    (fun reader -> MessageId(reader.GetString 0), reader.GetInt64 1)
+            if not (validHead transaction session head) then
+                Error invalidHead
+            else
+                let kept =
+                    query
+                        transaction
+                        (branch + " SELECT id, seq FROM branch;")
+                        (branchParameters session head true false)
+                        (fun reader -> MessageId(reader.GetString 0), reader.GetInt64 1)
 
-            let detached =
-                query
-                    transaction
-                    "SELECT id FROM messages WHERE session_id = @id AND queued = 1 ORDER BY seq;"
-                    [ "@id", box id ]
-                    (fun reader -> MessageId(reader.GetString 0))
+                let detached =
+                    query
+                        transaction
+                        "SELECT id FROM messages WHERE session_id = @id AND queued = 1 ORDER BY seq;"
+                        [ "@id", box id ]
+                        (fun reader -> MessageId(reader.GetString 0))
 
-            kept, detached)
+                Ok(kept, detached))
 
     /// Metadata and current context for one Session from the same committed snapshot.
     member _.ObserveActive(SessionId id) =
@@ -1297,7 +1126,7 @@ type Store
             |> List.tryHead
             |> Option.map (fun ((session, _) as row) ->
                 metadataIn transaction row,
-                pathIn transaction session.id session.head false
+                pathIn transaction session.id session.head false false
                 @ queuedIn transaction session.id))
 
     member _.ObserveSummaries(?includeClosed: bool, ?rootsOnly: bool, ?since: DateTimeOffset, ?until: DateTimeOffset) =
@@ -1335,14 +1164,17 @@ type Store
     member _.Path(session) =
         read (fun transaction ->
             match sessionIn transaction session with
-            | Some current -> pathIn transaction session current.head false
+            | Some current -> pathIn transaction session current.head false false
             | None -> [])
 
-    member _.CreateTask(session, call, state, ?turn: MessageId) =
-        write (fun transaction -> createTask transaction session turn call state)
+    member internal _.CreateTask(session, call, state, turn: MessageId) =
+        write (fun transaction -> createTask transaction session (TaskOrigin.IssuedBy turn) call state)
+
+    member internal _.CreateTask(session, call, state) =
+        write (fun transaction -> createTask transaction session TaskOrigin.Unrecorded call state)
 
     /// Moves a task to a new state, stamping start and finish times. Returns the previous state.
-    member _.SetTaskState(id, state, now) =
+    member internal _.SetTaskState(id, state, now) =
         write (fun transaction ->
             let previous = taskStateIn transaction id
 
@@ -1354,17 +1186,18 @@ type Store
             previous)
 
     member internal _.ApplyRecovery(session, plan, now) =
-        write (fun transaction -> applyRecovery transaction (sessionIn transaction session |> Option.get) plan now)
+        write (fun transaction ->
+            applyRecovery transaction (sessionIn transaction session |> Option.get) plan now
+            |> ignore)
 
     member internal _.Recover(session, plan, now) =
         write (fun transaction ->
             let current = sessionIn transaction session |> Option.get
             let recovery = recoveryPlan transaction current plan
 
-            if not (isEmpty recovery) then
-                applyRecovery transaction current recovery now
-
-            markClean transaction session)
+            let messages = applyRecovery transaction current recovery now
+            markClean transaction session
+            List.map fst recovery.settle, messages)
 
     member internal _.TryMarkClean(SessionId id as session, plan) =
         write (fun transaction ->
@@ -1391,45 +1224,63 @@ type Store
     member _.Tasks(session) =
         read (fun transaction -> tasksIn transaction session)
 
-    /// Deletes a Session, its descendants, and their files. Nothing is deleted automatically.
-    member this.Delete(SessionId id) =
-        write (fun transaction ->
-            let removed =
-                query transaction """WITH RECURSIVE tree(id) AS (
-                           SELECT id FROM sessions WHERE id = @id
-                           UNION ALL SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id)
-                       SELECT id FROM tree;""" [ "@id", box id ] (fun reader -> reader.GetString 0)
+    member internal _.DeleteRows(SessionId id) =
+        lock writeGate (fun () ->
+            let deleted =
+                write (fun transaction ->
+                    let removed =
+                        query transaction """WITH RECURSIVE tree(id, depth) AS (
+                                   SELECT id, 0 FROM sessions WHERE id = @id
+                                   UNION ALL SELECT s.id, t.depth + 1 FROM sessions s JOIN tree t ON s.parent_id = t.id)
+                               SELECT id FROM tree ORDER BY depth DESC;""" [ "@id", box id ] (fun reader ->
+                            reader.GetString 0)
 
-            for child in removed do
-                let path = this.SessionDirectory(SessionId child)
+                    let json = Json.write removed
+
+                    execute
+                        transaction
+                        """DELETE FROM messages_fts WHERE rowid IN
+                           (SELECT seq FROM messages WHERE session_id IN (SELECT value FROM json_each(@ids)));"""
+                        [ "@ids", box json ]
+                    |> ignore
+
+                    for table in [ "tasks"; "messages" ] do
+                        execute
+                            transaction
+                            $"DELETE FROM %s{table} WHERE session_id IN (SELECT value FROM json_each(@ids));"
+                            [ "@ids", box json ]
+                        |> ignore
+
+                    for child in removed do
+                        execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
+                        |> ignore
+
+                    List.rev removed |> List.map SessionId)
+
+            for id in deleted do
+                deleting.Add id |> ignore
+
+            deleted)
+
+    member internal this.DeleteDirectories(ids) =
+        try
+            for id in ids do
+                let path = this.SessionDirectory id
 
                 try
                     Directory.Delete(path, true)
                 with :? DirectoryNotFoundException when not (Directory.Exists path) ->
                     ()
+        finally
+            lock writeGate (fun () ->
+                for id in ids do
+                    deleting.Remove id |> ignore)
 
-            let json = Json.write removed
-
-            execute
-                transaction
-                """DELETE FROM messages_fts WHERE rowid IN
-                   (SELECT seq FROM messages WHERE session_id IN (SELECT value FROM json_each(@ids)));"""
-                [ "@ids", box json ]
-            |> ignore
-
-            for table in [ "tasks"; "messages" ] do
-                execute
-                    transaction
-                    $"DELETE FROM %s{table} WHERE session_id IN (SELECT value FROM json_each(@ids));"
-                    [ "@ids", box json ]
-                |> ignore
-
-            // Children first, so parent references never dangle.
-            for child in List.rev removed do
-                execute transaction "DELETE FROM sessions WHERE id = @id;" [ "@id", box child ]
-                |> ignore
-
-            List.map SessionId removed)
+    /// Deletes a Session, its descendants, and their files.
+    member internal this.Delete(id) =
+        let deleted = this.DeleteRows id
+        this.DeleteDirectories deleted
+        deleted
 
     interface IDisposable with
         member _.Dispose() =

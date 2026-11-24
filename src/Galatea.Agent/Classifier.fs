@@ -34,9 +34,7 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
             if text.Length <= 1_000 then
                 text
             else
-                let length = if Char.IsHighSurrogate text[999] then 999 else 1_000
-
-                text.Substring(0, length) + " [... request truncated ...]"
+                TextBoundary.prefix 1_000 text + " [... request truncated ...]"
 
         let target =
             match request.subject.target with
@@ -60,15 +58,7 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
     let parse (text: string) =
         let line = text.Trim()
 
-        if line = "ALLOW" then
-            Verdict.Allow
-        elif line.StartsWith("BLOCK", StringComparison.Ordinal) then
-            Verdict.Block(
-                line.Substring(5).TrimStart(':', ' ')
-                |> fun reason -> if reason = "" then "Blocked." else reason
-            )
-        else
-            Verdict.Block "The classifier reply was not understood."
+        if line = "ALLOW" then Verdict.Allow else Verdict.Block
 
     let ofModel (model: Settings -> ModelAdapter) : Classifier =
         bounded (fun request cancellation ->

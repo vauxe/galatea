@@ -25,7 +25,7 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 
 `Store` opens two unpooled SQLite connections to `<data>/agent/agent.sqlite` in WAL mode: one read-only and one read/write. Both use a 10-second busy timeout and serialize their own transactions. Reads run in deferred transactions against a committed snapshot while writes proceed. Writes use immediate transactions with `synchronous = FULL` and foreign keys enabled.
 
-Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The schema is SQLite `user_version` 6. Startup upgrades version 5 in a transaction and keeps existing children read-only. It refuses other incompatible versions without modifying them.
+Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The schema is SQLite `user_version` 6. Startup upgrades version 5 in a transaction and keeps existing children read-only. Opening either version removes unused indexes while preserving the version 6 row format. It refuses other incompatible versions without modifying them.
 
 ```sql
 sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write)
@@ -36,8 +36,8 @@ tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, st
 
 Key storage operations and invariants:
 
-- **Messages and queues**: `Append` links a message as the new `head`. `Queue` inserts input with `queued = 1` and no parent (used by `Host.Send` and background notifications), and `AttachQueued` links queued input under `head` at the start of each loop step.
-- **Idempotency**: Client submissions carry an ID and payload digest. Redelivering the same ID and digest returns the stored message; reusing an ID with a different digest is refused.
+- **Messages and queues**: `Append` links a message as the new `head`. `Queue` inserts input with `queued = 1` and no parent (used by `Host.Send`, `Host.SendContext`, and background notifications), and `AttachQueued` links queued input under `head` at the start of each loop step.
+- **Idempotency**: Client submissions carry an ID and payload digest. Redelivering the same ID and digest returns the stored message. A receipt for attached input does not trigger another wake. Reusing an ID with a different digest is refused.
 - **Traversal**: `Path` walks from `head` back to the latest `Summary`. `ActiveBranch` continues through summaries to the root. `Log` returns every message in arrival sequence order.
 - **Queries**:
   - `Observe` reads a Session, its log, and its tasks in one snapshot.
@@ -45,8 +45,8 @@ Key storage operations and invariants:
   - `ObserveActive` reads metadata plus the active path from the latest `Summary` onward (including queued input) to compute exact context estimates.
   - `HasUnfinishedTasks`, `DirectChildren`, and `Descendants` use dedicated indexes.
 - **Indexing and classification**: Each insert indexes visible body text from `Transcript.formatBody` in the same transaction. Attaching a queued message makes its index row searchable, and subtree deletion removes its index rows atomically. Message `kind` classification lets queries pick previews and summaries without decoding full transcripts.
-- **Branching and linkage**: Rewind moves `head` back and updates `last_activity_at` to the new head (or creation time). Fork copies the kept path into a new Session. Child inputs record their initiating turn in `origin_id` (preserved across compaction), and tasks record their issuing assistant turn in `turn_id` plus a `done` flag.
-- **Session files and deletion**: Files live under `<data>/agent/sessions/<id>/` in `tasks/<task>.out`, `results/`, and `files/`. Nothing is deleted automatically; `Store.Delete` deletes a Session subtree's database rows and directories and returns the removed IDs.
+- **Branching and linkage**: Rewind accepts an attached message belonging to the target Session, or an empty head. It updates `last_activity_at` to the new head (or creation time). Fork copies the kept path into a new Session. Child inputs record their initiating turn in `origin_id` (preserved across compaction), and tasks record their issuing assistant turn in `turn_id` plus a `done` flag. Older task rows can have an unrecorded origin.
+- **Session files and deletion**: Files live under `<data>/agent/sessions/<id>/` in `tasks/<task>.out`, `results/`, and `files/`. Deletion commits descendant rows before ancestor rows in one transaction. The host then removes directories outside its scheduling lock. The affected Session IDs remain reserved until directory cleanup finishes.
 
 ## Host startup and recovery
 
@@ -74,17 +74,15 @@ The host freezes the rendered instruction prefix on a Session's first request an
 When estimated input plus reserved output reaches `contextWindow`, the host tries microcompaction first without calling the model:
 
 1. Keep the last six messages untouched and locate the most recent finished tool result larger than 1,000 characters before them.
-2. Pin that message ID as the cutoff. Requests replace every oversized finished result up to that cutoff with a fixed placeholder naming its message ID for [`session_history`](#session-history), keeping message IDs, parents, and call IDs unchanged.
-3. Reuse the pinned cutoff on subsequent steps until the window fills again. `Summary`, rewind, or close clears the cutoff; SQLite always retains the original results.
-4. Estimate microcompacted requests directly from their built contents (since prior provider usage may include cleared results).
-
-Microcompaction avoids full compaction only if the resulting estimate plus reserved output is strictly below 80% of `contextWindow`.
+2. Build a candidate that replaces oversized finished results through that cutoff with placeholders naming their message IDs for [`session_history`](#session-history). The placeholders keep message IDs, parents, and call IDs.
+3. Estimate the candidate from its built contents. Pin the cutoff only when the estimate plus reserved output is strictly below 80% of `contextWindow`. A rejected candidate can be used in the full-compaction request without changing the pinned view.
+4. Reuse the pinned cutoff on subsequent steps. A summary, rewind, or close clears the cutoff. SQLite retains the original results.
 
 ### Full compaction
 
-Full compaction requests a continuation summary with **Goal**, **Decisions and constraints**, **Progress**, and **Next steps** sections, asking the model to keep exact file paths, identifiers, commands, and key snippets. The host appends up to 10 unique recent paths from `read`, `edit`, and `write` calls plus a `session_history` hint, inserts the `Summary` before any trailing inputs, and copies those trailing inputs after it in order.
+Full compaction requests a continuation summary with **Goal**, **Decisions and constraints**, **Progress**, and **Next steps** sections, asking the model to keep exact file paths, identifiers, commands, and key snippets. The host appends up to 10 unique recent paths from the path targets reported by tool adapters plus a `session_history` hint, inserts the `Summary` before any trailing inputs, and copies those trailing inputs after it in order.
 
-If a normal step hits `ContextLimit` before generation starts, the host compacts once and retries. If the compaction request itself hits `ContextLimit`, it retries up to twice: first by microcompacting older results if possible, otherwise by dropping the oldest half of the path (skipping any leading orphaned tool results) as long as a shorter nonempty suffix remains. A failed compaction appends a notice and stops the step. Clients can also trigger compaction explicitly via `Host.Compact`.
+If a normal step hits `ContextLimit` before generation starts, the host compacts once and retries. If the compaction request itself hits `ContextLimit`, it retries up to twice: first by microcompacting older results if possible, otherwise by dropping the oldest half of the path (skipping any leading orphaned tool results) as long as a shorter nonempty suffix remains. An assistant-led suffix receives a synthetic harness input before it so the Messages provider receives a user message first. A failed compaction appends a notice and stops the step. Clients can also trigger compaction explicitly via `Host.Compact`.
 
 ## Loop
 
@@ -100,18 +98,18 @@ Each Session runs at most one model step at a time. Pure loop decisions live in 
 8. **Batch execution**: Consecutive `Read`, `Agent`, and `Harness` calls run in a parallel batch; every other call gets its own batch. Earlier batches wait for inline adapters to finish before the next batch starts, while adapters with zero wait (`agent` or `shell` with `background: true`) return handles immediately. The final batch applies each adapter's inline wait before moving long tasks to the background. The host commits one `Result` per call in the assistant's original order. An interrupt records `Cancelled` for skipped calls.
 9. **Continue or stop**: A complete tool turn starts another step. A root turn without calls ends the loop once its `Stop` hook passes or reaches its revision limit.
 
-If a call needs user input, the other admissible calls complete their normal batches first. The turn parks with the prompts open. An approved call enters `Approved` and executes after those batches. Approved calls run one at a time and return their finished results. Once all waits settle, the host commits the results together before attaching queued input or making another model request.
+If a call needs user input, the other admissible calls complete their normal batches first. The turn parks with the prompts open. An approved call enters `Approved` and executes after those batches. Approved calls run one at a time and count as active work even while another prompt is waiting for the user. Once all waits settle, the host commits the results together before attaching queued input or making another model request. If tool admission fails after the assistant turn commits, the host cancels uncommitted prompts and pairs every issued call before recording the error notice.
 
-Tool text results exceeding 30,000 characters are saved to a Session file with a 2,000-character inline preview (`Loop.saveLarge`). When a background task finishes, the host queues `Input(Task id, …)` with the task ID and outcome (the output path was already given in `TaskReply.Started`) and wakes the Session.
+Tool text results exceeding the inline limit (30,000 UTF-16 code units by default) are saved to a Session file. The preview ends at a Unicode character boundary at or below the smaller of 2,000 code units and the inline limit. Each attachment save reserves a distinct name within the invocation, and each task serializes appends to its own output file. When a background task finishes, the host queues `Input(Task id, …)` with the task ID and outcome (the output path was already given in `TaskReply.Started`) and wakes the Session.
 
 ### Controls and deletion
 
-- **Interrupt**: Cancels the active step or open prompts and approved calls in the suspended turn. The host appends `Notice "Interrupted."` after pairing any issued calls. Background tasks continue.
-- **StopTask / StopAll**: `StopTask` cancels one task. `StopAll` cancels the Session's active model step and every unfinished task.
-- **Close**: Marks the Session and all descendants closed before cancelling their steps and tasks; closed Sessions refuse new input and drop late wakes.
+- **Interrupt**: Cancels the active step or open prompts and approved calls in the suspended turn. The host registers step cancellation before enqueueing the worker. It appends `Notice "Interrupted."` after pairing any issued calls and leaves queued input for a later wake. Background tasks continue.
+- **StopTask** cancels one task.
+- **Close** marks the Session and all descendants closed before cancelling their steps and tasks. The host publishes settled tasks and any paired results needed to complete the stored turn. A running effect whose outcome is unknown records the Session closure as its reason. Closed Sessions refuse input, including context-only input, and drop late wakes.
 - **Rewind**: Moves `head` back, detaches queued input, cancels unfinished tasks from abandoned turns, and closes children spawned or woken by those turns. Later messages remain in the log. Before starting any task, the host checks that its issuing turn is still on the active branch. Close and rewind both invoke `onSessionCleared`.
 - **Metrics**: `Host.RuntimeMetrics()` reports host start time, running and pending leaf counts, and slot capacity. `Host.SessionMetrics(id)` reports steps since last idle and consecutive failed/unknown tool outcomes (reset on tool success, close, rewind, or delete).
-- **Delete**: `Host.Delete` checks the target and all descendants. Deleting an open Session, active step, or unfinished task requires `force`, which closes and cancels the subtree and waits up to 5 seconds for work to stop before deleting files and rows. If work is still stopping, the subtree stays closed so the user can retry. Deletion clears live host state and calls `onSessionCleared` for every removed ID.
+- **Delete**: `Host.Delete` checks the target and all descendants. Deleting an open Session, active step, or unfinished task requires `force`, which closes and cancels the subtree and waits up to 5 seconds for work to stop before deleting rows and files. If work is still stopping, the subtree stays closed so the user can retry. Deletion clears live host state and calls `onSessionCleared` for every removed ID.
 
 ### Lifecycle hooks
 
@@ -139,7 +137,7 @@ Rules live only in user and host configuration—never in project files—and ta
 - **Path patterns**: `*` matches within one path segment and `**` crosses segments. `//` anchors an absolute path, `~/` anchors the home directory, and other patterns resolve relative to the working directory.
 - **Command patterns**: `*` matches any text. Unquoted `&&`, `||`, `&`, `;`, `|`, and newlines split compound commands; redirections stay with their command.
 - **Allow-rule eligibility**: Every command part must match. Calls are ineligible for allow rules or suggestions if they contain unclosed quotes, trailing escapes, quoted newlines, unescaped `$` expansions, ANSI-C quoting (`$'...'`), backticks, unquoted grouping delimiters, process substitutions (`<(` or `>(`), here-documents, here-strings (`<<<`), file redirections, or shell compound keywords (`!`, `if`, `for`, `while`, etc.). Descriptor duplications (`2>&1`, `>&2`, `<&0`) remain eligible.
-- **Deny and ask matching**: May match any part (including its command word after unquoting, unescaping, assignments, or redirections). When the scanner cannot parse inside a group, here-document, or substitution, command-specific deny and ask rules apply conservatively across the whole call in every mode.
+- **Deny and ask matching**: May match any part (including normalized command words and arguments after quote removal, escape processing, and skipping leading assignments or redirections). Dollar syntax outside literal quotes, unrecognized assignment prefixes, groups, here-documents, and substitutions make the call opaque. An opaque call is treated as a possible match for any command-specific deny or ask rule. The rule still follows the mode order below.
 
 ### Decision order and modes
 
@@ -175,9 +173,9 @@ Both child tool sets are intersected with the parent's selected tools and the op
 
 The caller prepares independent copies, for example with `git clone --shared`, and owns review, integration, and cleanup. Use distinct, independently writable copies for parallel work.
 
-The child runs in the background. When its initial loop finishes, its final assistant text completes the spawning `agent` task, and the parent receives `Input(Task taskId, …)` (prefixed with the child Session ID). Follow-up completions after that task has settled—such as replies to `agent_send` or completions after a host restart—arrive as `Input(Agent child, …)`.
+The child runs in the background. When its initial loop finishes, its final assistant text completes the spawning `agent` task, and the parent receives `Input(Task taskId, …)` (prefixed with the child Session ID). Follow-up completions after that task has settled—such as replies to `agent_send` or completions after a host restart—arrive as `Input(Agent child, …)`. A wake that performs no work does not produce a new child report.
 
-`agent_send` posts a follow-up message to a child Session and wakes it. `task_stop` stops any task in the calling Session or its descendants. Child spend also charges the root Session so one budget covers the whole tree.
+`agent_send` posts a follow-up message to a child Session and wakes it. `task_stop` stops any task in the calling Session or its descendants. Child spend also charges the root Session in the same SQLite transaction so one budget covers the whole tree.
 
 ## Session history
 
@@ -237,4 +235,4 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 
 ## Backup
 
-`Backup.create` copies the SQLite database via the SQLite backup API along with all Session directories. `Backup.restore` copies a backup into a store directory. Both require an absent or empty destination, refuse overlapping source and destination paths, and fail while any host holds the store open.
+`Backup.create` copies the SQLite database via the SQLite backup API along with all Session directories. `Backup.restore` copies a backup into a store directory. Backup opens the store read/write under the exclusive lock so SQLite can recover a hot WAL left by a crash. Restore reads the archive read-only. Both require an absent or empty destination, refuse overlapping source and destination paths, and fail while any host holds the store open.

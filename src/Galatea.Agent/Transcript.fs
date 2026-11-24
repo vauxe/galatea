@@ -55,7 +55,7 @@ module Transcript =
         if text.Length <= 240 then
             line text
         else
-            let keep = if Char.IsSurrogatePair(text, 239) then 239 else 240
+            let keep = TextBoundary.beforeSurrogatePair text 240
             $"%s{line (text.Substring(0, keep))}… [%d{text.Length - keep} chars omitted; read message_id=%s{id} for full content]"
 
     let formatMessages compact anchor (messages: Message list) =

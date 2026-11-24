@@ -334,6 +334,44 @@ let private renderingTests =
               Expect.equal (str (at "1.type" neutral)) "tool_use" "neutral call"
               Expect.equal (((at "1.input" neutral) |> nonNull).ToJsonString()) """{"value":1}""" "call input"
 
+          testCase "Messages starts a trimmed compaction request with a user message and keeps tool pairs"
+          <| fun () ->
+              let model = resolved ProviderKind.Anthropic "fixture-model"
+              let turn = MessagesDialect.decode model (element messagesTurn) |> decoded
+
+              let result =
+                  MessageBody.Result("call_1", TaskReply.Finished(Outcome.Returned [ Part.Text "result" ]))
+
+              let original =
+                  request
+                      "fixture-model"
+                      [ user "previous question"
+                        MessageBody.Assistant turn
+                        result
+                        MessageBody.Assistant turn
+                        result
+                        user "new question" ]
+
+              let trimmed =
+                  { original with
+                      messages =
+                          Context.trimForCompaction original.messages
+                          |> Option.defaultWith (fun () -> failtest "Expected a shorter compaction request.") }
+
+              let rendered = MessagesDialect.render model noImages trimmed |> parse
+              Expect.equal (str (at "messages.0.role" rendered)) "user" "the Messages API receives a user first"
+              Expect.equal (str (at "messages.1.role" rendered)) "assistant" "the retained turn follows"
+
+              Expect.equal
+                  (str (at "messages.2.content.0.type" rendered))
+                  "tool_result"
+                  "the retained result stays paired"
+
+              Expect.equal
+                  (str (at "messages.2.content.0.tool_use_id" rendered))
+                  "call_1"
+                  "the result keeps its call ID"
+
           testCase "Chat Completions sends only the standard effort field"
           <| fun () ->
               let config =

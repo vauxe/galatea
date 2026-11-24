@@ -2,19 +2,19 @@ namespace Galatea.Agent
 
 open System
 
-module Recovery =
+module internal Recovery =
     let interrupted = "The host stopped before this task finished."
 
     let internal interruptionFor (task: TaskRecord) =
-        if task.name = "agent" then
+        if task.name = BuiltInTool.Agent then
             "The host stopped before this child agent finished. Its final answer is unknown. Use session_history (inspect or read) to check the child Session's progress, then either resume it with agent_send or start a new agent."
         else
             interrupted
 
-    let plan (tasks: TaskRecord list) (path: Message list) =
+    let private reconcile interruption (tasks: TaskRecord list) (path: Message list) =
         let outcome (task: TaskRecord) =
             match task.state with
-            | TaskState.Running -> Outcome.Unknown(interruptionFor task)
+            | TaskState.Running -> Outcome.Unknown(interruption task)
             | TaskState.Pending
             | TaskState.Approved
             | TaskState.WaitingForPermission _
@@ -52,9 +52,9 @@ module Recovery =
         let issuedTasks =
             tasks
             |> List.filter (fun task ->
-                match task.turn with
-                | Some _ -> task.turn = turnId
-                | None -> not (earlierCalls.Contains task.callId))
+                match task.origin with
+                | TaskOrigin.IssuedBy turn -> Some turn = turnId
+                | TaskOrigin.Unrecorded -> not (earlierCalls.Contains task.callId))
             |> List.map (fun task -> (task.callId, task.name, task.arguments), task)
             |> Map.ofList
 
@@ -98,7 +98,7 @@ module Recovery =
                     let parts =
                         match task.state with
                         | TaskState.Done result -> Loop.describeOutcome task result
-                        | TaskState.Running -> [ Part.Text(interruptionFor task) ]
+                        | TaskState.Running -> [ Part.Text(interruption task) ]
                         | TaskState.Pending
                         | TaskState.Approved
                         | TaskState.WaitingForPermission _
@@ -108,9 +108,14 @@ module Recovery =
                 else
                     None) }
 
-    let apply (store: Store) (session: SessionId) (plan: RecoveryPlan) (now: DateTimeOffset) =
+    let internal plan = reconcile interruptionFor
+
+    let internal close =
+        reconcile (fun _ -> "The Session closed before this task finished.")
+
+    let internal apply (store: Store) (session: SessionId) (plan: RecoveryPlan) (now: DateTimeOffset) =
         store.ApplyRecovery(session, plan, now)
 
-    let recover (store: Store) (sessions: Session list) (now: DateTimeOffset) =
+    let internal recover (store: Store) (sessions: Session list) (now: DateTimeOffset) =
         for session in sessions do
-            store.Recover(session.id, plan, now)
+            store.Recover(session.id, plan, now) |> ignore

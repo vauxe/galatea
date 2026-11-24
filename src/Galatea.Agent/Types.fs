@@ -139,19 +139,67 @@ type Settings =
       tools: Set<string>
       mode: PermissionMode }
 
+[<RequireQualifiedAccess>]
+type SessionLineage =
+    | Root of selector: string option
+    | Child of parent: SessionId * root: SessionId * workspaceWrite: bool
+
 type Session =
     { id: SessionId
-      parent: SessionId option
-      workspaceWrite: bool
-      root: SessionId
+      lineage: SessionLineage
       title: string option
-      selector: string option
       head: MessageId option
       settings: Settings
       spent: Usage
       budget: int64 option
       closed: bool
       createdAt: DateTimeOffset }
+
+    member this.parent =
+        match this.lineage with
+        | SessionLineage.Root _ -> None
+        | SessionLineage.Child(parent, _, _) -> Some parent
+
+    member this.root =
+        match this.lineage with
+        | SessionLineage.Root _ -> this.id
+        | SessionLineage.Child(_, root, _) -> root
+
+    member this.selector =
+        match this.lineage with
+        | SessionLineage.Root selector -> selector
+        | SessionLineage.Child _ -> None
+
+    member this.workspaceWrite =
+        match this.lineage with
+        | SessionLineage.Root _ -> false
+        | SessionLineage.Child(_, _, writable) -> writable
+
+module internal BuiltInTool =
+    [<Literal>]
+    let Agent = "agent"
+
+    [<Literal>]
+    let AgentSend = "agent_send"
+
+    [<Literal>]
+    let TaskStop = "task_stop"
+
+    [<Literal>]
+    let AskUser = "ask_user"
+
+    [<Literal>]
+    let SessionHistory = "session_history"
+
+module internal TextBoundary =
+    let beforeSurrogatePair (text: string) index =
+        if index > 0 && index < text.Length && Char.IsSurrogatePair(text, index - 1) then
+            index - 1
+        else
+            index
+
+    let prefix limit (text: string) =
+        text.Substring(0, beforeSurrogatePair text (min limit text.Length))
 
 /// Display state derived from the Session, its tasks, and its loop. It is never stored.
 [<RequireQualifiedAccess>]

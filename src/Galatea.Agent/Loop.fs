@@ -58,7 +58,7 @@ Remaining tasks in order.
 
 Keep exact file paths, identifiers, commands, and short code snippets where they matter."""
 
-    let formatTranscript messages =
+    let internal formatTranscript messages =
         Transcript.formatMessages false None messages
 
     let textOf parts =
@@ -68,23 +68,14 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
             | _ -> None)
         |> String.concat ""
 
-    let recentTouchedFiles limit (path: Message list) =
+    let internal recentTouchedFiles limit target (path: Message list) =
         path
         |> List.rev
         |> Seq.collect (fun message ->
             match message.body with
             | MessageBody.Assistant turn -> List.rev turn.calls
             | _ -> [])
-        |> Seq.choose (fun call ->
-            match call.name with
-            | "read"
-            | "edit"
-            | "write" ->
-                ToolArguments.parse call.name (fun root -> Ok(ToolArguments.text root "path")) call.arguments
-                |> Result.toOption
-                |> Option.flatten
-                |> Option.filter (String.IsNullOrWhiteSpace >> not)
-            | _ -> None)
+        |> Seq.choose target
         |> Seq.distinct
         |> Seq.truncate limit
         |> Seq.toList
@@ -156,7 +147,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
     let classified (verdict: Result<Verdict * Usage, string>) =
         match verdict with
         | Ok(Verdict.Allow, usage) -> Decision.Allow, Some usage
-        | Ok(Verdict.Block _, usage) -> Decision.Ask, Some usage
+        | Ok(Verdict.Block, usage) -> Decision.Ask, Some usage
         | Error _ -> Decision.Ask, None
 
     let describeOutcome (task: TaskRecord) outcome =
@@ -199,7 +190,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
             | Some question -> Ok(question, options)
             | None -> Error "ask_user needs a nonempty 'question'."
 
-        ToolArguments.parse "ask_user" decode arguments
+        ToolArguments.parse BuiltInTool.AskUser decode arguments
 
     /// Text parts longer than the inline limit become saved files with a preview.
     /// Returns the replacement outcome and the files to write, relative to the Session directory.
@@ -212,7 +203,9 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
                     match part with
                     | Part.Text text when text.Length > inlineChars ->
                         let relative = Path.Combine("results", $"%s{id}-%d{index}.txt")
-                        Part.Saved(FileRef relative, text.Substring(0, min 2_000 text.Length)), Some(relative, text)
+
+                        Part.Saved(FileRef relative, TextBoundary.prefix (min 2_000 inlineChars) text),
+                        Some(relative, text)
                     | other -> other, None)
 
             Outcome.Returned(List.map fst folded), List.choose snd folded
@@ -222,7 +215,7 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
     let offered maxDepth depth (builtins: ToolSpec list) (adapters: ToolSpec list) (settings: Settings) =
         adapters @ builtins
         |> List.filter (fun spec -> settings.tools.Contains spec.name)
-        |> List.filter (fun spec -> spec.name <> "agent" || depth < maxDepth)
+        |> List.filter (fun spec -> spec.name <> BuiltInTool.Agent || depth < maxDepth)
         |> List.sortWith (fun a b -> StringComparer.Ordinal.Compare(a.name, b.name))
 
     /// The display state of a Session: closed, waiting while a permission prompt is open,
@@ -248,15 +241,3 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
             SessionState.Running
         else
             SessionState.Idle
-
-    /// Unfinished tasks keep a Session busy.
-    let unfinished (tasks: TaskRecord list) =
-        tasks
-        |> List.exists (fun task ->
-            match task.state with
-            | TaskState.Done _ -> false
-            | TaskState.Pending
-            | TaskState.Approved
-            | TaskState.WaitingForPermission _
-            | TaskState.WaitingForAnswer
-            | TaskState.Running -> true)

@@ -2,7 +2,6 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
-open System.Globalization
 open System.IO
 open System.Text
 open System.Text.Json
@@ -27,23 +26,34 @@ module internal SessionHistory =
           rootsOnly: bool
           since: DateTimeOffset option
           until: DateTimeOffset option
-          kinds: string list option
+          kinds: MessageKind list option
           errorsOnly: bool
           limit: int }
 
-    type ReadOptions =
-        { target: SessionId
-          message: MessageId option
-          query: string option
-          around: int
-          compact: bool
-          activeBranchOnly: bool
-          kinds: string list option
+    type MessageFilters =
+        { query: string option
+          kinds: MessageKind list option
           errorsOnly: bool
           since: DateTimeOffset option
-          until: DateTimeOffset option
+          until: DateTimeOffset option }
+
+    [<RequireQualifiedAccess>]
+    type ReadSelection =
+        | Around of MessageId * radius: int
+        | Filtered of MessageFilters
+
+    type ReadOptions =
+        { target: SessionId
+          selection: ReadSelection
+          compact: bool
+          activeBranchOnly: bool
           offset: int64
           limit: int }
+
+    let anchor options =
+        match options.selection with
+        | ReadSelection.Around(id, radius) -> Some(id, radius)
+        | ReadSelection.Filtered _ -> None
 
     [<RequireQualifiedAccess>]
     type Request =
@@ -52,23 +62,13 @@ module internal SessionHistory =
         | Inspect of SessionId
         | Read of ReadOptions
 
-    let private kinds =
-        [ "user"
-          "assistant"
-          "result"
-          "summary"
-          "notice"
-          "agent"
-          "task"
-          "harness" ]
-
     let spec =
-        { name = "session_history"
+        { name = BuiltInTool.SessionHistory
           description =
             "List Sessions by activity, search literal message text by kind, error or time, inspect descendant Sessions and tasks, or read a compact or full transcript. Read a search hit by session_id and message_id with optional around context. Read pages use 1-based line offsets."
           schema =
             """{"type":"object","properties":{"action":{"type":"string","enum":["list","search","inspect","read"]},"session_id":{"type":"string"},"message_id":{"type":"string"},"query":{"type":"string"},"workdir":{"type":"string"},"include_closed":{"type":"boolean"},"roots_only":{"type":"boolean"},"kinds":{"type":"array","minItems":1,"uniqueItems":true,"items":{"type":"string","enum":KINDS}},"errors_only":{"type":"boolean"},"since":{"type":"string","format":"date-time"},"until":{"type":"string","format":"date-time"},"around":{"type":"integer","minimum":0,"maximum":50},"compact":{"type":"boolean"},"active_branch_only":{"type":"boolean"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["action"],"additionalProperties":false}"""
-                .Replace("KINDS", Json.write kinds) }
+                .Replace("KINDS", Json.write MessageKind.names) }
 
     let private nonblank (value: string) = not (String.IsNullOrWhiteSpace value)
 
@@ -132,11 +132,8 @@ module internal SessionHistory =
             text.EndsWith('Z')
             || (text.Length >= 6 && (text[text.Length - 6] = '+' || text[text.Length - 6] = '-'))
             ->
-            match
-                value.TryGetDateTimeOffset(),
-                DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
-            with
-            | (true, _), (true, at) -> Some at
+            match value.TryGetDateTimeOffset() with
+            | true, at -> Some at
             | _ -> None
         | _ -> None
 
@@ -145,13 +142,14 @@ module internal SessionHistory =
             None
         else
             let values =
-                value.EnumerateArray() |> Seq.choose ToolArguments.tryText |> List.ofSeq
+                value.EnumerateArray()
+                |> Seq.choose (ToolArguments.tryText >> Option.bind MessageKind.parse)
+                |> List.ofSeq
 
             if
                 not values.IsEmpty
                 && values.Length = value.GetArrayLength()
                 && List.distinct values = values
-                && List.forall (fun name -> List.contains name kinds) values
             then
                 Some values
             else
@@ -317,18 +315,23 @@ module internal SessionHistory =
                             Error
                                 "session_history 'message_id' cannot be combined with 'query', 'kinds', 'errors_only', 'since' or 'until'."
                     else
+                        let selected =
+                            match message with
+                            | Some id -> ReadSelection.Around(MessageId id, defaultArg around 0)
+                            | None ->
+                                ReadSelection.Filtered
+                                    { query = query
+                                      kinds = kinds
+                                      errorsOnly = errorsOnly
+                                      since = since
+                                      until = until }
+
                         return
                             Request.Read
                                 { target = target
-                                  message = Option.map MessageId message
-                                  query = query
-                                  around = defaultArg around 0
+                                  selection = selected
                                   compact = compact
                                   activeBranchOnly = activeBranchOnly
-                                  kinds = kinds
-                                  errorsOnly = errorsOnly
-                                  since = since
-                                  until = until
                                   offset = offset
                                   limit = limit }
                 }
@@ -338,22 +341,15 @@ module internal SessionHistory =
 
     let private sessionId (SessionId id) = id
 
-    let private beforeSurrogatePair (text: string) index =
-        if index > 0 && index < text.Length && Char.IsSurrogatePair(text, index - 1) then
-            index - 1
-        else
-            index
-
     let private truncate limit (suffix: string) (text: string) =
         if limit <= 0 then
             ""
         elif text.Length <= limit then
             text
         elif limit <= suffix.Length then
-            text.Substring(0, beforeSurrogatePair text limit)
+            TextBoundary.prefix limit text
         else
-            let length = beforeSurrogatePair text (limit - suffix.Length)
-            text.Substring(0, length) + suffix
+            TextBoundary.prefix (limit - suffix.Length) text + suffix
 
     let private flattenLine (text: string) =
         text.ReplaceLineEndings(" ").Replace('\t', ' ')
@@ -436,9 +432,9 @@ module internal SessionHistory =
 
             let start =
                 min (text.Length - width) (max 0 (midpoint - width / 2))
-                |> beforeSurrogatePair text
+                |> TextBoundary.beforeSurrogatePair text
 
-            let finish = beforeSurrogatePair text (start + width)
+            let finish = TextBoundary.beforeSurrogatePair text (start + width)
             let leading = if start > 0 then "…" else ""
             let trailing = if finish < text.Length then "…" else ""
             let excerpt = text.Substring(start, finish - start) |> flattenLine
@@ -523,13 +519,22 @@ module internal SessionHistory =
                         then
                             yield summary, preview
             }
-            |> Seq.truncate options.limit
+            |> Seq.truncate (options.limit + 1)
             |> List.ofSeq
 
         if entries.IsEmpty then
             truncate maxChars "…" "No Sessions matched."
         else
+            let hasMore = entries.Length > options.limit
+
+            let footer =
+                if hasMore then
+                    "(More Sessions matched. Increase the limit or refine the filters.)"
+                else
+                    "(Session list truncated to character limit.)"
+
             entries
+            |> Seq.truncate options.limit
             |> Seq.map (fun (summary, preview) ->
                 let session = summary.session
                 let currentLabel = if session.id = current then " (current)" else ""
@@ -551,7 +556,7 @@ module internal SessionHistory =
                       $"  workdir=%s{session.settings.directory} model=%s{session.settings.model} mode=%A{session.settings.mode}"
                       $"  %s{spend session} unfinished=%d{summary.unfinishedTasks.Length} last_activity=%s{timestamp}"
                       $"  preview=%s{oneLine 140 preview}" ])
-            |> boundedEntries maxChars "(Session list truncated to character limit.)" false
+            |> boundedEntries maxChars footer hasMore
 
     let recentTasks (tasks: TaskRecord list) =
         let unfinished, finished =
@@ -642,39 +647,34 @@ module internal SessionHistory =
         let maxChars = max 0 maxChars
 
         let selection =
-            match options.message with
-            | Some id ->
+            match options.selection with
+            | ReadSelection.Around(id, radius) ->
                 match messages |> List.tryFindIndex (fun message -> message.id = id) with
                 | Some index ->
-                    let start = max 0 (index - options.around)
+                    let start = max 0 (index - radius)
 
-                    Ok(
-                        "",
-                        messages
-                        |> List.skip start
-                        |> List.truncate (index - start + options.around + 1)
-                    )
+                    Ok("", messages |> List.skip start |> List.truncate (index - start + radius + 1))
                 | None -> Error "No message with that ID exists in this Session."
-            | None when
-                options.query.IsSome
-                || options.kinds.IsSome
-                || options.errorsOnly
-                || options.since.IsSome
-                || options.until.IsSome
+            | ReadSelection.Filtered filters when
+                filters.query.IsSome
+                || filters.kinds.IsSome
+                || filters.errorsOnly
+                || filters.since.IsSome
+                || filters.until.IsSome
                 ->
                 let matching =
                     messages
                     |> List.filter (fun message ->
-                        (options.since |> Option.forall (fun at -> message.at >= at))
-                        && (options.until |> Option.forall (fun at -> message.at <= at))
-                        && (options.kinds
+                        (filters.since |> Option.forall (fun at -> message.at >= at))
+                        && (filters.until |> Option.forall (fun at -> message.at <= at))
+                        && (filters.kinds
                             |> Option.forall (List.contains (MessageClassification.kind message.body)))
-                        && (not options.errorsOnly || MessageClassification.hasError message.body)
-                        && (options.query
+                        && (not filters.errorsOnly || MessageClassification.hasError message.body)
+                        && (filters.query
                             |> Option.forall (fun query -> Transcript.formatBody message.body |> matches query)))
 
                 Ok($"Showing %d{matching.Length} matching messages of %d{messages.Length}:\n", matching)
-            | None -> Ok("", messages)
+            | ReadSelection.Filtered _ -> Ok("", messages)
 
         selection
         |> Result.map (fun (header, selected) ->
@@ -682,7 +682,7 @@ module internal SessionHistory =
                 header + "No messages to show."
             else
                 let lines =
-                    (Transcript.formatMessages options.compact options.message selected).Split '\n'
+                    (Transcript.formatMessages options.compact (anchor options |> Option.map fst) selected).Split '\n'
 
                 if options.offset > int64 lines.Length then
                     header + "No lines at that offset."

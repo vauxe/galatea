@@ -69,7 +69,7 @@ let private message id parent body : Message =
 let private task id callId state : TaskRecord =
     { id = TaskId id
       session = session
-      turn = None
+      origin = TaskOrigin.Unrecorded
       callId = callId
       name = "run"
       arguments = ""
@@ -292,9 +292,24 @@ let tests =
 
                     match outcome with
                     | Outcome.Returned [ Part.Text "short"; Part.Saved(FileRef path, preview) ] ->
-                        Expect.equal preview (String('x', 25)) "preview keeps up to 2,000 characters"
+                        Expect.equal preview (String('x', 10)) "the preview also respects the inline limit"
                         Expect.equal files [ path, String('x', 25) ] "saved file"
                     | other -> failtestf "unexpected %A" other
+
+                testCase "saved previews cut before a surrogate pair at both preview limits"
+                <| fun () ->
+                    for prefix, inlineChars in [ 1, 2; 1_999, 3_000 ] do
+                        let start = String('x', prefix)
+                        let full = start + "🙂" + String('y', 3_000)
+
+                        let reply, files =
+                            Loop.saveLarge inlineChars (TaskId "t") (Outcome.Returned [ Part.Text full ])
+
+                        match reply with
+                        | Outcome.Returned [ Part.Saved(FileRef path, preview) ] ->
+                            Expect.equal preview start "the truncated preview is valid UTF-16"
+                            Expect.equal files [ path, full ] "the full bytes are retained"
+                        | other -> failtestf "Expected a saved result, got %A" other
 
                 testCase "only rate limits and outages that did not start are retried"
                 <| fun () ->

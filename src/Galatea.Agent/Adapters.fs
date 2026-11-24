@@ -71,7 +71,7 @@ type ToolAdapter =
 [<RequireQualifiedAccess>]
 type Verdict =
     | Allow
-    | Block of string
+    | Block
 
 type ClassifyRequest =
     { settings: Settings

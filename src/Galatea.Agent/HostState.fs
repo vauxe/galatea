@@ -2,12 +2,9 @@ namespace Galatea.Agent
 
 /// What happened to a task that a step was waiting for.
 type internal TaskSlot =
-    {
-        /// The step stopped waiting; completion must arrive as a notification.
-        background: bool
-        /// Completed, but the waiting step has not yet taken the result.
-        outcome: Outcome option
-    }
+    | WaitingInline
+    | FinishedInline of Outcome
+    | Background
 
 /// The host's scheduling facts. Transitions are pure; the host keeps the current value in one cell
 /// and applies each transition atomically.
@@ -124,36 +121,33 @@ module internal HostState =
         |> resetStopBlocks id
 
     let taskStarted id background state =
-        { state with
-            tasks =
-                state.tasks.Add(
-                    id,
-                    { background = background
-                      outcome = None }
-                ) }
+        let slot = if background then Background else WaitingInline
 
-    /// Records a finished task.
+        { state with
+            tasks = state.tasks.Add(id, slot) }
+
     let taskFinished id outcome state =
         match state.tasks.TryFind id with
-        | Some slot when slot.background ->
+        | Some Background ->
             { state with
                 tasks = state.tasks.Remove id },
             Report.Notify outcome
-        | Some slot ->
+        | Some WaitingInline ->
             { state with
-                tasks = state.tasks.Add(id, { slot with outcome = Some outcome }) },
+                tasks = state.tasks.Add(id, FinishedInline outcome) },
             Report.None
+        | Some(FinishedInline _) -> state, Report.None
         | None -> state, Report.Notify outcome
 
-    /// The waiting step stops waiting: it takes a finished outcome, or leaves the task to notify later.
     let waitEnded id state =
         match state.tasks.TryFind id with
-        | Some { outcome = Some outcome } ->
+        | Some(FinishedInline outcome) ->
             { state with
                 tasks = state.tasks.Remove id },
             Report.Inline outcome
-        | Some slot ->
+        | Some WaitingInline ->
             { state with
-                tasks = state.tasks.Add(id, { slot with background = true }) },
+                tasks = state.tasks.Add(id, Background) },
             Report.Background
+        | Some Background -> state, Report.Background
         | None -> state, Report.None

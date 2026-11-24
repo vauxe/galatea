@@ -5,6 +5,8 @@
     <Compile Include="Context.fs" />
     <Compile Include="Permissions.fs" />
     <Compile Include="Transcript.fs" />
+    <Compile Include="StoreRecords.fs" />
+    <Compile Include="StoreSchema.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="Backup.fs" />
     <Compile Include="Adapters.fs" />
@@ -13,6 +15,10 @@
     <Compile Include="Loop.fs" />
     <Compile Include="SessionHistory.fs" />
     <Compile Include="Recovery.fs" />
+    <Compile Include="HostHistory.fs" />
+    <Compile Include="HostTools.fs" />
+    <Compile Include="HostModel.fs" />
+    <Compile Include="HostTaskRunner.fs" />
     <Compile Include="Host.fs" />
   </ItemGroup>
 
@@ -31,6 +37,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Galatea.Agent.Tests" />
+    <InternalsVisibleTo Include="Galatea.App.Tests" />
   </ItemGroup>
 
 </Project>

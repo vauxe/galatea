@@ -203,7 +203,7 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 
 App delegates MCP wire handling to `ModelContextProtocol.Core` and ChatGPT OIDC JWT verification to `Microsoft.IdentityModel.JsonWebTokens`, while owning mount config, resource bounds, and ChatGPT registration checks.
 
-`Galatea.Agent` has no dependency on App: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `HostState`, `Recovery.plan`), while `Host` and `Store` own effects. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol`, `Terminal`, and `Avatar` without reaching `Galatea.Agent`. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
+`Galatea.Agent` has no dependency on App: its decisions live in pure modules (`Context`, `Permissions`, `Loop`, `HostState`, `Recovery.plan`), while `Host` coordinates effects and `Store` owns SQLite transactions. Host modules handle tool admission and execution, model retries, and history reads in compile order. Session lineage distinguishes root selectors from child workspace authority. `Terminal` has no protocol or conversation dependencies. `Tui` uses `Protocol`, `Terminal`, and `Avatar` without reaching `Galatea.Agent`. See [TUI architecture](docs/tui-architecture.md) and [Avatar architecture](docs/avatar-architecture.md).
 
 ### Startup path
 

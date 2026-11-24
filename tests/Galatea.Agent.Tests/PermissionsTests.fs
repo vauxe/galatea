@@ -309,6 +309,54 @@ let tests =
                         Decision.Allow
                         "ordinary redirections and quoting still resolve a command"
 
+                testCase "deny and ask handle assignments, quoted arguments and dollar syntax consistently"
+                <| fun () ->
+                    let examples =
+                        [ "blocked *", "FOO+=bar blocked arg"
+                          "blocked *", "A[0]=1 blocked arg"
+                          "blocked *", "<<<$'a\\'b'x blocked arg"
+                          "git push *", "git \"push\" --force"
+                          "git push *", "git 'push' --force"
+                          "git push *", "git $'push' --force"
+                          "git push *", "X=push; git $X --force"
+                          "git push *", "git \"$X\" --force" ]
+
+                    for pattern, command in examples do
+                        let offline = subject "shell" ToolKind.Shell (Target.Command command)
+                        let matching = rule ("shell(" + pattern + ")")
+
+                        let deny =
+                            { Permissions.empty with
+                                deny = [ matching ] }
+
+                        let ask =
+                            { Permissions.empty with
+                                ask = [ matching ] }
+
+                        for mode in modes do
+                            let expected =
+                                if mode = PermissionMode.Bypass then
+                                    Decision.Allow
+                                else
+                                    Decision.Ask
+
+                            Expect.equal
+                                (Permissions.decide mode deny directory offline)
+                                (Decision.Deny "A deny rule blocks shell.")
+                                command
+
+                            Expect.equal (Permissions.decide mode ask directory offline) expected command
+
+                    let deny =
+                        { Permissions.empty with
+                            deny = [ rule "shell(git push *)" ] }
+
+                    for command in [ "printf '$X'"; "printf \$X"; "FOO+=bar printf '%s' ok" ] do
+                        Expect.equal
+                            (Permissions.decide PermissionMode.Bypass deny directory (shell command))
+                            Decision.Allow
+                            command
+
                 testCase "ask_user honors deny but skips the wildcard ask rule"
                 <| fun () ->
                     let question = subject "ask_user" ToolKind.Harness Target.Nothing

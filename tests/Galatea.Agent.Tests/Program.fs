@@ -6,6 +6,7 @@ open Galatea.TestSupport
 [<EntryPoint>]
 let main argv =
     match argv with
+    | [| "--write-hot-wal"; directory |] -> StoreTests.runHotWalWriter directory
     | [| "--crash-host"; directory |] -> HostTests.runCrashHost directory
     | _ ->
         runTests

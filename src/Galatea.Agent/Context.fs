@@ -95,7 +95,7 @@ module Context =
                         body = MessageBody.Result(callId, TaskReply.Finished(Outcome.Returned [ Part.Text tombstone ])) }
                 | _ -> message)
 
-    let trimForCompaction (messages: Message list) : Message list option =
+    let internal trimForCompaction (messages: Message list) : Message list option =
         let length = messages.Length
         let drop = max 1 (length / 2)
 
@@ -107,7 +107,21 @@ module Context =
                 | MessageBody.Result _ -> true
                 | _ -> false)
 
-        if kept.IsEmpty then None else Some kept
+        match kept with
+        | [] -> None
+        | ({ body = MessageBody.Assistant _ } as first) :: _ ->
+            let beginning =
+                { first with
+                    id = MessageId "compaction-prefix"
+                    parent = None
+                    body =
+                        MessageBody.Input(
+                            Source.Harness "compaction",
+                            [ Part.Text "Earlier conversation was omitted to fit the context window." ]
+                        ) }
+
+            Some(beginning :: kept)
+        | _ -> Some kept
 
     /// Per-message framing the provider adds around content.
     let private messageOverhead = 8L

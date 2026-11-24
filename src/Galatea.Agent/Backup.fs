@@ -60,11 +60,10 @@ module Backup =
         withinEither left right
         || withinEither (resolvedDirectory (DirectoryInfo left)) (resolvedDirectory (DirectoryInfo right))
 
-    let private copyDatabase (source: string) (target: string) =
+    let private copyDatabase mode (source: string) (target: string) =
         use from =
             new SqliteConnection(
-                SqliteConnectionStringBuilder(DataSource = source, Mode = SqliteOpenMode.ReadOnly, Pooling = false)
-                    .ToString()
+                SqliteConnectionStringBuilder(DataSource = source, Mode = mode, Pooling = false).ToString()
             )
 
         use into =
@@ -88,7 +87,7 @@ module Backup =
             | Some held ->
                 use _held = held
                 Directory.CreateDirectory destination |> ignore
-                copyDatabase (database storeDirectory) (database destination)
+                copyDatabase SqliteOpenMode.ReadWrite (database storeDirectory) (database destination)
 
                 let sessions = Path.Combine(storeDirectory, "sessions")
 
@@ -118,7 +117,7 @@ module Backup =
                 if others then
                     Error "The restore destination must be absent or empty."
                 else
-                    copyDatabase (database source) (database storeDirectory)
+                    copyDatabase SqliteOpenMode.ReadOnly (database source) (database storeDirectory)
 
                     let sessions = Path.Combine(source, "sessions")
 

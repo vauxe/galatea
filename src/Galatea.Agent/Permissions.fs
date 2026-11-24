@@ -136,23 +136,77 @@ module Permissions =
         | DoubleQuoted
         | AnsiQuoted
 
-    let private scanCommand (command: string) =
+    let private assignment = Regex("^[a-zA-Z_][a-zA-Z_0-9]*\\+?=")
+
+    let private compoundWords =
+        set
+            [ "!"
+              "if"
+              "then"
+              "elif"
+              "else"
+              "for"
+              "select"
+              "while"
+              "until"
+              "do"
+              "case"
+              "time"
+              "function"
+              "coproc" ]
+
+    let private shellParts (command: string) =
         let parts = ResizeArray<string>()
+        let restricted = ResizeArray<string>()
         let current = Text.StringBuilder()
+        let rawWord = Text.StringBuilder()
+        let word = Text.StringBuilder()
+        let words = ResizeArray<string>()
         let mutable quote = Unquoted
-        let mutable wordStart = true
+        let mutable redirectOperand = false
         let mutable eligible = true
         let mutable opaque = false
         let mutable i = 0
 
+        let appendRawChar (c: char) =
+            current.Append c |> ignore
+            rawWord.Append c |> ignore
+
+        let markOpaque () =
+            eligible <- false
+            opaque <- true
+
+        let clearWord () =
+            rawWord.Clear() |> ignore
+            word.Clear() |> ignore
+
+        let finishWord () =
+            if rawWord.Length > 0 then
+                let raw = rawWord.ToString()
+
+                if redirectOperand then
+                    redirectOperand <- false
+                elif words.Count = 0 && assignment.IsMatch raw then
+                    ()
+                else
+                    if words.Count = 0 && (compoundWords.Contains raw || raw.Contains '=') then
+                        opaque <- true
+
+                    words.Add(word.ToString())
+
+                clearWord ()
+
         let flush () =
+            finishWord ()
             let part = current.ToString().Trim()
 
             if part <> "" then
                 parts.Add part
+                restricted.Add(String.concat " " words)
 
             current.Clear() |> ignore
-            wordStart <- true
+            words.Clear()
+            redirectOperand <- false
 
         let charAt index =
             if index < command.Length then command[index] else '\000'
@@ -164,10 +218,6 @@ module Permissions =
                 next <- next + 2
 
             next
-
-        let substitutionAt quote c next =
-            c = '`'
-            || (next = '(' && (c = '$' || (quote = Unquoted && (c = '<' || c = '>'))))
 
         let descriptorAt index =
             let mutable operand = skipContinuation index
@@ -183,198 +233,124 @@ module Permissions =
             operand > start
             && (operand = command.Length || " \t\n;&|<>()".Contains(charAt operand))
 
+        let redirect (syntax: string) =
+            if
+                not redirectOperand
+                && rawWord.Length > 0
+                && Seq.forall Char.IsAsciiDigit (rawWord.ToString())
+            then
+                clearWord ()
+
+            finishWord ()
+            current.Append syntax |> ignore
+            redirectOperand <- true
+
         while i < command.Length do
             let c = command[i]
-            let next = charAt (i + 1)
+            let immediate = charAt (i + 1)
+
+            let following =
+                if quote = Unquoted && "$&|<>".Contains c then
+                    skipContinuation (i + 1)
+                else
+                    i + 1
+
+            let next = charAt following
+
+            let literal () =
+                appendRawChar c
+                word.Append c |> ignore
 
             match quote, c with
             | (SingleQuoted | AnsiQuoted), '\''
             | DoubleQuoted, '"' ->
-                current.Append c |> ignore
+                appendRawChar c
                 quote <- Unquoted
             | Unquoted, ('\'' | '"') ->
+                appendRawChar c
                 quote <- if c = '\'' then SingleQuoted else DoubleQuoted
-                wordStart <- false
-                current.Append c |> ignore
             | (SingleQuoted | DoubleQuoted | AnsiQuoted), ('\n' | '\r') ->
                 eligible <- false
-                current.Append c |> ignore
-            | SingleQuoted, _ -> current.Append c |> ignore
+                literal ()
+            | SingleQuoted, _ -> literal ()
             | _, '\\' when i + 1 = command.Length ->
-                eligible <- false
-                current.Append c |> ignore
-            | _, '\\' when next = '\n' -> i <- i + 1
-            | _, '\\' when
-                i + 1 < command.Length
-                && (quote <> DoubleQuoted || next = '"' || next = '\\' || next = '$' || next = '`')
-                ->
+                markOpaque ()
+                literal ()
+            | _, '\\' when immediate = '\n' && quote <> AnsiQuoted -> i <- i + 1
+            | _, '\\' when quote <> DoubleQuoted || "\"\\$`".Contains immediate ->
                 current.Append(command, i, 2) |> ignore
-                wordStart <- false
+                rawWord.Append(command, i, 2) |> ignore
+                word.Append immediate |> ignore
                 i <- i + 1
-            | AnsiQuoted, _ -> current.Append c |> ignore
-            | Unquoted, '#' when wordStart ->
+            | AnsiQuoted, _ -> literal ()
+            | Unquoted, '$' when next = '\'' ->
+                markOpaque ()
+                current.Append "$'" |> ignore
+                rawWord.Append "$'" |> ignore
+                quote <- AnsiQuoted
+                i <- following
+            | _, ('$' | '`') ->
+                markOpaque ()
+                literal ()
+            | Unquoted, '#' when rawWord.Length = 0 ->
                 let newline = command.IndexOf('\n', i)
                 let stop = if newline < 0 then command.Length else newline
                 current.Append(command, i, stop - i) |> ignore
                 i <- stop - 1
-            | _ ->
-                let following = skipContinuation (i + 1)
-                let next = charAt following
+            | Unquoted, (' ' | '\t') ->
+                finishWord ()
+                current.Append c |> ignore
+            | Unquoted, ('&' | '|') when c = next ->
+                flush ()
+                i <- following
+            | Unquoted, ('<' | '>') when next = '&' ->
+                eligible <- eligible && descriptorAt (following + 1)
+                redirect (if c = '<' then "<&" else ">&")
+                i <- following
+            | Unquoted, '&' when next = '>' ->
+                eligible <- false
+                let third = skipContinuation (following + 1)
+                let append = charAt third = '>'
+                redirect (if append then "&>>" else "&>")
+                i <- if append then third else following
+            | Unquoted, ('&' | '|' | ';' | '\n') -> flush ()
+            | Unquoted, '<' when next = '<' ->
+                eligible <- false
+                let third = skipContinuation (following + 1)
 
-                if substitutionAt quote c next then
-                    eligible <- false
-                    opaque <- true
-
-                if c = '$' then
-                    eligible <- false
-
-                    if next = '{' then
-                        opaque <- true
-
-                match quote, c, next with
-                | Unquoted, '$', '\'' ->
-                    current.Append(c).Append(next) |> ignore
-                    quote <- AnsiQuoted
-                    wordStart <- false
+                if charAt third = '<' then
+                    redirect "<<<"
+                    i <- third
+                else
+                    markOpaque ()
+                    redirect "<<"
                     i <- following
-                | Unquoted, ('&' | '|'), next when c = next ->
-                    flush ()
-                    i <- following
-                | Unquoted, ('<' | '>'), '&' ->
-                    let duplicate = descriptorAt (following + 1)
-                    eligible <- eligible && duplicate
-                    current.Append(c).Append(next) |> ignore
-                    wordStart <- true
-                    i <- following
-                | Unquoted, '&', '>'
-                | Unquoted, '>', ('|' | '>')
-                | Unquoted, '<', '>' ->
-                    eligible <- false
-                    current.Append(c).Append(next) |> ignore
-                    wordStart <- true
-                    i <- following
-                | Unquoted, ('&' | '|' | ';' | '\n'), _ -> flush ()
-                | Unquoted, '<', '<' ->
-                    eligible <- false
-                    let third = skipContinuation (following + 1)
+            | Unquoted, ('<' | '>') ->
+                eligible <- false
 
-                    if charAt third = '<' then
-                        current.Append("<<<") |> ignore
-                        i <- third
-                    else
-                        opaque <- true
-                        current.Append("<<") |> ignore
-                        i <- following
+                if next = '(' then
+                    markOpaque ()
 
-                    wordStart <- true
-                | Unquoted, ('<' | '>'), _ ->
-                    eligible <- false
-                    current.Append c |> ignore
-                    wordStart <- true
-                | Unquoted, ('(' | ')' | '{' | '}'), _ ->
-                    eligible <- false
-                    opaque <- true
-                    current.Append c |> ignore
-                    wordStart <- true
-                | _ ->
-                    current.Append c |> ignore
-
-                    wordStart <-
-                        quote = Unquoted
-                        && (c = ' ' || c = '\t' || c = '<' || c = '>' || c = '(' || c = ')')
+                if (c = '>' && (next = '|' || next = '>')) || (c = '<' && next = '>') then
+                    redirect (c.ToString() + next.ToString())
+                    i <- following
+                else
+                    redirect (c.ToString())
+            | Unquoted, ('(' | ')' | '{' | '}') ->
+                markOpaque ()
+                literal ()
+            | _ -> literal ()
 
             i <- i + 1
 
         flush ()
 
-        List.ofSeq parts, eligible && quote = Unquoted, opaque || quote <> Unquoted
+        let opaque = opaque || quote <> Unquoted
+        List.ofSeq parts, eligible && not opaque, opaque, List.ofSeq restricted
 
-    let private shellTokens =
-        Regex(
-            """(?<redirect>(?:[0-9]+)?(?:<<<|<>|<&|>>|>&|>\||<|>)|&>>?)|(?<word>(?:[^ \t\n'"\\<>&]|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+)""",
-            RegexOptions.NonBacktracking
-        )
-
-    let private assignment = Regex("^[a-zA-Z_][a-zA-Z_0-9]*=")
-
-    let private unquoteWord =
-        Regex(
-            """'(?<single>[^']*)'|"(?<double>(?:\\.|[^"\\])*)"|\\(?<escaped>.)|(?<dollar>\$)""",
-            RegexOptions.NonBacktracking
-        )
-
-    let private doubleEscape = Regex("""\\(?<escaped>["\\$`])|(?<dollar>\$)""")
-
-    let private restrictiveCommand (part: string) =
-        let words =
-            shellTokens.Matches part
-            |> Seq.fold
-                (fun (skip, words) token ->
-                    if token.Groups["redirect"].Success then
-                        true, words
-                    elif skip then
-                        false, words
-                    elif List.isEmpty words && assignment.IsMatch token.Value then
-                        false, words
-                    else
-                        false, token.Value :: words)
-                (false, [])
-            |> snd
-            |> List.rev
-
-        match words with
-        | raw :: args ->
-            let mutable expands = false
-
-            let unescape (token: Match) =
-                if token.Groups["dollar"].Success then
-                    expands <- true
-                    token.Value
-                else
-                    token.Groups["escaped"].Value
-
-            let head =
-                unquoteWord.Replace(
-                    raw,
-                    fun token ->
-                        if token.Groups["double"].Success then
-                            doubleEscape.Replace(token.Groups["double"].Value, MatchEvaluator unescape)
-                        elif token.Groups["single"].Success then
-                            token.Groups["single"].Value
-                        else
-                            unescape token
-                )
-
-            let compound =
-                match raw with
-                | "!"
-                | "if"
-                | "then"
-                | "elif"
-                | "else"
-                | "for"
-                | "select"
-                | "while"
-                | "until"
-                | "do"
-                | "case"
-                | "time"
-                | "function"
-                | "coproc" -> true
-                | _ -> false
-
-            String.concat " " (head :: args), compound || expands
-        | [] -> "", false
-
-    let private shellParts command =
-        let parts, eligible, opaque = scanCommand command
-        let restricted = List.map restrictiveCommand parts
-        let unresolved = restricted |> List.exists snd
-        parts, eligible && not unresolved, opaque || unresolved, List.map fst restricted
-
-    /// Splits a command at `&&`, `||`, `&`, `;`, `|`, and newlines outside quotes and redirections.
-    let commandParts (command: string) =
-        let parts, _, _ = scanCommand command
+    /// Splits a command at operators outside quotes and redirections.
+    let internal commandParts (command: string) =
+        let parts, _, _, _ = shellParts command
         parts
 
     let private toolMatches (rule: Rule) (subject: Subject) =
@@ -484,7 +460,7 @@ module Permissions =
             Decision.Deny $"A deny rule blocks %s{subject.tool}."
         elif mode = PermissionMode.Bypass then
             Decision.Allow
-        elif subject.tool <> "ask_user" && any rules.ask then
+        elif subject.tool <> BuiltInTool.AskUser && any rules.ask then
             Decision.Ask
         elif allowed rules.allow then
             Decision.Allow

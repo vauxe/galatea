@@ -42,29 +42,27 @@ let private settings =
 
 let private historySession =
     { id = session
-      parent = None
-      root = session
+      lineage = SessionLineage.Root None
       title = None
-      selector = None
       head = None
       settings = settings
       spent = Usage.zero
       budget = None
       closed = false
-      workspaceWrite = false
       createdAt = DateTimeOffset.UnixEpoch }
 
-let private readOptions: SessionHistory.ReadOptions =
-    { target = session
-      message = None
-      query = None
-      around = 0
-      compact = false
-      activeBranchOnly = false
+let private filters: SessionHistory.MessageFilters =
+    { query = None
       kinds = None
       errorsOnly = false
       since = None
-      until = None
+      until = None }
+
+let private readOptions: SessionHistory.ReadOptions =
+    { target = session
+      selection = SessionHistory.ReadSelection.Filtered filters
+      compact = false
+      activeBranchOnly = false
       offset = 1L
       limit = 200 }
 
@@ -217,7 +215,7 @@ let tests =
 
                     Expect.equal
                         (Context.trimForCompaction paired |> Option.map ids)
-                        (Some [ "later" ])
+                        (Some [ "compaction-prefix"; "later" ])
                         "advance to the first message that can start the suffix"
 
                 testCase "the compaction fallback stops when there is no valid shorter suffix"
@@ -520,7 +518,8 @@ let tests =
                             SessionHistory.formatRead
                                 maxChars
                                 { readOptions with
-                                    query = Some "needle"
+                                    selection =
+                                        SessionHistory.ReadSelection.Filtered { filters with query = Some "needle" }
                                     offset = offset }
                                 [ source ]
                             |> Result.defaultWith failtest
@@ -692,12 +691,29 @@ let tests =
                           until = None
                           limit = 20 }
 
+                    let second =
+                        { summary with
+                            session =
+                                { historySession with
+                                    id = SessionId "second" } }
+
+                    let limited =
+                        SessionHistory.formatList
+                            30_000
+                            session
+                            Set.empty
+                            { listOptions with limit = 1 }
+                            [ summary; second ]
+
+                    Expect.stringContains limited "More Sessions matched" "a count limit is visible"
+                    Expect.isFalse (limited.Contains "session_id=second") "only the requested number are shown"
+
                     let read maxChars options log =
                         SessionHistory.formatRead maxChars options log |> Result.defaultWith failtest
 
                     let matching =
                         { readOptions with
-                            query = Some "needle" }
+                            selection = SessionHistory.ReadSelection.Filtered { filters with query = Some "needle" } }
 
                     for maxChars in [ Int32.MinValue; 0; 1; 40; 60; 200; 1_000 ] do
                         for text, description in
@@ -769,7 +785,7 @@ let tests =
                     let taskRecord index state time =
                         { id = TaskId(string index)
                           session = session
-                          turn = None
+                          origin = TaskOrigin.Unrecorded
                           callId = string index
                           name = "test"
                           arguments = "{}"
@@ -842,5 +858,23 @@ let tests =
                                 call "read" "{"
                                 call "shell" """{"path":"ignore"}""" ] ]
 
-                    Expect.equal (Loop.recentTouchedFiles 10 path) [ "three"; "one"; "two" ] "last valid mention wins"
-                    Expect.equal (Loop.recentTouchedFiles 2 path) [ "three"; "one" ] "limit after deduplication" ] ]
+                    let target (call: ToolCall) =
+                        match call.name with
+                        | "read"
+                        | "edit"
+                        | "write" ->
+                            ToolArguments.parse
+                                call.name
+                                (fun root -> Ok(ToolArguments.text root "path"))
+                                call.arguments
+                            |> Result.toOption
+                            |> Option.flatten
+                            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                        | _ -> None
+
+                    Expect.equal
+                        (Loop.recentTouchedFiles 10 target path)
+                        [ "three"; "one"; "two" ]
+                        "last valid mention wins"
+
+                    Expect.equal (Loop.recentTouchedFiles 2 target path) [ "three"; "one" ] "limit after deduplication" ] ]

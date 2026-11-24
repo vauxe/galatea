@@ -1,6 +1,7 @@
 module Galatea.Agent.StoreTests
 
 open System
+open System.Diagnostics
 open System.IO
 open System.Threading.Tasks
 open Expecto
@@ -86,10 +87,214 @@ let private allMessages =
       until = None
       query = "" }
 
+let runHotWalWriter directory =
+    use store = Store.Open directory
+    let session = SessionId "hot-wal"
+    store.Append(session, user "only in WAL", now) |> ignore
+    Environment.Exit 0
+    0
+
+let private storageRegressions =
+    [ testCaseTask "backup includes a committed hot WAL after the writer exits"
+      <| fun () ->
+          task {
+              let root = temporaryDirectory ()
+              let directory = Path.Combine(root, "source")
+              let backup = Path.Combine(root, "backup")
+              let session = SessionId "hot-wal"
+
+              try
+                  do
+                      use store = Store.Open directory
+                      created store (settings, None, None, now, Some session) |> ignore
+
+                  let start = ProcessStartInfo("dotnet", UseShellExecute = false)
+                  start.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location)
+                  start.ArgumentList.Add "--write-hot-wal"
+                  start.ArgumentList.Add directory
+                  use writer = new Process(StartInfo = start)
+                  Expect.isTrue (writer.Start()) "the crash fixture starts"
+
+                  try
+                      do! writer.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 10.)
+                  finally
+                      if not writer.HasExited then
+                          writer.Kill(entireProcessTree = true)
+
+                  Expect.equal writer.ExitCode 0 "the subprocess committed before exiting without closing SQLite"
+                  let db = Path.Combine(directory, "agent.sqlite")
+                  Expect.isTrue (File.Exists(db + "-wal")) "the crashed writer left a WAL"
+
+                  do
+                      use immutable =
+                          new SqliteConnection($"Data Source=file:%s{db}?immutable=1;Mode=ReadOnly;Pooling=False")
+
+                      immutable.Open()
+                      use command = immutable.CreateCommand()
+                      command.CommandText <- "SELECT count(*) FROM messages;"
+                      Expect.equal (command.ExecuteScalar() :?> int64) 0L "the base file lacks the WAL row"
+
+                  File.Delete(db + "-shm")
+                  Backup.create directory backup |> Result.defaultWith failtest
+                  use saved = Store.Open backup
+                  Expect.equal (bodies (saved.Path session)) [ user "only in WAL" ] "backup includes the WAL commit"
+              finally
+                  cleanDirectory root
+          }
+
+      testCase "rewind accepts only attached messages owned by the target Session"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let root = created store (settings, None, None, now, None)
+              let other = created store (settings, None, None, now, None)
+              let attached = store.Append(root.id, user "kept", now).message.id
+              let foreign = store.Append(other.id, user "foreign", now).message.id
+
+              let pending =
+                  (store.Queue(root.id, user "queued", now) |> Result.defaultWith failtest).message.id
+
+              let before = store.Log root.id
+
+              let model _ =
+                  failtest "invalid rewind cannot call the model"
+
+              use host = new Host(store, HostConfig.defaults model [])
+
+              for id in [ foreign; pending; MessageId "missing" ] do
+                  Expect.isError (host.Rewind(root.id, Some id)) "Host rejects the invalid target"
+
+                  Expect.throwsT<ArgumentException>
+                      (fun () -> store.MoveHead(root.id, Some id, detachQueued = [ pending ]))
+                      "Store independently rejects the invalid target"
+
+              Expect.equal (store.Log root.id) before "invalid rewind did not detach queued input"
+              Expect.equal (store.Session root.id |> Option.bind _.head) (Some attached) "the original head is intact")
+
+      testCase "a rolled back deletion leaves the subtree files present"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let root = created store (settings, None, None, now, Some(SessionId "root"))
+              let child = created store (settings, Some root.id, None, now, None)
+              let leaf = created store (settings, Some child.id, None, now, None)
+
+              for session in [ root; child; leaf ] do
+                  let folder = store.SessionDirectory session.id
+                  Directory.CreateDirectory folder |> ignore
+                  File.WriteAllText(Path.Combine(folder, "keep.txt"), "keep")
+                  store.Append(session.id, user "keep", now) |> ignore
+
+              let db = Path.Combine(directory, "agent.sqlite")
+              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+              connection.Open()
+              use command = connection.CreateCommand()
+
+              command.CommandText <-
+                  """CREATE TRIGGER refuse_delete BEFORE DELETE ON sessions
+                     WHEN OLD.id = 'root' BEGIN SELECT RAISE(ABORT, 'refuse'); END;"""
+
+              command.ExecuteNonQuery() |> ignore
+              Expect.throwsT<SqliteException> (fun () -> store.Delete root.id |> ignore) "the final delete failed"
+
+              for session in [ root; child; leaf ] do
+                  Expect.isSome (store.Session session.id) "every row survived the rollback"
+                  Expect.equal (bodies (store.Path session.id)) [ user "keep" ] "each transcript is intact"
+
+                  Expect.isTrue
+                      (File.Exists(Path.Combine(store.SessionDirectory session.id, "keep.txt")))
+                      "each file survived the rollback"
+
+              command.CommandText <- "DROP TRIGGER refuse_delete;"
+              command.ExecuteNonQuery() |> ignore
+
+              let deleted = store.DeleteRows root.id
+              Expect.equal deleted [ root.id; child.id; leaf.id ] "descendant rows can be removed with foreign keys on"
+              Expect.isNone (store.Session leaf.id) "the row deletion has committed"
+              Expect.isTrue (Directory.Exists(store.SessionDirectory leaf.id)) "file cleanup is independent"
+
+              Expect.isError
+                  (store.CreateSession(settings, None, None, now, root.id))
+                  "IDs remain reserved during cleanup"
+
+              created store (settings, None, None, now, None) |> ignore
+              store.DeleteDirectories deleted
+              Expect.isFalse (Directory.Exists(store.SessionDirectory leaf.id)) "files are then removed")
+
+      testCase "a failed root or child spend update rolls back both charges"
+      <| fun () ->
+          withDirectory (fun directory ->
+              use store = Store.Open directory
+              let root = created store (settings, None, None, now, None)
+              let child = created store (settings, Some root.id, None, now, None)
+
+              let db = Path.Combine(directory, "agent.sqlite")
+              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+              connection.Open()
+              use command = connection.CreateCommand()
+
+              command.CommandText <-
+                  """CREATE TRIGGER refuse_second_charge BEFORE UPDATE OF spent ON sessions
+                     WHEN EXISTS(SELECT 1 FROM sessions WHERE json_extract(spent, '$.input') <> 0)
+                     BEGIN SELECT RAISE(ABORT, 'refuse'); END;"""
+
+              command.ExecuteNonQuery() |> ignore
+
+              let usage =
+                  { Usage.zero with
+                      input = 123L
+                      output = 45L }
+
+              let spent id = store.Session id |> Option.map _.spent
+              Expect.throwsT<SqliteException> (fun () -> store.AddSpend(child.id, usage)) "the second update fails"
+              Expect.equal (spent child.id, spent root.id) (Some Usage.zero, Some Usage.zero) "neither charge leaked"
+
+              command.CommandText <- "DROP TRIGGER refuse_second_charge;"
+              command.ExecuteNonQuery() |> ignore
+
+              store.AddSpend(child.id, usage)
+              Expect.equal (spent child.id, spent root.id) (Some usage, Some usage) "both charges commit"
+              store.AddSpend(root.id, usage)
+              Expect.equal (spent root.id) (Some(Usage.add usage usage)) "the root is charged once for its own usage")
+
+      testCase "opening a version 6 store removes unused indexes while preserving rows"
+      <| fun () ->
+          withDirectory (fun directory ->
+              let session =
+                  use store = Store.Open directory
+                  let session = created store (settings, None, None, now, None)
+                  store.Append(session.id, user "keep", now) |> ignore
+                  session
+
+              let db = Path.Combine(directory, "agent.sqlite")
+              use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
+              connection.Open()
+              use command = connection.CreateCommand()
+
+              command.CommandText <-
+                  """CREATE INDEX sessions_root ON sessions(root_id);
+                     CREATE INDEX messages_kind_seq ON messages(kind, seq DESC) WHERE queued = 0;
+                     CREATE INDEX messages_created_at ON messages(created_at DESC) WHERE queued = 0;
+                     CREATE INDEX messages_errors ON messages(session_id, seq DESC) WHERE queued = 0 AND has_error = 1;"""
+
+              command.ExecuteNonQuery() |> ignore
+
+              use reopened = Store.Open directory
+
+              command.CommandText <-
+                  """SELECT count(*) FROM sqlite_schema
+                     WHERE name IN ('sessions_root', 'messages_kind_seq', 'messages_created_at', 'messages_errors');"""
+
+              Expect.equal (command.ExecuteScalar() :?> int64) 0L "unused indexes were removed in place"
+              command.CommandText <- "PRAGMA user_version;"
+              Expect.equal (command.ExecuteScalar() :?> int64) 6L "revision remains compatible"
+              Expect.equal (bodies (reopened.Path session.id)) [ user "keep" ] "stored messages are unchanged") ]
+
 let tests =
     testList
         "store"
-        [ testList
+        [ testList "regressions/integration" storageRegressions
+          testList
               "integration"
               [ testCaseTask "WAL readers hold a snapshot while the same Store commits writes"
                 <| fun () ->
@@ -1013,7 +1218,7 @@ let tests =
                         Expect.equal
                             (search
                                 { filter with
-                                    kinds = Some [ "user"; "assistant" ] })
+                                    kinds = Some [ MessageKind.User; MessageKind.Assistant ] })
                             [ peer.id; input.id ]
                             "kinds"
 

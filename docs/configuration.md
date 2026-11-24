@@ -68,7 +68,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 
 `galatea status --watch` refreshes every second on one connection until `Ctrl+C` or `SIGTERM` (clearing an interactive terminal each tick). `--json` emits one compact [status object](client.md#host-status-and-deletion) per line. The client count includes the status connection, and the Session byte total sums regular files under `agent/sessions` while skipping symlinks (erroring past 1,000,000 entries or 64 levels).
 
-`galatea delete` removes stored messages, tasks, attachments, and task outputs while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions.
+`galatea delete` commits removal of stored messages and tasks before removing attachments and task outputs while leaving workspace files and other Session trees untouched, printing the count of deleted Sessions.
 
 ### Background host
 
@@ -239,7 +239,7 @@ For a remote server without a browser:
 
 The store uses SQLite WAL schema version 6 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Copying `agent.sqlite` alone is not a consistent backup.
 
-- **Backup**: Stop all hosts and run `galatea backup <destination>`. Copies the database via the SQLite backup API plus all Session directories into an empty or absent destination, excluding workspace files, config, credentials, Skills, `AGENTS.md`, and memory.
+- **Backup**: Stop all hosts and run `galatea backup <destination>`. Recovers pending WAL data if the host crashed and copies the database via the SQLite backup API plus all Session directories into an empty or absent destination, excluding workspace files, config, credentials, Skills, `AGENTS.md`, and memory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.
 
 Inspect a closed store read-only with:
