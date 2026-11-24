@@ -30,17 +30,18 @@ The first launch creates an empty `config.json` and a fresh store without overwr
 
 ### User and workspace instructions
 
-Every model request begins with an instruction prefix assembled in this order:
+Each ordinary model turn begins with an instruction prefix in this order:
 
 1. Bundled runtime instructions shipped inside the binary.
 2. The Session's working directory.
 3. `<GALATEA_HOME>/AGENTS.md`, if present.
-4. Readable workspace `AGENTS.md` files from the nearest Git root down to the working directory.
-5. The workspace memory path and any loaded `MEMORY.md` notes.
+4. The Session's optional `instructions` text.
+5. Readable workspace `AGENTS.md` files from the nearest Git root down to the working directory.
+6. The workspace memory path and any loaded `MEMORY.md` notes.
 
 A `.git` directory or file (including worktrees) marks a Git root. Galatea searches up to 128 parent directories from the working directory; without a Git root, it checks only the working directory's `AGENTS.md`. Instruction files must be valid UTF-8, are capped at 64 KiB each, and are read without following symlinks. Unreadable or skipped files are noted in the prefix.
 
-The host freezes the prefix per Session on its first request; changes take effect on a new Session, working-directory change, full compaction, rewind, or cache eviction of an idle Session. Bundled and user instructions take intended precedence over workspace files, while actual tool authority is always enforced by [permissions](agent.md#permissions).
+The host freezes the prefix per Session on its first request; changes take effect on a new Session, working-directory change, full compaction, rewind, or cache eviction of an idle Session. The bundled contract takes precedence. User and Session instructions guide the model ahead of workspace files. [Permissions](agent.md#permissions) enforce tool authority independently of the prefix. See [Session creation](client.md#messages) for the instruction field.
 
 ### Workspace memory
 
@@ -75,7 +76,7 @@ One host serves each application data directory. Background, foreground, and sta
 
 When no shared host is running, interactive commands launch `galatea host --background`, which detaches from the terminal session, logs to `supervisor.log`, and keeps running after the terminal closes. It exits after 5 minutes with no attached clients and no running or waiting Sessions, or immediately on `galatea stop`.
 
-Because the background host inherits its configuration and environment (including provider credentials) at startup, run `galatea stop` after changing config or credentials so the next launch starts fresh.
+The background host inherits its environment at launch. Run `galatea stop` before relaunching to pick up changes to host variables or MCP mounts. Other backend configuration can apply live.
 
 When leaving an interactive client with running work, `/exit` offers **Leave running** (disconnect and keep work alive) or **Stop tasks & exit** (shut down the host and all its Sessions). Running `/stop-host` also shuts down the host.
 
@@ -100,7 +101,7 @@ The host refuses excess connections and disconnects slow clients that exceed the
 
 ## Backend configuration
 
-`config.json` is a UTF-8 JSON object up to 1 MiB. Duplicate and unknown keys are rejected. All top-level sections (`model`, `permissions`, `mcp`, `hooks`) are optional:
+`config.json` is a UTF-8 JSON object up to 1 MiB. The host rejects duplicate and unknown keys. All sections are optional. The sections are `providers`, `model`, `classifier_model`, `permissions`, `shell`, `mcp`, and `hooks`.
 
 ```json
 {}
@@ -111,25 +112,34 @@ With no `model` configured, the terminal client opens with a setup hint. Edit de
 ### Model providers
 
 ```json
-{"model":{"kind":"openai","model":"your-model-id","key_env":"OPENAI_API_KEY"}}
+{
+  "providers": {
+    "primary": {"kind": "openai", "key_env": "OPENAI_API_KEY"},
+    "review": {"kind": "anthropic", "key_env": "ANTHROPIC_API_KEY"}
+  },
+  "model": {"provider": "primary", "model": "your-model-id"},
+  "classifier_model": {"provider": "review", "model": "your-review-model-id", "max_tokens": 1024}
+}
 ```
 
-| kind | credential | default endpoint |
+Provider names use 1 to 64 ASCII letters, digits, underscores, or hyphens. Each provider defines its dialect, endpoint, and credential reference. Multiple names can use the same dialect.
+
+| `kind` | credential | default endpoint |
 |---|---|---|
 | `anthropic` | `key_env` | `https://api.anthropic.com` |
 | `openai` | `key_env` | `https://api.openai.com/v1` |
 | `openai-compat` | `key_env` | `https://api.openai.com/v1` |
-| `chatgpt` | `auth_file` (optional override) | `https://api.openai.com/v1` |
+| `chatgpt` | `auth_file` (optional absolute path) | `https://api.openai.com/v1` |
 
-API keys always come from environment variables (`key_env`), never from config files. API-key providers accept `base_url` (HTTP or HTTPS without credentials, query, or fragment); `chatgpt` requires the default endpoint.
+API keys come from the environment variable named in `key_env`. ChatGPT uses a registration file and defaults to `chatgpt/default.json` under application data. API-key providers accept `base_url` with HTTP or HTTPS and without user information, query, or fragment. ChatGPT uses its default endpoint. Use `openai-compat` for Chat Completions endpoints and include any required path prefix in `base_url`. The default Anthropic endpoint posts to `/v1/messages`. A custom Anthropic endpoint needs the path prefix before `/messages`. See [Providers](providers.md#dialects).
 
-A configured provider requires `model.model`. Optional fields are `max_tokens` (default `8192`, must be less than `context_window`), `context_window` (default `128000`), and `reasoning_effort`. API adapters send `max_tokens` as the output limit; `chatgpt` omits it. Use `openai-compat` with `base_url` for third-party Chat Completions endpoints such as DeepSeek. The default Anthropic endpoint posts to `/v1/messages`; custom Anthropic base URLs should include any path prefix before `/messages`. See [Providers](providers.md) for dialect contracts.
+Each model section requires a configured `provider` name and a nonblank `model` ID. Optional `max_tokens` defaults to 8192 and must be below `context_window`, which defaults to 128000. API adapters send the output limit. ChatGPT applies its own limit. `reasoning_effort` is optional and interpreted by the provider. Automatic [compaction](agent.md#context) runs when estimated input plus reserved output reaches the context window.
 
-Automatic [compaction](agent.md#context) triggers when estimated input plus `max_tokens` reaches `context_window`.
+`model` supplies the default main binding for new Sessions. `classifier_model` supplies the review model for subsequent [Auto permission decisions](agent.md#decision-order-and-modes). Omitting it uses the Session's main model and the provider's default reasoning effort. The host stores each Session's resolved main binding and permission mode. Explicitly binding a provider resolves its current definition. Changing other Session fields keeps the stored provider definition.
 
-In `/config`, **Global** edits provider, model, reasoning effort, credential source, and base URL (`context_window` and `max_tokens` are edited in `config.json`). Picking a provider fills in a default model and credential variable when missing (`chatgpt` clears `key_env` and uses default `chatgpt/default.json` unless `auth_file` is set). See [Terminal client](terminal-client.md#panels-and-drawers) for `/model` and `/config` interaction.
+`/config` lets you select a named provider for the Session or for Global defaults. The four stock choices can create provider definitions as needed. Edit context limits and the classifier in `config.json` or through the [settings protocol](client.md#settings).
 
-The host validates the current `config.json` when creating a new root Session. It saves the provider profile and limits, the final model and reasoning effort, and the permission mode with that Session. Existing Sessions keep these values across application restarts. Credentials are resolved by source when the provider makes a request. MCP mounts, installed Skills, hook commands, and the host's static rules initialize at host startup.
+The host publishes provider, model, classifier, permission, shell, and hook changes after validating a settings write. Manual file edits are reloaded on a settings read or write, new Session creation, or an explicit provider bind. An invalid file refuses that operation. The running host keeps its last valid snapshot. MCP mounts and installed Skills initialize at startup.
 
 ### Permissions
 
@@ -148,6 +158,10 @@ The host validates the current `config.json` when creating a new root Session. I
 
 Choosing **Always allow** on a permission prompt atomically appends suggested rules to `permissions.allow` (refusing if `config.json` changed concurrently) and applies them immediately without restarting the host.
 
+### Shell environment
+
+`shell.pass_env` lists host variable names for the sandboxed tool. For example, `{"shell":{"pass_env":["BUILD_CACHE_URL"]}}` opts in to `BUILD_CACHE_URL` if the host has it. The list accepts unique names using ASCII letters, digits, and underscores, beginning with a letter or underscore. Galatea adds the selected values inside the sandbox. See [Shell](execution.md#shell) for the default environment.
+
 ### Skills
 
 At startup, Galatea scans `<GALATEA_HOME>/skills/` for directories containing UTF-8 `SKILL.md` files with YAML `name` and `description` frontmatter. The `skill` tool lists installed Skills and loads one by name (if no valid Skills exist, `skill` is omitted from the tool list). Invalid individual Skills emit startup notices; an invalid `skills/` symlink fails startup. For duplicate names, the first discovered wins. See [Execution](execution.md#skills).
@@ -157,15 +171,15 @@ At startup, Galatea scans `<GALATEA_HOME>/skills/` for directories containing UT
 ```json
 {
   "mcp": [
-    {"prefix":"repo","command":"/absolute/server","args":["--root","/absolute/workspace"]},
+    {"prefix":"repo","command":"/absolute/server","args":["--root","/absolute/workspace"],"env":["REPO_TOKEN"]},
     {"prefix":"remote","url":"https://example.test/mcp","auth":{"env":"REMOTE_TOKEN"}}
   ]
 }
 ```
 
-Each mount specifies either `command` (with optional `args`) or `url` (no embedded credentials or fragments), plus a unique `prefix` of 1–32 ASCII letters, digits, or underscores. Up to 32 mounts activate, publishing tools as `mcp__<prefix>__<server_tool>`.
+Each mount specifies either `command` (with optional `args` and `env`) or `url` (no user information, query, or fragment), plus a unique `prefix` of 1–32 ASCII letters, digits, or underscores. Up to 32 mounts activate, publishing tools as `mcp__<prefix>__<server_tool>`.
 
-- **Stdio mounts**: Require MCP revision `2025-11-25`, reject `auth`, and inherit the host environment.
+- **Stdio mounts** use MCP revision `2025-11-25`. The optional `env` list follows the same variable-name rules as `shell.pass_env` and applies only to that mount. Use `env` for any credentials the subprocess requires.
 - **HTTP mounts**: Negotiate Streamable HTTP with legacy SSE fallback and accept optional `auth` as `{"env": NAME}` or `{"file": "/absolute/path"}` (re-read per request, trimmed to 1–16,384 visible ASCII chars).
 - **Timeouts and bounds**: Startup discovery allows 30 seconds (optional failures emit a startup notice; `required: true` aborts startup). Calls allow 120 seconds, and each stdio message or HTTP response body is capped at 4 MiB.
 
@@ -190,12 +204,12 @@ Each entry requires a nonblank `command` (no NUL bytes) and optional `timeout_ms
 A workspace may provide `.galatea/config.json` with default model settings for new Sessions in that directory:
 
 ```json
-{"model":"your-model-id","reasoning_effort":"high"}
+{"provider":"primary","model":"your-model-id","reasoning_effort":"high"}
 ```
 
-Both fields are optional nonempty strings up to 256 UTF-8 bytes. The file is capped at 64 KiB, rejects duplicate or unknown fields and symlinks, and is read only from the Session's exact working directory (parents are not searched). Invalid project config refuses new Session creation. Explicit message or draft overrides win over project defaults, and existing Sessions keep their bindings.
+The three fields are optional nonempty strings up to 256 UTF-8 bytes. `provider` selects a name from the user configuration. The file is capped at 64 KiB, rejects duplicate or unknown fields and symlinks, and is read only from the Session's exact working directory (parents are not searched). Invalid project config refuses new Session creation. Explicit message or draft overrides win over project defaults, and existing Sessions keep their bindings.
 
-Project files cannot select providers, credentials, tools, permissions, limits, or hooks.
+Project configuration has only these three fields. The host gets endpoint and credential references, limits, permissions, MCP, hooks, and environment opt-ins from user configuration.
 
 ## Terminal client preferences
 
@@ -210,7 +224,7 @@ galatea auth login
 galatea auth models
 ```
 
-`auth login` opens a browser when available (or prints manual instructions over SSH), listens on `127.0.0.1` for up to 5 minutes, and verifies the signed OIDC identity token against OpenAI's JWKS before saving. Then set `{"model":{"kind":"chatgpt","model":"your-model-id"}}` in `config.json` and open a new Session. See [Providers](providers.md#chatgpt-oauth-and-credentials) for verification details.
+`auth login` opens a browser when available (or prints manual instructions over SSH), listens on `127.0.0.1` for up to 5 minutes, and verifies the signed OIDC identity token against OpenAI's JWKS before saving. Then add a named provider with `"kind": "chatgpt"`, point `model.provider` at that name, set `model.model`, and open a new Session. See [Providers](providers.md#chatgpt-oauth-and-credentials) for verification details.
 
 Other auth actions: `auth status` (account, plan consent, and expiry state), `auth consent` (request plan permission), and `auth logout` (revokes the session and clears local tokens, reporting unconfirmed remote revocation). Pass an absolute registration path to manage another account (default `chatgpt/default.json`, configured via `model.auth_file`). Codex credential files are rejected.
 

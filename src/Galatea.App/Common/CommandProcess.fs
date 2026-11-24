@@ -23,7 +23,9 @@ module private ProcessGroup =
 
 /// Starts commands with separate output pipes.
 type CommandProcess =
-    static member internal StartWithInput(program: string, arguments: string list, directory: string) =
+    static member internal StartWithInput
+        (program: string, arguments: string list, directory: string, ?keepEnvironment: string -> bool)
+        =
         let setsid = "/usr/bin/setsid"
         let grouped = OperatingSystem.IsLinux() && File.Exists setsid
 
@@ -42,6 +44,13 @@ type CommandProcess =
         info.RedirectStandardInput <- true
         info.RedirectStandardOutput <- true
         info.RedirectStandardError <- true
+
+        keepEnvironment
+        |> Option.iter (fun keep ->
+            for name in info.Environment.Keys |> Seq.toArray do
+                if not (keep name) then
+                    info.Environment.Remove name |> ignore)
+
         let child = new Process(StartInfo = info)
         let lifecycle = obj ()
         let mutable disposed = false

@@ -32,7 +32,7 @@ File tools run on the host under the backend account and resolve paths relative 
 
 ## Shell
 
-`shell` runs one command with stdout and stderr combined and stdin closed.
+`shell` runs one command with stdout and stderr combined and stdin closed. It inherits a fixed set of development variables such as `PATH`, locale, and toolchain paths. Galatea removes configured credential variable names from that set. An explicit [`shell.pass_env`](configuration.md#shell-environment) entry passes the current host value inside the OS sandbox. Missing host variables stay absent.
 
 - **Backgrounding**: `background` defaults to `false`. With `background: true`, the call returns a task handle immediately even when later batches follow in the same turn. In the final batch, any command still running after 3 seconds moves to the background and delivers a task notification on exit.
 - **Output and timeouts**: Every byte streams to `tasks/<task>.out`; the settled task outcome retains up to 1,000,000 characters plus exit code. Without `timeout_ms`, commands run until completion, `task_stop`, Session close, or host exit. With `timeout_ms`, the process tree is terminated and the result reports the timeout.
@@ -56,7 +56,7 @@ Protected paths are `<GALATEA_HOME>` and `<workdir>/.git/hooks` (after resolving
 `ModelContextProtocol.Core` manages stdio and HTTP transports (Streamable HTTP with legacy SSE fallback).
 
 - **Discovery**: Publishes tools under the mount prefix with unique names and JSON object schemas. Exceeding 256 pages or 4,096 tools closes the client and fails the mount (producing a startup notice if optional, or failing startup if `required: true`).
-- **Authority**: Stdio commands run with the host account and inherited environment; HTTP mounts send bearer tokens only to the configured origin. The remote service enforces its own resource access independent of the Session working directory.
+- **Authority**: Stdio commands run with the host account. They start with the filtered development environment and receive the host variables explicitly named in their mount's `env`. HTTP mounts send bearer tokens only to the configured origin. The server enforces its own resource access independently of the Session working directory.
 - **Reconnection and results**: Dropped connections reconnect and re-initialize on the next call using the startup catalog. Failed or timed-out calls return a tool error without replaying remote effects. Decoded image items up to 20 MiB are prepared and saved like file reads; unsupported media or oversized images appear as text notes.
 
 ## Skills
@@ -65,7 +65,7 @@ Skills stay in `<GALATEA_HOME>/skills/`. Loading a Skill returns its instruction
 
 ## Lifecycle hooks
 
-Hooks configured in `config.json` run for root Sessions via `/bin/sh -c` in the Session working directory with the host account's permissions and environment. App wraps each built-in file, shell, Skill, or MCP adapter with `pre_tool_use` and `post_tool_use`. The pre-hook runs after permission admission and can deny execution. The post-hook appends feedback to a successful or failed result. The `stop` hook can request another model step after a natural root turn.
+Hooks configured in `config.json` run for root Sessions via `/bin/sh -c` in the Session working directory with the host account's permissions and environment. App wraps each built-in file, shell, Skill, or MCP adapter with `pre_tool_use` and `post_tool_use` from the configuration snapshot at the start of the call. The pre-hook runs after permission admission and can deny execution. The post-hook appends feedback to a successful or failed result. The `stop` hook can request another model step after a natural root turn.
 
 Each hook receives one UTF-8 JSON object on stdin followed by EOF:
 

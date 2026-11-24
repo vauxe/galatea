@@ -45,7 +45,7 @@ Key invariants across `Galatea.Tui`:
 - **Retained text reads (`ClientReads`)**: Full content reads (`record_text`) match on `(target, RetainedEntry { record; entry }, field)` and UTF-8 byte offsets to page large outputs and finish deferred copies even after switching Sessions.
 - **Panels and covered stack**: `ClientSnapshot` holds one active `PanelState` and a stack of covered panels preserving filters, editors, scroll, and `FocusReturn`. Opening `PathPicker` from Config covers Config; `/cd` opens it directly from the composer. `PathPicker` bounds listings to 512 entries per folder and 12 inline expansions, cancelling superseded reads in one dedicated worker.
 - **Waiting turns**: The client renders open questions from the Session snapshot and task progress from task records. A parked question can stay visible without an active model step.
-- **Settings writes**: Global `config.json` edits validate locally and submit one versioned write at a time, refreshing defaults for unbound drafts and retiring stale reads on success. Failed writes keep edits open. Avatar preferences (`model`, `display` in `tui.json`) save atomically off-loop and update `AvatarView` live.
+- **Settings writes**: Global edits build full typed sections and submit one versioned write at a time for host configuration validation, refreshing defaults for unbound drafts and retiring stale reads on success. Failed writes keep edits open. Avatar preferences (`model`, `display` in `tui.json`) save atomically off-loop and update `AvatarView` live.
 - **Generic tool presentation**: Tool items render host `summary` text through one generic argument/result formatter; no TUI code branches on tool names.
 
 ## Event processing and transcript layout

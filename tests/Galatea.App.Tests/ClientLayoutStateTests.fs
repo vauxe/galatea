@@ -56,7 +56,8 @@ let private withSession sessionState _runningCalls _blockedCalls =
           state = sessionState
           stepping = sessionState = SessionRunState.Running
           binding =
-            { model = "fixture"
+            { provider = None
+              model = "fixture"
               reasoning_effort = None
               workdir = (absolutePath "/project")
               tools = []
@@ -92,6 +93,7 @@ let tests =
 
                     let catalog =
                         { SettingsFixtures.defaults with
+                            provider_models = Map.ofList [ "openai", [ for i in 1..10 -> sprintf "model-%d" i ] ]
                             model_choices = [ for i in 1..10 -> sprintf "model-%d" i ] }
 
                     let picker =
@@ -373,7 +375,10 @@ let tests =
                     let apply state =
                         ClientState.querySettings
                             RequestContext.Default
-                            (SettingsRequest.SetDefaults("old", [ SettingEdit.Model(Some "new") ]))
+                            (SettingsFixtures.update
+                                { SettingsFixtures.defaults with
+                                    version = "old" }
+                                [ SettingEdit.Model(Some "new") ])
                             state
 
                     let applying, applyEffects = apply loaded

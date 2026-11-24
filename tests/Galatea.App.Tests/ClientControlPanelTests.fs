@@ -22,7 +22,8 @@ let private session id parent =
       state = SessionRunState.Idle
       stepping = false
       binding =
-        { model = "fixture"
+        { provider = None
+          model = "fixture"
           reasoning_effort = None
           workdir = "/report"
           tools = [ "file.read" ]
@@ -378,13 +379,13 @@ let tests =
                                 snapshot ()
                                 |> snd
                                 |> List.choose (function
-                                    | ClientEffect.Send(Request.Settings(_, SettingsRequest.SetDefaults(version, edits))) ->
-                                        Some(version, edits)
+                                    | ClientEffect.Send(Request.Settings(_, (SettingsRequest.Update _ as update))) ->
+                                        Some update
                                     | _ -> None)
 
                             Expect.equal
                                 sent
-                                [ settings.version, [ SettingEdit.Model(Some "next-echo") ] ]
+                                [ SettingsFixtures.update settings [ SettingEdit.Model(Some "next-echo") ] ]
                                 "Enter saves only the edited field with its displayed version"
                         })
 
@@ -392,6 +393,7 @@ let tests =
                 <| fun () ->
                     let catalog =
                         { SettingsFixtures.defaults with
+                            provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
                             model_choices = [ "fixture"; "next" ] }
 
                     let state =
@@ -564,6 +566,7 @@ let tests =
                             |> ClientPanels.update (
                                 ClientPanel.acceptSettings
                                     { SettingsFixtures.defaults with
+                                        provider_models = Map.ofList [ "openai", [ "fixture"; "next" ] ]
                                         model_choices = [ "fixture"; "next" ] }
                             )
 
@@ -598,8 +601,7 @@ let tests =
                                         match effects with
                                         | [ ClientEffect.Send(Request.Control(_, ControlRequest.Bind("root", change)))
                                             ClientEffect.Send(Request.Settings(_,
-                                                                               SettingsRequest.SetDefaults(version,
-                                                                                                           edits))) ] ->
+                                                                               SettingsRequest.Update(version, edits))) ] ->
                                             Expect.equal change.model (Some model) "the Session binding uses the model"
 
                                             Expect.equal
@@ -613,9 +615,11 @@ let tests =
                                                 "the save uses the loaded version"
 
                                             Expect.equal
-                                                edits
-                                                [ SettingEdit.Model(Some model)
-                                                  SettingEdit.ReasoningEffort(Some "low") ]
+                                                (SettingsRequest.Update(version, edits))
+                                                (SettingsFixtures.update
+                                                    SettingsFixtures.defaults
+                                                    [ SettingEdit.Model(Some model)
+                                                      SettingEdit.ReasoningEffort(Some "low") ])
                                                 "the same settings become defaults"
                                         | _ -> failtestf "Expected a binding and default save, got %A" effects
 
@@ -676,9 +680,9 @@ let tests =
 
                     let defaults =
                         { settings with
-                            effective =
+                            saved =
                                 Some
-                                    { settings.effective.Value with
+                                    { settings.saved.Value with
                                         kind = Galatea.App.Common.ProviderKind.OpenAi
                                         key_env = Some "TEST_KEY_ENV"
                                         base_url = "https://example.test/v1" } }
@@ -703,7 +707,7 @@ let tests =
                                   "Connection", "connected"
                                   "Model", "fixture"
                                   "Reasoning effort", "high"
-                                  "Provider", "openai"
+                                  "Default provider", "openai"
                                   "API key env", "TEST_KEY_ENV"
                                   "Base URL", "https://example.test/v1" ] do
                                 Expect.isTrue

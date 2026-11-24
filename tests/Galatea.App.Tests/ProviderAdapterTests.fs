@@ -17,8 +17,9 @@ open FsCheck.FSharp
 open Galatea.App.Providers
 open Galatea.Agent
 
-let private configuration kind baseUrl : ProviderConfiguration =
-    { kind = kind
+let private configuration (kind: ProviderKind) baseUrl : ProviderConfiguration =
+    { provider = kind.key
+      kind = kind
       model = "fixture-model"
       baseUrl = baseUrl
       auth = ProviderAuth.ApiKeyEnv "GALATEA_ADAPTER_TEST_UNSET"
@@ -29,6 +30,7 @@ let private configuration kind baseUrl : ProviderConfiguration =
 
 let private settings model : Settings =
     { providerProfile = None
+      instructions = None
       model = model
       effort = None
       directory = "/tmp"

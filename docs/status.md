@@ -5,7 +5,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 ## Compatibility
 
-- The SQLite store uses `user_version` 5. Open incompatible development stores in a fresh `GALATEA_HOME`.
+- The SQLite store uses `user_version` 5. The earlier unpublished v5 Session provider profile is incompatible with the current profile. Use a fresh `GALATEA_HOME` for incompatible development stores. The old inline provider configuration requires conversion to a named `providers` entry.
 - The unpublished client protocol carries no version number. The host and terminal client ship together and decode JSON strictly on both sides.
 
 ## Agent core
@@ -29,7 +29,7 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 ## Client
 
-- WebUI and separately packaged clients are not implemented.
+- The settings protocol exposes all backend configuration sections. The bundled TUI edits model and provider settings. WebUI and separately packaged clients are not implemented.
 - Attachments without displayable text appear as references; the terminal loads full retained text incrementally.
 - `@path` completion reads the local working directory, so it assumes the client runs on the same machine as the host.
 - Ordinary terminal key events carry no reliable paste identity; timing-based paste detection is out of scope.

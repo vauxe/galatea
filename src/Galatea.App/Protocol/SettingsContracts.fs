@@ -6,31 +6,128 @@ open System.Text.Json
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
+type ProviderDto =
+    { kind: string
+      base_url: string option
+      key_env: string option
+      auth_file: string option }
+
+type ModelDto =
+    { provider: string
+      model: string
+      max_tokens: int64 option
+      context_window: int64 option
+      reasoning_effort: string option }
+
+type McpAuthDto =
+    { env: string option
+      file: string option }
+
+type McpMountDto =
+    { prefix: string
+      required: bool option
+      auth: McpAuthDto option
+      command: string option
+      args: string list option
+      env: string list option
+      url: string option }
+
+type PermissionsDto =
+    { mode: string option
+      allow: string list option
+      ask: string list option
+      deny: string list option }
+
+type HookCommandDto =
+    { matcher: string option
+      command: string
+      timeout_ms: int64 option }
+
+type HooksDto =
+    { pre_tool_use: HookCommandDto list option
+      post_tool_use: HookCommandDto list option
+      stop: HookCommandDto list option }
+
+type ShellDto = { pass_env: string list option }
+
+type ConfigDto =
+    { providers: Map<string, ProviderDto> option
+      model: ModelDto option
+      classifier_model: ModelDto option
+      shell: ShellDto option
+      mcp: McpMountDto list option
+      permissions: PermissionsDto option
+      hooks: HooksDto option }
+
+[<RequireQualifiedAccess>]
+type ConfigurationSection =
+    | Providers of Map<string, ProviderDto> option
+    | Model of ModelDto option
+    | ClassifierModel of ModelDto option
+    | Permissions of PermissionsDto option
+    | Shell of ShellDto option
+    | Mcp of McpMountDto list option
+    | Hooks of HooksDto option
+
+module ConfigurationSection =
+    let key =
+        function
+        | ConfigurationSection.Providers _ -> "providers"
+        | ConfigurationSection.Model _ -> "model"
+        | ConfigurationSection.ClassifierModel _ -> "classifier_model"
+        | ConfigurationSection.Permissions _ -> "permissions"
+        | ConfigurationSection.Shell _ -> "shell"
+        | ConfigurationSection.Mcp _ -> "mcp"
+        | ConfigurationSection.Hooks _ -> "hooks"
+
+    let value =
+        function
+        | ConfigurationSection.Providers value -> HostJson.serializeToElement value
+        | ConfigurationSection.Model value -> HostJson.serializeToElement value
+        | ConfigurationSection.ClassifierModel value -> HostJson.serializeToElement value
+        | ConfigurationSection.Permissions value -> HostJson.serializeToElement value
+        | ConfigurationSection.Shell value -> HostJson.serializeToElement value
+        | ConfigurationSection.Mcp value -> HostJson.serializeToElement value
+        | ConfigurationSection.Hooks value -> HostJson.serializeToElement value
+
+    let private decodeField (field: JsonProperty) =
+        let decode make =
+            if field.Value.ValueKind = JsonValueKind.Null then
+                Ok(make None)
+            else
+                StrictJson.decodeMember ("$.values." + field.Name) field.Value
+                |> Result.map (Some >> make)
+
+        match field.Name with
+        | "providers" -> decode ConfigurationSection.Providers
+        | "model" -> decode ConfigurationSection.Model
+        | "classifier_model" -> decode ConfigurationSection.ClassifierModel
+        | "permissions" -> decode ConfigurationSection.Permissions
+        | "shell" -> decode ConfigurationSection.Shell
+        | "mcp" -> decode ConfigurationSection.Mcp
+        | "hooks" -> decode ConfigurationSection.Hooks
+        | name -> Error("$.values." + name + " is not a known section.")
+
+    let decode (root: JsonElement) =
+        if root.ValueKind <> JsonValueKind.Object then
+            Error "$.values must be an object."
+        else
+            match root.EnumerateObject() |> Seq.toList with
+            | [] -> Error "$.values must contain at least one section."
+            | fields -> traverse decodeField fields
+
 [<RequireQualifiedAccess>]
 type SettingsOperation =
     | Get
-    | SetDefaults
+    | Update
     | Capabilities
 
 module SettingsOperation =
     let name =
         function
         | SettingsOperation.Get -> "get"
-        | SettingsOperation.SetDefaults -> "set_defaults"
+        | SettingsOperation.Update -> "update"
         | SettingsOperation.Capabilities -> "capabilities"
-
-/// Each edit carries the value type accepted by its configuration field.
-/// None removes the saved field and restores its configured default.
-[<RequireQualifiedAccess>]
-type SettingEdit =
-    | Kind of ProviderKind option
-    | Model of string option
-    | BaseUrl of string option
-    | KeyEnvironment of string option
-    | AuthFile of string option
-    | ContextWindow of int64 option
-    | MaxTokens of int64 option
-    | ReasoningEffort of string option
 
 type CapabilityQuery =
     { session_id: string
@@ -41,7 +138,7 @@ type CapabilityQuery =
 [<RequireQualifiedAccess>]
 type SettingsRequest =
     | Get of workdir: string option
-    | SetDefaults of expectedVersion: string * edits: SettingEdit list
+    | Update of expectedVersion: string * sections: ConfigurationSection list
     | Capabilities of CapabilityQuery
 
 /// Shapes of the `settings` requests. Field names are the JSON member names.
@@ -53,7 +150,7 @@ module SettingsWire =
           operation: string
           workdir: string option }
 
-    type SetDefaults =
+    type Update =
         { kind: string
           id: string
           operation: string
@@ -69,92 +166,11 @@ module SettingsWire =
           cursor: string option
           page_size: int64 option }
 
-    type Values =
-        { kind: JsonElement
-          model: JsonElement
-          base_url: JsonElement
-          key_env: JsonElement
-          auth_file: JsonElement
-          context_window: JsonElement
-          max_tokens: JsonElement
-          reasoning_effort: JsonElement }
-
-module SettingEdit =
-    let private node name value = name, HostJson.serializeToNode value
-
-    let field =
-        function
-        | SettingEdit.Kind value -> node "kind" value
-        | SettingEdit.Model value -> node "model" value
-        | SettingEdit.BaseUrl value -> node "base_url" value
-        | SettingEdit.KeyEnvironment value -> node "key_env" value
-        | SettingEdit.AuthFile value -> node "auth_file" value
-        | SettingEdit.ContextWindow value -> node "context_window" value
-        | SettingEdit.MaxTokens value -> node "max_tokens" value
-        | SettingEdit.ReasoningEffort value -> node "reasoning_effort" value
-
-    let private edit (item: JsonProperty) =
-        let path = "$.values." + item.Name
-
-        let nullable parse =
-            if item.Value.ValueKind = JsonValueKind.Null then
-                Ok None
-            else
-                parse item.Value |> Result.map Some
-
-        let text (value: JsonElement) =
-            if value.ValueKind = JsonValueKind.String then
-                StrictJson.text value |> ofOption (path + " must be valid text.")
-            else
-                Error(path + " must be text or null.")
-
-        let number (value: JsonElement) =
-            match
-                value.ValueKind = JsonValueKind.Number,
-                (if value.ValueKind = JsonValueKind.Number then
-                     value.TryGetInt64()
-                 else
-                     false, 0L)
-            with
-            | true, (true, number) -> Ok number
-            | _ -> Error(path + " must be an integer or null.")
-
-        let kind value =
-            text value
-            |> Result.bind (fun key ->
-                ProviderKind.tryParse key
-                |> Result.mapError (fun _ -> path + " must be a known model dialect."))
-
-        match item.Name with
-        | "kind" -> nullable kind |> Result.map SettingEdit.Kind
-        | "model" -> nullable text |> Result.map SettingEdit.Model
-        | "base_url" -> nullable text |> Result.map SettingEdit.BaseUrl
-        | "key_env" -> nullable text |> Result.map SettingEdit.KeyEnvironment
-        | "auth_file" -> nullable text |> Result.map SettingEdit.AuthFile
-        | "context_window" -> nullable number |> Result.map SettingEdit.ContextWindow
-        | "max_tokens" -> nullable number |> Result.map SettingEdit.MaxTokens
-        | "reasoning_effort" -> nullable text |> Result.map SettingEdit.ReasoningEffort
-        | _ -> Error(path + " is not a known field")
-
-    /// Decodes the `values` object. Edits keep the order in which the document wrote them.
-    let decode (values: JsonElement) : Result<SettingEdit list, string> =
-        result {
-            do! check (values.ValueKind = JsonValueKind.Object) "$.values must be an object."
-
-            do!
-                StrictJson.decodeMember<SettingsWire.Values> "$.values" values
-                |> Result.map ignore
-
-            let! edits = values.EnumerateObject() |> Seq.toList |> traverse edit
-            do! check (not edits.IsEmpty) "$.values must contain at least one setting."
-            return edits
-        }
-
 module SettingsRequest =
     let operation =
         function
         | SettingsRequest.Get _ -> SettingsOperation.Get
-        | SettingsRequest.SetDefaults _ -> SettingsOperation.SetDefaults
+        | SettingsRequest.Update _ -> SettingsOperation.Update
         | SettingsRequest.Capabilities _ -> SettingsOperation.Capabilities
 
     let private nonBlank (path: string) (value: string) =
@@ -167,10 +183,10 @@ module SettingsRequest =
 
     let private setDefaults root =
         result {
-            let! wire = StrictJson.decodeElement<SettingsWire.SetDefaults> root
+            let! wire = StrictJson.decodeElement<SettingsWire.Update> root
             let! expected = nonBlank "$.expected_version" wire.expected_version
-            let! edits = SettingEdit.decode wire.values
-            return SettingsRequest.SetDefaults(expected, edits)
+            let! edits = ConfigurationSection.decode wire.values
+            return SettingsRequest.Update(expected, edits)
         }
 
     let private capabilities root =
@@ -192,7 +208,7 @@ module SettingsRequest =
     let decode (root: JsonElement) : Result<SettingsRequest, string> =
         StrictJson.decodeTaggedElement
             "operation"
-            [ "get", get; "set_defaults", setDefaults; "capabilities", capabilities ]
+            [ "get", get; "update", setDefaults; "capabilities", capabilities ]
             root
 
     let encode id request =
@@ -208,12 +224,11 @@ module SettingsRequest =
                   workdir = workdir }
                 : SettingsWire.Get
             )
-        | SettingsRequest.SetDefaults(version, edits) ->
-            let values = Dictionary<_, _>(StringComparer.Ordinal)
+        | SettingsRequest.Update(version, edits) ->
+            let values = Dictionary<string, JsonElement>(StringComparer.Ordinal)
 
-            for edit in edits do
-                let name, value = SettingEdit.field edit
-                values.Add(name, value)
+            for section in edits do
+                values.Add(ConfigurationSection.key section, ConfigurationSection.value section)
 
             HostJson.serialize (
                 { kind = kind
@@ -221,7 +236,7 @@ module SettingsRequest =
                   operation = name
                   expected_version = version
                   values = HostJson.serializeToElement values }
-                : SettingsWire.SetDefaults
+                : SettingsWire.Update
             )
         | SettingsRequest.Capabilities query ->
             HostJson.serialize (
@@ -236,7 +251,8 @@ module SettingsRequest =
             )
 
 type ProviderSettings =
-    { kind: ProviderKind
+    { provider: string
+      kind: ProviderKind
       model: string
       base_url: string
       key_env: string option
@@ -247,13 +263,15 @@ type ProviderSettings =
 
 type ProjectSettings =
     { workdir: string
+      provider: string
       model: string
       reasoning_effort: string option }
 
 type SettingsSnapshot =
     { version: string
       saved: ProviderSettings option
-      effective: ProviderSettings option
+      config: ConfigDto
+      provider_models: Map<string, string list>
       project: ProjectSettings option
       model_choices: string list
       reasoning_choices: string list

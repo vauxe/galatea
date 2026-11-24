@@ -36,11 +36,14 @@ module internal ShellProcess =
         info.RedirectStandardInput <- true
         info.RedirectStandardOutput <- true
 
-        plan.omitEnvironment
-        |> Option.iter (fun excluded ->
+        plan.keepEnvironment
+        |> Option.iter (fun keep ->
             for name in info.Environment.Keys |> Seq.toArray do
-                if not (ExecutionEnvironment.keepEnvironment excluded name) then
+                if not (keep name) then
                     info.Environment.Remove name |> ignore)
+
+        for name, value in plan.additionalEnvironment do
+            info.Environment[name] <- value
 
         info
 

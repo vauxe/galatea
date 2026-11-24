@@ -28,6 +28,7 @@ let private context: ToolContext =
     { session = SessionId "test"
       settings =
         { providerProfile = None
+          instructions = None
           model = ""
           effort = None
           directory = Path.GetTempPath()
@@ -142,7 +143,12 @@ let private listResult declarations =
 
 let private stdio declarations =
     mountOptions (
-        McpMountTransport.Stdio(maximum, "/bin/sh", [ "-c"; stdioScript; "mcp-fixture"; listResult declarations ])
+        McpMountTransport.Stdio(
+            maximum,
+            "/bin/sh",
+            [ "-c"; stdioScript; "mcp-fixture"; listResult declarations ],
+            Set.empty
+        )
     )
 
 let private validateTool (tool: ToolAdapter) =
@@ -153,10 +159,59 @@ let private validateTool (tool: ToolAdapter) =
     Expect.equal (tool.inlineWait "{}") (TimeSpan.FromSeconds 30.) "inline wait"
 
 let private stdioCases =
-    [ testCaseTask "MCP stdio discovers tools, reconnects after exit, and bounds server messages"
+    [ testCaseTask "MCP stdio forwards only the configured host variable names"
       <| fun () ->
           task {
-              let! result = McpToolAdapters.mount noImages (stdio [ declaration ]) CancellationToken.None
+              let passed = "GALATEA_STDIO_PASSED"
+              let hidden = "GALATEA_STDIO_HIDDEN"
+
+              let script =
+                  """test "$GALATEA_STDIO_PASSED" = "fixture value" && test -z "${GALATEA_STDIO_HIDDEN+x}" || exit 31"""
+                  + "\n"
+                  + stdioScript
+
+              let raw =
+                  JsonSerializer.Serialize
+                      {| mcp =
+                          [ {| prefix = "fixture"
+                               required = true
+                               command = "/bin/sh"
+                               args = [ "-c"; script; "fixture"; listResult [ declaration ] ]
+                               env = [ passed ] |} ] |}
+
+              let configuration = Config.parse raw |> Result.defaultWith failtest
+
+              let previous =
+                  Environment.GetEnvironmentVariable passed, Environment.GetEnvironmentVariable hidden
+
+              try
+                  Environment.SetEnvironmentVariable(passed, "fixture value")
+                  Environment.SetEnvironmentVariable(hidden, "hidden")
+
+                  let environment =
+                      ExecutionEnvironment.keepEnvironment (Config.secretEnvironment configuration)
+
+                  let! mounted =
+                      McpToolAdapters.mount environment noImages configuration.mcp.Head CancellationToken.None
+
+                  use mount = mounted |> Result.defaultWith failtest
+                  validateTool (List.exactlyOne mount.tools)
+                  do! mount.close ()
+              finally
+                  Environment.SetEnvironmentVariable(passed, fst previous)
+                  Environment.SetEnvironmentVariable(hidden, snd previous)
+          }
+
+      testCaseTask "MCP stdio discovers tools, reconnects after exit, and bounds server messages"
+      <| fun () ->
+          task {
+              let! result =
+                  McpToolAdapters.mount
+                      (ExecutionEnvironment.keepEnvironment Set.empty)
+                      noImages
+                      (stdio [ declaration ])
+                      CancellationToken.None
+
               use mount = Result.defaultWith failtest result
               let tool = List.exactlyOne mount.tools
               validateTool tool
@@ -187,7 +242,12 @@ let private stdioCases =
                   [ [ declaration; declaration ]
                     [ declaration.Replace("echo", "bad name") ]
                     [ declaration.Replace("{ \"type\": \"object\" }", "[]") ] ] do
-                  let! result = McpToolAdapters.mount noImages (stdio declarations) CancellationToken.None
+                  let! result =
+                      McpToolAdapters.mount
+                          (ExecutionEnvironment.keepEnvironment Set.empty)
+                          noImages
+                          (stdio declarations)
+                          CancellationToken.None
 
                   match result with
                   | Error _ -> ()
@@ -299,7 +359,9 @@ let private streamableHttp =
                         Expect.equal session 2 "an expired session is initialized once, on the next call"
                     }
 
-                let! mounted = McpToolAdapters.mount noImages options stop.Token
+                let! mounted =
+                    McpToolAdapters.mount (ExecutionEnvironment.keepEnvironment Set.empty) noImages options stop.Token
+
                 use mount = Result.defaultWith failtest mounted
                 let tool = List.exactlyOne mount.tools
                 validateTool tool

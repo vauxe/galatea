@@ -124,6 +124,7 @@ let tests =
                             { session = session
                               settings =
                                 { providerProfile = None
+                                  instructions = None
                                   model = ""
                                   effort = None
                                   directory = directory

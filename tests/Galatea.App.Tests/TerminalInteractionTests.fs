@@ -336,7 +336,7 @@ let private sendQuery (writer: ClientConnectionFixture) kind id (json: string) c
     }
 
 let private testSettings =
-    """{"version":"v1","effective":{"kind":"openai","model":"echo"},"saved":{"kind":"openai","model":"echo"},"model_choices":["echo","review-model"],"reasoning_choices":[]}"""
+    """{"version":"v1","saved":{"kind":"openai","model":"echo"},"model_choices":["echo","review-model"],"reasoning_choices":[]}"""
 
 let private expectRequest
     (reader: ClientConnectionFixture)
@@ -645,7 +645,8 @@ let tests =
                                                   state = SessionRunState.Idle
                                                   stepping = false
                                                   binding =
-                                                    { model = "echo"
+                                                    { provider = None
+                                                      model = "echo"
                                                       reasoning_effort = None
                                                       workdir = Path.GetTempPath()
                                                       tools = []
@@ -1081,10 +1082,10 @@ let tests =
                             let projectSettings =
                                 HostJson.serialize
                                     {| version = "project-v1"
-                                       effective = {| kind = "openai"; model = "echo" |}
                                        saved = {| kind = "openai"; model = "echo" |}
                                        project =
                                         {| workdir = directory
+                                           provider = "openai"
                                            model = "inherited-model"
                                            reasoning_effort = "high" |}
                                        model_choices = [| "echo"; "selected-model" |]
@@ -1750,9 +1751,10 @@ let tests =
                                         cancellation.Token
                                         "model defaults"
                                         (function
-                                         | Request.Settings(_, SettingsRequest.SetDefaults("v1", edits)) ->
-                                             edits = [ SettingEdit.Model(Some "review-model")
-                                                       SettingEdit.ReasoningEffort None ]
+                                         | Request.Settings(_,
+                                                            SettingsRequest.Update("v1",
+                                                                                   [ ConfigurationSection.Model(Some model) ])) ->
+                                             model.model = "review-model" && model.reasoning_effort.IsNone
                                          | _ -> false)
 
                                 do! sendQuery writer "settings" (Request.id saved) testSettings cancellation.Token
@@ -1802,7 +1804,8 @@ let tests =
                                       state = SessionRunState.Idle
                                       stepping = false
                                       binding =
-                                        { model = "review-model"
+                                        { provider = None
+                                          model = "review-model"
                                           reasoning_effort = None
                                           workdir = directory
                                           tools = []

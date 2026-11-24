@@ -47,10 +47,19 @@ module internal RequestChecks =
         check (not (isBlank value)) (path + " must be nonempty.")
         |> Result.map (fun () -> value)
 
-    let modelOptions model effort =
+    let instructions value =
+        value
+        |> traverseOption (fun text ->
+            check
+                (utf8Length text
+                 |> Option.exists (fun length -> length <= ClientLimits.maxInstructionsUtf8Bytes))
+                "$.instructions must be valid UTF-8 and at most 64 KiB.")
+
+    let modelOptions provider model effort =
         result {
-            let! _ = model |> traverseOption (nonBlank "$.model")
-            let! _ = effort |> traverseOption (nonBlank "$.reasoning_effort")
+            let! _ = provider |> traverseOption (identity "$.provider")
+            let! _ = model |> traverseOption (identity "$.model")
+            let! _ = effort |> traverseOption (identity "$.reasoning_effort")
             return ()
         }
 
@@ -370,7 +379,8 @@ module HistoryRead =
             )
 
 type BindingRequest =
-    { model: string option
+    { provider: string option
+      model: string option
       reasoning_effort: string option option
       workdir: string option
       tools: string list option
@@ -378,7 +388,8 @@ type BindingRequest =
 
 module BindingRequest =
     let empty =
-        { model = None
+        { provider = None
+          model = None
           reasoning_effort = None
           workdir = None
           tools = None
@@ -430,6 +441,7 @@ module ControlWire =
           id: string
           control: string
           session: string
+          provider: string option
           model: string option
           [<JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)>]
           reasoning_effort: JsonElement
@@ -454,12 +466,13 @@ module ControlRequest =
                     RequestChecks.optionalText "$.reasoning_effort" wire.reasoning_effort
                     |> Result.map Some
 
-            do! RequestChecks.modelOptions wire.model (Option.flatten effort)
+            do! RequestChecks.modelOptions wire.provider wire.model (Option.flatten effort)
 
             return
                 ControlRequest.Bind(
                     wire.session,
-                    { model = wire.model
+                    { provider = wire.provider
+                      model = wire.model
                       reasoning_effort = effort
                       workdir = wire.workdir
                       tools = wire.tools
@@ -538,6 +551,7 @@ module ControlRequest =
                   id = id
                   control = "bind"
                   session = session
+                  provider = change.provider
                   model = change.model
                   reasoning_effort =
                     change.reasoning_effort

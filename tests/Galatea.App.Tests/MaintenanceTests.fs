@@ -9,6 +9,7 @@ open Galatea.App.Providers
 
 let private settings: Galatea.Agent.Settings =
     { providerProfile = None
+      instructions = None
       model = "fixture"
       effort = None
       directory = "/work"

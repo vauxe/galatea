@@ -119,9 +119,12 @@ module internal CommandSuggestions =
             |> List.map (suggestion None)
 
         let modelBindActions () =
-            snapshot.conversationDefaults
-            |> Option.map _.model_choices
-            |> Option.defaultValue []
+            let provider =
+                conversation.provider
+                |> Option.orElseWith (fun () ->
+                    snapshot.conversationDefaults |> Option.bind _.saved |> Option.map _.provider)
+
+            SettingFields.modelChoicesFor provider snapshot.conversationDefaults
             |> List.truncate 12
             |> List.map (fun modelId ->
                 let active = conversation.model = Some modelId

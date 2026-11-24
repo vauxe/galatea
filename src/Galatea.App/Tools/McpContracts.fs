@@ -4,7 +4,7 @@ open System
 
 [<RequireQualifiedAccess>]
 type McpMountTransport =
-    | Stdio of maximumMessageBytes: int * command: string * arguments: string list
+    | Stdio of maximumMessageBytes: int * command: string * arguments: string list * environment: Set<string>
     | Http of maximumResponseBytes: int * url: string
 
 [<RequireQualifiedAccess>]

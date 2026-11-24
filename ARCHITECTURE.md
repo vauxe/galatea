@@ -130,7 +130,9 @@ Tools describe the action and its target. A shell command declares whether it ne
 
 `Auto` and `Ask` admit in-scope file operations and offline sandboxed shell calls by default. `Auto` sends calls outside those defaults to the classifier and falls back to the user on a block or failure. `Ask` sends them directly to the user. Project files cannot grant authority.
 
-The App snapshots model provider settings, context limits, model, reasoning effort, and permission mode when creating a new root Session. Existing Sessions keep their stored bindings unless explicitly changed. Forks and children inherit their source settings. The App also owns tool hooks and mounts the host's external services.
+The App resolves named providers and snapshots the chosen main binding and permission mode when creating a Session. Existing Sessions keep their bindings until an explicit bind. SQLite stores optional Session instructions with these settings. The instruction prefix incorporates that text independently of the message path, so both compaction and recovery preserve it. Forks and children inherit their source settings.
+
+The App owns the validated configuration snapshot. A settings write replaces one or more complete sections atomically using the file's content version. Later operations resolve the latest classifier, permission rules, shell environment settings, and hooks from that snapshot. The host mounts external services once at startup and reports pending MCP changes to clients.
 
 ## Clients
 

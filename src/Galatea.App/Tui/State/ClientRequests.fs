@@ -109,7 +109,7 @@ module internal ClientRequests =
 
     let private isDefaultSave =
         function
-        | Request.Settings(_, SettingsRequest.SetDefaults _) -> true
+        | Request.Settings(_, SettingsRequest.Update _) -> true
         | _ -> false
 
     let savingDefaults (state: ClientSnapshot) =

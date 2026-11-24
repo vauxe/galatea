@@ -9,7 +9,7 @@ See [Architecture](../ARCHITECTURE.md) for the design rationale behind these con
 | type | meaning |
 |---|---|
 | `Session` | ID, parent and root IDs, title, optional root `selector` (a client-facing name for a root Session), `head` message ID, `Settings`, recorded spend, optional budget, `closed` flag, and `createdAt`. |
-| `Settings` | An App provider profile, model, reasoning effort, working directory, selected tool names, and `PermissionMode`. |
+| `Settings` | An App provider profile, model, reasoning effort, working directory, selected tool names, optional Session instructions, and `PermissionMode`. |
 | `Message` | ID, Session ID, parent message ID, timestamp, and `MessageBody`. |
 | `MessageBody` | `Input` (source and parts), `Assistant` (one model turn), `Result` (reply to one tool call), `Summary` (compaction boundary), or `Notice` (harness notice). |
 | `Source` | `User`, `Agent` (child Session), `Task` (task notification), or `Harness` (named harness hook/function). The model sees the source. |
@@ -67,7 +67,7 @@ Recovery clears `needs_recovery` in the same transaction as its repairs. When a 
 
 `Context.build` assembles a `ModelRequest` from the instruction prefix, offered tool specs (sorted by ordinal name), and the active path from `head` back to the latest `Summary`.
 
-The host freezes the rendered instruction prefix on a Session's first request and reuses it for context estimates. Working-directory changes, full compaction, rewind, or Session close invalidate the snapshot. Once 256 snapshots are cached, inserting another evicts snapshots for Sessions without an active step.
+The host freezes the rendered instruction prefix on a Session's first request and reuses it for context estimates. Working-directory changes, full compaction, rewind, or Session close invalidate the snapshot. Session instructions are stored in SQLite independently of the message path. Microcompaction preserves the prefix. Full compaction and host recovery rebuild it using the same stored text. Once 256 snapshots are cached, inserting another evicts snapshots for Sessions without an active step.
 
 ### Microcompaction
 
@@ -161,13 +161,13 @@ In-scope reads include the workspace, Session storage, and workspace memory. Wor
 
 Asked calls record the reviewed working directory in `WaitingForPermission` and publish `Event.PermissionRequested`. Approval requires that directory to match. The resumed turn receives the settled outcome as the original call's result.
 
-In `Auto` mode, the classifier reviews the working directory, recent user requests, and the proposed action, including whether a command can use the network. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
+In `Auto` mode, App resolves the configured classifier binding for each review, falling back to the Session model. The classifier reviews the working directory, recent user requests, and the proposed action, including whether a command can use the network. It reviews risks such as local data disclosure and irreversible external writes. Commands or serialized arguments above 4,096 UTF-16 code units ask the user directly. The host also asks on a block, invalid verdict, exception, or 30-second deadline. Classifier usage charges Session spend.
 
 For "always allow" answers, `Permissions.suggest` generates an absolute path rule (`tool(//path)`), one rule per command part, or the bare tool name. It suggests nothing for ineligible commands or targets containing `*`.
 
 ## Delegation
 
-`agent` spawns a child Session with the prompt as its first input. Children receive the selected intersection of the parent’s tool names and the read-only tool set. That set includes `read`, offline read-only `shell`, installed Skill instructions, and built-in coordination. Children inherit the parent’s model settings and permission mode. Children receive `agent` only below depth 3.
+`agent` spawns a child Session with the prompt as its first input. Children receive the selected intersection of the parent’s tool names and the read-only tool set. That set includes `read`, offline read-only `shell`, installed Skill instructions, and built-in coordination. Children inherit the parent’s model settings, Session instructions, and permission mode. Children receive `agent` only below depth 3.
 
 The child runs in the background. When its initial loop finishes, its final assistant text completes the spawning `agent` task, and the parent receives `Input(Task taskId, …)` (prefixed with the child Session ID). Follow-up completions after that task has settled—such as replies to `agent_send` or completions after a host restart—arrive as `Input(Agent child, …)`.
 

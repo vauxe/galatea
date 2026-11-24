@@ -53,16 +53,6 @@ let private refresh snapshot state =
     (ClientTransition.update) (ClientEvent.Received(Notification.Settings(id, snapshot))) pending
     |> fst
 
-let private handle root effective (request: JsonElement) =
-    try
-        JsonFixture.withRequestHead "settings" [] request
-        |> SettingsRequest.decode
-        |> Result.bind (fun request ->
-            SettingsFixtures.handle root effective request
-            |> Result.map HostJson.serializeToElement)
-    with failure ->
-        Error failure.Message
-
 let private temporary action =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-client-settings-" + Guid.NewGuid().ToString("N"))
@@ -77,239 +67,156 @@ let private temporary action =
 let private integrationTests =
     testList
         "integration"
-        [ testCase "validated default edit is atomic and versioned"
+        [ testCase "full settings updates are atomic, versioned, and only MCP requires restart"
           <| fun () ->
               temporary (fun root ->
-                  let path = Path.Combine(root, "config.json")
-
-                  File.WriteAllText(path, """{"model":{"kind":"openai","model":"first","key_env":"TEST_API_KEY"}}""")
-
-                  let effective = Config.load root |> ok
-
-                  let shown = handle root effective (request """{"operation":"get"}""") |> ok
-
-                  let previous = shown.GetProperty("version").GetString()
-
-                  Expect.equal
-                      previous
-                      "ac4784cf2d29966ae65d36a5a7a6f34d1084c51eadba5c17abe2214d62a9a179"
-                      "configuration version remains compatible with existing clients"
-
-                  Expect.equal
-                      (shown.GetProperty("saved").GetProperty("key_env").GetString())
-                      "TEST_API_KEY"
-                      "only credential name shown"
-
-                  let edit =
-                      JsonSerializer.Serialize
-                          {| operation = "set_defaults"
-                             expected_version = previous
-                             values = {| model = "second" |} |}
-
-                  let updated = handle root effective (request edit) |> ok
-
-                  Expect.isFalse
-                      (updated.GetProperty("restart_required").GetBoolean())
-                      "new defaults take effect without restarting the host"
-
-                  Expect.equal (updated.GetProperty("saved").GetProperty("model").GetString()) "second" "saved value"
-
-                  Expect.equal
-                      (updated.GetProperty("effective").GetProperty("model").GetString())
-                      "first"
-                      "effective value"
-
-                  Expect.equal ((Config.load root |> ok).model.Value.model) "second" "valid config on disk"
-                  Expect.isError (handle root effective (request edit)) "stale version rejected"
-                  Expect.equal ((Config.load root |> ok).model.Value.model) "second" "stale write left file unchanged")
-          testCase "an unconfigured host requires selecting a provider before model edits"
-          <| fun () ->
-              temporary (fun root ->
-                  let effective = Config.parse "{}" |> ok
                   let path = Path.Combine(root, "config.json")
                   File.WriteAllText(path, "{}")
+                  let state = ClientSettings.State(root, Config.load root |> ok)
 
-                  let before = ClientSettings.get root effective None |> ok
-                  Expect.isNone before.saved "no persisted provider"
-                  Expect.isNone before.effective "no running provider"
+                  let get () = state.Get None |> ok
+                  let before = get ()
 
-                  Expect.equal
-                      (ClientSettings.setDefaults root effective before.version [ SettingEdit.MaxTokens(Some 4096L) ])
-                      (Error "Choose a provider kind first.")
-                      "other fields require a provider"
+                  let update version values =
+                      let wire =
+                          """{"kind":"settings","id":"u","operation":"update","expected_version":"""
+                          + JsonSerializer.Serialize version
+                          + ""","values":"""
+                          + values
+                          + "}"
 
-                  Expect.equal (File.ReadAllText path) "{}" "refused edits leave the file alone")
-          testCase "saving a model default refuses a malformed model section"
+                      match Protocol.decode ClientLimits.maxObjectUtf8Bytes wire with
+                      | Ok(Request.Settings(_, SettingsRequest.Update(expected, sections))) ->
+                          state.Update(expected, sections)
+                      | Ok _ -> failtest "expected settings update"
+                      | Error problem -> Error problem.text
+
+                  let live =
+                      """{"providers":{"a":{"kind":"openai","key_env":"KEY_A"},"b":{"kind":"anthropic","key_env":"KEY_B"}},
+                          "model":{"provider":"a","model":"main"},"classifier_model":{"provider":"b","model":"review","max_tokens":1024},
+                          "permissions":{"mode":"ask","deny":["shell(excluded)"]},"shell":{"pass_env":["TASK_SETTING"]},
+                          "hooks":{"stop":[{"command":"true"}]}}"""
+
+                  let configured = update before.version live |> ok
+                  Expect.isFalse configured.restart_required "live sections apply together"
+                  Expect.equal (get ()) configured "read returns the complete written config and metadata"
+                  Expect.equal configured.config.providers.Value["b"].key_env (Some "KEY_B") "credential reference"
+                  Expect.contains configured.provider_models["a"] "main" "main choice tagged with provider"
+                  Expect.contains configured.provider_models["b"] "review" "classifier choice tagged with provider"
+                  Expect.equal state.Current.classifierModel.Value.provider "b" "classifier uses named provider"
+                  Expect.equal state.Current.permissions.mode Galatea.Agent.PermissionMode.Ask "permission snapshot"
+                  Expect.equal state.Current.passEnvironment (set [ "TASK_SETTING" ]) "shell snapshot"
+                  Expect.equal state.Current.hooks.stop.Head.command "true" "hook snapshot"
+
+                  let original = File.ReadAllText path
+                  Expect.isError (update before.version live) "stale version is refused"
+
+                  for invalid in
+                      [ """{"providers":{"a":{"kind":"openai","api_key":"secret"}}}"""
+                        """{"providers":{"a":{"kind":"openai","key_env":"invalid name"}}}"""
+                        """{"providers":null,"shell":{"pass_env":["OTHER"]}}"""
+                        """{"model":{"provider":"a","model":"main","context_window":10}}"""
+                        """{"shell":{"pass_env":["A","A"]}}"""
+                        """{"shell":{"pass_env":{"VAR":"secret"}}}"""
+                        """{"mcp":[{"prefix":"bad","url":"https://example.test","env":["X"]}]}""" ] do
+                      Expect.isError (update configured.version invalid) invalid
+                      Expect.equal (File.ReadAllText path) original "rejected update preserves file bytes"
+                      Expect.equal state.Current.document configured.config "rejected update preserves live snapshot"
+
+                  let added =
+                      update
+                          configured.version
+                          """{"mcp":[{"prefix":"fixture","command":"/bin/true","env":["TASK_SETTING"]}]}"""
+                      |> ok
+
+                  Expect.isTrue added.restart_required "stdio mount changes require a restart"
+                  Expect.equal added.config.mcp.Value.Head.env (Some [ "TASK_SETTING" ]) "stdio env visible"
+                  Expect.equal added.config.hooks configured.config.hooks "omitted sections are retained"
+                  let removed = update added.version """{"mcp":null,"classifier_model":null}""" |> ok
+                  Expect.isFalse removed.restart_required "reverting to the running mount list clears the flag"
+                  Expect.isNone state.Current.classifierModel "null clears classifier"
+                  Expect.equal removed.config.model configured.config.model "main binding remains")
+
+          testCaseTask "two clients with one version cannot both replace configuration"
+          <| fun () ->
+              task {
+                  let directory = Directory.CreateTempSubdirectory("galatea-settings-race-")
+                  use start = new ManualResetEventSlim()
+
+                  try
+                      File.WriteAllText(Config.configurationPath directory.FullName, "{}")
+
+                      let state =
+                          ClientSettings.State(directory.FullName, Config.load directory.FullName |> ok)
+
+                      let before = state.Get None |> ok
+
+                      let update name =
+                          System.Threading.Tasks.Task.Run(fun () ->
+                              start.Wait()
+
+                              state.Update(
+                                  before.version,
+                                  [ ConfigurationSection.Shell(Some { pass_env = Some [ name ] }) ]
+                              ))
+
+                      let first, second = update "FIRST", update "SECOND"
+                      start.Set()
+                      let! results = System.Threading.Tasks.Task.WhenAll(first, second)
+                      let winner = results |> Array.choose Result.toOption |> Array.exactlyOne
+                      Expect.equal (state.Get None |> ok) winner "file and receipt agree"
+                      Expect.equal state.Current.document winner.config "live configuration agrees with the winner"
+                  finally
+                      directory.Delete true
+              }
+
+          testCase "update refuses a malformed file and preserves its bytes"
           <| fun () ->
               temporary (fun root ->
-                  let effective = Config.parse """{}""" |> ok
                   let path = Path.Combine(root, "config.json")
                   let original = """{"model":[]}"""
                   File.WriteAllText(path, original)
+                  let state = ClientSettings.State(root, Config.parse "{}" |> ok)
+                  let response = state.Update("v", [ ConfigurationSection.Model None ])
+                  Expect.isError response "the malformed file cannot be changed by an optimistic update"
+                  Expect.equal (File.ReadAllText path) original "original bytes")
 
-                  let result =
-                      ClientSettings.setDefaults root effective "" [ SettingEdit.MaxTokens(Some 4096L) ]
-
-                  Expect.equal
-                      result
-                      (Error "$.model has the wrong value type")
-                      "invalid model is refused at read time"
-
-                  Expect.equal (File.ReadAllText path) original "the malformed file is preserved")
-          testCase "invalid provider and raw credential fields do not replace configuration"
-          <| fun () ->
-              temporary (fun root ->
-                  let path = Path.Combine(root, "config.json")
-
-                  let original =
-                      """{"model":{"kind":"openai","model":"first","key_env":"TEST_API_KEY"}}"""
-
-                  File.WriteAllText(path, original)
-                  let effective = Config.load root |> ok
-
-                  let shown = handle root effective (request """{"operation":"get"}""") |> ok
-
-                  let version = shown.GetProperty("version").GetString()
-
-                  let edit field valueJson =
-                      "{\"operation\":\"set_defaults\",\"expected_version\":\""
-                      + version
-                      + "\",\"values\":{\""
-                      + field
-                      + "\":"
-                      + valueJson
-                      + "}}"
-                      |> request
-                      |> handle root effective
-
-                  Expect.isError (edit "key_env" "\"raw value with spaces\"") "credential must be an environment name"
-                  Expect.isError (edit "api_key" "\"secret\"") "raw credential field refused"
-                  Expect.isError (edit "context_window" "-1") "invalid model limit refused"
-                  Expect.equal (File.ReadAllText path) original "failed edits preserve original bytes")
-          testCase "initial provider configuration applies related fields together"
-          <| fun () ->
-              temporary (fun root ->
-                  File.WriteAllText(Path.Combine(root, "config.json"), """{}""")
-                  let effective = Config.load root |> ok
-
-                  let shown = handle root effective (request """{"operation":"get"}""") |> ok
-
-                  let version = shown.GetProperty("version").GetString()
-
-                  let change =
-                      JsonSerializer.Serialize
-                          {| operation = "set_defaults"
-                             expected_version = version
-                             values =
-                              {| kind = "openai"
-                                 model = "chosen-model"
-                                 key_env = "MY_API_KEY" |} |}
-
-                  let updated = handle root effective (request change) |> ok
-
-                  Expect.equal
-                      (updated.GetProperty("saved").GetProperty("kind").GetString())
-                      "openai"
-                      "provider selected"
-
-                  Expect.equal
-                      ((Config.load root |> ok).model.Value.keyEnvironment)
-                      (Some "MY_API_KEY")
-                      "credential source saved"
-
-                  Expect.isFalse
-                      (updated.GetProperty("restart_required").GetBoolean())
-                      "new Sessions use the saved provider")
-          testCase "each provider kind configures an empty host in one edit and can be cleared"
-          <| fun () ->
-              temporary (fun root ->
-                  let path = Path.Combine(root, "config.json")
-
-                  for kind, model, keyEnvironment in
-                      [ ProviderKind.Anthropic, "claude-sonnet-4-6", Some "ANTHROPIC_API_KEY"
-                        ProviderKind.OpenAi, "gpt-5.4", Some "OPENAI_API_KEY"
-                        ProviderKind.OpenAiCompat, "gpt-4o-mini", Some "OPENAI_API_KEY"
-                        ProviderKind.ChatGpt, "gpt-5.4", None ] do
-                      File.WriteAllText(path, "{}")
-                      let effective = Config.load root |> ok
-                      let before = ClientSettings.get root effective None |> ok
-
-                      let saved =
-                          ClientSettings.setDefaults root effective before.version [ SettingEdit.Kind(Some kind) ]
-                          |> ok
-
-                      let provider = saved.saved |> Option.get
-                      Expect.equal provider.kind kind "provider kind"
-                      Expect.equal provider.model model "default model"
-                      Expect.equal provider.key_env keyEnvironment "default API key environment"
-                      Expect.equal provider.auth_file.IsSome (kind = ProviderKind.ChatGpt) "subscription credentials"
-                      Expect.isNone saved.effective "the host startup snapshot remains empty"
-                      Expect.isFalse saved.restart_required "the provider takes effect for new Sessions"
-
-                      let cleared =
-                          ClientSettings.setDefaults
-                              root
-                              effective
-                              saved.version
-                              [ SettingEdit.Kind None; SettingEdit.Model None ]
-                          |> ok
-
-                      Expect.isNone cleared.saved "the provider can be cleared"
-                      Expect.equal (File.ReadAllText path) "{}" "model object removed")
-          testCase "changing provider normalizes incompatible fields and honors explicit edits"
+          testCase "presets and named definitions use atomic updates"
           <| fun () ->
               temporary (fun root ->
                   let path = Path.Combine(root, "config.json")
 
                   File.WriteAllText(
                       path,
-                      """{"model":{"kind":"openai","model":"keep","base_url":"https://example.test","key_env":"CUSTOM_KEY"}}"""
+                      """{"providers":{"gateway":{"kind":"openai-compat","base_url":"https://example.test","key_env":"GATEWAY_KEY"}},"model":{"provider":"gateway","model":"existing"}}"""
                   )
 
-                  let effective = Config.load root |> ok
-                  let before = ClientSettings.get root effective None |> ok
+                  let state = ClientSettings.State(root, Config.load root |> ok)
+                  let before = state.Get None |> ok
 
-                  let save (previous: SettingsSnapshot) edits =
-                      ClientSettings.setDefaults root effective previous.version edits
+                  let switch before name =
+                      match SettingsFixtures.update before [ SettingEdit.Provider(Some name) ] with
+                      | SettingsRequest.Update(expected, sections) -> state.Update(expected, sections) |> ok
+                      | _ -> failtest "expected update"
 
-                  let chatgpt = save before [ SettingEdit.Kind(Some ProviderKind.ChatGpt) ] |> ok
-                  let subscription = chatgpt.saved.Value
-                  Expect.equal subscription.model "keep" "an existing model is kept"
-                  Expect.equal subscription.base_url "https://api.openai.com/v1" "subscription resource"
-                  Expect.isNone subscription.key_env "key auth removed"
+                  let chatgpt = switch before "chatgpt"
+                  Expect.equal chatgpt.saved.Value.provider "chatgpt" "preset selected"
+                  Expect.isSome chatgpt.saved.Value.auth_file "uses the OAuth credential reference"
 
-                  Expect.isError
-                      (save
-                          chatgpt
-                          [ SettingEdit.Kind(Some ProviderKind.ChatGpt)
-                            SettingEdit.BaseUrl(Some "https://example.test") ])
-                      "explicit incompatible endpoint is validated"
+                  Expect.equal
+                      chatgpt.config.providers.Value["gateway"]
+                      before.config.providers.Value["gateway"]
+                      "custom endpoint and key name retained"
 
-                  let anthropic =
-                      save
-                          chatgpt
-                          [ SettingEdit.Kind(Some ProviderKind.Anthropic)
-                            SettingEdit.KeyEnvironment(Some "CUSTOM_ANTHROPIC") ]
-                      |> ok
-
-                  Expect.equal anthropic.saved.Value.key_env (Some "CUSTOM_ANTHROPIC") "explicit credential name"
-                  Expect.isNone anthropic.saved.Value.auth_file "subscription auth removed"
-                  Expect.equal anthropic.saved.Value.base_url "https://api.anthropic.com" "Messages endpoint"
-
-                  let compat =
-                      save
-                          anthropic
-                          [ SettingEdit.Kind(Some ProviderKind.OpenAiCompat)
-                            SettingEdit.Model(Some "compatible") ]
-                      |> ok
-
-                  Expect.equal compat.saved.Value.model "compatible" "explicit model wins")
+                  let gateway = switch chatgpt "gateway"
+                  Expect.equal gateway.saved.Value.base_url "https://example.test" "existing named endpoint reused"
+                  Expect.equal gateway.saved.Value.key_env (Some "GATEWAY_KEY") "existing credential reference reused")
           testCase "a refreshed panel keeps the edit's original version until the user retries a refusal"
           <| fun () ->
               temporary (fun root ->
                   File.WriteAllText(
                       Path.Combine(root, "config.json"),
-                      """{"model":{"kind":"openai","model":"first","key_env":"TEST_API_KEY"}}"""
+                      """{"providers":{"openai":{"kind":"openai","key_env":"TEST_API_KEY"}},"model":{"provider":"openai","model":"first"}}"""
                   )
 
                   let effective = Config.load root |> ok
@@ -332,7 +239,7 @@ let private integrationTests =
                   SettingsFixtures.handle
                       root
                       effective
-                      (SettingsRequest.SetDefaults(first.version, [ SettingEdit.Model(Some "other-client") ]))
+                      (SettingsFixtures.update first [ SettingEdit.Model(Some "other-client") ])
                   |> ok
                   |> ignore
 
@@ -343,7 +250,14 @@ let private integrationTests =
 
                   Expect.equal
                       stale
-                      (SettingsRequest.SetDefaults(first.version, [ SettingEdit.Model(Some editor.Text) ]))
+                      (SettingsRequest.Update(
+                          first.version,
+                          [ ConfigurationSection.Model(
+                                Some
+                                    { latest.config.model.Value with
+                                        model = editor.Text }
+                            ) ]
+                      ))
                       "the background read cannot change the edit's expected version"
 
                   let reason =
@@ -379,7 +293,7 @@ let private integrationTests =
 
                   Expect.equal
                       current
-                      (SettingsRequest.SetDefaults(latest.version, [ SettingEdit.Model(Some editor.Text) ]))
+                      (SettingsFixtures.update latest [ SettingEdit.Model(Some editor.Text) ])
                       "explicit retry uses the refreshed version"
 
                   let confirmed =
@@ -393,7 +307,7 @@ let private integrationTests =
               temporary (fun root ->
                   File.WriteAllText(
                       Path.Combine(root, "config.json"),
-                      """{"model":{"kind":"openai","model":"first","key_env":"TEST_API_KEY"}}"""
+                      """{"providers":{"openai":{"kind":"openai","key_env":"TEST_API_KEY"}},"model":{"provider":"openai","model":"first"}}"""
                   )
 
                   let effective = Config.load root |> ok
@@ -429,7 +343,7 @@ let private integrationTests =
 
                   Expect.equal
                       accepted.panel.Value.notice
-                      (Some "Saved · applies to new Sessions")
+                      (Some "Configuration saved")
                       "the successful receipt stays visible")
           testCase "saved configuration reaches returning editors despite an overlapping failed refresh"
           <| fun () ->
@@ -437,7 +351,7 @@ let private integrationTests =
                   temporary (fun root ->
                       File.WriteAllText(
                           Path.Combine(root, "config.json"),
-                          """{"model":{"kind":"openai","model":"first","key_env":"TEST_API_KEY"}}"""
+                          """{"providers":{"openai":{"kind":"openai","key_env":"TEST_API_KEY"}},"model":{"provider":"openai","model":"first"}}"""
                       )
 
                       let effective = Config.load root |> ok
@@ -512,7 +426,7 @@ let private integrationTests =
 
                       Expect.equal
                           returned.panel.Value.notice
-                          (Some "Saved · applies to new Sessions")
+                          (Some "Configuration saved")
                           "confirmation survives refresh and navigation") ]
 
 let private filter text =
@@ -561,7 +475,7 @@ let private activateRow label (state: ClientSnapshot) =
     spec.OnActivate index
     result
 
-let private configurationTab provider =
+let private configurationTab (provider: ProviderKind option) =
     let directory = Path.GetFullPath(Path.GetTempPath())
     let path = Path.Combine(directory, "inspector.pmx")
 
@@ -572,17 +486,39 @@ let private configurationTab provider =
     let openTab, effects = act (ClientAction.OpenPanel PanelKind.Settings) initial
     let id, get = sent effects
     Expect.equal get (SettingsRequest.Get None) "Config loads the current version of Global settings"
-    let defaults = SettingsFixtures.defaults
 
-    receive
-        id
-        { defaults with
-            saved =
-                provider
-                |> Option.map (fun kind ->
-                    { defaults.saved.Value with
-                        kind = kind }) }
-        openTab
+    let defaults =
+        match provider with
+        | None -> SettingsFixtures.unconfigured
+        | Some kind ->
+            let defaults = SettingsFixtures.defaults
+
+            let model =
+                { defaults.config.model.Value with
+                    provider = kind.key }
+
+            let definition =
+                { kind = kind.key
+                  base_url = None
+                  key_env =
+                    if kind = ProviderKind.ChatGpt then
+                        None
+                    else
+                        Some "TEST_KEY"
+                  auth_file = None }
+
+            { defaults with
+                config =
+                    { defaults.config with
+                        providers = Some(Map.ofList [ kind.key, definition ])
+                        model = Some model }
+                saved =
+                    Some
+                        { defaults.saved.Value with
+                            provider = kind.key
+                            kind = kind } }
+
+    receive id defaults openTab
 
 let private unitTests =
     testList
@@ -660,10 +596,9 @@ let private unitTests =
                   if loaded && connected then
                       Expect.equal
                           (sent effects |> snd)
-                          (SettingsRequest.SetDefaults(
-                              SettingsFixtures.defaults.version,
-                              [ SettingEdit.Model(Some "custom"); SettingEdit.ReasoningEffort(Some "low") ]
-                          ))
+                          (SettingsFixtures.update
+                              SettingsFixtures.defaults
+                              [ SettingEdit.Model(Some "custom"); SettingEdit.ReasoningEffort(Some "low") ])
                           "Enter also saves both defaults with the loaded version"
                   else
                       Expect.isEmpty effects "without a connection or version, the change is local"
@@ -756,7 +691,7 @@ let private unitTests =
                                   let down = "\u001b[B"
                                   let up = "\u001b[A"
                                   let lastSession = PanelField.Session SettingField.Tools
-                                  let provider = PanelField.Default SettingField.Kind
+                                  let provider = PanelField.Default SettingField.Provider
                                   let display = PanelField.Avatar AvatarSettingField.Display
 
                                   device.Push(click + down + down)
@@ -887,11 +822,51 @@ let private unitTests =
 
               Expect.equal
                   (sent settings |> snd)
-                  (SettingsRequest.SetDefaults(
-                      SettingsFixtures.defaults.version,
-                      [ SettingEdit.Kind(Some ProviderKind.Anthropic) ]
-                  ))
+                  (SettingsFixtures.update SettingsFixtures.unconfigured [ SettingEdit.Provider(Some "anthropic") ])
                   "the first provider choice configures Anthropic"
+
+          testCase "the draft provider row chooses a named provider and sends it on creation"
+          <| fun () ->
+              let defaults = SettingsFixtures.defaults
+
+              let gateway =
+                  { defaults.config.providers.Value["openai"] with
+                      kind = "openai-compat"
+                      key_env = Some "GATEWAY_KEY" }
+
+              let snapshot =
+                  { defaults with
+                      config =
+                          { defaults.config with
+                              providers = Some(defaults.config.providers.Value.Add("gateway", gateway)) }
+                      provider_models = Map.ofList [ "openai", [ "echo" ]; "gateway", [ "gateway-model" ] ] }
+
+              let loaded = ClientState.create (Path.GetTempPath()) "main" |> refresh snapshot
+
+              let selected, effects =
+                  act (ClientAction.StepSetting(PanelField.Session SettingField.Provider, 1)) loaded
+
+              Expect.isEmpty effects "draft selection remains local"
+              let view = ClientState.conversation selected
+
+              Expect.equal
+                  (view.provider, view.model)
+                  (Some "gateway", Some "gateway-model")
+                  "provider and its model move together"
+
+              let _, effects =
+                  ClientDrafts.beginMessage selected.selected "created" "hello" MessageOrigin.Composer selected
+
+              let message =
+                  effects
+                  |> List.pick (function
+                      | ClientEffect.Send(Request.Message message) -> Some message
+                      | _ -> None)
+
+              Expect.equal
+                  (Message.provider message, Message.model message)
+                  (Some "gateway", Some "gateway-model")
+                  "admission carries the explicit selections"
 
           testCase "Config steps, edits, and browses filtered rows by their owning scope"
           <| fun () ->
@@ -923,17 +898,14 @@ let private unitTests =
               Expect.isEmpty effects "draft Session effort is local"
               Expect.equal (ClientState.conversation stepped).effort (Some "low") "the Session preset applies"
 
-              let provider = PanelField.Default SettingField.Kind
+              let provider = PanelField.Default SettingField.Provider
 
               let _, effects =
                   act (ClientAction.StepSetting(provider, 1)) (filter "provider" state)
 
               Expect.equal
                   (sent effects |> snd)
-                  (SettingsRequest.SetDefaults(
-                      SettingsFixtures.defaults.version,
-                      [ SettingEdit.Kind(Some ProviderKind.Anthropic) ]
-                  ))
+                  (SettingsFixtures.update (panelSettings state).Value [ SettingEdit.Provider(Some "anthropic") ])
                   "a Global preset uses the same versioned save route"
 
               let editAndSubmit query label field value =
@@ -957,10 +929,7 @@ let private unitTests =
 
               Expect.equal
                   request
-                  (SettingsRequest.SetDefaults(
-                      SettingsFixtures.defaults.version,
-                      [ SettingEdit.Model(Some "new-default") ]
-                  ))
+                  (SettingsFixtures.update (panelSettings state).Value [ SettingEdit.Model(Some "new-default") ])
                   "a global inline save uses the active tab's version"
 
               let refused, _ =
@@ -1058,12 +1027,10 @@ let private unitTests =
           <| fun () ->
               let requests =
                   [ SettingsRequest.Get(Some "/project")
-                    SettingsRequest.SetDefaults(
-                        "version",
-                        [ SettingEdit.Model(Some "next")
-                          SettingEdit.ReasoningEffort None
-                          SettingEdit.MaxTokens(Some 512L) ]
-                    )
+                    SettingsFixtures.update
+                        { SettingsFixtures.defaults with
+                            version = "version" }
+                        [ SettingEdit.Model(Some "next"); SettingEdit.MaxTokens(Some 512L) ]
                     SettingsRequest.Capabilities
                         { session_id = "session"
                           query = "files"
@@ -1087,7 +1054,7 @@ let private unitTests =
 
           testCase "settings decoding rejects omitted and malformed response fields"
           <| fun () ->
-              let original = JsonSerializer.Serialize SettingsFixtures.defaults
+              let original = HostJson.serialize SettingsFixtures.defaults
 
               let remove parent name =
                   let node = JsonNode.Parse original |> Option.ofObj |> Option.get
@@ -1103,23 +1070,14 @@ let private unitTests =
 
               for name in
                   [ "version"
-                    "saved"
-                    "effective"
-                    "project"
+                    "config"
+                    "provider_models"
                     "model_choices"
                     "reasoning_choices"
                     "restart_required" ] do
                   Expect.isError (HostJson.decode<SettingsSnapshot> (remove "" name)) (name + " is required")
 
-              for name in
-                  [ "kind"
-                    "model"
-                    "base_url"
-                    "key_env"
-                    "auth_file"
-                    "context_window"
-                    "max_tokens"
-                    "reasoning_effort" ] do
+              for name in [ "provider"; "kind"; "model"; "base_url"; "context_window"; "max_tokens" ] do
                   Expect.isError
                       (HostJson.decode<SettingsSnapshot> (remove "saved" name))
                       (name + " cannot silently default")
@@ -1138,10 +1096,10 @@ let private unitTests =
           <| fun () ->
               for body in
                   [ """{"operation":"get","values":{"model":"bad"}}"""
-                    """{"operation":"set_defaults","expected_version":"v","workdir":"/project","values":{"model":"x"}}"""
-                    """{"operation":"set_defaults","expected_version":"v","values":{"max_tokens":"100"}}"""
-                    """{"operation":"set_defaults","expected_version":"v","values":{"model":"x","model":"y"}}"""
-                    """{"operation":"set_defaults","expected_version":"v","values":{"api_key":"secret"}}"""
+                    """{"operation":"update","expected_version":"v","workdir":"/project","values":{"model":"x"}}"""
+                    """{"operation":"update","expected_version":"v","values":{"max_tokens":"100"}}"""
+                    """{"operation":"update","expected_version":"v","values":{"model":"x","model":"y"}}"""
+                    """{"operation":"update","expected_version":"v","values":{"api_key":"secret"}}"""
                     """{"operation":"capabilities","session_id":"s","page_size":0}""" ] do
                   let wire = "{\"kind\":\"settings\",\"id\":\"r\"," + body.Substring(1)
                   Expect.isError (Protocol.decode 65536 wire) "unsupported fields or value types are refused"
@@ -1182,6 +1140,12 @@ let private unitTests =
 
               let configured =
                   { settings with
+                      config =
+                          { settings.config with
+                              model =
+                                  Some
+                                      { settings.config.model.Value with
+                                          reasoning_effort = Some "high" } }
                       saved =
                           Some
                               { settings.saved.Value with
@@ -1194,14 +1158,15 @@ let private unitTests =
 
               Expect.equal
                   (snd (sent effects))
-                  (SettingsRequest.SetDefaults(settings.version, [ SettingEdit.ReasoningEffort None ]))
+                  (SettingsFixtures.update configured [ SettingEdit.ReasoningEffort None ])
                   "a blank optional field explicitly clears that field"
 
               let _, effects =
-                  act (ClientAction.StepSetting(PanelField.Default SettingField.Kind, 1)) loaded
+                  act (ClientAction.StepSetting(PanelField.Default SettingField.Provider, 1)) loaded
 
               match snd (sent effects) with
-              | SettingsRequest.SetDefaults(version, [ SettingEdit.Kind(Some _) ]) ->
+              | SettingsRequest.Update(version,
+                                       [ ConfigurationSection.Model(Some _); ConfigurationSection.Providers(Some _) ]) ->
                   Expect.equal version settings.version "Left and Right use the displayed version"
               | request -> failtestf "Expected one provider edit, got %A" request
 
@@ -1300,7 +1265,7 @@ let private unitTests =
 
               Expect.equal
                   request
-                  (SettingsRequest.SetDefaults("v2", [ SettingEdit.Model(Some "edited") ]))
+                  (SettingsFixtures.update latest [ SettingEdit.Model(Some "edited") ])
                   "submit the displayed version"
 
               let saved = receive id { latest with version = "v3" } saving
@@ -1588,7 +1553,7 @@ let private unitTests =
 
                   Expect.equal
                       (snd (sent effects))
-                      (SettingsRequest.SetDefaults(settings.version, [ SettingEdit.Model(Some "second") ]))
+                      (SettingsFixtures.update settings [ SettingEdit.Model(Some "second") ])
                       "either result releases the write and the second edit keeps its original version"
 
           testCase "disconnect releases a write and ignores its late receipt"
@@ -1609,7 +1574,7 @@ let private unitTests =
               Expect.isFalse
                   (effects
                    |> List.exists (function
-                       | ClientEffect.Send(Request.Settings(_, SettingsRequest.SetDefaults _)) -> true
+                       | ClientEffect.Send(Request.Settings(_, SettingsRequest.Update _)) -> true
                        | _ -> false))
                   "reconnect does not repeat a write"
 

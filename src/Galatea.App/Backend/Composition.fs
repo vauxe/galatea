@@ -23,7 +23,7 @@ type internal Services =
     }
 
 /// Builds services from configuration. The backend receives this as a function, so tests inject fakes.
-type internal ServiceFactory = string -> HostConfiguration -> CancellationToken -> Task<Result<Services, string>>
+type internal ServiceFactory = string -> ClientSettings.State -> CancellationToken -> Task<Result<Services, string>>
 
 /// The composition root: configuration in, provider adapter and tool set out.
 module internal Composition =
@@ -76,24 +76,25 @@ module internal Composition =
                 ) }
 
     let services: ServiceFactory =
-        fun directory config cancellation ->
-            let initialSecrets = Config.secretEnvironment config
+        fun directory settings cancellation ->
+            let startup = settings.Current
+            let initialSecrets = Config.secretEnvironment startup
             let registrations = RegistrationSources ChatGptAuth.createSource
 
-            let excludedEnvironment settings =
-                let current =
-                    Config.load directory
-                    |> Result.map Config.secretEnvironment
-                    |> Result.defaultValue Set.empty
+            let secretEnvironment config =
+                Set.union initialSecrets (Config.secretEnvironment config)
+
+            let shellEnvironment binding =
+                let config = settings.Current
 
                 let profile =
-                    Config.sessionModel settings
+                    Config.sessionModel binding
                     |> Option.bind _.keyEnvironment
                     |> Option.map (fun name -> name.ToUpperInvariant())
                     |> Option.toList
                     |> Set.ofList
 
-                Set.unionMany [ initialSecrets; current; profile ]
+                Set.union (secretEnvironment config) profile, config.passEnvironment
 
 
             task {
@@ -102,12 +103,15 @@ module internal Composition =
                 | Ok shell ->
                     let options =
                         { shell = shell
-                          shellExcludedEnvironment = excludedEnvironment
+                          shellEnvironment = shellEnvironment
+                          mcpEnvironment =
+                            fun passed ->
+                                ExecutionEnvironment.keepEnvironment (secretEnvironment settings.Current) passed
                           fileRead = readFile
                           prepareImage =
                             ImagePreparation.tryPrepareHigh
                             >> Result.map (fun image -> image.mediaType, image.bytes)
-                          mcp = config.mcp
+                          mcp = startup.mcp
                           skillDirectories = [ Path.Combine(directory, "skills") ] }
 
                     let! toolSet = ToolSet.create options cancellation
@@ -122,9 +126,20 @@ module internal Composition =
                                 | None -> unconfigured settings
 
                             { model = model
-                              tools = List.map (HookRunner.decorate config.hooks) toolSet.tools
+                              tools =
+                                toolSet.tools
+                                |> List.map (fun adapter ->
+                                    { adapter with
+                                        run =
+                                            fun context arguments cancellation ->
+                                                (HookRunner.decorate settings.Current.hooks adapter).run
+                                                    context
+                                                    arguments
+                                                    cancellation })
                               childTools = toolSet.childTools
-                              stop = HookRunner.stop config.hooks
+                              stop =
+                                fun session text cancellation ->
+                                    HookRunner.stop settings.Current.hooks session text cancellation
                               onSessionCleared = toolSet.onSessionCleared
                               notices = toolSet.notices
                               close = toolSet.close })

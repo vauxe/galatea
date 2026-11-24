@@ -11,7 +11,8 @@ open Galatea.App.Common
 type internal ToolSetOptions =
     {
         shell: Sandbox
-        shellExcludedEnvironment: Settings -> Set<string>
+        shellEnvironment: Settings -> Set<string> * Set<string>
+        mcpEnvironment: Set<string> -> string -> bool
         /// The `read` adapter with the host's image support.
         fileRead: FileTracker -> ToolAdapter
         prepareImage: byte array -> Result<string * byte array, string>
@@ -48,7 +49,7 @@ module internal ToolSet =
             }
             :> Task
 
-    let private mountAll prepareImage (options: McpMountOptions list) (cancellation: CancellationToken) =
+    let private mountAll environment prepareImage (options: McpMountOptions list) (cancellation: CancellationToken) =
         let rec collect mounted notices remaining =
             task {
                 match remaining with
@@ -57,7 +58,7 @@ module internal ToolSet =
                     let! result =
                         task {
                             try
-                                return! McpToolAdapters.mount prepareImage mount cancellation
+                                return! McpToolAdapters.mount environment prepareImage mount cancellation
                             with :? OperationCanceledException as failure ->
                                 // Release the servers already mounted, then stop.
                                 do! closeAll mounted ()
@@ -81,7 +82,7 @@ module internal ToolSet =
             match SkillTool.create options.skillDirectories with
             | Error reason -> return Error reason
             | Ok(skill, skillNotices) ->
-                let! mounted = mountAll options.prepareImage options.mcp cancellation
+                let! mounted = mountAll options.mcpEnvironment options.prepareImage options.mcp cancellation
 
                 match mounted with
                 | Error reason -> return Error reason
@@ -94,7 +95,7 @@ module internal ToolSet =
                         [ read
                           FileTools.edit tracker
                           FileTools.write tracker
-                          ShellTool.create options.shell options.shellExcludedEnvironment false ]
+                          ShellTool.create options.shell options.shellEnvironment false ]
                         @ Option.toList skill
                         @ (mounts |> List.collect _.tools)
 
@@ -107,7 +108,7 @@ module internal ToolSet =
                             Ok
                                 { tools = tools
                                   childTools =
-                                    [ read; ShellTool.create options.shell options.shellExcludedEnvironment true ]
+                                    [ read; ShellTool.create options.shell options.shellEnvironment true ]
                                     @ Option.toList skill
                                   notices = skillNotices @ mcpNotices
                                   onSessionCleared = tracker.ClearSession

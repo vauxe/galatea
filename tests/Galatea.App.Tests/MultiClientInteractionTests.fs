@@ -36,8 +36,7 @@ let private query writer kind id (json: string) cancellation =
     }
 
 let private settings =
-    SettingsFixtures.json
-        """{"version":"v1","effective":{"kind":"openai","model":"echo"},"saved":{"kind":"openai","model":"echo"}}"""
+    SettingsFixtures.json """{"version":"v1","saved":{"kind":"openai","model":"echo"}}"""
 
 let private readMessage reader writer cancellation =
     let rec next () =
@@ -201,7 +200,8 @@ let tests =
                                       state = SessionRunState.Running
                                       stepping = true
                                       binding =
-                                        { model = "echo"
+                                        { provider = None
+                                          model = "echo"
                                           reasoning_effort = None
                                           workdir = Path.GetTempPath()
                                           tools = []

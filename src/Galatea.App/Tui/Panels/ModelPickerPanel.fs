@@ -9,7 +9,12 @@ module internal ModelPickerPanel =
         let panel = frame.panel
         let activeModel, activeEffort = ClientState.modelPickerBinding panel frame.state
         let settings = ClientState.modelPickerSettings panel frame.state
-        let models = SettingFields.modelChoices settings |> List.distinct
+
+        let provider =
+            (ClientState.conversation frame.state).provider
+            |> Option.orElseWith (fun () -> settings |> Option.bind _.saved |> Option.map _.provider)
+
+        let models = SettingFields.modelChoicesFor provider settings
         let effort = selection |> Option.defaultValue (defaultArg activeEffort "")
         let editing = panel.settingField = Some PanelField.CustomModel
 

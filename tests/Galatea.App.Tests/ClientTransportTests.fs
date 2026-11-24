@@ -371,38 +371,12 @@ let tests =
                             "protocol parser returns a refusal"
 
                         Expect.equal
-                            (Config.parse (JsonSerializer.Serialize {| model = {| kind = value |} |})
+                            (Config.parse (
+                                JsonSerializer.Serialize {| providers = Map.ofList [ "custom", {| kind = value |} ] |}
+                             )
                              |> Result.map ignore)
-                            (Error "$.model.kind must be a known model dialect.")
-                            "configuration names the member and the requirement"
-
-                        Expect.equal
-                            (SettingFields.defaultEdit SettingField.Kind value)
-                            (Error error)
-                            "editor retains the diagnostic"
-
-                        let wire =
-                            JsonSerializer.Serialize
-                                {| kind = "settings"
-                                   id = "invalid-kind"
-                                   operation = "set_defaults"
-                                   expected_version = "version"
-                                   values = {| kind = value |} |}
-
-                        match Protocol.decode 4096 wire with
-                        | Error problem ->
-                            Expect.equal problem.id (Some "invalid-kind") "wire refusal remains correlated"
-
-                            Expect.equal
-                                problem.text
-                                "$.values.kind must be a known model dialect."
-                                "wire names the member and the requirement"
-                        | Ok _ -> failtest "Unknown provider was accepted"
-
-                    Expect.equal
-                        (SettingFields.defaultEdit SettingField.Kind "")
-                        (Ok(SettingEdit.Kind None))
-                        "empty editor still clears the setting"
+                            (Error "$.providers.custom.kind must be a known model dialect.")
+                            "configuration names the invalid dialect"
 
                 testCase "fixed operations decode to the same types used by handlers"
                 <| fun () ->

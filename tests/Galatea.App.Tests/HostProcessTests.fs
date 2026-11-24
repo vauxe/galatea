@@ -818,7 +818,8 @@ let tests =
                                         Path.Combine(data, "config.json"),
                                         JsonSerializer.Serialize
 
-                                            {| model = provider.ModelConfig
+                                            {| providers = provider.Providers
+                                               model = provider.ModelConfig
                                                mcp =
                                                 [ {| prefix = "offline"
                                                      required = false
@@ -1199,6 +1200,7 @@ let tests =
 
                                     let settings =
                                         { providerProfile = None
+                                          instructions = None
                                           model = "echo"
                                           effort = None
                                           directory = root
@@ -1347,6 +1349,7 @@ let tests =
 
                                 let settings =
                                     { providerProfile = None
+                                      instructions = None
                                       model = "stored-model"
                                       effort = None
                                       directory = root

@@ -11,6 +11,7 @@ let private now = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
     { providerProfile = None
+      instructions = None
       model = "m"
       effort = None
       directory = "/work"

@@ -175,7 +175,7 @@ module internal Controls =
         | ControlRequest.Bind(_, change) when change = BindingRequest.empty ->
             Error "bind requires an execution setting to change."
         | ControlRequest.Bind(session, change) ->
-            RequestChecks.modelOptions change.model (Option.flatten change.reasoning_effort)
+            RequestChecks.modelOptions change.provider change.model (Option.flatten change.reasoning_effort)
             |> Result.map (fun () -> session, ControlAction.Bind change)
 
     let private isUserInput (stored: StoredMessage) =

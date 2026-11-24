@@ -33,6 +33,7 @@ let private assistant input text =
 
 let private settings =
     { providerProfile = None
+      instructions = None
       model = "m"
       effort = None
       directory = "/work"

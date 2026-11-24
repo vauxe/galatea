@@ -40,7 +40,7 @@ Every request JSON object requires `kind` and a nonempty `id`. Unknown, duplicat
 | `sessions` | List Sessions with optional filters and pagination | `sessions` |
 | `rename` | Change a Session's display title | `renamed` |
 | `history` | Read conversation pages, retained text slices, or a user input draft | `history` |
-| `settings` | Read or update saved defaults, or inspect available tools | `settings` or `capabilities` |
+| `settings` | Read or update backend configuration, or inspect available tools | `settings` or `capabilities` |
 | `quit_agent` | Shut down the host and all its Sessions | `quitting` |
 
 ### Subscriptions
@@ -70,9 +70,9 @@ Pass `session_id` as a canonical Session ID or root selector (which resolves det
 
 A `message` request carries `text`, optional `attachments` (local paths copied into the Session, such as images), optional `context_only` (records local shell output without waking the model), and a target via either `session` (selector) or `session_id` (canonical ID). File references stay inline as `@path` text for the agent's own tools.
 
-- Creating a new root Session requires `session` and an absolute existing `workdir`, with optional nonblank `model` and `reasoning_effort` overrides.
-- Passing `model` or `reasoning_effort` for an existing `session` selector is refused.
-- Combining `session_id` with `workdir`, `model`, or `reasoning_effort` is refused.
+- Creating a new root Session requires `session` and an absolute existing `workdir`.
+- A new selector accepts optional `provider`, `model`, `reasoning_effort`, and `instructions`. Provider names refer to the host's configured definitions. Instructions must be strict UTF-8 and fit in 64 KiB. The Session stores the complete text in its [system prompt prefix](configuration.md#user-and-workspace-instructions).
+- Use only the identifier when targeting an existing Session by `session_id`. An existing selector accepts `workdir` for redelivery compatibility. Provider, model, effort, and instructions on a selector require creation unless the host has already accepted that exact request.
 
 The host commits before sending `accepted`. Reusing `id` with the same payload returns the original receipt; reusing `id` with a different payload is refused. Input sent during an active model step queues until the step ends without interrupting it.
 
@@ -90,7 +90,7 @@ The host commits before sending `accepted`. Reusing `id` with the same payload r
 | `rewind` | `session`, `before_input` | Move `head` before the named user input message ID; later turns leave the active path. |
 | `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). |
 | `budget` | `session`, `tokens` | Set token budget (`0` clears it). |
-| `bind` | `session`, optional `model`, `reasoning_effort` (`null` clears), `workdir`, `tools`, `permission_mode` | Update Session settings for the next step or permission check. |
+| `bind` | `session`, optional `provider`, `model`, `reasoning_effort` (`null` clears), `workdir`, `tools`, `permission_mode` | Update Session settings for the next step or permission check. |
 
 ```json
 {"kind":"control","id":"rewind-1","control":"rewind","session":"main","before_input":"0123456789abcdef0123456789abcdef"}
@@ -150,7 +150,7 @@ Problem codes (`problem.code`):
 | `session`, `selector`, `title`, `parent`, `preview` | Canonical ID, client selector, display title, optional parent ID, and first user message excerpt (capped at 256 bytes). |
 | `state` | `idle`, `running`, `waiting` (open prompt), or `closed`. |
 | `stepping` | Whether a model step is currently active (`state` can still be `running` for background tasks alone). |
-| `binding` | Model, reasoning effort, working directory, selected tools, and `permission_mode` (`auto`, `ask`, or `bypass`). |
+| `binding` | Optional provider name, model, reasoning effort, working directory, selected tools, and `permission_mode` (`auto`, `ask`, or `bypass`). |
 | `question` | Oldest open permission prompt or `ask_user` question, if any. |
 | `root`, `budget_limit`, `tokens_charged` | Root Session ID (budget owner), optional limit, and recorded spend (root spend includes descendants). |
 | `head` | Newest message ID on the active path (omitted before the first message). |
@@ -188,9 +188,25 @@ The protocol has no file-browsing endpoints; local clients complete `@path` dire
 
 ## Settings
 
-A settings read returns `version`, `model_choices`, `reasoning_choices`, `restart_required`, and optional `saved`, `effective`, and `project` (for `workdir`) objects. `saved` supplies defaults for new root Sessions. `effective` reports the host startup profile. `restart_required` tracks changed host-level resources.
+Send `{"kind":"settings","id":"read","operation":"get"}` to retrieve a snapshot. The reply carries the following fields in `items`.
 
-Settings edits pass the expected `version`: omitted fields stay unchanged, `null` removes a saved value, and the complete candidate is validated before atomic replacement (saved model defaults apply to new Sessions). Setting `values.kind` (`anthropic`, `openai`, `openai-compat`, `chatgpt`) creates the `model` object with provider defaults; setting `kind` to `null` clears `model` when no other non-null values are present.
+| field | value |
+|---|---|
+| `config` | The complete validated [backend configuration](configuration.md#backend-configuration). Unset sections and fields are omitted. |
+| `version` | An opaque content version of the saved file. Pass this value back as `expected_version`. |
+| `saved` | Resolved default model and provider details when a default is configured. Credentials appear as reference names or paths. |
+| `project` | Resolved model and provider defaults for the optional `workdir`. |
+| `provider_models` | Available model suggestions by configured provider name. Clients can also accept a model ID from the user. |
+| `model_choices`, `reasoning_choices` | Available suggestions across the configuration. |
+| `restart_required` | `true` if the saved MCP mounts differ from the startup mounts. |
+
+An update replaces each supplied top-level section in one transaction from the client's perspective. Omitted sections retain their saved values. A `null` section removes it and restores its default. Send dependent changes together, for example when introducing a provider and selecting it.
+
+```json
+{"kind":"settings","id":"write","operation":"update","expected_version":"<version>","values":{"providers":{"local":{"kind":"openai-compat","base_url":"http://localhost:8000/v1","key_env":"LOCAL_API_KEY"}},"model":{"provider":"local","model":"main"},"classifier_model":null}}
+```
+
+The host refuses stale versions and validates the entire candidate with the same rules as a file load. A successful update atomically replaces the file and returns the resulting snapshot. Settings replies are bounded by the client protocol line limit. Providers and model defaults apply to new Sessions and explicit provider binds. Existing Sessions keep their main bindings and modes. Classifier, permission rules, shell environment, and hooks apply to later operations. MCP changes apply after the host restarts.
 
 Capability queries list selectable tools (`name`, `description` capped at 1,024 UTF-8 bytes, `source`, and `selected`) without invoking tools, models, or credentials.
 

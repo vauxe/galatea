@@ -61,6 +61,13 @@ let private generate () =
             array["items"] <- shape (target.GetGenericArguments()[0])
             array
         elif
+            isGeneric target typedefof<Map<_, _>>
+            && target.GetGenericArguments()[0] = typeof<string>
+        then
+            let map = valueSchema "object"
+            map["additionalProperties"] <- shape (target.GetGenericArguments()[1])
+            map
+        elif
             target.GetInterfaces()
             |> Array.exists (fun iface -> iface.IsGenericType && iface.GetGenericTypeDefinition().Name = "IWireValue`1")
         then
@@ -126,7 +133,21 @@ let private generate () =
     |> Array.sortBy (fun target -> (nonNull target.DeclaringType).Name + "." + target.Name)
     |> Array.iter (fun target ->
         let name = (nonNull target.DeclaringType).Name + "." + target.Name
-        definitions[name] <- objectShape (FSharpType.GetRecordFields(target, flags)) None)
+        let definition = objectShape (FSharpType.GetRecordFields(target, flags)) None
+
+        if target = typeof<SettingsWire.Update> then
+            let values = objectShape (FSharpType.GetRecordFields(typeof<ConfigDto>, flags)) None
+            values["minProperties"] <- JsonValue.Create 1
+
+            for field in (nonNull values["properties"]).AsObject() |> Seq.toList do
+                let nullable = JsonObject()
+                nullable["anyOf"] <- JsonArray((nonNull field.Value).DeepClone(), valueSchema "null")
+                (nonNull values["properties"])[field.Key] <- nullable
+
+            (nonNull definition["properties"])["values"] <- values
+            (nonNull definition["required"]).AsArray().Add(JsonValue.Create "values")
+
+        definitions[name] <- definition)
 
     shape typeof<Notification> |> ignore
 
@@ -162,7 +183,7 @@ let tests =
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
 
-          testCase "settings expose only supported provider defaults"
+          testCase "settings schema covers every configuration section and omits visual preferences"
           <| fun () ->
               use document = JsonDocument.Parse(generate ())
               let definitions = document.RootElement.GetProperty "$defs"
@@ -175,7 +196,28 @@ let tests =
                   (containsField "SettingsSnapshot" "local")
                   "settings snapshots omit the local settings object"
 
-              Expect.isFalse (containsField "SettingsWire.Values" "local.root") "settings edits omit local.root"
+              let sections =
+                  definitions
+                      .GetProperty("SettingsWire.Update")
+                      .GetProperty("properties")
+                      .GetProperty("values")
+                      .GetProperty("properties")
+                      .EnumerateObject()
+                  |> Seq.map _.Name
+                  |> Set.ofSeq
+
+              Expect.equal
+                  sections
+                  (set
+                      [ "providers"
+                        "model"
+                        "classifier_model"
+                        "permissions"
+                        "shell"
+                        "mcp"
+                        "hooks" ])
+                  "all and only supported sections"
+
               Expect.isFalse (definitions.TryGetProperty("LocalSettings") |> fst) "the local type is absent"
 
           testCase "notification variants and problem codes are closed"

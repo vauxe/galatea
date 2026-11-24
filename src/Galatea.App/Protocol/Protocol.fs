@@ -12,7 +12,13 @@ open Galatea.App.Common.ResultWorkflow
 /// and can choose its model. An existing Session is addressed by its ID alone.
 [<RequireQualifiedAccess>]
 type MessageTarget =
-    | Selector of selector: string * workdir: string option * model: string option * reasoningEffort: string option
+    | Selector of
+        selector: string *
+        workdir: string option *
+        provider: string option *
+        model: string option *
+        reasoningEffort: string option *
+        instructions: string option
     | Session of id: string
 
 type Message =
@@ -25,20 +31,32 @@ type Message =
 module Message =
     let private ofSelector pick message =
         match message.target with
-        | MessageTarget.Selector(selector, workdir, model, effort) -> pick selector workdir model effort
+        | MessageTarget.Selector(selector, workdir, provider, model, effort, instructions) ->
+            pick selector workdir provider model effort instructions
         | MessageTarget.Session _ -> None
 
     let selector message =
-        ofSelector (fun s _ _ _ -> Some s) message
+        ofSelector (fun s _ _ _ _ _ -> Some s) message
 
     let sessionId message =
         match message.target with
         | MessageTarget.Session id -> Some id
         | MessageTarget.Selector _ -> None
 
-    let workdir message = ofSelector (fun _ w _ _ -> w) message
-    let model message = ofSelector (fun _ _ m _ -> m) message
-    let reasoningEffort message = ofSelector (fun _ _ _ e -> e) message
+    let workdir message =
+        ofSelector (fun _ w _ _ _ _ -> w) message
+
+    let provider message =
+        ofSelector (fun _ _ p _ _ _ -> p) message
+
+    let instructions message =
+        ofSelector (fun _ _ _ _ _ i -> i) message
+
+    let model message =
+        ofSelector (fun _ _ _ m _ _ -> m) message
+
+    let reasoningEffort message =
+        ofSelector (fun _ _ _ _ e _ -> e) message
 
 type RenameRequest = { session_id: string; title: string }
 
@@ -173,7 +191,7 @@ module Response =
                 match request, notification with
                 | _, Notification.Problem _ -> true
                 | Request.Settings(_, SettingsRequest.Capabilities _), Notification.Capabilities _ -> true
-                | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.SetDefaults _)), Notification.Settings _ ->
+                | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.Update _)), Notification.Settings _ ->
                     true
                 | Request.Settings _, _
                 | _, Notification.Settings _ -> false
@@ -228,8 +246,10 @@ module RequestWire =
           text: string
           workdir: string option
           attachments: string list option
+          provider: string option
           model: string option
           reasoning_effort: string option
+          instructions: string option
           context_only: bool option }
 
     type Rename =
@@ -279,13 +299,27 @@ module Protocol =
 
             match selector, sessionId with
             | Some selector, None ->
-                do! RequestChecks.modelOptions wire.model wire.reasoning_effort
-                return MessageTarget.Selector(selector, wire.workdir, wire.model, wire.reasoning_effort)
+                do! RequestChecks.modelOptions wire.provider wire.model wire.reasoning_effort
+                let! _ = RequestChecks.instructions wire.instructions
+
+                return
+                    MessageTarget.Selector(
+                        selector,
+                        wire.workdir,
+                        wire.provider,
+                        wire.model,
+                        wire.reasoning_effort,
+                        wire.instructions
+                    )
             | None, Some id ->
                 do!
                     check
-                        (wire.workdir.IsNone && wire.model.IsNone && wire.reasoning_effort.IsNone)
-                        "$.session_id cannot be combined with workdir, model, or reasoning_effort."
+                        (wire.workdir.IsNone
+                         && wire.provider.IsNone
+                         && wire.model.IsNone
+                         && wire.reasoning_effort.IsNone
+                         && wire.instructions.IsNone)
+                        "$.session_id cannot be combined with workdir, provider, model, reasoning_effort, or instructions."
 
                 return MessageTarget.Session id
             | _ -> return! Error "$ requires exactly one of session and session_id."

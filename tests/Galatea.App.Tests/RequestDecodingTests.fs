@@ -25,7 +25,8 @@ let private binding model effort workdir tools : Request =
         "c",
         ControlRequest.Bind(
             "s",
-            { model = model
+            { provider = None
+              model = model
               reasoning_effort = effort
               workdir = workdir
               tools = tools
@@ -67,8 +68,11 @@ let private requests: (string * Request) list =
             cursor = Some "c"
             page_size = Some 5 }
       )
-      "message selector", message (MessageTarget.Selector("main", Some directory, Some "model", Some "high")) id
-      "message selector bare", message (MessageTarget.Selector("main", None, None, None)) id
+      "message selector",
+      message
+          (MessageTarget.Selector("main", Some directory, Some "provider", Some "model", Some "high", Some "附加指令"))
+          id
+      "message selector bare", message (MessageTarget.Selector("main", None, None, None, None, None)) id
       "message session", message (MessageTarget.Session "s") id
       "context-only message", message (MessageTarget.Session "s") (fun message -> { message with context_only = true })
       "control cancel", Request.Control("c", ControlRequest.Cancel "s")
@@ -90,6 +94,16 @@ let private requests: (string * Request) list =
                   permission_mode = Some SessionPermissionMode.Ask }
           )
       )
+      "control bind provider",
+      Request.Control(
+          "c",
+          ControlRequest.Bind(
+              "s",
+              { BindingRequest.empty with
+                  provider = Some "gateway"
+                  model = Some "m" }
+          )
+      )
       "history draft", history (HistoryReadView.InputDraft(RecordId.create "input"))
       "history text", history (HistoryReadView.RecordText(RecordId.create "r", RecordField.Reasoning, slice))
       "history conversation", history (HistoryReadView.Conversation conversation)
@@ -99,16 +113,21 @@ let private requests: (string * Request) list =
       "settings set",
       Request.Settings(
           "s",
-          SettingsRequest.SetDefaults(
+          SettingsRequest.Update(
               "version",
-              [ SettingEdit.Kind(Some Galatea.App.Common.ProviderKind.OpenAi)
-                SettingEdit.Model None
-                SettingEdit.BaseUrl(Some "https://example.test")
-                SettingEdit.KeyEnvironment(Some "KEY")
-                SettingEdit.AuthFile None
-                SettingEdit.ContextWindow(Some 4096L)
-                SettingEdit.MaxTokens None
-                SettingEdit.ReasoningEffort(Some "high") ]
+              [ ConfigurationSection.Model None
+                ConfigurationSection.Providers(
+                    Some(
+                        Map.ofList
+                            [ "custom",
+                              { kind = "openai"
+                                base_url = Some "https://example.test"
+                                key_env = Some "KEY"
+                                auth_file = None } ]
+                    )
+                )
+                ConfigurationSection.Shell(Some { pass_env = Some [ "PASSED" ] })
+                ConfigurationSection.Mcp(Some []) ]
           )
       )
       "settings capabilities",
@@ -163,7 +182,7 @@ let tests =
               refuses
                   (Some "s")
                   "$.expected_version is required"
-                  """{"kind":"settings","id":"s","operation":"set_defaults","values":{"model":"m"}}"""
+                  """{"kind":"settings","id":"s","operation":"update","values":{"model":"m"}}"""
 
           testCase "an unknown member names its path and keeps the request id"
           <| fun () ->
@@ -182,8 +201,8 @@ let tests =
 
               refuses
                   (Some "s")
-                  "$.values.unknown is not a known field"
-                  """{"kind":"settings","id":"s","operation":"set_defaults","expected_version":"v","values":{"unknown":1}}"""
+                  "$.values.unknown is not a known section."
+                  """{"kind":"settings","id":"s","operation":"update","expected_version":"v","values":{"unknown":1}}"""
 
           testCase "an explicit null names its path and keeps the request id"
           <| fun () ->
@@ -305,12 +324,31 @@ let tests =
                   "$.page_size is outside its supported range."
                   """{"kind":"history","id":"h","view":"conversation","session_id":"s","page_size":33}"""
 
+          testCase "Session instruction text is bounded and accepts strict UTF-8 only"
+          <| fun () ->
+              let encode instructions =
+                  message (MessageTarget.Selector("main", Some directory, None, None, None, Some instructions)) id
+                  |> ClientProtocol.encode
+
+              let maximum = String('界', ClientLimits.maxInstructionsUtf8Bytes / 3) + "a"
+              Expect.isOk (Protocol.decode ClientLimits.maxObjectUtf8Bytes (encode maximum)) "64 KiB exactly"
+
+              Expect.isError
+                  (Protocol.decode ClientLimits.maxObjectUtf8Bytes (encode (maximum + "a")))
+                  "UTF-8 byte limit"
+
+              for invalid in
+                  [ """{"kind":"message","id":"m","session":"main","text":"x","instructions":"\uD800"}"""
+                    """{"kind":"message","id":"m","session":"main","text":"x","instructions":null}"""
+                    """{"kind":"message","id":"m","session_id":"persisted","text":"x","instructions":"new"}""" ] do
+                  Expect.isError (Protocol.decode ClientLimits.maxObjectUtf8Bytes invalid) invalid
+
           testCase "selector and bind requests reject blank model and effort overrides"
           <| fun () ->
-              for name in [ "model"; "reasoning_effort" ] do
+              for name in [ "provider"; "model"; "reasoning_effort" ] do
                   let value = JsonSerializer.Serialize(" \t ")
                   let field = JsonSerializer.Serialize name + ":" + value
-                  let error = "$." + name + " must be nonempty."
+                  let error = "$." + name + " must be nonempty and at most 256 UTF-8 bytes."
 
                   refuses
                       (Some "m")

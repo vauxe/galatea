@@ -118,18 +118,20 @@ module internal ClientState =
           attention = Set.empty }
 
     let draft state workdir =
-        let model, effort =
+        let provider, model, effort =
             match state.conversationDefaults with
             | Some settings ->
                 match settings.project with
-                | Some project when project.workdir = workdir -> Some project.model, project.reasoning_effort
+                | Some project when project.workdir = workdir ->
+                    Some project.provider, Some project.model, project.reasoning_effort
                 | _ ->
                     match settings.saved with
-                    | Some provider -> Some provider.model, provider.reasoning_effort
-                    | None -> None, None
-            | None -> None, None
+                    | Some provider -> Some provider.provider, Some provider.model, provider.reasoning_effort
+                    | None -> None, None, None
+            | None -> None, None, None
 
         { fresh workdir with
+            providerChoice = BindingChoice.Inherited provider
             modelChoice = BindingChoice.Inherited model
             effortChoice = BindingChoice.Inherited effort }
 
@@ -444,7 +446,7 @@ module internal ClientState =
     let sendRequest context request (state: ClientSnapshot) =
         let view =
             match request, context with
-            | Request.Settings(_, SettingsRequest.SetDefaults _), _
+            | Request.Settings(_, SettingsRequest.Update _), _
             | _, RequestContext.Configuration -> None
             | _ -> (state.panel |> Option.map _.scope)
 
@@ -455,7 +457,7 @@ module internal ClientState =
         else
             let next =
                 match request with
-                | Request.Settings(_, SettingsRequest.SetDefaults _) ->
+                | Request.Settings(_, SettingsRequest.Update _) ->
                     ClientPanels.mapConfiguration (fun panel -> { panel with notice = None }) next
                 | _ -> next
 

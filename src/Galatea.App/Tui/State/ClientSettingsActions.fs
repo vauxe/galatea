@@ -55,6 +55,7 @@ module internal ClientSettingsActions =
                     (fun v ->
                         { v with
                             workdir = defaultArg workdir v.workdir
+                            providerChoice = choose v.providerChoice None
                             modelChoice = choose v.modelChoice model
                             effortChoice =
                                 match effort with
@@ -94,16 +95,21 @@ module internal ClientSettingsActions =
     let private actClearEffort (state: ClientSnapshot) = setBinding None None (Some None) state
 
     let private applyDefault context version field value state =
-        let operation = ClientOperation.Settings SettingsOperation.SetDefaults
+        let operation = ClientOperation.Settings SettingsOperation.Update
 
         if savingDefaults state then
             state, []
-        elif version = "" then
-            reportValidation operation "Load configuration before editing defaults." state
         else
-            match SettingFields.defaultEdit field value with
-            | Ok edit -> querySettings context (SettingsRequest.SetDefaults(version, [ edit ])) state
-            | Error reason -> reportValidation operation reason state
+            match state.panel |> Option.bind _.settings with
+            | Some snapshot when version <> "" ->
+                match
+                    SettingFields.defaultEdit field value
+                    |> Result.bind (fun edit -> SettingFields.patch snapshot [ edit ])
+                with
+                | Ok [] -> state, []
+                | Ok sections -> querySettings context (SettingsRequest.Update(version, sections)) state
+                | Error reason -> reportValidation operation reason state
+            | _ -> reportValidation operation "Load configuration before editing defaults." state
 
     let private savePreferences inlineEditorVersion (updated: ClientPreferences) (state: ClientSnapshot) =
         let id, next = state |> resolveLocal ClientOperation.Preferences |> requestId
@@ -197,8 +203,47 @@ module internal ClientSettingsActions =
         | true, value when value >= 0L -> sendControl (fun session -> ControlRequest.Budget(session, value)) state
         | _ -> reportValidation ClientOperation.Budget "Enter a nonnegative integer total token budget." state
 
+    let private setProvider name state =
+        let view = conversation state
+        let settings = state.panel |> Option.bind _.settings
+
+        let selection =
+            settings
+            |> Option.bind _.saved
+            |> Option.filter (fun saved -> saved.provider = name)
+            |> Option.map (fun saved -> saved.model, saved.reasoning_effort)
+            |> Option.orElseWith (fun () ->
+                SettingFields.suggestedModel settings name
+                |> Option.map (fun model -> model, None))
+            |> Option.orElseWith (fun () -> view.model |> Option.map (fun model -> model, None))
+
+        match view.session, selection with
+        | _, None -> reportValidation ClientOperation.Binding "Choose a model before switching providers." state
+        | None, Some(model, effort) ->
+            change
+                state.selected
+                (fun view ->
+                    { view with
+                        providerChoice = BindingChoice.Explicit name
+                        modelChoice = BindingChoice.Explicit model
+                        effortChoice =
+                            effort
+                            |> Option.map BindingChoice.Explicit
+                            |> Option.defaultValue (BindingChoice.Inherited None) })
+                state,
+            []
+        | Some _, Some(model, effort) ->
+            let binding =
+                { BindingRequest.empty with
+                    provider = Some name
+                    model = Some model
+                    reasoning_effort = Some effort }
+
+            sendControl (fun session -> ControlRequest.Bind(session, binding)) state
+
     let private actApplySessionField field (value: string) state =
         match field with
+        | SettingField.Provider -> setProvider value state
         | SettingField.Model when not (String.IsNullOrWhiteSpace value) ->
             actSetBinding None (Some(value.Trim())) None state
         | SettingField.Workdir -> actSetBinding (Some value) None None state
@@ -276,7 +321,19 @@ module internal ClientSettingsActions =
 
     let actStepSetting field delta (state: ClientSnapshot) =
         let settings = state.panel |> Option.bind _.settings
-        let choices = SettingFields.choices settings field
+
+        let choices =
+            match field with
+            | PanelField.Session SettingField.Model ->
+                (conversation state).provider
+                |> Option.map (SettingFields.providerModels settings)
+                |> Option.defaultWith (fun () -> SettingFields.choices settings field)
+            | PanelField.Default SettingField.Model ->
+                settings
+                |> Option.bind _.saved
+                |> Option.map (fun model -> SettingFields.providerModels settings model.provider)
+                |> Option.defaultWith (fun () -> SettingFields.choices settings field)
+            | _ -> SettingFields.choices settings field
 
         match field with
         | PanelField.Session name ->
@@ -284,6 +341,7 @@ module internal ClientSettingsActions =
 
             let current =
                 match name with
+                | SettingField.Provider -> defaultArg view.provider ""
                 | SettingField.Model -> defaultArg view.model ""
                 | SettingField.ReasoningEffort -> defaultArg view.effort ""
                 | _ -> ""
@@ -354,13 +412,22 @@ module internal ClientSettingsActions =
                         let next, saveEffects =
                             match modelPickerSettings panel state with
                             | Some snapshot when next.connected && snapshot.version <> "" && not (savingDefaults next) ->
-                                querySettings
-                                    RequestContext.Default
-                                    (SettingsRequest.SetDefaults(
-                                        snapshot.version,
-                                        [ SettingEdit.Model(Some model); SettingEdit.ReasoningEffort(optional effort) ]
-                                    ))
-                                    next
+                                let effectiveProvider = (conversation state).provider
+                                let currentProvider = snapshot.saved |> Option.map _.provider
+
+                                let edits =
+                                    [ if effectiveProvider.IsSome && effectiveProvider <> currentProvider then
+                                          SettingEdit.Provider effectiveProvider
+                                      SettingEdit.Model(Some model)
+                                      SettingEdit.ReasoningEffort(optional effort) ]
+
+                                match SettingFields.patch snapshot edits with
+                                | Ok(_ :: _ as sections) ->
+                                    querySettings
+                                        RequestContext.Default
+                                        (SettingsRequest.Update(snapshot.version, sections))
+                                        next
+                                | _ -> next, []
                             | _ -> next, []
 
                         let closed, closeEffects = closePanel next

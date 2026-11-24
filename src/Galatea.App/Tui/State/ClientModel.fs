@@ -478,13 +478,136 @@ module ClientPanel =
             { browser with
                 page = Some(defaultArg query.query "", { page with entries = entries }) })
 
+/// Each edit carries the value type accepted by its configuration field.
+/// None removes the saved field and restores its configured default.
+[<RequireQualifiedAccess>]
+type internal SettingEdit =
+    | Provider of string option
+    | Model of string option
+    | BaseUrl of string option
+    | KeyEnvironment of string option
+    | AuthFile of string option
+    | ContextWindow of int64 option
+    | MaxTokens of int64 option
+    | ReasoningEffort of string option
+
 module internal SettingFields =
+    let private presets =
+        [ "anthropic", "claude-sonnet-4-6", Some "ANTHROPIC_API_KEY"
+          "openai", "gpt-5.4", Some "OPENAI_API_KEY"
+          "openai-compat", "gpt-4o-mini", Some "OPENAI_API_KEY"
+          "chatgpt", "gpt-5.4", None ]
+
+    let private preset name =
+        presets
+        |> List.tryPick (fun (key, model, env) ->
+            if name = key then
+                Some(
+                    { kind = key
+                      base_url = None
+                      key_env = env
+                      auth_file = None },
+                    model
+                )
+            else
+                None)
+
+    let providerChoices settings =
+        settings
+        |> Option.bind (fun (snapshot: SettingsSnapshot) -> snapshot.config.providers)
+        |> Option.map (Map.keys >> Seq.toList)
+        |> Option.defaultValue []
+
+    let providerModels (settings: SettingsSnapshot option) name =
+        settings
+        |> Option.bind (fun snapshot -> snapshot.provider_models.TryFind name)
+        |> Option.defaultValue []
+
+    let suggestedModel (settings: SettingsSnapshot option) name =
+        providerModels settings name
+        |> List.tryHead
+        |> Option.orElseWith (fun () ->
+            settings
+            |> Option.bind (fun snapshot -> snapshot.config.providers)
+            |> Option.bind (Map.tryFind name)
+            |> Option.bind (fun definition -> preset definition.kind)
+            |> Option.map snd)
+
+    let patch (settings: SettingsSnapshot) (edits: SettingEdit list) =
+        let initial = settings.config
+        let initialProviders = defaultArg initial.providers Map.empty
+
+        let apply edit (state: ModelDto option * Map<string, ProviderDto>) =
+            let model, providers = state
+
+            match edit with
+            | SettingEdit.Provider None -> Ok(None, providers)
+            | SettingEdit.Provider(Some name) ->
+                match model with
+                | Some selected when selected.provider = name -> Ok state
+                | _ ->
+                    let select definition suggested =
+                        let nameOfModel =
+                            suggestedModel (Some settings) name
+                            |> Option.orElse suggested
+                            |> Option.orElseWith (fun () -> model |> Option.map _.model)
+
+                        match nameOfModel with
+                        | None -> Error "Choose a model for this provider in config.json."
+                        | Some model ->
+                            Ok(
+                                Some
+                                    { provider = name
+                                      model = model
+                                      reasoning_effort = None
+                                      context_window = None
+                                      max_tokens = None },
+                                Map.add name definition providers
+                            )
+
+                    match Map.tryFind name providers, preset name with
+                    | Some definition, _ -> select definition None
+                    | None, Some(definition, suggested) -> select definition (Some suggested)
+                    | _ -> Error "Choose a configured provider."
+
+            | _ ->
+                match model with
+                | None -> Error "Choose a provider first."
+                | Some selected ->
+                    let definition = providers[selected.provider]
+
+                    let model, definition =
+                        match edit with
+                        | SettingEdit.Model(Some value) -> { selected with model = value }, definition
+                        | SettingEdit.ContextWindow value -> { selected with context_window = value }, definition
+                        | SettingEdit.MaxTokens value -> { selected with max_tokens = value }, definition
+                        | SettingEdit.ReasoningEffort value ->
+                            { selected with
+                                reasoning_effort = value },
+                            definition
+                        | SettingEdit.BaseUrl value -> selected, { definition with base_url = value }
+                        | SettingEdit.KeyEnvironment value -> selected, { definition with key_env = value }
+                        | SettingEdit.AuthFile value -> selected, { definition with auth_file = value }
+                        | _ -> selected, definition
+
+                    match edit with
+                    | SettingEdit.Model None -> Error "Enter a model ID."
+                    | _ -> Ok(Some model, Map.add selected.provider definition providers)
+
+        (Ok(initial.model, initialProviders), edits)
+        ||> List.fold (fun state edit -> Result.bind (apply edit) state)
+        |> Result.map (fun (model, providers) ->
+            [ if model <> initial.model then
+                  ConfigurationSection.Model model
+              if providers <> initialProviders then
+                  ConfigurationSection.Providers(Some providers) ])
+
     let field name (value: ProviderSettings option) =
         match value with
         | None -> ""
         | Some value ->
             match name with
-            | SettingField.Kind -> value.kind.key
+            | SettingField.Provider -> value.provider
             | SettingField.Model -> value.model
             | SettingField.BaseUrl -> value.base_url
             | SettingField.KeyEnvironment -> defaultArg value.key_env ""
@@ -497,10 +620,13 @@ module internal SettingFields =
     let savedField name settings =
         field name (settings |> Option.bind _.saved)
 
-    let providerPresets = [ "anthropic"; "openai"; "openai-compat"; "chatgpt" ]
-
     let modelChoices settings =
         settings |> Option.map _.model_choices |> Option.defaultValue []
+
+    let modelChoicesFor provider settings =
+        match provider with
+        | Some name -> providerModels settings name
+        | None -> modelChoices settings
 
     let reasoningChoices settings =
         match
@@ -514,7 +640,10 @@ module internal SettingFields =
 
     let choices settings =
         function
-        | PanelField.Default SettingField.Kind -> providerPresets
+        | PanelField.Default SettingField.Provider ->
+            providerChoices settings @ (presets |> List.map (fun (name, _, _) -> name))
+            |> List.distinct
+        | PanelField.Session SettingField.Provider -> providerChoices settings
         | PanelField.Default SettingField.Model
         | PanelField.Session SettingField.Model -> modelChoices settings
         | PanelField.Default SettingField.ReasoningEffort
@@ -535,10 +664,7 @@ module internal SettingFields =
                 | _ -> Error(name.key + " must be an integer.")
 
         match name with
-        | SettingField.Kind ->
-            match value with
-            | None -> Ok(SettingEdit.Kind None)
-            | Some value -> ProviderKind.tryParse value |> Result.map (Some >> SettingEdit.Kind)
+        | SettingField.Provider -> Ok(SettingEdit.Provider value)
         | SettingField.Model -> Ok(SettingEdit.Model value)
         | SettingField.BaseUrl -> Ok(SettingEdit.BaseUrl value)
         | SettingField.KeyEnvironment -> Ok(SettingEdit.KeyEnvironment value)
@@ -727,6 +853,7 @@ type Conversation =
       workdir: string
       gitBranchCache: (string * string option * string option) option
       gitBranchRequest: (string * string * string option) option
+      providerChoice: BindingChoice
       modelChoice: BindingChoice
       effortChoice: BindingChoice
       items: Map<string, ClientItem>
@@ -747,6 +874,7 @@ type Conversation =
       queued: QueuedMessage list
       capabilities: CapabilityView option }
 
+    member this.provider = this.providerChoice.value
     member this.model = this.modelChoice.value
     member this.effort = this.effortChoice.value
 

@@ -154,11 +154,11 @@ let tests =
           <| fun () ->
               let reply = Notification.Settings("s", SettingsFixtures.defaults)
               let wire = Protocol.encode reply
-              Expect.isFalse (wire.Contains "key_env") "an absent setting is omitted"
+              Expect.isFalse (wire.Contains "auth_file") "an absent setting is omitted"
 
               Expect.equal
-                  (mutate reply (fun node -> (objectAt node [ "items"; "saved" ])["key_env"] <- null))
-                  (problemOf "s" "$.items.saved.key_env cannot be null")
+                  (mutate reply (fun node -> (objectAt node [ "items"; "saved" ])["auth_file"] <- null))
+                  (problemOf "s" "$.items.saved.auth_file cannot be null")
                   "a malformed reply remains correlated"
 
               Expect.equal

@@ -132,18 +132,20 @@ module internal AgentInstructions =
 
         up (Path.TrimEndingDirectorySeparator working) [] 128
 
-    let build (directory: string) (working: string) =
+    let build (directory: string) (working: string) (instructions: string option) =
         let memory = memoryPath directory working
 
-        [ operating.Value
-          "Working directory: " + working
+        [ yield operating.Value
+          yield "Working directory: " + working
           yield!
               readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
               |> Option.toList
+          for text in Option.toList instructions do
+              yield "Session instructions:\n" + text
           for folder in folders working do
               yield!
                   readInstruction "Workspace instructions" (Path.Combine(folder, "AGENTS.md"))
                   |> Option.toList
-          "Project memory file (optional persistent notes across sessions): " + memory
+          yield "Project memory file (optional persistent notes across sessions): " + memory
           yield! projectMemory directory working memory |> Option.toList ]
         |> String.concat "\n\n"

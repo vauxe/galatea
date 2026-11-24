@@ -10,7 +10,8 @@ type HostMode =
 type HostSnapshot = { instance: string; mode: HostMode }
 
 type BindingSnapshot =
-    { model: string
+    { provider: string option
+      model: string
       reasoning_effort: string option
       workdir: string
       tools: string list

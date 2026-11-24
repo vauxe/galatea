@@ -44,7 +44,7 @@ Provider HTTP clients disable redirects and cookies. Each model request sends in
 
 ## Stored data
 
-The [application data directory](docs/configuration.md#application-data) holds configuration, authentication files, conversation history, task output, and the shared host socket. The host creates `host.sock` at mode `0600` inside a `0700` data directory, and attached clients verify ownership and permissions before connecting. Every accepted client has the host account's full Session access.
+The [application data directory](docs/configuration.md#application-data) holds configuration, authentication files, conversation history, task output, and the shared host socket. The host creates `host.sock` at mode `0600` inside a `0700` data directory, and attached clients verify ownership and permissions before connecting. Every accepted client has the host account's full Session access and can update host configuration, including trusted hook commands and MCP mounts.
 
 Tool arguments, results, and saved output can contain sensitive data. Protect the data directory and backups with OS access controls, and use the [backup procedure](docs/configuration.md#store-and-backup) for consistent copies.
 

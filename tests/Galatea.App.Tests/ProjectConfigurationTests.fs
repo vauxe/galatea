@@ -19,9 +19,10 @@ let private writeProject workdir (text: string) =
     path
 
 let private rawConfig =
-    """{"model":{"kind":"openai","model":"default","key_env":"FIXTURE_KEY","reasoning_effort":"low"}}"""
+    """{"providers":{"openai":{"kind":"openai","key_env":"FIXTURE_KEY"}},"model":{"provider":"openai","model":"default","reasoning_effort":"low"}}"""
 
-let private fallback = (Config.parse rawConfig |> ok).model |> Option.get
+let private config = Config.parse rawConfig |> ok
+let private fallback = config.model |> Option.get
 
 let private run directory requests =
     task {
@@ -70,17 +71,14 @@ let tests =
         [ projCase "project defaults preserve provider settings and use only the selected directory" (fun root ->
               let home = Path.Combine(root, "home")
 
-              Expect.equal
-                  (Config.projectModel home root (Some fallback) |> ok)
-                  (Some fallback)
-                  "missing config inherits"
+              Expect.equal (Config.projectModel home root config |> ok) (Some fallback) "missing config inherits"
 
               Expect.isFalse (Directory.Exists(Path.Combine(root, ".galatea"))) "query does not create config"
 
               writeProject root """{"model":"project-model","reasoning_effort":"high"}"""
               |> ignore
 
-              let chosen = Config.projectModel home root (Some fallback) |> ok |> Option.get
+              let chosen = Config.projectModel home root config |> ok |> Option.get
               Expect.equal chosen.model "project-model" "project model"
               Expect.equal chosen.reasoningEffort (Some "high") "project effort"
 
@@ -93,15 +91,42 @@ let tests =
 
               let child = Path.Combine(root, "child")
               Directory.CreateDirectory child |> ignore
-              Expect.equal (Config.projectModel home child (Some fallback) |> ok) (Some fallback) "no parent discovery"
+              Expect.equal (Config.projectModel home child config |> ok) (Some fallback) "no parent discovery"
 
               for candidate in
                   [ Path.Combine(root, ".galatea")
                     Path.Combine(root, ".galatea") + string Path.DirectorySeparatorChar ] do
                   Expect.equal
-                      (Config.projectModel candidate root (Some fallback) |> ok)
+                      (Config.projectModel candidate root config |> ok)
                       (Some fallback)
                       "user home is not a project layer")
+          projCase "a project can choose an existing provider but cannot change its authority" (fun root ->
+              let home = Path.Combine(root, "home")
+
+              let config =
+                  Config.parse
+                      """{"providers":{"openai":{"kind":"openai","key_env":"FIXTURE_KEY"},"other":{"kind":"anthropic","key_env":"SECOND_KEY","base_url":"https://example.test"}},
+                          "model":{"provider":"openai","model":"default"}}"""
+                  |> ok
+
+              writeProject root """{"provider":"other","model":"alternate","reasoning_effort":"medium"}"""
+              |> ignore
+
+              let selected = Config.projectModel home root config |> ok |> Option.get
+
+              Expect.equal
+                  (selected.provider, selected.model, selected.keyEnvironment, selected.baseUrl)
+                  ("other", "alternate", Some "SECOND_KEY", "https://example.test")
+                  "project selects a global definition"
+
+              for raw in
+                  [ """{"provider":"missing"}"""
+                    """{"providers":{"rogue":{"key_env":"SECRET"}}}"""
+                    """{"permissions":{"mode":"bypass"}}"""
+                    """{"mcp":[]}"""
+                    """{"shell":{"pass_env":["SECRET"]}}""" ] do
+                  writeProject root raw |> ignore
+                  Expect.isError (Config.projectModel home root config) raw)
           projCase "invalid project configuration fails without falling back" (fun root ->
               let home = Path.Combine(root, "home")
 
@@ -117,7 +142,7 @@ let tests =
                   writeProject root raw |> ignore
 
                   Expect.isError
-                      (Config.projectModel home root (Some fallback))
+                      (Config.projectModel home root config)
                       (if raw.Length > 64 then "bounded file" else raw))
           testCase "linked project configuration is refused" (fun () ->
               withDirectorySync "gp-" (fun root ->
@@ -126,9 +151,7 @@ let tests =
                   File.WriteAllText(Path.Combine(external, "config.json"), "{}")
                   Directory.CreateSymbolicLink(Path.Combine(root, ".galatea"), external) |> ignore
 
-                  Expect.isError
-                      (Config.projectModel (Path.Combine(root, "home")) root (Some fallback))
-                      "directory link"))
+                  Expect.isError (Config.projectModel (Path.Combine(root, "home")) root config) "directory link"))
           projCase "Settings exposes project defaults without replacing user settings" (fun root ->
               let home = Path.Combine(root, "home")
               AgentDirectory.initialize home
@@ -150,7 +173,7 @@ let tests =
                   |> ok
 
               Expect.equal view.project.Value.model "project-model" "project projection"
-              Expect.equal view.effective.Value.model configuration.model.Value.model "global remains global"
+              Expect.equal view.saved.Value.model configuration.model.Value.model "global remains global"
               Expect.isFalse view.restart_required "project defaults do not require host restart")
           projTask
               "one host applies independent project defaults and preserves existing bindings and redelivery"
@@ -170,6 +193,7 @@ let tests =
                                  id = "explicit"
                                  session = "c"
                                  workdir = b
+                                 provider = "openai"
                                  model = fallback.model
                                  reasoning_effort = "medium"
                                  text = "saved context"

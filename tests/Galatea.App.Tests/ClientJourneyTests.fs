@@ -59,7 +59,7 @@ let private respond (writer: ClientConnectionFixture) kind id (json: string) can
 
 let private settings =
     SettingsFixtures.json
-        """{"version":"v1","effective":{"kind":"openai","model":"echo"},"saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
+        """{"version":"v1","saved":{"kind":"openai","model":"echo"},"model_choices":["echo"],"reasoning_choices":[]}"""
 
 let private sessionNotice id selector title state _runningCalls =
     Notification.Session
@@ -71,7 +71,8 @@ let private sessionNotice id selector title state _runningCalls =
           state = state
           stepping = state = SessionRunState.Running
           binding =
-            { model = "echo"
+            { provider = None
+              model = "echo"
               reasoning_effort = None
               workdir = Path.GetTempPath()
               tools = []
@@ -1424,7 +1425,8 @@ let tests =
                                           state = SessionRunState.Waiting
                                           stepping = false
                                           binding =
-                                            { model = "echo"
+                                            { provider = None
+                                              model = "echo"
                                               reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = []
@@ -1560,7 +1562,8 @@ let tests =
                                           state = SessionRunState.Running
                                           stepping = true
                                           binding =
-                                            { model = "echo"
+                                            { provider = None
+                                              model = "echo"
                                               reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = []
@@ -1815,7 +1818,8 @@ let tests =
                                           state = SessionRunState.Idle
                                           stepping = false
                                           binding =
-                                            { model = "echo"
+                                            { provider = None
+                                              model = "echo"
                                               reasoning_effort = Some "high"
                                               workdir = Path.GetTempPath()
                                               tools = []

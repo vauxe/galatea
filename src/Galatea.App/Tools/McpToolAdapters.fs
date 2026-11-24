@@ -172,15 +172,20 @@ module McpToolAdapters =
                 do! client.DisposeAsync()
             }
 
-    let private connect (options: McpMountOptions) (cancellation: CancellationToken) =
+    let private connect environment (options: McpMountOptions) (cancellation: CancellationToken) =
         task {
             cancellation.ThrowIfCancellationRequested()
 
             let transport, release =
                 match options.transport with
-                | McpMountTransport.Stdio(maximum, command, args) ->
+                | McpMountTransport.Stdio(maximum, command, args, passed) ->
                     let child, input =
-                        CommandProcess.StartWithInput(command, args, Environment.CurrentDirectory)
+                        CommandProcess.StartWithInput(
+                            command,
+                            args,
+                            Environment.CurrentDirectory,
+                            keepEnvironment = environment passed
+                        )
 
                     let output =
                         new BoundedStream(child.StandardOutput, maximum, true, child.StandardOutput.Dispose)
@@ -240,7 +245,7 @@ module McpToolAdapters =
                 return raise failure
         }
 
-    type private MountConnection(options: McpMountOptions, first: Connection) =
+    type private MountConnection(environment, options: McpMountOptions, first: Connection) =
         let gate = new SemaphoreSlim(1, 1)
         let shutdown = new CancellationTokenSource()
         let stopped = shutdown.Token
@@ -282,7 +287,7 @@ module McpToolAdapters =
                         do! disconnect ()
                         use deadline = CancellationTokenSource.CreateLinkedTokenSource linked.Token
                         deadline.CancelAfter options.discoveryTimeout
-                        let! next = connect options deadline.Token
+                        let! next = connect environment options deadline.Token
                         current <- Some next
                         return next
                 finally
@@ -324,7 +329,7 @@ module McpToolAdapters =
 
     let private responseLimit =
         function
-        | McpMountTransport.Stdio(maximum, _, _)
+        | McpMountTransport.Stdio(maximum, _, _, _)
         | McpMountTransport.Http(maximum, _) -> maximum
 
     let private describe (content: ContentBlock) =
@@ -518,13 +523,18 @@ module McpToolAdapters =
         interface IAsyncDisposable with
             member this.DisposeAsync() = ValueTask(this.close ())
 
-    let mount prepareImage (options: McpMountOptions) (cancellation: CancellationToken) : Task<Result<Mount, string>> =
+    let mount
+        environment
+        prepareImage
+        (options: McpMountOptions)
+        (cancellation: CancellationToken)
+        : Task<Result<Mount, string>> =
         task {
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             deadline.CancelAfter options.discoveryTimeout
 
             try
-                let! first = connect options deadline.Token
+                let! first = connect environment options deadline.Token
 
                 let! discovered =
                     task {
@@ -543,7 +553,7 @@ module McpToolAdapters =
                     do! first.Close()
                     return Error reason
                 | Ok declarations ->
-                    let connection = MountConnection(options, first)
+                    let connection = MountConnection(environment, options, first)
 
                     return
                         Ok

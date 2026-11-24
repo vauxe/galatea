@@ -82,7 +82,7 @@ type PanelListKey =
 
 [<RequireQualifiedAccess>]
 type SettingField =
-    | Kind
+    | Provider
     | Model
     | BaseUrl
     | KeyEnvironment
@@ -95,7 +95,7 @@ type SettingField =
 
     member this.key =
         match this with
-        | SettingField.Kind -> "kind"
+        | SettingField.Provider -> "provider"
         | SettingField.Model -> "model"
         | SettingField.BaseUrl -> "base_url"
         | SettingField.KeyEnvironment -> "key_env"
@@ -108,7 +108,7 @@ type SettingField =
 
     member this.label =
         match this with
-        | SettingField.Kind -> "Provider"
+        | SettingField.Provider -> "Provider"
         | SettingField.Model -> "Model"
         | SettingField.BaseUrl -> "Base URL"
         | SettingField.KeyEnvironment -> "API key variable"
@@ -195,7 +195,8 @@ type PanelField =
 
     member this.isClosedChoice =
         match this with
-        | PanelField.Default SettingField.Kind
+        | PanelField.Session SettingField.Provider
+        | PanelField.Default SettingField.Provider
         | PanelField.Avatar AvatarSettingField.Display -> true
         | _ -> false
 

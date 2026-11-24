@@ -1526,20 +1526,21 @@ type Host(store: Store, config: HostConfig) =
             wake id
         | None -> token |> Option.iter cancel
 
-    member _.Bind(id: SessionId, change: Settings -> Settings) =
+    member _.Bind(id: SessionId, change: Settings -> Result<Settings, string>) =
         lock gate (fun () ->
             requireOpen id
             |> Result.bind (fun current ->
-                let next = change current.settings
-                let directoryChanged = next.directory <> current.settings.directory
+                change current.settings
+                |> Result.bind (fun next ->
+                    let directoryChanged = next.directory <> current.settings.directory
 
-                if directoryChanged && suspended.ContainsKey id then
-                    Error "Finish the waiting turn before changing the working directory."
-                else
-                    store.Bind(id, fun _ -> next)
-                    |> Result.map (fun () ->
-                        if directoryChanged then
-                            instructionSnapshots.Remove id |> ignore)))
+                    if directoryChanged && suspended.ContainsKey id then
+                        Error "Finish the waiting turn before changing the working directory."
+                    else
+                        store.Bind(id, fun _ -> next)
+                        |> Result.map (fun () ->
+                            if directoryChanged then
+                                instructionSnapshots.Remove id |> ignore))))
 
     member _.Answer(id: TaskId, allow: bool, ?beforeApprove: unit -> Result<unit, string>) =
         let outcome = Outcome.Denied "The user denied this call."

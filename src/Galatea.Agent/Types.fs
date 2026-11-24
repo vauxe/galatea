@@ -132,6 +132,7 @@ type PermissionMode =
 
 type Settings =
     { providerProfile: string option
+      instructions: string option
       model: string
       effort: string option
       directory: string

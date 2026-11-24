@@ -1055,7 +1055,7 @@ let private runKeyboardWorkflow () =
 
             let settings =
                 SettingsFixtures.json
-                    """{"version":"v1","effective":{"kind":"openai","model":"fake"},"saved":{"kind":"openai","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[]}"""
+                    """{"version":"v1","saved":{"kind":"openai","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[]}"""
 
             let mutable sessionsResponse = ""
 
@@ -1128,12 +1128,12 @@ let private runKeyboardWorkflow () =
 
             let! save =
                 expectRequest "model defaults save" (fun request ->
-                    text "kind" request = "settings" && text "operation" request = "set_defaults")
+                    text "kind" request = "settings" && text "operation" request = "update")
 
             Expect.equal (text "expected_version" save) "v1" "Enter saves using the loaded version"
 
             Expect.equal
-                (text "model" (save.GetProperty("values")))
+                (text "model" (save.GetProperty("values").GetProperty("model")))
                 "custom-model"
                 "the selected model becomes the default"
 
@@ -1170,7 +1170,8 @@ let private runKeyboardWorkflow () =
                   state = SessionRunState.Idle
                   stepping = false
                   binding =
-                    { model = "custom-model"
+                    { provider = None
+                      model = "custom-model"
                       reasoning_effort = None
                       workdir = workspace
                       tools = []

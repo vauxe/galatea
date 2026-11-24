@@ -15,6 +15,7 @@ let private within = TimeSpan.FromSeconds 10.
 
 let private settings mode =
     { providerProfile = None
+      instructions = None
       model = "fake"
       effort = None
       directory = "/work"
@@ -832,7 +833,7 @@ let private compactionTests =
                   first.Length
                   "estimate uses frozen length"
 
-              Expect.equal (f.host.Bind(s.id, fun s -> { s with model = "other-model" })) (Ok()) "model can change"
+              Expect.equal (f.host.Bind(s.id, fun s -> Ok { s with model = "other-model" })) (Ok()) "model can change"
               let! second = reply s.id
               Expect.equal second first "ordinary turns and model binding keep the exact prefix"
               Expect.equal reads 1 "frozen text does not invoke supplier"
@@ -867,7 +868,7 @@ let private compactionTests =
               Expect.equal rewound (prefix + " /work") "rewind refreshes the prefix"
 
               prefix <- "after bind"
-              Expect.equal (f.host.Bind(s.id, fun s -> { s with directory = "/elsewhere" })) (Ok()) "workdir changes"
+              Expect.equal (f.host.Bind(s.id, fun s -> Ok { s with directory = "/elsewhere" })) (Ok()) "workdir changes"
               let! bound = reply s.id
               Expect.equal bound (prefix + " /elsewhere") "new workdir refreshes the prefix"
           } ]
@@ -3400,7 +3401,7 @@ let tests =
                     }
 
                 testCaseTask
-                    "Auto classification preserves the entire action at the size limit and clears Session effort"
+                    "Auto classification preserves the entire action at the size limit and uses the review effort"
                 <| fun () ->
                     task {
                         let requestCommand = String('c', 4_095) + "!"
@@ -3409,8 +3410,15 @@ let tests =
                         let model (selected: Settings) =
                             { stream =
                                 fun request _ _ ->
-                                    Expect.isNone selected.effort "adapter effort is cleared"
-                                    Expect.isNone request.settings.effort "request effort is cleared"
+                                    Expect.equal
+                                        selected.effort
+                                        (Some "high")
+                                        "adapter receives the chosen review effort"
+
+                                    Expect.equal
+                                        request.settings.effort
+                                        selected.effort
+                                        "request and adapter use the same effort"
 
                                     match request.messages |> List.exactlyOne |> _.body with
                                     | MessageBody.Input(_, [ Part.Text text ]) ->

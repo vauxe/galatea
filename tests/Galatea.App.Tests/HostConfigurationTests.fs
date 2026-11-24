@@ -72,7 +72,7 @@ let tests =
 
                         let data = Path.Combine(root, "data")
 
-                        match Config.projectModel data root None with
+                        match Config.projectModel data root (Config.parse "{}" |> ok) with
                         | Error reason ->
                             Expect.stringContains reason "$.hooks is not a known field" "user config owns hooks"
                         | Ok _ -> failtest "project hooks were accepted")
@@ -95,9 +95,9 @@ let tests =
                           "model", "capabilities" ] do
                         let model =
                             if section = "model" then
-                                "{\"kind\":\"openai\","
+                                "{\"provider\":\"openai\","
                             else
-                                "{\"kind\":\"openai\"},\"" + section + "\":{"
+                                "{\"provider\":\"openai\",\"model\":\"fixture\"},\"" + section + "\":{"
 
                         match Config.parse ("{\"model\":" + model + "\"" + field + "\":1}}") with
                         | Error reason ->
@@ -112,7 +112,13 @@ let tests =
                         | Ok _ -> failtestf "Removed field %s.%s was accepted." section field
 
                     for field in [ "inputs"; "compaction"; "sandbox"; "plugins"; "tools" ] do
-                        match Config.parse ("{\"model\":{\"kind\":\"openai\"},\"" + field + "\":{}}") with
+                        match
+                            Config.parse (
+                                "{\"model\":{\"provider\":\"openai\",\"model\":\"fixture\"},\""
+                                + field
+                                + "\":{}}"
+                            )
+                        with
                         | Error reason ->
                             Expect.stringContains
                                 reason
@@ -125,11 +131,11 @@ let tests =
                         Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
 
                     Expect.isNone (Config.parse "{}" |> ok).model "a missing model is valid"
-                    failsWith "$.model.kind is required" """{"model":{}}"""
+                    failsWith "$.model.provider is required" """{"model":{}}"""
 
                     failsWith
                         "$.model.max_tokens has the wrong value type"
-                        """{"model":{"kind":"openai","max_tokens":"8"}}"""
+                        """{"model":{"provider":"openai","max_tokens":"8"}}"""
 
                     failsWith "$.mcp[1].prefix is required" """{"mcp":[{"prefix":"a","command":"c"},{}]}"""
 
@@ -139,8 +145,8 @@ let tests =
                         Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
 
                     failsWith
-                        "$.model.key_env must name an environment variable."
-                        """{"model":{"kind":"openai-compat","model":"m","key_env":"A-B"}}"""
+                        "$.providers.openai-compat.key_env must name an environment variable."
+                        """{"providers":{"openai-compat":{"kind":"openai-compat","key_env":"A-B"}},"model":{"provider":"openai-compat","model":"m"}}"""
 
                     failsWith
                         "$.mcp[1].prefix must use 1 to 32 ASCII letters, digits, or underscores."
@@ -148,6 +154,6 @@ let tests =
 
                     failsWith
                         "$.model.max_tokens must leave room for input within context_window."
-                        """{"model":{"kind":"openai","model":"fixture","key_env":"FIXTURE_KEY","max_tokens":10,"context_window":10}}"""
+                        """{"providers":{"openai":{"kind":"openai","key_env":"FIXTURE_KEY"}},"model":{"provider":"openai","model":"fixture","max_tokens":10,"context_window":10}}"""
 
                     failsWith "$.presets is not a known field" """{"presets":{"review":{"model":"fixture"}}}""" ] ]

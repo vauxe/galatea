@@ -3,6 +3,7 @@ module Galatea.App.AgentBackendTests
 open System
 open System.Collections.Concurrent
 open System.IO
+open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -27,6 +28,7 @@ let private at = DateTimeOffset(2026, 11, 20, 0, 0, 0, TimeSpan.Zero)
 
 let private settings =
     { providerProfile = None
+      instructions = None
       model = "fake"
       effort = None
       directory = "/work"
@@ -762,7 +764,7 @@ type private Client(connection: IClientConnection) =
 let private message id selector workdir text =
     Request.Message
         { id = id
-          target = MessageTarget.Selector(selector, Some workdir, None, None)
+          target = MessageTarget.Selector(selector, Some workdir, None, None, None, None)
           text = text
           attachments = []
           context_only = false }
@@ -812,7 +814,9 @@ let private backendWith configure directory (model: FakeModel) (body: Client -> 
               tool "run" ToolKind.External Target.Command ]
 
         let factory: ServiceFactory =
-            fun _ config _ ->
+            fun _ configuration _ ->
+                let config = configuration.Current
+
                 { model = fun _ -> model.Adapter
                   tools = tools
                   childTools = []
@@ -901,10 +905,10 @@ let private e2eTests =
                       let path = Path.Combine(directory, "config.json")
 
                       let initial =
-                          """{"model":{"kind":"openai","model":"first","key_env":"OLD_KEY","reasoning_effort":"low","context_window":32000,"max_tokens":2000}}"""
+                          """{"providers":{"openai":{"kind":"openai","key_env":"OLD_KEY"}},"model":{"provider":"openai","model":"first","reasoning_effort":"low","context_window":32000,"max_tokens":2000}}"""
 
                       let updated =
-                          """{"model":{"kind":"openai-compat","model":"second","key_env":"NEW_KEY","reasoning_effort":"high","context_window":64000,"max_tokens":4000},"permissions":{"mode":"ask"}}"""
+                          """{"providers":{"openai-compat":{"kind":"openai-compat","key_env":"NEW_KEY"}},"model":{"provider":"openai-compat","model":"second","reasoning_effort":"high","context_window":64000,"max_tokens":4000},"permissions":{"mode":"ask"}}"""
 
                       File.WriteAllText(path, initial)
                       let model = FakeModel()
@@ -959,6 +963,422 @@ let private e2eTests =
                           ((profile next).contextWindow, (profile next).keyEnvironment)
                           (64000L, Some "NEW_KEY")
                           "the new provider profile persists across reopening"
+                  })
+
+          testCaseTask "settings reroutes Auto review on an existing Session and bind switches providers"
+          <| fun () ->
+              Fixtures.withDirectory "agent-backend-review" (fun directory ->
+                  task {
+                      let path = Path.Combine(directory, "config.json")
+
+                      File.WriteAllText(
+                          path,
+                          """{"providers":{"main":{"kind":"openai","key_env":"MAIN_KEY"},"small":{"kind":"anthropic","key_env":"SMALL_KEY"}},
+                              "model":{"provider":"main","model":"main-v1","reasoning_effort":"low"}}"""
+                      )
+
+                      let model = FakeModel()
+
+                      let call =
+                          { id = "external"
+                            name = "run"
+                            arguments = "fixture" }
+
+                      let reply reviewed =
+                          model.Reply("call the adapter", [ call ])
+
+                          if reviewed then
+                              model.Reply("ALLOW", [])
+
+                          model.Reply("complete", [])
+
+                      let getSettings =
+                          function
+                          | Notification.Settings(_, snapshot) -> snapshot
+                          | other -> failtestf "Expected settings, got %A" other
+
+                      do!
+                          backend directory model (fun client workdir ->
+                              task {
+                                  model.Reply("initial", [])
+                                  let! _ = client.Subscribe(Some "main")
+                                  let! first = client.Ask(message "first" "main" workdir "initial")
+                                  let session, _, sequence = acceptedOf first
+                                  let! _ = client.Idle(session, sequence + 1L)
+                                  let! settings = client.Ask(Request.Settings("get", SettingsRequest.Get None))
+                                  let version = (getSettings settings).version
+
+                                  let classifier =
+                                      { provider = "small"
+                                        model = "review-v1"
+                                        max_tokens = Some 512L
+                                        context_window = Some 4096L
+                                        reasoning_effort = Some "medium" }
+
+                                  let! changed =
+                                      client.Ask(
+                                          Request.Settings(
+                                              "small",
+                                              SettingsRequest.Update(
+                                                  version,
+                                                  [ ConfigurationSection.ClassifierModel(Some classifier) ]
+                                              )
+                                          )
+                                      )
+
+                                  let configured = getSettings changed
+                                  Expect.isFalse configured.restart_required "classifier is live"
+
+                                  reply true
+                                  let! reviewed = client.Ask(toSession "reviewed" session "Do the action")
+                                  let _, _, position = acceptedOf reviewed
+                                  let! _ = client.Idle(session, position + 1L)
+
+                                  let review =
+                                      model.Requests
+                                      |> List.find (fun request -> request.settings.model = "review-v1")
+
+                                  let resolved = (Config.sessionModel review.settings).Value
+                                  Expect.equal resolved.provider "small" "review resolved across provider dialects"
+                                  Expect.equal resolved.maxOutputTokens 512L "review limit"
+                                  Expect.equal review.settings.effort (Some "medium") "review effort"
+                                  Expect.isEmpty review.tools "review has no tool authority"
+
+                                  Expect.equal
+                                      (List.last model.Requests).settings.model
+                                      "main-v1"
+                                      "main binding is unchanged"
+
+                                  let! changed =
+                                      client.Ask(
+                                          Request.Settings(
+                                              "clear",
+                                              SettingsRequest.Update(
+                                                  configured.version,
+                                                  [ ConfigurationSection.ClassifierModel None
+                                                    ConfigurationSection.Permissions(
+                                                        Some
+                                                            { mode = Some "ask"
+                                                              allow = None
+                                                              ask = None
+                                                              deny = Some [ "run" ] }
+                                                    ) ]
+                                              )
+                                          )
+                                      )
+
+                                  let restricted = getSettings changed
+                                  reply false
+                                  let before = model.Requests.Length
+                                  let! denied = client.Ask(toSession "denied" session "Do it again")
+                                  let _, _, position = acceptedOf denied
+                                  let! idle = client.Idle(session, position + 1L)
+
+                                  Expect.equal
+                                      idle.binding.permission_mode
+                                      SessionPermissionMode.Auto
+                                      "old Session retains its mode"
+
+                                  Expect.equal
+                                      (model.Requests.Length - before)
+                                      2
+                                      "deny rule applies immediately without invoking review"
+
+                                  let! restored =
+                                      client.Ask(
+                                          Request.Settings(
+                                              "restore",
+                                              SettingsRequest.Update(
+                                                  restricted.version,
+                                                  [ ConfigurationSection.Permissions None ]
+                                              )
+                                          )
+                                      )
+
+                                  getSettings restored |> ignore
+
+                                  reply true
+                                  let before = model.Requests.Length
+                                  let! fallback = client.Ask(toSession "fallback" session "Do the action again")
+                                  let _, _, position = acceptedOf fallback
+                                  let! _ = client.Idle(session, position + 1L)
+                                  let review = model.Requests[before + 1]
+                                  Expect.isEmpty review.tools "fallback still sends a review request"
+
+                                  Expect.equal
+                                      review.settings.model
+                                      "main-v1"
+                                      "fallback reuses the bound primary model"
+
+                                  Expect.isNone
+                                      review.settings.effort
+                                      "fallback uses the provider default review effort"
+
+                                  Expect.equal
+                                      (Config.sessionModel review.settings).Value.provider
+                                      "main"
+                                      "fallback uses bound provider"
+
+                                  let bind =
+                                      { BindingRequest.empty with
+                                          provider = Some "small"
+                                          model = Some "alternate-main"
+                                          reasoning_effort = Some None }
+
+                                  let! bound = client.Ask(Request.Control("bind", ControlRequest.Bind(session, bind)))
+                                  acceptedOf bound |> ignore
+                                  model.Reply("using the alternate provider", [])
+                                  let! switched = client.Ask(toSession "switched" session "Hello")
+                                  let _, _, position = acceptedOf switched
+                                  let! idle = client.Idle(session, position + 1L)
+
+                                  Expect.equal
+                                      idle.binding.provider
+                                      (Some "small")
+                                      "clients can see the active provider"
+
+                                  let resolved = (Config.sessionModel (List.last model.Requests).settings).Value
+
+                                  Expect.equal
+                                      (resolved.provider, resolved.model, resolved.keyEnvironment)
+                                      ("small", "alternate-main", Some "SMALL_KEY")
+                                      "next call resolves the new binding"
+
+                                  let! _ = client.Subscribe(Some "explicit")
+                                  model.Reply("explicit provider", [])
+
+                                  let! created =
+                                      client.Ask(
+                                          Request.Message
+                                              { id = "explicit"
+                                                target =
+                                                  MessageTarget.Selector(
+                                                      "explicit",
+                                                      Some workdir,
+                                                      Some "small",
+                                                      Some "custom",
+                                                      None,
+                                                      None
+                                                  )
+                                                text = "create with another provider"
+                                                attachments = []
+                                                context_only = false }
+                                      )
+
+                                  let fresh, _, position = acceptedOf created
+                                  let! idle = client.Idle(fresh, position + 1L)
+
+                                  Expect.equal
+                                      (idle.binding.provider, idle.binding.model)
+                                      (Some "small", "custom")
+                                      "new Session overrides the global provider without changing its definition"
+                              })
+                  })
+
+          testCaseTask "Session instructions survive microcompaction, full compaction and host reopening"
+          <| fun () ->
+              Fixtures.withDirectory "agent-backend-instructions" (fun directory ->
+                  task {
+                      File.WriteAllText(
+                          Path.Combine(directory, "config.json"),
+                          """{"providers":{"local":{"kind":"openai","key_env":"FIXTURE_KEY"}},
+                              "model":{"provider":"local","model":"fixture","context_window":16000,"max_tokens":1024}}"""
+                      )
+
+                      File.WriteAllText(Path.Combine(directory, "AGENTS.md"), "user-instructions-marker")
+                      let supplemental = "Only this conversation has these instructions.\n保留完整文字 👋"
+                      let model = FakeModel()
+                      let mutable sessionId = ""
+
+                      do!
+                          backend directory model (fun client workdir ->
+                              task {
+                                  File.WriteAllText(Path.Combine(workdir, "AGENTS.md"), "project-instructions-marker")
+
+                                  let original =
+                                      { id = "new"
+                                        target =
+                                          MessageTarget.Selector(
+                                              "main",
+                                              Some workdir,
+                                              None,
+                                              None,
+                                              None,
+                                              Some supplemental
+                                          )
+                                        text = "check history"
+                                        context_only = true
+                                        attachments = [] }
+
+                                  let! created = client.Ask(Request.Message original)
+                                  let session, _, _ = acceptedOf created
+                                  sessionId <- session
+                                  let! repeated = client.Ask(Request.Message original)
+                                  Expect.equal repeated created "redelivery preserves the receipt"
+
+                                  let changedRequest =
+                                      { original with
+                                          target =
+                                              MessageTarget.Selector(
+                                                  "main",
+                                                  Some workdir,
+                                                  None,
+                                                  None,
+                                                  None,
+                                                  Some "different"
+                                              ) }
+
+                                  let! changed = client.Ask(Request.Message changedRequest)
+
+                                  Expect.stringContains
+                                      (problemOf changed)
+                                      "different content"
+                                      "instructions are part of the digest"
+
+                                  let! late = client.Ask(Request.Message { original with id = "late" })
+
+                                  Expect.stringContains
+                                      (problemOf late)
+                                      "new root selector"
+                                      "existing Session refuses replacement"
+
+                                  let! _ = client.Subscribe(Some session)
+
+                                  use store = Store.Open(Config.storeDirectory directory)
+                                  let id = SessionId session
+                                  let append body = store.Append(id, body, at).message
+                                  append (user "seed") |> ignore
+
+                                  append (
+                                      turn
+                                          ""
+                                          [ { id = "old"
+                                              name = "probe"
+                                              arguments = "{}" } ]
+                                  )
+                                  |> ignore
+
+                                  let old =
+                                      append (
+                                          MessageBody.Result(
+                                              "old",
+                                              TaskReply.Finished(Outcome.Returned [ Part.Text(String('a', 90_000)) ])
+                                          )
+                                      )
+
+                                  for index in 1..6 do
+                                      append (MessageBody.Notice(string<int> index)) |> ignore
+
+                                  model.Reply("microcompacted", [])
+                                  let! continued = client.Ask(toSession "continue" session "continue")
+                                  let _, _, position = acceptedOf continued
+                                  let! _ = client.Idle(session, position + 1L)
+                                  let request = List.exactlyOne model.Requests
+                                  let cleared = request.messages |> List.find (fun message -> message.id = old.id)
+
+                                  Expect.notEqual
+                                      cleared.body
+                                      old.body
+                                      "microcompaction replaced the large tool result by reference"
+
+                                  Expect.equal
+                                      ((store.Messages id)[old.id])
+                                      old
+                                      "the full tool output remains in SQLite"
+
+                                  Expect.equal
+                                      request.settings.instructions
+                                      (Some supplemental)
+                                      "Session owns the exact text"
+
+                                  let prefix = request.instructions
+                                  Expect.stringContains prefix supplemental "instructions are rendered in the prefix"
+
+                                  let userPosition =
+                                      prefix.IndexOf("user-instructions-marker", StringComparison.Ordinal)
+
+                                  let sessionPosition = prefix.IndexOf(supplemental, StringComparison.Ordinal)
+
+                                  let projectPosition =
+                                      prefix.IndexOf("project-instructions-marker", StringComparison.Ordinal)
+
+                                  Expect.isTrue
+                                      (userPosition >= 0
+                                       && userPosition < sessionPosition
+                                       && sessionPosition < projectPosition)
+                                      "Session instructions follow the user file and precede project guidance"
+
+                                  Expect.isFalse
+                                      ((Transcript.formatMessages false None request.messages).Contains supplemental)
+                                      "the prefix is separate from message history"
+
+                                  model.Reply("continuation summary", [])
+
+                                  let! compacted =
+                                      client.Ask(Request.Control("compact", ControlRequest.Compact session))
+
+                                  acceptedOf compacted |> ignore
+
+                                  do!
+                                      waitUntil
+                                          within
+                                          (fun () ->
+                                              store.Messages id
+                                              |> Map.exists (fun _ message ->
+                                                  match message.body with
+                                                  | MessageBody.Summary text -> text.Contains "continuation summary"
+                                                  | _ -> false)
+                                              |> Task.FromResult)
+                                          "the summary is committed"
+
+                                  let summary = List.last model.Requests
+
+                                  Expect.equal
+                                      summary.settings.instructions
+                                      (Some supplemental)
+                                      "full compaction retains the Session text"
+
+                                  model.Reply("after full compaction", [])
+                                  let! accepted = client.Ask(toSession "after-full" session "continue again")
+                                  let _, _, position = acceptedOf accepted
+                                  let! _ = client.Idle(session, position + 1L)
+
+                                  Expect.equal
+                                      (List.last model.Requests).instructions
+                                      prefix
+                                      "compaction keeps the original system prefix"
+                              })
+
+                      let reopened = FakeModel()
+                      reopened.Reply("after reopening", [])
+
+                      do!
+                          backend directory reopened (fun client _ ->
+                              task {
+                                  let! _ = client.Subscribe(Some sessionId)
+                                  let! accepted = client.Ask(toSession "after" sessionId "resume")
+                                  let _, _, position = acceptedOf accepted
+                                  let! _ = client.Idle(sessionId, position + 1L)
+                                  let request = List.exactlyOne reopened.Requests
+
+                                  Expect.equal
+                                      request.settings.instructions
+                                      (Some supplemental)
+                                      "SQLite restores the exact instructions"
+
+                                  Expect.stringContains
+                                      request.instructions
+                                      supplemental
+                                      "reopened host reconstructs the prefix"
+
+                                  Expect.isTrue
+                                      (request.messages
+                                       |> List.exists (fun message ->
+                                           match message.body with
+                                           | MessageBody.Summary _ -> true
+                                           | _ -> false))
+                                      "the reopened host starts from the installed summary"
+                              })
                   })
 
           testCaseTask "plain script input receives the first stored message and streamed delta"
@@ -1047,7 +1467,7 @@ let private e2eTests =
                   task {
                       let submitted =
                           { id = "capture"
-                            target = MessageTarget.Selector("main", Some workdir, None, None)
+                            target = MessageTarget.Selector("main", Some workdir, None, None, None, None)
                             text = "命令"
                             attachments = []
                             context_only = true }
@@ -1951,7 +2371,8 @@ let private summaryTests =
                         notices = []
                         close = fun () -> Task.CompletedTask }
 
-                  use service = new AgentService(directory, config, store, transport, services)
+                  use service =
+                      new AgentService(directory, ClientSettings.State(directory, config), store, transport, services)
 
                   let askArguments = """{"question":"Which colour?","options":["Blue","Green"]}"""
                   addTask permission "probe" "file" (TaskState.Done(Outcome.Returned []))
@@ -2080,7 +2501,14 @@ let private configTests =
                             notices = []
                             close = fun () -> Task.CompletedTask }
 
-                      use service = new AgentService(directory, config, store, transport, services)
+                      use service =
+                          new AgentService(
+                              directory,
+                              ClientSettings.State(directory, config),
+                              store,
+                              transport,
+                              services
+                          )
 
                       let current = service.Host.CreateSession settings |> Result.defaultWith failtest
                       let (SessionId id) = current.id
@@ -2144,11 +2572,20 @@ let private configTests =
 
                   Expect.hasLength config.permissions.rules.deny 1 "deny rules"
 
-          testCase "settings combine saved, effective and project choices with the bundled catalog"
+          testCase "settings combine saved and project choices with the bundled catalog"
           <| fun () ->
               Fixtures.withDirectorySync "agent-backend-settings" (fun directory ->
                   let config model effort =
-                      $$"""{ "model": { "kind":"openai","model":"{{model}}","key_env":"OPENAI_API_KEY","reasoning_effort":"{{effort}}" } }"""
+                      JsonSerializer.Serialize
+                          {| providers =
+                              Map.ofList
+                                  [ "openai",
+                                    {| kind = "openai"
+                                       key_env = "OPENAI_API_KEY" |} ]
+                             model =
+                              {| provider = "openai"
+                                 model = model
+                                 reasoning_effort = effort |} |}
 
                   let effective =
                       Config.parse (config "effective-model" "high") |> Result.defaultWith failtest
@@ -2163,12 +2600,12 @@ let private configTests =
                   )
 
                   let snapshot =
-                      ClientSettings.get directory effective (Some workdir)
+                      ClientSettings.State(directory, effective).Get(Some workdir)
                       |> Result.defaultWith failtest
 
                   Expect.equal
-                      (List.take 3 snapshot.model_choices)
-                      [ "saved-model"; "effective-model"; "project-model" ]
+                      (List.take 2 snapshot.provider_models["openai"])
+                      [ "saved-model"; "project-model" ]
                       "configured choices"
 
                   Expect.contains snapshot.model_choices "gpt-6-astra" "bundled catalog"
@@ -2246,7 +2683,7 @@ let private instructionTests =
                   File.WriteAllText(Path.Combine(root, "AGENTS.md"), "excluded-non-repository-parent")
                   File.WriteAllText(Path.Combine(data, "AGENTS.md"), "included-user-file")
 
-                  let instructions = AgentInstructions.build data working
+                  let instructions = AgentInstructions.build data working None
 
                   let expected =
                       [ "included-user-file"
@@ -2262,7 +2699,7 @@ let private instructionTests =
                   Expect.equal positions (List.sort positions) "workspace instructions follow root-to-working order"
                   Expect.isFalse (instructions.Contains "excluded-outer-file") "the nearest Git root wins"
 
-                  let instructions = AgentInstructions.build data standalone
+                  let instructions = AgentInstructions.build data standalone None
                   Expect.stringContains instructions "included-standalone" "the working directory always applies"
 
                   Expect.isFalse
@@ -2297,7 +2734,7 @@ let private instructionTests =
                       "same names in different paths are isolated"
 
                   Expect.stringContains
-                      (AgentInstructions.build data workdir)
+                      (AgentInstructions.build data workdir None)
                       ("Project memory file (optional persistent notes across sessions): " + path)
                       "the path is visible before creation")
 
@@ -2311,7 +2748,7 @@ let private instructionTests =
                   let prefix = "Project memory (" + path + "):\n"
 
                   let read () =
-                      let instructions = AgentInstructions.build root root
+                      let instructions = AgentInstructions.build root root None
                       Expect.stringContains instructions prefix "memory is loaded"
                       instructions.Substring(instructions.IndexOf(prefix, StringComparison.Ordinal) + prefix.Length)
 
@@ -2341,7 +2778,7 @@ let private instructionTests =
                   File.CreateSymbolicLink(path, target) |> ignore
 
                   let skipped () =
-                      let instructions = AgentInstructions.build data root
+                      let instructions = AgentInstructions.build data root None
                       Expect.stringContains instructions ("Project memory (" + path + ") was skipped") "skip note"
                       Expect.isFalse (instructions.Contains "external contents") "does not read through the link"
 
@@ -2676,7 +3113,9 @@ let private subscriptionTests =
                           retired, create "other"
 
                       let factory: ServiceFactory =
-                          fun _ config _ ->
+                          fun _ configuration _ ->
+                              let config = configuration.Current
+
                               Ok
                                   { model = fun _ -> model.Adapter
                                     tools =

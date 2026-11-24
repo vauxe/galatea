@@ -39,6 +39,7 @@ let private harness (root: string) =
         { session = SessionId "session"
           settings =
             { providerProfile = None
+              instructions = None
               model = ""
               effort = None
               directory = Path.GetTempPath()
@@ -148,11 +149,14 @@ let private readTests =
 
               let config = Config.parse """{}""" |> Result.defaultWith failtest
 
-              let! started = Composition.services h.directory config CancellationToken.None
+              let! started =
+                  Composition.services h.directory (ClientSettings.State(h.directory, config)) CancellationToken.None
+
               let services = started |> Result.defaultWith failtest
 
               let settings: Settings =
                   { providerProfile = None
+                    instructions = None
                     model = ""
                     effort = None
                     directory = h.directory
@@ -187,7 +191,8 @@ let private readTests =
                   Expect.equal saved bytes "the prepared image is saved in the Session"
 
                   let provider =
-                      (Config.parse """{"model":{"kind":"openai","model":"gpt-5.5","key_env":"IMAGE_TEST_KEY"}}"""
+                      (Config.parse
+                          """{"providers":{"openai":{"kind":"openai","key_env":"IMAGE_TEST_KEY"}},"model":{"provider":"openai","model":"gpt-5.5"}}"""
                        |> Result.defaultWith failtest)
                           .model.Value
 
@@ -647,7 +652,7 @@ let private sandboxTests =
                 access = ShellAccess.Workspace NetworkAccess.Offline }
 
           Expect.equal
-              (Sandbox.bubblewrapArguments policy "/bin/bash" "echo ok")
+              (Sandbox.bubblewrapArguments policy [ "/bin/bash"; "-c"; "echo ok" ])
               [ "--ro-bind"
                 "/"
                 "/"
@@ -911,11 +916,12 @@ let private mountPolicyTests =
                     auth = None
                     discoveryTimeout = TimeSpan.FromSeconds 3.
                     callTimeout = TimeSpan.FromSeconds 3.
-                    transport = McpMountTransport.Stdio(4_194_304, "/bin/sh", [ "-c"; "exit 1" ]) }
+                    transport = McpMountTransport.Stdio(4_194_304, "/bin/sh", [ "-c"; "exit 1" ], Set.empty) }
 
               let options =
                   { shell = sandbox
-                    shellExcludedEnvironment = fun _ -> Set.empty
+                    shellEnvironment = fun _ -> Set.empty, Set.empty
+                    mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
                     fileRead = Composition.readFile
                     prepareImage = fun _ -> failtest "The mount has no tools."
                     mcp = [ invalid ]
@@ -1005,7 +1011,8 @@ let private optionalToolTests =
 
               let options =
                   { shell = sandbox
-                    shellExcludedEnvironment = fun _ -> Set.empty
+                    shellEnvironment = fun _ -> Set.empty, Set.empty
+                    mcpEnvironment = ExecutionEnvironment.keepEnvironment Set.empty
                     fileRead = Composition.readFile
                     prepareImage = fun _ -> failwith "No MCP tools were mounted."
                     mcp = []
@@ -1032,7 +1039,88 @@ let private optionalToolTests =
 
 let private shellRun (h: Harness) (value: obj) cancellation =
     let sandbox = Sandbox.require h.sessionDirectory |> requireOk "workspace sandbox"
-    (ShellTool.create sandbox (fun _ -> Set.empty) false).run h.context (args value) cancellation
+    (ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) false).run h.context (args value) cancellation
+
+let private shellPassEnvironment =
+    fileCase "shell pass_env changes live and restores values inside the sandbox" (fun h ->
+        task {
+            let data = Path.Combine(h.directory, "runtime")
+            AgentDirectory.initialize data
+            let path = Config.configurationPath data
+
+            File.WriteAllText(
+                path,
+                """{"providers":{"configured":{"kind":"openai","key_env":"GALATEA_SHELL_TEST_ALLOWED"}}}"""
+            )
+
+            let configuration =
+                ClientSettings.State(data, Config.load data |> requireOk "config")
+
+            let! services = Composition.services data configuration CancellationToken.None
+            let services = services |> requireOk "services"
+
+            use _services =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() = ValueTask(services.close ()) }
+
+            let shell = services.tools |> List.find (fun tool -> tool.spec.name = "shell")
+            let allowed = "GALATEA_SHELL_TEST_ALLOWED"
+            let hidden = "GALATEA_SHELL_TEST_HIDDEN"
+
+            let previous =
+                Environment.GetEnvironmentVariable allowed, Environment.GetEnvironmentVariable hidden
+
+            let value = "fixture value with quotes ' \" and newline\nlast"
+            let prefix = """test -z "${GALATEA_SHELL_TEST_HIDDEN+x}" && """
+            let absent = prefix + """test -z "${GALATEA_SHELL_TEST_ALLOWED+x}" """
+
+            try
+                Environment.SetEnvironmentVariable(allowed, value)
+                Environment.SetEnvironmentVariable(hidden, "filtered")
+                let! before = run shell h {| command = absent |}
+                Expect.stringContains (returnedText before) "Exit code: 0" "credentials are stripped by default"
+
+                let initial = configuration.Get None |> requireOk "settings"
+
+                configuration.Update(
+                    initial.version,
+                    [ Galatea.Protocol.ConfigurationSection.Shell(Some { pass_env = Some [ allowed ] }) ]
+                )
+                |> requireOk "shell update"
+                |> ignore
+
+                let! after = run shell h {| command = prefix + """printf '%s\n' "$GALATEA_SHELL_TEST_ALLOWED" """ |}
+
+                Expect.equal
+                    (returnedText after)
+                    (value + "\nExit code: 0")
+                    "same adapter passes the exact opted-in value"
+
+                let view = configuration.Get None |> requireOk "settings with shell"
+
+                let blocked: Galatea.Protocol.HookCommandDto =
+                    { command = "printf 'live hook refused'; exit 2"
+                      timeout_ms = None
+                      matcher = Some "shell" }
+
+                configuration.Update(
+                    view.version,
+                    [ Galatea.Protocol.ConfigurationSection.Hooks(
+                          Some
+                              { pre_tool_use = Some [ blocked ]
+                                post_tool_use = None
+                                stop = None }
+                      ) ]
+                )
+                |> requireOk "hook update"
+                |> ignore
+
+                let! outcome = run shell h {| command = "true" |}
+                Expect.equal outcome (Outcome.Denied "live hook refused") "same adapter evaluates the new hook"
+            finally
+                Environment.SetEnvironmentVariable(allowed, fst previous)
+                Environment.SetEnvironmentVariable(hidden, snd previous)
+        })
 
 let private shellBoundary =
     testSequenced (
@@ -1042,8 +1130,8 @@ let private shellBoundary =
                 listener.Start()
                 let port = (listener.LocalEndpoint :?> IPEndPoint).Port
                 let sandbox = Sandbox.require h.sessionDirectory |> requireOk "workspace sandbox"
-                let regular = ShellTool.create sandbox (fun _ -> set [ "CC" ]) false
-                let child = ShellTool.create sandbox (fun _ -> set [ "CC" ]) true
+                let regular = ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) false
+                let child = ShellTool.create sandbox (fun _ -> set [ "CC" ], Set.empty) true
                 let command = $"curl --silent --show-error --max-time 2 telnet://127.0.0.1:%d{port}"
 
                 let initialCC = Environment.GetEnvironmentVariable "CC"
@@ -1118,7 +1206,8 @@ let private shellBoundary =
     )
 
 let private shellTests =
-    [ fileCase "shell streams output to the task output as it arrives"
+    [ shellPassEnvironment
+      fileCase "shell streams output to the task output as it arrives"
       <| fun h ->
           task {
 
@@ -1231,7 +1320,7 @@ let private shellTests =
                   try
                       Environment.SetEnvironmentVariable("TMPDIR", temp)
                       let sandbox = Sandbox.require data |> requireOk "workspace sandbox"
-                      let shell = ShellTool.create sandbox (fun _ -> Set.empty) false
+                      let shell = ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) false
                       Expect.equal shell.kind ToolKind.Shell "shell is always sandboxed"
 
                       let tempFile = Path.Combine(temp, "temp.txt")
@@ -1455,7 +1544,7 @@ let private propertyTests =
               Sandbox.requireLinux (fun _ -> true) "/usr/bin" (Path.GetTempPath())
               |> requireOk "fixture sandbox"
 
-          let adapter = ShellTool.create sandbox (fun _ -> Set.empty) false
+          let adapter = ShellTool.create sandbox (fun _ -> Set.empty, Set.empty) false
 
           for arguments, background in
               [ """{"command":"ls"}""", false

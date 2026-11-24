@@ -133,7 +133,7 @@ module internal AuthCommands =
 
                             if File.Exists configPath then
                                 printfn
-                                    "Update the model section in %s using this example; preserve other settings:"
+                                    "Update providers and model in %s using this example. Preserve other settings."
                                     configPath
                             else
                                 printfn "Create %s with:" configPath
@@ -141,10 +141,14 @@ module internal AuthCommands =
                             printfn
                                 "%s"
                                 (JsonSerializer.Serialize
-                                    {| model =
-                                        {| kind = ProviderKind.ChatGpt.key
-                                           model = "your-model-id"
-                                           auth_file = path |} |})
+                                    {| providers =
+                                        Map.ofList
+                                            [ "chatgpt",
+                                              {| kind = ProviderKind.ChatGpt.key
+                                                 auth_file = path |} ]
+                                       model =
+                                        {| provider = "chatgpt"
+                                           model = "your-model-id" |} |})
 
                             printfn
                                 "Replace your-model-id with an identifier from auth models, then restart the backend."

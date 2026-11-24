@@ -10,6 +10,7 @@ module internal ClientConversations =
           workdir = workdir
           gitBranchCache = None
           gitBranchRequest = None
+          providerChoice = BindingChoice.Inherited None
           modelChoice = BindingChoice.Inherited None
           effortChoice = BindingChoice.Inherited None
           items = Map.empty

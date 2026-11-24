@@ -28,7 +28,8 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
       state = state
       stepping = state = SessionRunState.Running
       binding =
-        { model = "claude-sonnet"
+        { provider = None
+          model = "claude-sonnet"
           reasoning_effort = Some "high"
           workdir = absolutePath "/project"
           tools = []

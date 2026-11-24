@@ -42,7 +42,8 @@ type ProviderAuth =
     | ChatGptAuthFile of string
 
 type ProviderConfiguration =
-    { kind: ProviderKind
+    { provider: string
+      kind: ProviderKind
       model: string
       baseUrl: string
       auth: ProviderAuth

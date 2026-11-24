@@ -3,279 +3,193 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text.Json
-open System.Text.Json.Nodes
+open System.Text.Json.Serialization
+open System.Threading
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.App.Providers
 open ResultWorkflow
 
-/// Reads and edits the persisted defaults. Session bindings remain controlled
-/// by the existing bind operation. New Sessions read the saved defaults.
 module internal ClientSettings =
-    let private gate = obj ()
-
-    let private version (bytes: byte[]) =
-        bytes |> ContentDigest.compute |> ContentDigest.toText
-
-    let private safeUrl (raw: string) =
-        try
-            let builder = UriBuilder raw
-
-            if builder.UserName <> "" || builder.Password <> "" then
-                builder.UserName <- ""
-                builder.Password <- ""
-                builder.Uri.AbsoluteUri
-            else
-                raw
-        with :? UriFormatException ->
-            raw
+    let private fileJson =
+        JsonSerializerOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
 
     let private modelView (model: ProviderConfiguration) : ProviderSettings =
-        { kind = model.kind
+        { provider = model.provider
+          kind = model.kind
           model = model.model
-          base_url = safeUrl model.baseUrl
+          base_url = model.baseUrl
           key_env = model.keyEnvironment
           auth_file = model.authFile
           context_window = model.contextWindow
           max_tokens = model.maxOutputTokens
           reasoning_effort = model.reasoningEffort }
 
-    let private settingsView
-        (effective: HostConfiguration)
-        (saved: HostConfiguration)
-        version
-        (project: (string * ProviderConfiguration) option)
-        : SettingsSnapshot =
-        let configured = [ saved.model; effective.model ] |> List.choose id
+    let private snapshot (startup: HostConfiguration) (saved: HostConfiguration) version project =
+        let configured =
+            [ yield! Option.toList saved.model
+              yield! Option.toList saved.classifierModel
+              yield! project |> Option.map snd |> Option.toList ]
 
-        let choices =
-            [ yield! configured |> List.map _.model
-              yield! project |> Option.map (snd >> _.model) |> Option.toList
-              yield! configured |> List.collect (_.kind >> ModelCapabilities.modelChoices) ]
-            |> List.distinct
-
-        let reasoningChoices =
-            [ "low"
-              "medium"
-              "high"
-              yield! configured |> List.choose _.reasoningEffort
-              yield! project |> Option.bind (snd >> _.reasoningEffort) |> Option.toList ]
-            |> List.distinct
+        let providerModels =
+            saved.providers
+            |> Map.map (fun name definition ->
+                [ yield!
+                      configured
+                      |> List.filter (fun model -> model.provider = name)
+                      |> List.map _.model
+                  yield! ModelCapabilities.modelChoices definition.kind ]
+                |> List.distinct)
 
         { version = version
           saved = Option.map modelView saved.model
-          effective = Option.map modelView effective.model
+          config = saved.document
           project =
             project
-            |> Option.map (fun (workdir, model) ->
+            |> Option.map (fun (workdir, model: ProviderConfiguration) ->
                 { workdir = workdir
+                  provider = model.provider
                   model = model.model
                   reasoning_effort = model.reasoningEffort })
-          model_choices = choices
-          reasoning_choices = reasoningChoices
-          restart_required =
-            (saved.mcp <> effective.mcp
-             || saved.hooks <> effective.hooks
-             || saved.permissions.rules <> effective.permissions.rules) }
+          provider_models = providerModels
+          model_choices = providerModels |> Map.values |> Seq.concat |> Seq.distinct |> Seq.toList
+          reasoning_choices =
+            [ "low"; "medium"; "high"; yield! List.choose _.reasoningEffort configured ]
+            |> List.distinct
+          restart_required = saved.mcp <> startup.mcp }
 
-    let private ensureObject (parent: JsonObject) (name: string) =
-        match parent[name] with
-        | :? JsonObject as existing -> existing
-        | _ ->
-            let created = JsonObject()
-            parent[name] <- created
-            created
+    let private checkReply view =
+        let size = (HostJson.serializeToUtf8Bytes view).Length
 
-    let private withConfiguration directory body =
-        try
-            let path = Path.Combine(directory, "config.json")
+        check (size <= ClientLimits.maxReplyUtf8Bytes) "Configuration is too large for a settings reply."
+        |> Result.map (fun () -> view)
 
-            lock gate (fun () ->
-                result {
-                    let bytes = BoundedIO.readDirectFile 1_048_576 "configuration" path
+    let private apply (config: ConfigDto) section =
+        match section with
+        | ConfigurationSection.Providers providers -> { config with providers = providers }
+        | ConfigurationSection.Model model -> { config with model = model }
+        | ConfigurationSection.ClassifierModel model -> { config with classifier_model = model }
+        | ConfigurationSection.Permissions permissions ->
+            { config with
+                permissions = permissions }
+        | ConfigurationSection.Shell shell -> { config with shell = shell }
+        | ConfigurationSection.Mcp mounts -> { config with mcp = mounts }
+        | ConfigurationSection.Hooks hooks -> { config with hooks = hooks }
 
-                    let! raw =
-                        try
-                            Ok(Utf8.decode bytes)
-                        with :? Text.DecoderFallbackException as failure ->
-                            Error failure.Message
+    type State(directory: string, startup: HostConfiguration) =
+        let gate = obj ()
+        let path = Config.configurationPath directory
+        let mutable current = startup
 
-                    let! saved = Config.parse raw
-                    return! body path raw saved (version bytes)
-                })
-        with
-        // Reading and atomically replacing the configuration are local file operations.
-        | :? IOException as failure -> Error failure.Message
-        | :? InvalidDataException as failure -> Error failure.Message
-        | :? UnauthorizedAccessException as failure -> Error failure.Message
+        let read () =
+            Config.read directory
+            |> Result.map (fun (configuration, version) ->
+                Volatile.Write(&current, configuration)
+                configuration, version)
 
-    /// Validates an edited configuration and replaces the file atomically, unless it changed since `previous`.
-    let private replace (directory: string) (path: string) previous (tree: JsonObject) =
-        result {
-            let updated = tree.ToJsonString(JsonSerializerOptions(WriteIndented = true))
-            let! parsed = Config.parse updated
-            let encoded = Utf8.encode updated
-
-            do! check (encoded.Length <= 1_048_576) "Configuration exceeds 1 MiB."
-
-            let temporary =
-                Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
-
-            try
-                do
-                    use output =
-                        new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                    output.Write encoded
-                    output.Flush(true)
-
-                File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
-
-                let latest = BoundedIO.readDirectFile 1_048_576 "configuration" path
-
-                do! check (version latest = previous) "Configuration changed; refresh settings before applying."
-
-                File.Move(temporary, path, true)
-            finally
-                if File.Exists temporary then
-                    File.Delete temporary
-
-            return parsed, encoded
-        }
-
-    let get directory (effective: HostConfiguration) workdir =
-        withConfiguration directory (fun _ _ saved previous ->
+        let replace previous edit =
             result {
+                let! next = Config.validate edit
+                let bytes = JsonSerializer.SerializeToUtf8Bytes(edit, fileJson)
+                do! check (bytes.Length <= ClientLimits.maxObjectUtf8Bytes) "Configuration exceeds 1 MiB."
+                let! view = snapshot startup next (Config.version bytes) None |> checkReply
 
-                let! project =
-                    workdir
-                    |> traverseOption (fun workdir ->
-                        result {
-                            let! model = Config.projectModel directory workdir saved.model
-                            let! fullPath = HostFilePath.fullPath workdir
-                            return model |> Option.map (fun configured -> fullPath, configured)
-                        })
+                let temporary =
+                    Path.Combine(directory, ".config-" + Guid.NewGuid().ToString("N") + ".tmp")
 
-                return settingsView effective saved previous (Option.flatten project)
-            })
+                try
+                    do
+                        use output =
+                            new FileStream(
+                                temporary,
+                                FileStreamOptions(
+                                    Mode = FileMode.CreateNew,
+                                    Access = FileAccess.Write,
+                                    UnixCreateMode = (UnixFileMode.UserRead ||| UnixFileMode.UserWrite)
+                                )
+                            )
 
-    let setDefaults directory (effective: HostConfiguration) expectedVersion (changes: SettingEdit list) =
-        withConfiguration directory (fun path raw _ previous ->
-            result {
+                        output.Write bytes
+                        output.Flush(true)
 
-                do! check (expectedVersion = previous) "Configuration changed; refresh settings before applying."
+                    File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
 
-                do! check (not changes.IsEmpty) "No settings were supplied."
+                    let latest =
+                        BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path
 
-                let! tree =
-                    match JsonNode.Parse raw with
-                    | :? JsonObject as value -> Ok value
-                    | _ -> Error "Configuration must be an object."
-
-                let edits = List.map SettingEdit.field changes
-                let edited = edits |> List.map fst |> Set.ofList
-                do! check (edited.Count = edits.Length) "Duplicate settings edit."
-
-                let kind =
-                    changes
-                    |> List.tryPick (function
-                        | SettingEdit.Kind kind -> Some kind
-                        | _ -> None)
-
-                match kind with
-                | Some None ->
                     do!
                         check
-                            (edits |> List.forall (fun (_, value) -> isNull value))
-                            "Choose a provider kind to set model fields."
+                            (Config.version latest = previous)
+                            "Configuration changed; refresh settings before applying."
 
-                    tree.Remove "model" |> ignore
-                | _ ->
-                    do! check (kind.IsSome || tree.ContainsKey "model") "Choose a provider kind first."
-                    let model = ensureObject tree "model"
+                    File.Move(temporary, path, true)
+                    Volatile.Write(&current, next)
+                finally
+                    if File.Exists temporary then
+                        File.Delete temporary
 
-                    for name, value in edits do
-                        if isNull value then
-                            model.Remove name |> ignore
-                        else
-                            model[name] <- value
+                return view
+            }
 
-                    let seed name value =
-                        if not (edited.Contains name || model.ContainsKey name) then
-                            model[name] <- JsonValue.Create(value: string)
+        let write change =
+            lock gate (fun () ->
+                try
+                    read () |> Result.bind change
+                with
+                | :? IOException
+                | :? InvalidDataException
+                | :? UnauthorizedAccessException as failure -> Error failure.Message)
 
-                    let remove name =
-                        if not (edited.Contains name) then
-                            model.Remove name |> ignore
+        member _.Current = Volatile.Read(&current)
 
-                    let baseUrl =
-                        model["base_url"]
-                        |> Option.ofObj
-                        |> Option.map (fun value -> value.GetValue<string>().TrimEnd('/'))
+        member _.Reload() =
+            lock gate (fun () -> read () |> Result.map fst)
 
-                    match kind with
-                    | Some(Some ProviderKind.ChatGpt) ->
-                        remove "key_env"
+        member _.Get workdir =
+            lock gate (fun () ->
+                result {
+                    let! saved, previous = read ()
 
-                        if baseUrl |> Option.exists ((<>) ChatGptOAuth.resource) then
-                            remove "base_url"
+                    let! project =
+                        workdir
+                        |> traverseOption (fun workdir ->
+                            result {
+                                let! fullPath = HostFilePath.fullPath workdir
+                                let! model = Config.projectModel directory workdir saved
+                                return model |> Option.map (fun configured -> fullPath, configured)
+                            })
 
-                        seed "model" "gpt-5.4"
-                    | Some(Some kind) ->
-                        remove "auth_file"
+                    return! snapshot startup saved previous (Option.flatten project) |> checkReply
+                })
 
-                        if kind = ProviderKind.Anthropic then
-                            seed "key_env" "ANTHROPIC_API_KEY"
-                            seed "model" "claude-sonnet-4-6"
+        member _.Update(expectedVersion, sections) =
+            write (fun (saved, previous) ->
+                result {
+                    do! check (expectedVersion = previous) "Configuration changed; refresh settings before applying."
+                    let keys = List.map ConfigurationSection.key sections
+                    do! check (not keys.IsEmpty) "No settings sections were supplied."
+                    do! check ((Set.ofList keys).Count = keys.Length) "Duplicate settings section."
+                    return! List.fold apply saved.document sections |> replace previous
+                })
 
-                            if baseUrl = Some(ProviderKinds.defaultBaseUrl ProviderKind.OpenAi) then
-                                remove "base_url"
-                        else
-                            seed "key_env" "OPENAI_API_KEY"
+        member _.AllowAlways(added: string list) =
+            write (fun (saved, previous) ->
+                let existing =
+                    defaultArg
+                        saved.document.permissions
+                        { mode = None
+                          allow = None
+                          ask = None
+                          deny = None }
 
-                            seed
-                                "model"
-                                (if kind = ProviderKind.OpenAi then
-                                     "gpt-5.4"
-                                 else
-                                     "gpt-4o-mini")
+                let allow = defaultArg existing.allow []
 
-                            if baseUrl = Some(ProviderKinds.defaultBaseUrl ProviderKind.Anthropic) then
-                                remove "base_url"
-                    | _ -> ()
+                let permissions =
+                    { existing with
+                        allow = Some(List.distinct (allow @ added)) }
 
-                let! parsed, encoded = replace directory path previous tree
-                return settingsView effective parsed (version encoded) None
-            })
-
-    /// Appends allow rules to the user configuration's `permissions.allow` and returns the saved rules.
-    /// Only this file grants authority; project configuration cannot.
-    let addAllowRules directory (rules: string list) =
-        withConfiguration directory (fun path raw _ previous ->
-            result {
-                let! tree =
-                    match JsonNode.Parse raw with
-                    | :? JsonObject as value -> Ok value
-                    | _ -> Error "Configuration must be an object."
-
-                let permissions = ensureObject tree "permissions"
-
-                let allow =
-                    match permissions["allow"] with
-                    | :? JsonArray as existing -> existing
-                    | _ ->
-                        let created = JsonArray()
-                        permissions["allow"] <- created
-                        created
-
-                let present =
-                    allow
-                    |> Seq.choose (fun node -> node |> Option.ofObj |> Option.map _.GetValue<string>())
-                    |> Set.ofSeq
-
-                for rule in rules |> List.distinct |> List.filter (present.Contains >> not) do
-                    allow.Add(JsonValue.Create rule)
-
-                let! parsed, _ = replace directory path previous tree
-                return parsed.permissions.rules
-            })
+                replace
+                    previous
+                    { saved.document with
+                        permissions = Some permissions }
+                |> Result.map ignore)

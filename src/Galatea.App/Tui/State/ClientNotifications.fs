@@ -27,6 +27,7 @@ module internal ClientNotifications =
                     { v with
                         session = Some snapshot.session
                         workdir = snapshot.binding.workdir
+                        providerChoice = BindingChoice.Inherited snapshot.binding.provider
                         modelChoice = BindingChoice.Inherited(Some snapshot.binding.model)
                         effortChoice = BindingChoice.Inherited snapshot.binding.reasoning_effort
                         historyThrough =
@@ -507,6 +508,11 @@ module internal ClientNotifications =
                             && currentDefaults request initialState
 
                         { v with
+                            providerChoice =
+                                if failedDefaults then
+                                    v.providerChoice.withDefault None
+                                else
+                                    v.providerChoice
                             modelChoice =
                                 if failedDefaults then
                                     v.modelChoice.withDefault None
@@ -638,6 +644,7 @@ module internal ClientNotifications =
                                     let defaults = draft configured view.workdir
 
                                     { view with
+                                        providerChoice = view.providerChoice.withDefault defaults.provider
                                         modelChoice = view.modelChoice.withDefault defaults.model
                                         effortChoice = view.effortChoice.withDefault defaults.effort })
                             configured
@@ -655,7 +662,7 @@ module internal ClientNotifications =
                     []
             elif
                 (match pending.request with
-                 | Request.Settings(_, SettingsRequest.SetDefaults _) -> true
+                 | Request.Settings(_, SettingsRequest.Update _) -> true
                  | _ -> false)
             then
                 // The write confirms application-wide saved settings, independently of any view's read.
@@ -700,6 +707,7 @@ module internal ClientNotifications =
                             let defaults = draft configured view.workdir
 
                             { view with
+                                providerChoice = view.providerChoice.withDefault defaults.provider
                                 modelChoice = view.modelChoice.withDefault defaults.model
                                 effortChoice = view.effortChoice.withDefault defaults.effort })
 

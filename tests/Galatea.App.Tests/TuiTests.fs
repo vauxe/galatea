@@ -72,7 +72,8 @@ let private session =
       state = SessionRunState.Idle
       stepping = false
       binding =
-        { model = "echo"
+        { provider = None
+          model = "echo"
           reasoning_effort = Some "high"
           workdir = "/tmp"
           tools = []
@@ -128,15 +129,14 @@ let private sentSettings effects =
 
 let private projectDefaults workdir model effort =
     JsonFixture.objectValue
-        [ "effective",
+        [ "saved",
           JsonFixture.objectValue
-              [ "kind", JsonFixture.value "openai"
-                "model", JsonFixture.value "global"
+              [ "model", JsonFixture.value "global"
                 "reasoning_effort", JsonFixture.value "low" ]
-          "saved", JsonFixture.objectValue [ "model", JsonFixture.value "saved-global" ]
           "project",
           JsonFixture.objectValue
-              [ "workdir", JsonFixture.value workdir
+              [ "provider", JsonFixture.value "openai"
+                "workdir", JsonFixture.value workdir
                 "model", JsonFixture.value model
                 "reasoning_effort", JsonFixture.value effort ] ]
 
@@ -797,8 +797,7 @@ let tests =
                             | _ -> None)
 
                     use response =
-                        JsonDocument.Parse
-                            "{\"effective\":{\"kind\":\"openai\",\"model\":\"default\",\"reasoning_effort\":\"high\"},\"saved\":{\"model\":\"later\",\"reasoning_effort\":\"medium\"}}"
+                        JsonDocument.Parse "{\"saved\":{\"model\":\"later\",\"reasoning_effort\":\"medium\"}}"
 
                     let learned, _ =
                         (ClientTransition.update)
@@ -856,9 +855,9 @@ let tests =
                     Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
 
                     Expect.equal
-                        loaded.conversationDefaults.Value.effective.Value.model
+                        loaded.conversationDefaults.Value.saved.Value.model
                         "global"
-                        "effective remains the backend configuration"
+                        "the global model remains available"
 
                     let _, effects =
                         ClientDrafts.beginMessage loaded.selected "after-defaults" "hello" MessageOrigin.Composer loaded
@@ -1110,9 +1109,7 @@ let tests =
                     let id, request = sentSettings effects
                     Expect.isNone (ClientJson.field "workdir" request) "existing Session queries global configuration"
 
-                    use response =
-                        JsonDocument.Parse
-                            """{"effective":{"kind":"openai","model":"global"},"saved":{"model":"saved-global"},"project":null}"""
+                    use response = JsonDocument.Parse """{"saved":{"model":"global"},"project":null}"""
 
                     let loaded, _ =
                         (ClientTransition.update)
@@ -1124,7 +1121,7 @@ let tests =
                     Expect.isSome loaded.conversationDefaults "global response is retained"
                     let configuration = loaded.conversationDefaults.Value
 
-                    Expect.equal configuration.effective.Value.model "global" "global model is available"
+                    Expect.equal configuration.saved.Value.model "global" "global model is available"
 
                     Expect.equal
                         (ClientState.conversation loaded).model
@@ -1837,6 +1834,8 @@ let tests =
                                                                     MessageTarget.Selector(
                                                                         "main",
                                                                         Some root,
+                                                                        None,
+                                                                        None,
                                                                         None,
                                                                         None
                                                                     )

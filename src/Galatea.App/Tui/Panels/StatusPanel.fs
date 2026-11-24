@@ -17,7 +17,10 @@ module internal StatusPanel =
     let sections (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
         let session = ClientState.selectedSession state
-        let provider = state.conversationDefaults |> Option.bind _.effective
+        let defaults = state.conversationDefaults |> Option.bind _.saved
+
+        let provider =
+            session |> Option.bind _.binding.provider |> Option.orElse conversation.provider
 
         let sessionRows =
             [ match session, conversation.session with
@@ -69,7 +72,8 @@ module internal StatusPanel =
             | Some snapshot -> Some snapshot.binding.model, snapshot.binding.reasoning_effort, Some snapshot.context
             | None ->
                 let context =
-                    provider
+                    defaults
+                    |> Option.filter (fun settings -> provider.IsNone || provider = Some settings.provider)
                     |> Option.map (fun settings ->
                         { estimated_tokens = None
                           window_tokens = settings.context_window })
@@ -86,8 +90,11 @@ module internal StatusPanel =
               modelLabel, emphasized (defaultArg model "Default")
               "Reasoning effort", plain (defaultArg effort "Default")
 
-              for settings in Option.toList provider do
-                  "Provider", plain settings.kind.key
+              for name in Option.toList provider do
+                  "Provider", plain name
+
+              for settings in (defaults |> Option.filter (fun _ -> provider.IsNone) |> Option.toList) do
+                  (if session.IsSome then "Default provider" else "Provider"), plain settings.provider
 
                   for key in Option.toList settings.key_env do
                       "API key env", plain key

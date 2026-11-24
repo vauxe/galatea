@@ -20,17 +20,17 @@ open Galatea.App.Common.ResultWorkflow
 /// `Presentation` value in a single cell; every change is a pure transition applied under the publication
 /// gate, so samples and publications keep their order. Every durable fact is read from the store.
 type internal AgentService
-    (directory: string, config: HostConfiguration, store: Store, transport: ClientTransport, services: Services) as this
-    =
+    (
+        directory: string,
+        configuration: ClientSettings.State,
+        store: Store,
+        transport: ClientTransport,
+        services: Services
+    ) as this =
     let model, tools = services.model, services.tools
     let gate = transport.PublicationGate
-    let rulesGate = obj ()
     let sessionChanges = new ReaderWriterLockSlim()
     let mutable presentation = Presentation.empty
-
-    /// Permission rules from the user configuration; an "always allow" answer replaces them with the saved file's
-    /// rules. Decisions read the current value.
-    let mutable rules = config.permissions.rules
 
     /// The allow rules that would cover exactly one call of an adapter tool, as configuration text.
     let suggest (session, directory) name arguments =
@@ -103,13 +103,24 @@ type internal AgentService
         let review = AutoClassifier.ofModel model
 
         fun (request: ClassifyRequest) cancellation ->
-            match request.settings.providerProfile with
-            | Some _ -> review request cancellation
+            let binding =
+                match configuration.Current.classifierModel with
+                | Some classifier ->
+                    { request.settings with
+                        providerProfile = Config.snapshotModel (Some classifier)
+                        model = classifier.model
+                        effort = classifier.reasoningEffort }
+                | None -> { request.settings with effort = None }
+
+            match binding.providerProfile with
+            | Some _ -> review { request with settings = binding } cancellation
             | None -> Task.FromResult(Error "No classifier model is configured for this Session.")
 
     let hostConfig =
         { HostConfig.defaults model tools with
-            instructions = fun session -> AgentInstructions.build directory session.settings.directory
+            instructions =
+                fun session ->
+                    AgentInstructions.build directory session.settings.directory session.settings.instructions
             childTools = services.childTools
             stop = services.stop
             onSessionCleared = services.onSessionCleared
@@ -133,7 +144,7 @@ type internal AgentService
                               home = home
                               protectedPaths = protectedPaths }
                     }
-            rules = fun () -> Volatile.Read(&rules)
+            rules = fun () -> configuration.Current.permissions.rules
             classifier = Some classify
             contextWindow = contextWindow
             reservedOutput = reservedOutput
@@ -174,21 +185,14 @@ type internal AgentService
 
     member _.Store = store
 
-    member _.Config =
-        { config with
-            permissions =
-                { config.permissions with
-                    rules = Volatile.Read(&rules) } }
+    member _.Configuration = configuration
 
     member _.Directory = directory
 
     member _.Context = context
 
     /// Saves allow rules in the user configuration and applies the saved rules to later decisions.
-    member _.AllowAlways(added: string list) =
-        lock rulesGate (fun () ->
-            ClientSettings.addAllowRules directory added
-            |> Result.map (fun saved -> Volatile.Write(&rules, saved)))
+    member _.AllowAlways(added: string list) = configuration.AllowAlways added
 
 
     member _.RootToolNames = toolNames rootCatalog
@@ -197,11 +201,7 @@ type internal AgentService
         if session.parent.IsSome then childCatalog else rootCatalog
 
     member _.Notices =
-        [ if
-              Config.load directory
-              |> Result.toOption
-              |> Option.exists (fun latest -> latest.model.IsNone)
-          then
+        [ if configuration.Current.model.IsNone then
               SettingsSnapshot.noModelNotice
           yield! services.notices ]
 
@@ -325,10 +325,10 @@ type internal AgentService
 
     member _.State id = stateOf agent id
 
-    member _.FindOrCreateSession(settings, id, selector) =
+    member _.FindOrCreateSession(settings, id, selector, existing: Session -> Result<Session, string>) =
         lock gate (fun () ->
             match store.Session id with
-            | Some session -> Ok session
+            | Some session -> existing session
             | None ->
                 agent.CreateSession(settings, id = id, selector = selector)
                 |> Result.map (fun session ->
@@ -377,41 +377,54 @@ module internal AgentRequests =
             return! HostFilePath.fullPath workdir
         }
 
-    let private newSession (service: AgentService) selector (workdir: string option) model effort =
+    let private newSession
+        (service: AgentService)
+        selector
+        (workdir: string option)
+        provider
+        model
+        effort
+        instructions
+        existing
+        =
         result {
             let! workdir = workdir |> ofOption "New Sessions require an explicit workdir."
             let! full = existingDirectory workdir
-            let! config = Config.load service.Directory
-            let! defaults = Config.projectModel service.Directory full config.model
+            let! config = service.Configuration.Reload()
+            let! defaults = Config.projectModel service.Directory full config
+            let! selected = Config.selectModel config defaults provider model (Option.map Some effort)
             let id = Selectors.session selector
 
             let settings =
-                { providerProfile = Config.snapshotModel defaults
-                  model =
-                    model
-                    |> Option.orElseWith (fun () -> defaults |> Option.map _.model)
-                    |> Option.defaultValue ""
-                  effort =
-                    effort
-                    |> Option.orElseWith (fun () -> defaults |> Option.bind _.reasoningEffort)
+                { providerProfile = Config.snapshotModel selected
+                  instructions = instructions
+                  model = selected |> Option.map _.model |> Option.orElse model |> Option.defaultValue ""
+                  effort = selected |> Option.bind _.reasoningEffort |> Option.orElse effort
                   directory = full
                   tools = service.RootToolNames
                   mode = config.permissions.mode }
 
-            return! service.FindOrCreateSession(settings, id, selector)
+            return! service.FindOrCreateSession(settings, id, selector, existing)
         }
 
     let private target (service: AgentService) (request: Galatea.Protocol.Message) =
         match request.target with
         | MessageTarget.Session id -> service.Resolve id
-        | MessageTarget.Selector(selector, workdir, model, effort) ->
-            RequestChecks.modelOptions model effort
-            |> Result.bind (fun () ->
+        | MessageTarget.Selector(selector, workdir, provider, model, effort, instructions) ->
+            result {
+                do! RequestChecks.modelOptions provider model effort
+                let! _ = RequestChecks.instructions instructions
+
+                let existing session =
+                    check
+                        (provider.IsNone && model.IsNone && effort.IsNone && instructions.IsNone)
+                        "Provider, model and instructions are accepted only with a new root selector."
+                    |> Result.map (fun () -> session)
+
                 match service.Store.Session(Selectors.session selector) with
-                | Some existing ->
-                    check (model.IsNone && effort.IsNone) "Model selection is accepted only with a new root selector."
-                    |> Result.map (fun () -> existing)
-                | None -> newSession service selector workdir model effort)
+                | Some session -> return! existing session
+                | None -> return! newSession service selector workdir provider model effort instructions existing
+            }
 
     /// Hash length-prefixed fields with distinct tags for options and target cases.
     let private requestDigest (request: Galatea.Protocol.Message) =
@@ -434,12 +447,14 @@ module internal AgentRequests =
             Option.iter write value
 
         match request.target with
-        | MessageTarget.Selector(selector, workdir, model, effort) ->
+        | MessageTarget.Selector(selector, workdir, provider, model, effort, instructions) ->
             number 0
             stringValue selector
             optional stringValue workdir
             optional stringValue model
             optional stringValue effort
+            optional stringValue provider
+            optional stringValue instructions
         | MessageTarget.Session id ->
             number 1
             stringValue id
@@ -455,7 +470,7 @@ module internal AgentRequests =
     let private namedSession (service: AgentService) (request: Galatea.Protocol.Message) =
         match request.target with
         | MessageTarget.Session id -> service.Resolve id |> Result.toOption |> Option.map _.id
-        | MessageTarget.Selector(selector, _, _, _) -> Some(Selectors.session selector)
+        | MessageTarget.Selector(selector, _, _, _, _, _) -> Some(Selectors.session selector)
 
     let private admit (service: AgentService) (request: Galatea.Protocol.Message) (client: ClientRequest) =
         result {
@@ -566,7 +581,33 @@ module internal AgentRequests =
                 let! applyBinding =
                     Controls.bind (service.ToolCatalog session |> Map.keys |> Set.ofSeq) change directory
 
-                do! agent.Bind(session.id, applyBinding)
+                let! provider =
+                    change.provider
+                    |> traverseOption (fun name ->
+                        service.Configuration.Reload() |> Result.map (fun config -> config, name))
+
+                do!
+                    agent.Bind(
+                        session.id,
+                        fun current ->
+                            let updated = applyBinding current
+
+                            match provider with
+                            | None -> Ok updated
+                            | Some(config, name) ->
+                                Config.selectProvider
+                                    config
+                                    (Config.sessionModel current)
+                                    name
+                                    change.model
+                                    change.reasoning_effort
+                                |> Result.map (fun model ->
+                                    { updated with
+                                        providerProfile = Config.snapshotModel (Some model)
+                                        model = model.model
+                                        effort = model.reasoningEffort })
+                    )
+
                 return acknowledge session
         }
 
@@ -669,11 +710,11 @@ module internal AgentRequests =
                     |> Result.map (fun page -> Notification.Capabilities(id, page))
             | Request.Settings(id, SettingsRequest.Get workdir) ->
                 return!
-                    ClientSettings.get service.Directory service.Config workdir
+                    service.Configuration.Get workdir
                     |> Result.map (fun output -> Notification.Settings(id, output))
-            | Request.Settings(id, SettingsRequest.SetDefaults(expected, edits)) ->
+            | Request.Settings(id, SettingsRequest.Update(expected, edits)) ->
                 return!
-                    ClientSettings.setDefaults service.Directory service.Config expected edits
+                    service.Configuration.Update(expected, edits)
                     |> Result.map (fun output -> Notification.Settings(id, output))
             | Request.QuitAgent id -> return Notification.Quitting id
         }
@@ -765,7 +806,9 @@ module internal AgentBackend =
                     match Config.load directory with
                     | Error detail -> return Error detail
                     | Ok config ->
-                        match! factory directory config cancellation with
+                        let configuration = ClientSettings.State(directory, config)
+
+                        match! factory directory configuration cancellation with
                         | Error detail -> return Error detail
                         | Ok services ->
                             use _services =
@@ -776,7 +819,7 @@ module internal AgentBackend =
                             use transport: ClientTransport = create config
                             use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                            use service = new AgentService(directory, config, store, transport, services)
+                            use service = new AgentService(directory, configuration, store, transport, services)
 
                             let handlers =
                                 { request = ClientHandlers.respond (AgentRequests.handle service)

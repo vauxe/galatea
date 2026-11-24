@@ -10,6 +10,8 @@ module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
     let maxMessageUtf8Bytes = 65_536L
 
+    let maxInstructionsUtf8Bytes = 65_536
+
     let maxObjectUtf8Bytes = 1_048_576
 
     /// History reply budget, leaving room within `maxObjectUtf8Bytes` for the notification envelope.

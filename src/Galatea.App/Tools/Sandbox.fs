@@ -46,7 +46,7 @@ module Sandbox =
                   access = access }
         }
 
-    let internal bubblewrapArguments (policy: SandboxPolicy) shell command =
+    let internal bubblewrapArguments (policy: SandboxPolicy) invocation =
         [ "--ro-bind"
           "/"
           "/"
@@ -68,14 +68,8 @@ module Sandbox =
               yield! [ "--unshare-net"; "--unshare-ipc"; "--seccomp"; "3" ] ]
         @ (policy.readOnlyPaths
            |> List.collect (fun path -> [ "--ro-bind-try"; path; path ]))
-        @ [ "--chdir"
-            policy.workdir
-            "--die-with-parent"
-            "--unshare-pid"
-            "--"
-            shell
-            "-c"
-            command ]
+        @ [ "--chdir"; policy.workdir; "--die-with-parent"; "--unshare-pid"; "--" ]
+        @ invocation
 
     let private offlineFilter () =
         // seccomp_data supplies the audit architecture and syscall number before the syscall runs.
@@ -181,7 +175,7 @@ module Sandbox =
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> false
 
-    let internal command sandbox access workdir tempDirectory shell command =
+    let internal command sandbox access workdir tempDirectory invocation =
         match sandbox with
         | Bubblewrap(program, dataDirectory) ->
             result {
@@ -197,9 +191,9 @@ module Sandbox =
                     { policy with
                         readOnlyPaths = List.filter exists policy.readOnlyPaths }
 
-                return program, bubblewrapArguments policy shell command, policy.workdir, filter
+                return program, bubblewrapArguments policy invocation, policy.workdir, filter
             }
         | Seatbelt dataDirectory ->
             policy access dataDirectory workdir tempDirectory
             |> Result.map (fun policy ->
-                "/usr/bin/sandbox-exec", [ "-p"; seatbeltProfile policy; shell; "-c"; command ], policy.workdir, None)
+                "/usr/bin/sandbox-exec", [ "-p"; seatbeltProfile policy ] @ invocation, policy.workdir, None)

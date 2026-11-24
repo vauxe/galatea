@@ -148,8 +148,8 @@ module ShellTool =
 
         launched
 
-    let internal start sandbox access excluded directory command =
-        ExecutionEnvironment.plan sandbox access excluded directory command
+    let internal start sandbox access keepEnvironment directory command =
+        ExecutionEnvironment.plan sandbox access keepEnvironment directory command
         |> Result.map fromPlan
 
     /// Decodes one pipe as UTF-8 and passes each chunk on as it arrives. The loop state is local to this task.
@@ -192,11 +192,17 @@ module ShellTool =
 
     /// Runs one command, streaming combined output to `context.write`.
     /// Cancellation and timeout stop the process tree; cancellation then propagates to the core.
-    let internal execute backend excluded (context: ToolContext) (request: Request) (cancellation: CancellationToken) =
+    let internal execute
+        backend
+        keepEnvironment
+        (context: ToolContext)
+        (request: Request)
+        (cancellation: CancellationToken)
+        =
         task {
             cancellation.ThrowIfCancellationRequested()
 
-            match start backend request.access excluded context.directory request.command with
+            match start backend request.access keepEnvironment context.directory request.command with
             | Error reason -> return Outcome.Failed reason
             | Ok child ->
                 let release =
@@ -275,7 +281,7 @@ module ShellTool =
                     release.Value |> ignore
         }
 
-    let create sandbox excluded readOnly : ToolAdapter =
+    let create sandbox environment readOnly : ToolAdapter =
         let sandboxDescription =
             if readOnly then
                 "Run a shell command in a read-only, offline OS sandbox."
@@ -313,4 +319,4 @@ module ShellTool =
             fun context arguments cancellation ->
                 match parse readOnly arguments with
                 | Error reason -> Task.FromResult(Outcome.Failed reason)
-                | Ok request -> execute sandbox (excluded context.settings) context request cancellation }
+                | Ok request -> execute sandbox (environment context.settings) context request cancellation }

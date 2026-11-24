@@ -1,12 +1,14 @@
 namespace Galatea.App.Tools
 
+open System
 open System.IO
 
 type internal CommandPlan =
     { program: string
       arguments: string list
       hostWorkingDirectory: string
-      omitEnvironment: Set<string> option
+      keepEnvironment: (string -> bool) option
+      additionalEnvironment: (string * string) list
       seccomp: byte array option }
 
 module internal ExecutionEnvironment =
@@ -77,19 +79,50 @@ module internal ExecutionEnvironment =
               "SSL_CERT_FILE"
               "SSL_CERT_DIR" ]
 
-    let keepEnvironment excluded (name: string) =
+    let keepEnvironment excluded passed (name: string) =
         let key = name.ToUpperInvariant()
 
-        not (Set.contains key excluded) && developmentEnvironment.Contains name
+        passed |> Set.contains name
+        || (not (Set.contains key excluded) && developmentEnvironment.Contains name)
 
-    let plan sandbox access excluded (workingDirectory: string) command =
+    let private shellInvocation passed command =
+        let invocation = [ shell (); "-c"; command ]
+        let prefix = "GALATEA_SHELL_" + Guid.NewGuid().ToString("N") + "_"
+
+        let environment =
+            passed
+            |> Set.toList
+            |> List.choose (fun name ->
+                Environment.GetEnvironmentVariable name
+                |> Option.ofObj
+                |> Option.map (fun value -> name, prefix + name, value))
+
+        match environment with
+        | [] -> invocation, []
+        | _ ->
+            // Deliver explicit variables after the OS sandbox starts. The launcher and sandbox
+            // binary must never interpret names such as LD_PRELOAD or BASH_ENV.
+            let restore =
+                [ for name, alias, _ in environment do
+                      yield sprintf "export %s=\"$%s\"" name alias
+                      yield "unset " + alias
+                  yield "exec \"$@\"" ]
+                |> String.concat "\n"
+
+            [ "/bin/sh"; "-c"; restore; "galatea-shell" ] @ invocation,
+            (environment |> List.map (fun (_, alias, value) -> alias, value))
+
+    let plan sandbox access (excluded, passed) (workingDirectory: string) command =
         if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
             Error $"The working directory does not exist: %s{workingDirectory}"
         else
-            Sandbox.command sandbox access workingDirectory (Path.GetTempPath()) (shell ()) command
+            let invocation, additional = shellInvocation passed command
+
+            Sandbox.command sandbox access workingDirectory (Path.GetTempPath()) invocation
             |> Result.map (fun (program, arguments, realWorkdir, filter) ->
                 { program = program
                   arguments = arguments
                   hostWorkingDirectory = realWorkdir
-                  omitEnvironment = Some excluded
+                  keepEnvironment = Some(keepEnvironment excluded Set.empty)
+                  additionalEnvironment = additional
                   seccomp = filter })

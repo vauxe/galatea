@@ -74,7 +74,7 @@ Reply with exactly one line: ALLOW, or BLOCK: <short reason>."""
         bounded (fun request cancellation ->
             task {
                 let modelRequest =
-                    { settings = { request.settings with effort = None }
+                    { settings = request.settings
                       instructions = instructions
                       tools = []
                       messages =

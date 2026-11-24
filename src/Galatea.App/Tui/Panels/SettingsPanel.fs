@@ -10,6 +10,7 @@ open PanelControls
 module internal SettingsPanel =
     let private rowDescription (hasSession: bool) =
         function
+        | Some(PanelField.Session SettingField.Provider) -> "Provider that answers next in this chat."
         | Some(PanelField.Session SettingField.Model) -> "Model that answers next in this chat."
         | Some(PanelField.Session SettingField.ReasoningEffort) -> "How much the model thinks before replying."
         | Some(PanelField.Session SettingField.Workdir) ->
@@ -19,7 +20,7 @@ module internal SettingsPanel =
                 "Folder to start this chat in."
         | Some(PanelField.Session SettingField.Tools) -> "Tools the agent can use in this chat."
         | Some(PanelField.TokenBudget) -> "Total token limit for this chat and its subagents."
-        | Some(PanelField.Default SettingField.Kind) -> "Provider for new chats."
+        | Some(PanelField.Default SettingField.Provider) -> "Provider for new chats."
         | Some(PanelField.Default SettingField.Model) -> "Model for new chats."
         | Some(PanelField.Default SettingField.ReasoningEffort) -> "How much the model thinks in new chats."
         | Some(PanelField.Default SettingField.KeyEnvironment) -> "Name of the environment variable with your API key."
@@ -195,7 +196,7 @@ module internal SettingsPanel =
                       "Model"
                       model
                       (if model = "" then "not set" else model)
-                      (not (SettingFields.modelChoices settings).IsEmpty)
+                      (not (SettingFields.modelChoicesFor view.provider settings).IsEmpty)
 
               let effort = defaultArg view.effort ""
 
@@ -226,6 +227,17 @@ module internal SettingsPanel =
                       | tools -> sprintf "%d selected" tools.Length
 
               yield row (PanelField.Session SettingField.Tools) "Allowed tools" "" tools false
+
+              if not (SettingFields.providerChoices settings).IsEmpty then
+                  let provider = defaultArg view.provider ""
+
+                  yield
+                      row
+                          (PanelField.Session SettingField.Provider)
+                          "Provider"
+                          provider
+                          (if provider = "" then "not set" else provider)
+                          true
 
               for session in Option.toList current do
                   let root = ClientState.budgetOwner session state
@@ -265,7 +277,7 @@ module internal SettingsPanel =
             let saved = settings |> Option.bind _.saved
 
             let fields =
-                [ SettingField.Kind
+                [ SettingField.Provider
                   SettingField.Model
                   SettingField.ReasoningEffort
                   match saved |> Option.map _.kind with
@@ -330,7 +342,7 @@ module internal SettingsPanel =
         [ yield renderInspectorTabs frame
           yield renderPanelEntry frame "Filter" PanelField.SettingsFilter "" None
 
-          if frame.panel.notice.IsNone && (settings |> Option.exists _.restart_required) then
-              yield renderBlastRadiusBanner frame "Host resources require a restart." ""
+          if settings |> Option.exists _.restart_required then
+              yield renderBlastRadiusBanner frame "Restart the host to apply MCP changes." ""
 
           yield! renderRows frame hasSession groups ]

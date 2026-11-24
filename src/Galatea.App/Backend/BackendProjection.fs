@@ -321,7 +321,8 @@ module internal BackendProjection =
         |> Option.defaultValue ""
 
     let binding (settings: Settings) : BindingSnapshot =
-        { model = settings.model
+        { provider = Config.sessionModel settings |> Option.map _.provider
+          model = settings.model
           reasoning_effort = settings.effort
           workdir = settings.directory
           tools = Set.toList settings.tools

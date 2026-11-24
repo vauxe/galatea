@@ -43,7 +43,8 @@ let private snapshot id state =
       state = state
       stepping = state = SessionRunState.Running
       binding =
-        { model = "test"
+        { provider = None
+          model = "test"
           reasoning_effort = None
           workdir = (absolutePath "/project")
           tools = []

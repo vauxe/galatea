@@ -127,19 +127,26 @@ type internal MockProviderServer(?shellCommand: string) =
     member _.Entered = entered.Task
     member _.Release() = release.TrySetResult() |> ignore
 
+    member _.Providers =
+        Map.ofList
+            [ "mock",
+              {| kind = "openai"
+                 key_env = "GALATEA_FIXTURE_KEY"
+                 base_url = endpoint |} ]
+
     member _.ModelConfig =
-        {| kind = "openai"
+        {| provider = "mock"
            model = "mock-model"
-           key_env = "GALATEA_FIXTURE_KEY"
-           max_tokens = 1024
-           base_url = endpoint |}
+           max_tokens = 1024 |}
 
     member this.Configure directory =
         Directory.CreateDirectory directory |> ignore
 
         File.WriteAllText(
             Path.Combine(directory, "config.json"),
-            JsonSerializer.Serialize {| model = this.ModelConfig |}
+            JsonSerializer.Serialize
+                {| providers = this.Providers
+                   model = this.ModelConfig |}
         )
 
     interface IAsyncDisposable with

@@ -140,7 +140,8 @@ module internal HookRunner =
                         { program = "/bin/sh"
                           arguments = [ "-c"; hook.command ]
                           hostWorkingDirectory = workdir
-                          omitEnvironment = None
+                          keepEnvironment = None
+                          additionalEnvironment = []
                           seccomp = None }
 
                 try

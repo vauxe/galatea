@@ -251,14 +251,17 @@ let tests =
 
                     match effects with
                     | [ ClientEffect.Send(Request.Settings(_,
-                                                           SettingsRequest.SetDefaults(version,
-                                                                                       [ SettingEdit.AuthFile value ]))) ] ->
+                                                           SettingsRequest.Update(version,
+                                                                                  [ ConfigurationSection.Providers(Some providers) ]))) ] ->
                         Expect.equal
                             version
                             SettingsFixtures.defaults.version
                             "uses the version read when opening the picker"
 
-                        Expect.equal value (Some path) "confirmed path goes to the existing global setting"
+                        Expect.equal
+                            providers["openai"].auth_file
+                            (Some path)
+                            "confirmed path goes to the existing global setting"
                     | _ -> failtestf "Expected a versioned global path edit, got %A" effects
 
                 testCase

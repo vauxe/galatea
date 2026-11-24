@@ -115,8 +115,10 @@ module internal ClientDrafts =
                         MessageTarget.Selector(
                             target,
                             Some view.workdir,
+                            view.providerChoice.explicitValue,
                             view.modelChoice.explicitValue,
-                            view.effortChoice.explicitValue
+                            view.effortChoice.explicitValue,
+                            None
                         )
                   text = text
                   attachments = []

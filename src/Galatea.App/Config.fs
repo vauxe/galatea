@@ -3,8 +3,6 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text
-open System.Text.Json
-open System.Text.Json.Serialization
 open Galatea.Protocol
 open Galatea.App.Common
 open Galatea.App.Providers
@@ -36,8 +34,17 @@ module PermissionPolicy =
         { mode = Galatea.Agent.PermissionMode.Auto
           rules = Galatea.Agent.Permissions.empty }
 
+type ProviderDefinition =
+    { kind: ProviderKind
+      baseUrl: string
+      auth: ProviderAuth }
+
 type HostConfiguration =
-    { model: ProviderConfiguration option
+    { document: ConfigDto
+      providers: Map<string, ProviderDefinition>
+      classifierModel: ProviderConfiguration option
+      passEnvironment: Set<string>
+      model: ProviderConfiguration option
       maxClients: int
       mcp: McpMountOptions list
       hooks: HooksConfiguration
@@ -56,53 +63,16 @@ module HostLimits =
     // Limit one MCP invocation.
     let mcpCallTimeout = TimeSpan.FromMinutes 2.
 
-type ModelDto =
-    { kind: string
-      model: string option
-      base_url: string option
-      key_env: string option
-      auth_file: string option
-      max_tokens: int64 option
-      context_window: int64 option
-      reasoning_effort: string option }
-
-type McpAuthDto =
-    { env: string option
-      file: string option }
-
-type McpMountDto =
-    { prefix: string
-      required: bool option
-      auth: McpAuthDto option
-      command: string option
-      args: string list option
-      url: string option }
-
-type PermissionsDto =
-    { mode: string option
-      allow: string list option
-      ask: string list option
-      deny: string list option }
-
-type HookCommandDto =
-    { matcher: string option
-      command: string
-      timeout_ms: int64 option }
-
-type HooksDto =
-    { pre_tool_use: HookCommandDto list option
-      post_tool_use: HookCommandDto list option
-      stop: HookCommandDto list option }
-
-type ConfigDto =
-    { model: ModelDto option
-      mcp: McpMountDto list option
-      permissions: PermissionsDto option
-      hooks: HooksDto option }
-
 type ProjectConfigDto =
-    { model: string option
+    { provider: string option
+      model: string option
       reasoning_effort: string option }
+
+type ProviderProfile =
+    { name: string
+      definition: ProviderDto
+      max_tokens: int64
+      context_window: int64 }
 
 module Config =
     open ResultWorkflow
@@ -118,8 +88,14 @@ module Config =
         value <> ""
         && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_') value
 
+    let private environmentName (value: string) =
+        isName value && (Char.IsAsciiLetter value[0] || value[0] = '_')
+
     let private absolute path (value: string) =
-        require path "must be absolute." (Path.IsPathFullyQualified value)
+        require
+            path
+            "must be absolute and contain no NUL characters."
+            (Path.IsPathFullyQualified value && not (value.Contains '\u0000'))
 
     let private httpUri (value: string) =
         match Uri.TryCreate(value, UriKind.Absolute) with
@@ -132,33 +108,36 @@ module Config =
         | Some amount when amount > 0L -> Ok amount
         | Some _ -> fail path "must be a positive integer."
 
-    let private validateModel (model: ModelDto) =
+    let private validateSetting path =
+        function
+        | Some text when String.IsNullOrWhiteSpace text || Utf8.byteCount text > 256 ->
+            fail path "must be nonempty and at most 256 UTF-8 bytes."
+        | other -> Ok other
+
+    let private validateProvider path (provider: ProviderDto) =
         result {
             let! kind =
-                ProviderKind.tryParse model.kind
-                |> Result.mapError (fun _ -> "$.model.kind must be a known model dialect.")
-
-            let subscription = ProviderKinds.isSubscription kind
+                ProviderKind.tryParse provider.kind
+                |> Result.mapError (fun _ -> path + ".kind must be a known model dialect.")
 
             let! auth =
-                match kind, model.key_env, model.auth_file with
-                | ProviderKind.ChatGpt, Some _, _ -> fail "$.model.key_env" "is not used by this model."
+                match kind, provider.key_env, provider.auth_file with
+                | ProviderKind.ChatGpt, Some _, _ -> fail (path + ".key_env") "is not used by this provider."
                 | ProviderKind.ChatGpt, None, file ->
-                    let path = Option.defaultWith ChatGptCredentials.defaultAuthPath file
+                    let file = Option.defaultWith ChatGptCredentials.defaultAuthPath file
 
-                    absolute "$.model.auth_file" path
-                    |> Result.map (fun () -> ProviderAuth.ChatGptAuthFile path)
-                | _, None, _ -> fail "$.model.key_env" "is required."
-                | _, Some name, _ when not (isName name) -> fail "$.model.key_env" "must name an environment variable."
-                | _, Some _, Some _ -> fail "$.model.auth_file" "is not used by this model."
-                | _, Some name, None -> Ok(ProviderAuth.ApiKeyEnv name)
+                    absolute (path + ".auth_file") file
+                    |> Result.map (fun () -> ProviderAuth.ChatGptAuthFile file)
+                | _, _, Some _ -> fail (path + ".auth_file") "is not used by this provider."
+                | _, Some name, None when environmentName name -> Ok(ProviderAuth.ApiKeyEnv name)
+                | _, Some _, None -> fail (path + ".key_env") "must name an environment variable."
+                | _, None, None -> fail (path + ".key_env") "is required."
 
-            let baseUrl =
-                model.base_url |> Option.defaultValue (ProviderKinds.defaultBaseUrl kind)
+            let baseUrl = defaultArg provider.base_url (ProviderKinds.defaultBaseUrl kind)
 
             do!
                 require
-                    "$.model.base_url"
+                    (path + ".base_url")
                     "must be an HTTP(S) endpoint without credentials, query, or fragment."
                     (httpUri baseUrl
                      |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Query = "" && uri.Fragment = ""))
@@ -167,67 +146,99 @@ module Config =
 
             do!
                 require
-                    "$.model.base_url"
-                    "must be https://api.openai.com/v1 for chatgpt; private Codex and custom endpoints are not supported."
-                    (not subscription || baseUrl = ChatGptOAuth.resource)
-
-            let! name =
-                match model.model with
-                | Some name when not (String.IsNullOrWhiteSpace name) -> Ok name
-                | _ -> fail "$.model.model" "is required."
-
-            let! maxTokens = positive "$.model.max_tokens" model.max_tokens 8192L
-            let! contextWindow = positive "$.model.context_window" model.context_window 128_000L
-
-            do!
-                require
-                    "$.model.max_tokens"
-                    "must leave room for input within context_window."
-                    (maxTokens < contextWindow)
+                    (path + ".base_url")
+                    "must be https://api.openai.com/v1 for chatgpt."
+                    (not (ProviderKinds.isSubscription kind) || baseUrl = ChatGptOAuth.resource)
 
             return
                 { kind = kind
-                  model = name
                   baseUrl = baseUrl
-                  auth = auth
-                  maxOutputTokens = maxTokens
-                  contextWindow = contextWindow
-                  reasoningEffort = model.reasoning_effort
-                  maxResponseBytes = HostLimits.providerResponseBytes }
+                  auth = auth }
         }
 
-    let private profileJson =
-        JsonSerializerOptions(DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)
+    let private provider path name (providers: Map<string, ProviderDefinition>) =
+        providers.TryFind name |> ofOption (path + " must name a configured provider.")
+
+    let private modelConfiguration name (definition: ProviderDefinition) model effort contextWindow maxTokens =
+        { provider = name
+          kind = definition.kind
+          model = model
+          baseUrl = definition.baseUrl
+          auth = definition.auth
+          maxOutputTokens = maxTokens
+          contextWindow = contextWindow
+          reasoningEffort = effort
+          maxResponseBytes = HostLimits.providerResponseBytes }
+
+    let private validateModel providers path (model: ModelDto) =
+        result {
+            let! definition = provider (path + ".provider") model.provider providers
+            let! _ = validateSetting (path + ".model") (Some model.model)
+            let! effort = validateSetting (path + ".reasoning_effort") model.reasoning_effort
+            let! maxTokens = positive (path + ".max_tokens") model.max_tokens 8192L
+            let! contextWindow = positive (path + ".context_window") model.context_window 128_000L
+
+            do!
+                require
+                    (path + ".max_tokens")
+                    "must leave room for input within context_window."
+                    (maxTokens < contextWindow)
+
+            return modelConfiguration model.provider definition model.model effort contextWindow maxTokens
+        }
 
     let snapshotModel =
         Option.map (fun (model: ProviderConfiguration) ->
-            let dto =
-                { kind = model.kind.key
-                  model = Some model.model
-                  base_url = Some model.baseUrl
-                  key_env = model.keyEnvironment
-                  auth_file = model.authFile
-                  max_tokens = Some model.maxOutputTokens
-                  context_window = Some model.contextWindow
-                  reasoning_effort = model.reasoningEffort }
+            let profile =
+                { name = model.provider
+                  definition =
+                    { kind = model.kind.key
+                      base_url = Some model.baseUrl
+                      key_env = model.keyEnvironment
+                      auth_file = model.authFile }
+                  max_tokens = model.maxOutputTokens
+                  context_window = model.contextWindow }
 
-            JsonSerializer.Serialize(dto, profileJson))
+            HostJson.serialize profile)
 
     let sessionModel (settings: Galatea.Agent.Settings) =
         settings.providerProfile
-        |> Option.map (fun profile ->
-            StrictJson.decode<ModelDto> profile
-            |> Result.bind validateModel
+        |> Option.map (fun raw ->
+            result {
+                let! profile = StrictJson.decode<ProviderProfile> raw
+                let! definition = validateProvider "$.provider" profile.definition
+
+                return
+                    modelConfiguration
+                        profile.name
+                        definition
+                        settings.model
+                        settings.effort
+                        profile.context_window
+                        profile.max_tokens
+            }
             |> Result.defaultWith invalidOp)
 
     let secretEnvironment (config: HostConfiguration) =
-        [ yield! config.model |> Option.bind _.keyEnvironment |> Option.toList
+        [ for KeyValue(_, definition) in config.providers do
+              match definition.auth with
+              | ProviderAuth.ApiKeyEnv name -> name
+              | _ -> ()
           for mount in config.mcp do
               match mount.auth with
               | Some(McpAuth.Environment name) -> name
               | _ -> () ]
         |> List.map (fun name -> name.ToUpperInvariant())
         |> Set.ofList
+
+    let private environmentNames path names =
+        let names = defaultArg names []
+
+        require
+            path
+            "must contain unique environment variable names."
+            (List.forall environmentName names && (Set.ofList names).Count = names.Length)
+        |> Result.map (fun () -> Set.ofList names)
 
     let private validateMount (index: int) (mount: McpMountDto) =
         let path = $"$.mcp[%d{index}]"
@@ -242,26 +253,43 @@ module Config =
             let! transport, auth =
                 match mount.command, mount.url with
                 | Some command, None ->
-                    require (path + ".auth") "is only supported for HTTP MCP." mount.auth.IsNone
-                    |> Result.map (fun () ->
-                        McpMountTransport.Stdio(HostLimits.mcpMessageBytes, command, Option.defaultValue [] mount.args),
-                        None)
+                    result {
+                        do! require (path + ".auth") "is only supported for HTTP MCP." mount.auth.IsNone
+
+                        do!
+                            require
+                                (path + ".command")
+                                "must be non-blank and contain no NUL characters."
+                                (not (String.IsNullOrWhiteSpace command) && not (command.Contains '\u0000'))
+
+                        let args = defaultArg mount.args []
+
+                        do!
+                            require
+                                (path + ".args")
+                                "must not contain NUL characters."
+                                (List.forall (fun (arg: string) -> not (arg.Contains '\u0000')) args)
+
+                        let! env = environmentNames (path + ".env") mount.env
+                        return McpMountTransport.Stdio(HostLimits.mcpMessageBytes, command, args, env), None
+                    }
                 | None, Some url ->
                     result {
                         do! require (path + ".args") "is not accepted by HTTP MCP." mount.args.IsNone
+                        do! require (path + ".env") "is not accepted by HTTP MCP." mount.env.IsNone
 
                         do!
                             require
                                 (path + ".url")
-                                "must be HTTP(S) without embedded credentials or a fragment."
-                                (httpUri url |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Fragment = ""))
+                                "must be HTTP(S) without embedded credentials, a query, or a fragment."
+                                (httpUri url
+                                 |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Query = "" && uri.Fragment = ""))
 
                         let! auth =
                             mount.auth
                             |> traverseOption (fun value ->
                                 match value.env, value.file with
-                                | Some name, None when not (String.IsNullOrWhiteSpace name) ->
-                                    Ok(McpAuth.Environment name)
+                                | Some name, None when environmentName name -> Ok(McpAuth.Environment name)
                                 | None, Some file when Path.IsPathFullyQualified file -> Ok(McpAuth.File file)
                                 | _ -> fail (path + ".auth") "needs one environment name or absolute token-file path.")
 
@@ -357,9 +385,29 @@ module Config =
                       stop = stop }
             }
 
-    let private validate (dto: ConfigDto) : Result<HostConfiguration, string> =
+    let validate (dto: ConfigDto) : Result<HostConfiguration, string> =
         result {
-            let! provider = traverseOption validateModel dto.model
+            let! definitions =
+                defaultArg dto.providers Map.empty
+                |> Map.toList
+                |> traverse (fun (name, definition) ->
+                    result {
+                        do!
+                            require
+                                "$.providers"
+                                "names must use 1 to 64 ASCII letters, digits, underscores, or hyphens."
+                                (name <> ""
+                                 && name.Length <= 64
+                                 && Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_' || c = '-') name)
+
+                        let! validated = validateProvider ("$.providers." + name) definition
+                        return name, validated
+                    })
+
+            let providers = Map.ofList definitions
+            let! model = traverseOption (validateModel providers "$.model") dto.model
+            let! classifier = traverseOption (validateModel providers "$.classifier_model") dto.classifier_model
+            let! passEnv = environmentNames "$.shell.pass_env" (dto.shell |> Option.bind _.pass_env)
 
             let mountDtos = dto.mcp |> Option.defaultValue []
             do! require "$.mcp" "must activate at most 32 MCP mounts." (mountDtos.Length <= 32)
@@ -375,7 +423,11 @@ module Config =
             let! hooks = validateHooks dto.hooks
 
             return
-                { model = provider
+                { document = dto
+                  providers = providers
+                  model = model
+                  classifierModel = classifier
+                  passEnvironment = passEnv
                   maxClients = HostLimits.maxClients
                   permissions = permissions
                   hooks = hooks
@@ -388,7 +440,8 @@ module Config =
     /// Reads a bounded file as strict UTF-8. Only file-system and decoding failures become messages.
     let private readText (read: unit -> byte[]) =
         try
-            Ok(read () |> Utf8.decode)
+            let bytes = read ()
+            Ok(bytes, Utf8.decode bytes)
         with
         | :? IOException
         | :? InvalidDataException
@@ -396,24 +449,60 @@ module Config =
         | :? DecoderFallbackException
         | :? NotSupportedException as failure -> Error failure.Message
 
-    let load directory =
-        let path = Path.Combine(directory, "config.json")
+    let configurationPath directory = Path.Combine(directory, "config.json")
 
-        readText (fun () -> BoundedIO.readFile 1_048_576 "configuration" path)
-        |> Result.bind parse
+    let version (bytes: byte[]) =
+        ContentDigest.compute bytes |> ContentDigest.toText
+
+    let read directory =
+        let path = configurationPath directory
+
+        result {
+            let! bytes, raw =
+                readText (fun () -> BoundedIO.readDirectFile ClientLimits.maxObjectUtf8Bytes "configuration" path)
+
+            let! configuration = parse raw
+            return configuration, version bytes
+        }
         |> Result.mapError (fun detail -> $"Cannot load configuration at %s{path}: %s{detail} Fix this file and retry.")
 
-    let private validateSetting name =
-        function
-        | Some text when String.IsNullOrWhiteSpace text || Utf8.byteCount text > 256 ->
-            fail ("$." + name) "must be nonempty and at most 256 UTF-8 bytes."
-        | other -> Ok other
+    let load directory = read directory |> Result.map fst
 
-    let projectModel
-        (applicationDirectory: string)
-        (workingDirectory: string)
-        (fallback: ProviderConfiguration option)
-        =
+    let selectProvider (config: HostConfiguration) (fallback: ProviderConfiguration option) name model effort =
+        result {
+            let! definition = provider "$.provider" name config.providers
+
+            let defaults =
+                [ fallback; config.model ]
+                |> List.choose id
+                |> List.tryFind (fun model -> model.provider = name)
+
+            let! model =
+                model
+                |> Option.orElseWith (fun () -> defaults |> Option.map _.model)
+                |> Option.orElseWith (fun () -> fallback |> Option.map _.model)
+                |> ofOption "Specify a model for the selected provider."
+
+            let effort = defaultArg effort (defaults |> Option.bind _.reasoningEffort)
+            let window = defaults |> Option.map _.contextWindow |> Option.defaultValue 128_000L
+            let output = defaults |> Option.map _.maxOutputTokens |> Option.defaultValue 8192L
+            return modelConfiguration name definition model effort window output
+        }
+
+    let selectModel config (fallback: ProviderConfiguration option) selection model effort =
+        match selection with
+        | None ->
+            fallback
+            |> Option.map (fun configured ->
+                { configured with
+                    model = defaultArg model configured.model
+                    reasoningEffort = defaultArg effort configured.reasoningEffort })
+            |> Ok
+        | Some name -> selectProvider config fallback name model effort |> Result.map Some
+
+    let projectModel (applicationDirectory: string) (workingDirectory: string) (config: HostConfiguration) =
+        let fallback = config.model
+
         result {
             do!
                 require
@@ -445,15 +534,9 @@ module Config =
                 | Some attributes when attributes.HasFlag FileAttributes.Directory ->
                     return! Error "Project configuration must be a regular file."
                 | Some _ ->
-                    let! raw = readText (fun () -> BoundedIO.readDirectFile 65_536 "project configuration" path)
+                    let! _, raw = readText (fun () -> BoundedIO.readDirectFile 65_536 "project configuration" path)
                     let! dto = StrictJson.decode<ProjectConfigDto> raw
-                    let! model = validateSetting "model" dto.model
-                    let! effort = validateSetting "reasoning_effort" dto.reasoning_effort
-
-                    return
-                        fallback
-                        |> Option.map (fun configured ->
-                            { configured with
-                                model = Option.defaultValue configured.model model
-                                reasoningEffort = Option.orElse configured.reasoningEffort effort })
+                    let! model = validateSetting "$.model" dto.model
+                    let! effort = validateSetting "$.reasoning_effort" dto.reasoning_effort
+                    return! selectModel config fallback dto.provider model (Option.map Some effort)
         }

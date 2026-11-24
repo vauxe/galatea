@@ -4,10 +4,12 @@ open Galatea.App.Common
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Protocol
+open Galatea.Tui
 
 let defaults: SettingsSnapshot =
     let provider: ProviderSettings =
-        { kind = Galatea.App.Common.ProviderKind.OpenAi
+        { provider = "openai"
+          kind = Galatea.App.Common.ProviderKind.OpenAi
           model = "echo"
           base_url = "https://api.openai.com/v1"
           key_env = None
@@ -16,9 +18,16 @@ let defaults: SettingsSnapshot =
           max_tokens = 4096L
           reasoning_effort = None }
 
+    let config =
+        (Config.parse
+            """{"providers":{"openai":{"kind":"openai","key_env":"OPENAI_API_KEY"}},"model":{"provider":"openai","model":"echo","context_window":32768,"max_tokens":4096}}"""
+         |> Result.defaultWith failwith)
+            .document
+
     { version = "fixture-version"
       saved = Some provider
-      effective = Some provider
+      config = config
+      provider_models = Map.empty
       project = None
       model_choices = []
       reasoning_choices = []
@@ -27,7 +36,10 @@ let defaults: SettingsSnapshot =
 let unconfigured =
     { defaults with
         saved = None
-        effective = None }
+        config =
+            { defaults.config with
+                providers = None
+                model = None } }
 
 /// Construct complete display fixtures from explicit overrides.
 /// Boundary-validation tests must call the production decoder directly.
@@ -43,17 +55,38 @@ let snapshot (overrides: JsonElement) =
 
     merge (root.AsObject()) overrides
 
-    HostJson.decode<SettingsSnapshot> (JsonSerializer.SerializeToElement root)
-    |> Result.defaultWith failwith
+    let snapshot =
+        HostJson.decode<SettingsSnapshot> (JsonSerializer.SerializeToElement root)
+        |> Result.defaultWith failwith
+
+    let model =
+        snapshot.saved
+        |> Option.map (fun provider ->
+            { provider = provider.provider
+              model = provider.model
+              max_tokens = Some provider.max_tokens
+              context_window = Some provider.context_window
+              reasoning_effort = provider.reasoning_effort })
+
+    { snapshot with
+        config = { snapshot.config with model = model }
+        provider_models =
+            match model with
+            | Some model -> Map.ofList [ model.provider, snapshot.model_choices ]
+            | None -> Map.empty }
 
 let json (overrides: string) =
     use document = JsonDocument.Parse overrides
     HostJson.serialize (snapshot document.RootElement)
 
-/// Applies one decoded settings request the way the backend routes it.
-let handle directory effective request =
+let internal update (snapshot: SettingsSnapshot) edits =
+    let sections = SettingFields.patch snapshot edits |> Result.defaultWith failwith
+    SettingsRequest.Update(snapshot.version, sections)
+
+let handle directory startup request =
+    let state = ClientSettings.State(directory, startup)
+
     match request with
-    | SettingsRequest.Get workdir -> ClientSettings.get directory effective workdir
-    | SettingsRequest.SetDefaults(expectedVersion, edits) ->
-        ClientSettings.setDefaults directory effective expectedVersion edits
+    | SettingsRequest.Get workdir -> state.Get workdir
+    | SettingsRequest.Update(expectedVersion, sections) -> state.Update(expectedVersion, sections)
     | SettingsRequest.Capabilities _ -> Error "Capabilities use the catalog handler."

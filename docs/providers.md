@@ -4,6 +4,8 @@ A model adapter translates one `ModelRequest` into one `AssistantTurn` while str
 
 See [Configuration](configuration.md#model-providers) for `config.json` fields and [Agent core](agent.md#loop) for how the host retries errors and commits turns.
 
+A named provider defines a dialect, endpoint, and credential source. A model selects one provider and supplies its model ID, reasoning effort, and token limits. App resolves the main binding for a Session and freezes its provider profile in the store. App can resolve a separate model for each Auto review. Both use the same adapter contract.
+
 ## Adapter contract
 
 ```fsharp
