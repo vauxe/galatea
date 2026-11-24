@@ -1,11 +1,23 @@
 namespace Galatea.Tui
 
+[<RequireQualifiedAccess>]
+type ActiveSurface =
+    | Session of key: string
+    | Channel of channelId: string
+
+    member this.target =
+        match this with
+        | ActiveSurface.Session key
+        | ActiveSurface.Channel key -> key
+
 /// Closed page identity. Keys are emitted only for terminal controls and display.
 [<RequireQualifiedAccess>]
 type PanelKind =
     | Settings
     | SettingsDetail
     | Profiles
+    | Channels
+    | ChannelDetail
     | ProfileDetail
     | ModelPicker
     | PathPicker
@@ -31,6 +43,8 @@ type PanelKind =
         | PanelKind.Settings -> "settings"
         | PanelKind.SettingsDetail -> "settings-detail"
         | PanelKind.Profiles -> "profiles"
+        | PanelKind.Channels -> "channels"
+        | PanelKind.ChannelDetail -> "channel-detail"
         | PanelKind.ProfileDetail -> "profile-detail"
         | PanelKind.ModelPicker -> "model-picker"
         | PanelKind.PathPicker -> "path-picker"
@@ -229,6 +243,7 @@ type PanelOwner =
 [<RequireQualifiedAccess>]
 type EditorKey =
     | Message of conversation: string
+    | ChannelMessage of channelId: string
     | Shell of conversation: string
     | Panel of conversation: string * field: PanelField
 
@@ -261,6 +276,7 @@ type ReaderSlot =
 [<RequireQualifiedAccess>]
 type ReaderKey =
     | Conversation of conversation: string
+    | Channel of channelId: string
     | Panel of conversation: string * panel: PanelKind * slot: ReaderSlot option
 
 [<RequireQualifiedAccess>]

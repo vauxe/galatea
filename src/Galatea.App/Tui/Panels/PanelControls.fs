@@ -476,7 +476,7 @@ module internal PanelControls =
         let activeCondition =
             state.feedback.current
             |> Option.bind state.feedback.conditions.TryFind
-            |> Option.filter (fun c -> not c.dismissed && (c.target.IsNone || c.target = Some state.selected))
+            |> Option.filter (fun c -> not c.dismissed && (c.target.IsNone || c.target = Some state.active.target))
             |> Option.map _.text
 
         let activeTransient = ClientFeedback.actionTransient state.feedback
@@ -522,6 +522,14 @@ module internal PanelControls =
                           | SettingsDetail.Instructions -> "Draft instructions"
                           | SettingsDetail.SessionTools -> "Draft allowed tools"
                       | _ -> "Config"
+                  | PanelKind.Channels -> "Channels"
+                  | PanelKind.ChannelDetail ->
+                      match panel.state with
+                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Group, _)) -> "New group"
+                      | PanelState.ChannelDetail(ChannelDetail.Create(ChannelKind.Dm, _)) -> "New DM"
+                      | PanelState.ChannelDetail(ChannelDetail.Add _) -> "Add channel member"
+                      | PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _) -> "Delete channel"
+                      | _ -> "Manage channel"
                   | PanelKind.Profiles -> "Profiles"
                   | PanelKind.ProfileDetail ->
                       match panel.state with

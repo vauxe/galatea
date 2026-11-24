@@ -18,7 +18,7 @@ module internal DetailPanels =
     let private cancel frame =
         button frame "cancel" "Cancel" (renderClose frame)
 
-    let private fieldView frame (field: DetailField) =
+    let fieldView frame browse (field: DetailField) =
         let key = PanelField.Detail field.key
         let value = DetailForms.read frame.panel field.key
 
@@ -28,8 +28,7 @@ module internal DetailPanels =
         | DetailInput.Path ->
             Ui.vertical
                 [ renderPanelEntry frame field.label key value None
-                  button frame ("browse-" + field.key) ("Browse " + field.label) (fun () ->
-                      renderDispatch frame (ClientAction.BrowseSetting key)) ]
+                  button frame ("browse-" + field.key) ("Browse " + field.label) (fun () -> browse key) ]
         | DetailInput.Choices choices ->
             let selected =
                 choices |> List.tryFindIndex (fst >> (=) value) |> Option.defaultValue 0
@@ -44,7 +43,7 @@ module internal DetailPanels =
         [ yield!
               fields
               |> List.filter (DetailForms.visible (DetailForms.read frame.panel))
-              |> List.map (fieldView frame)
+              |> List.map (fieldView frame (ClientAction.BrowseSetting >> renderDispatch frame))
           yield buttons ([ command frame "save" "Save" DetailAction.Save; cancel frame ] @ actions) ]
 
     let private listKey frame =

@@ -14,6 +14,8 @@ open Galatea.App.Fixtures
 open Galatea.App.Transport
 open Galatea.Protocol
 open Galatea.TestSupport
+open Galatea.Tui
+open Galatea.App.TerminalInteractionTests
 
 let private profile name body : Profile =
     { name = name
@@ -1706,5 +1708,149 @@ let private groupTests =
                               "no private delegation details"
                       })) ]
 
+let private terminalTests =
+    testList
+        "terminal/e2e"
+        [ testCaseTask "the terminal posts to a real channel, renders a public stream and approves a member tool inline"
+          <| fun () ->
+              withDirectory "channel-client-" (fun root ->
+                  let directory = Path.Combine(root, "host")
+
+                  let continueTurn =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let toolRuns = ConcurrentQueue<string>()
+
+                  let adapter: ToolAdapter =
+                      { spec =
+                          { name = "review"
+                            description = "Record a review"
+                            schema = """{"type":"object"}""" }
+                        source = "Fixture"
+                        kind = ToolKind.External
+                        inlineWait = fun _ -> TimeSpan.FromSeconds 1.
+                        target = fun _ arguments -> Ok(Target.Command arguments)
+                        run =
+                          fun _ args _ ->
+                              toolRuns.Enqueue args
+                              Task.FromResult(Outcome.Returned [ Part.Text "review recorded" ]) }
+
+                  let model request emit (cancellation: CancellationToken) =
+                      task {
+                          emit true "private scratchpad"
+
+                          if (lastInput request).StartsWith("Channel ", StringComparison.Ordinal) then
+                              emit false "Review in progress"
+                              do! continueTurn.Task.WaitAsync(cancellation)
+
+                              return
+                                  reply
+                                      request
+                                      "Review in progress"
+                                      [ { id = "review"
+                                          name = "review"
+                                          arguments = """{"note":"review document"}""" } ]
+                          else
+                              emit false "Review complete"
+                              return reply request "Review complete" []
+                      }
+
+                  withHostTools directory [ adapter ] model (fun connect ->
+                      task {
+                          use! setup = connect ()
+
+                          do!
+                              setup.Save
+                                  { profile "reviewer" "Review changes." with
+                                      tools = Some [ "review" ] }
+
+                          let! made =
+                              setup.Channel(
+                                  ChannelRequest.Create(
+                                      ChannelKind.Group,
+                                      "Review room",
+                                      6,
+                                      [ ChannelMemberSpec.Human "me"; profileMember "reviewer" root ]
+                                  )
+                              )
+
+                          let channel = (created made).channel_id
+
+                          use stop = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                          let token = stop.Token
+                          let! connected = SocketClientConnection.AttachRunning(directory, token)
+                          let terminal = TestPresentation(100, 36)
+
+                          let running =
+                              TerminalClient.runWith
+                                  terminal.Device
+                                  terminal.Attach
+                                  (fun _ -> Ok())
+                                  root
+                                  "main"
+                                  (ok connected)
+                                  token
+
+                          do!
+                              (withAsyncCleanup
+
+                                  (fun () ->
+                                      task {
+                                          do! terminal.WaitFor("Message Galatea", token)
+                                          terminal.Push "/channels\r"
+                                          do! terminal.WaitFor("Review room · group", token)
+                                          do! terminal.TabToMetric("channels:list", token)
+                                          terminal.Push "\r"
+                                          do! terminal.WaitFor("#Review room", token)
+                                          do! terminal.WaitForFocusedRegion("composer", token)
+                                          terminal.Push "@"
+                                          do! terminal.WaitFor("Members", token)
+                                          do! terminal.WaitFor("@reviewer", token)
+                                          terminal.Push "reviewer"
+                                          do! terminal.WaitFor("@reviewer", token)
+                                          terminal.Push "\t"
+                                          do! terminal.WaitForAbsent("References ·", token)
+                                          terminal.Push "review document\r"
+
+                                          do! terminal.WaitFor("Review in progress", token)
+                                          let! before = setup.History channel
+
+                                          Expect.sequenceEqual
+                                              (List.map (fun (message: ChannelMessage) -> message.content) before)
+                                              [ "@reviewer review document" ]
+                                              "only the human post is committed while the delta renders"
+
+                                          Expect.isFalse
+                                              (terminal.ScreenContains "private scratchpad")
+                                              "reasoning stays in the member Session"
+
+                                          continueTurn.TrySetResult() |> ignore
+                                          do! terminal.WaitFor("@reviewer · Approval required", token)
+                                          do! terminal.WaitFor("review document", token)
+                                          Expect.isEmpty toolRuns "permission prompt does not run the adapter"
+
+                                          do! terminal.TabToMetric("question:list", token)
+                                          terminal.Push "\u001b[B\r"
+                                          do! terminal.WaitFor("Review complete", token)
+                                          let! finished = setup.History channel
+
+                                          Expect.sequenceEqual
+                                              (List.map (fun (message: ChannelMessage) -> message.content) finished)
+                                              [ "@reviewer review document"; "Review complete" ]
+                                              "only the final public reply settles"
+
+                                          Expect.sequenceEqual
+                                              toolRuns
+                                              [ """{"note":"review document"}""" ]
+                                              "inline approval ran the expected tool once"
+                                      })
+
+                                  (fun () ->
+                                      task {
+                                          stop.Cancel()
+                                          do! running
+                                      }))
+                      })) ]
+
 let tests =
-    testList "collaboration" [ profileTests; wireTests; targetTests; routerTests; groupTests ]
+    testList "collaboration" [ profileTests; wireTests; targetTests; routerTests; groupTests; terminalTests ]

@@ -49,7 +49,8 @@ let tests =
 
                     let second =
                         { first with
-                            selected = "a"
+                            active = ActiveSurface.Session "a"
+                            lastSession = "a"
                             conversations = first.conversations.Add("a", first.conversations["a:b"]) }
 
                     let second = second |> act (ClientAction.Notice "second")
@@ -151,7 +152,8 @@ let tests =
 
                     let switched =
                         { started with
-                            selected = "B"
+                            active = ActiveSurface.Session "B"
+                            lastSession = "B"
                             conversations = started.conversations.Add("B", started.conversations["A"])
                             feedback =
                                 ClientFeedback.report

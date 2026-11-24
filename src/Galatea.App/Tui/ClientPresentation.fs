@@ -378,6 +378,29 @@ module ClientPresentation =
 
                     readers, conversations)
 
+        let readers =
+            match state.activeChannel with
+            | Some view ->
+                let key = ReaderKey.Channel view.snapshot.channel_id
+
+                let old =
+                    previous
+                    |> Option.bind (fun earlier -> earlier.channels.TryFind view.snapshot.channel_id)
+
+                let changed =
+                    (previous |> Option.forall (fun earlier -> earlier.active <> state.active))
+                    || not (readers.ContainsKey key)
+                    || (old
+                        |> Option.forall (fun prior ->
+                            not (obj.ReferenceEquals(prior.messages, view.messages))
+                            || not (obj.ReferenceEquals(prior.streams, view.streams))))
+
+                if changed then
+                    readers.Add(key, (state.interaction.reader key).SetEntries(ClientChannels.entries view))
+                else
+                    readers
+            | None -> readers
+
         { state with
             conversations = conversations
             presentationUpdates = Set.empty
@@ -392,7 +415,7 @@ module ClientPresentation =
         (bounds: string -> Rect option)
         (state: ClientSnapshot)
         =
-        let conversationKey = ReaderKey.Conversation state.selected
+        let conversationKey = state.readerKey
 
         let readers =
             (state.interaction.readers, targets)

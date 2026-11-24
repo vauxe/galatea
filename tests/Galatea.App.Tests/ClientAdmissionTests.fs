@@ -8,10 +8,10 @@ open Galatea.Tui
 let private apply action state =
     (ClientTransition.update) (ClientEvent.Act action) state
 
-let private fill state =
+let private fill (state: ClientSnapshot) =
     [ 1 .. ClientState.messageAdmissionLimit ]
     |> List.fold
-        (fun state index ->
+        (fun (state: ClientSnapshot) index ->
             ClientDrafts.beginMessage state.selected (string index) "queued text" MessageOrigin.Composer state
             |> fst)
         state

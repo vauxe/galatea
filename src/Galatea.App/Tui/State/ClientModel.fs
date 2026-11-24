@@ -363,12 +363,61 @@ type ProfileDetail =
     | Edit of name: string
     | ConfirmDelete of name: string
 
+type ChannelReturn =
+    { channelId: string
+      bookmark: TranscriptBookmark }
+
+type ChannelStream = { handle: string; text: string }
+
+type ChannelView =
+    { snapshot: ChannelSnapshot
+      messages: Map<int64, ChannelMessage>
+      streams: Map<string, ChannelStream>
+      syncedThrough: int64
+      historyRequest: string option
+      sender: string option }
+
+type ChannelBrowser =
+    { ids: string list
+      next: string option }
+
+[<RequireQualifiedAccess>]
+type ChannelMemberSource =
+    | Human
+    | Session
+    | Profile
+
+[<RequireQualifiedAccess>]
+type ChannelDetail =
+    | Create of ChannelKind * ChannelMemberSpec list
+    | Manage of baseline: ChannelSnapshot
+    | Add of channelId: string option * ChannelMemberSource * profiles: string list
+    | ConfirmDelete of string
+
+[<RequireQualifiedAccess>]
+type ChannelAction =
+    | ListMore of string
+    | Open of string
+    | Manage of string
+    | Create of ChannelKind
+    | Add
+    | MemberSource of ChannelMemberSource
+    | ChooseDirectory
+    | RemoveDraftMember of index: int * expected: ChannelMemberSpec
+    | Save
+    | ConfirmDelete of string
+    | RemoveMember of actorId: string * handle: string
+    | ToggleMuted of actorId: string * handle: string
+    | TriggerMember of actorId: string * handle: string
+
 [<RequireQualifiedAccess>]
 type PanelState =
     | Settings of SettingsSnapshot option * editing: (PanelField * string) option * refused: bool
     | ModelPicker of SettingsSnapshot option * effort: string option * customProvider: string option
     | SettingsDetail of SettingsDetail * SettingsSnapshot option
     | Profiles of string list
+    | Channels of ChannelBrowser
+    | ChannelDetail of ChannelDetail
     | ProfileDetail of ProfileDetail
     | PathPicker of PathPickerState
     | Reference of ReferenceSearch option
@@ -393,6 +442,8 @@ type PanelState =
         | PanelState.Settings _ -> PanelKind.Settings
         | PanelState.SettingsDetail _ -> PanelKind.SettingsDetail
         | PanelState.Profiles _ -> PanelKind.Profiles
+        | PanelState.Channels _ -> PanelKind.Channels
+        | PanelState.ChannelDetail _ -> PanelKind.ChannelDetail
         | PanelState.ProfileDetail _ -> PanelKind.ProfileDetail
         | PanelState.ModelPicker _ -> PanelKind.ModelPicker
         | PanelState.PathPicker _ -> PanelKind.PathPicker
@@ -418,6 +469,8 @@ module PanelState =
         function
         | PanelKind.Settings -> PanelState.Settings(None, None, false)
         | PanelKind.Profiles -> PanelState.Profiles []
+        | PanelKind.Channels -> PanelState.Channels { ids = []; next = None }
+        | PanelKind.ChannelDetail -> invalidArg "kind" "A channel detail requires a target."
         | PanelKind.SettingsDetail
         | PanelKind.ProfileDetail -> invalidArg "kind" "A detail page requires a target."
         | PanelKind.ModelPicker -> PanelState.ModelPicker(None, None, None)
@@ -877,6 +930,8 @@ type RequestContext =
     | PrepareRewind of editorVersion: int64 * text: string
     | RestorePrompt of InputDraft
     | RecordText of displayId: string
+    | ChannelAnswer of channelId: string
+    | ChannelCancel
     | SettingsRead of panel: PanelKind
     | DetailSettingsSave of SettingsSaveDestination
     | InlineDefaultSave of scope: obj * field: PanelField * editorVersion: int64
@@ -898,6 +953,8 @@ type PendingRequest =
         match this.context with
         | RequestContext.Configuration -> ClientOperation.Configuration
         | RequestContext.SessionMetadata -> ClientOperation.SessionMetadata
+        | RequestContext.ChannelAnswer _ -> ClientOperation.ChannelAnswer
+        | RequestContext.ChannelCancel -> ClientOperation.ChannelManagement
         | _ -> ClientOperation.ofRequest this.request
 
     member this.messageOrigin =
@@ -1149,6 +1206,12 @@ type ClientAction =
     | OpenAvatarSettings of AvatarSettingField
     | ModelPicker of ModelPickerAction
     | Detail of DetailAction
+    | Channel of ChannelAction
+    | OpenChannelSession of string
+    | ReturnToChannel
+    | ChannelSender of string
+    | ChannelQuestion of int
+    | CancelChannelMember of string
     | BrowseTools
     | SubmitInlineSetting
     | BrowseSetting of PanelField
@@ -1291,7 +1354,13 @@ module TerminalInteractionState =
 
 type ClientSnapshot =
     {
-        selected: string
+        active: ActiveSurface
+        lastSession: string
+        channelReturn: ChannelReturn option
+        channels: Map<string, ChannelView>
+        subscribedChannel: string option
+        channelOpenVersion: int64
+        channelQuestion: string option
         requestPrefix: string
         requestSequence: int64
         workdir: string
@@ -1321,6 +1390,21 @@ type ClientSnapshot =
         attention: Set<string>
     }
 
+    member this.selected =
+        match this.active with
+        | ActiveSurface.Session key -> key
+        | ActiveSurface.Channel _ -> this.lastSession
+
+    member this.activeChannel =
+        match this.active with
+        | ActiveSurface.Channel cid -> this.channels.TryFind cid
+        | ActiveSurface.Session _ -> None
+
+    member this.readerKey =
+        match this.active with
+        | ActiveSurface.Session key -> ReaderKey.Conversation key
+        | ActiveSurface.Channel cid -> ReaderKey.Channel cid
+
     member this.recoveredDrafts =
         this.drafts
         |> Map.toList
@@ -1344,6 +1428,7 @@ type ClientEvent =
     | LoadConfiguration
     | LoadInitialSession
     | Received of Notification
+    | ChannelSubscriptionFailed of channelId: string * ProtocolProblem
     | Disconnected of string
     | Reconnected
     /// Local paths found for a reference query, relative to the conversation's working directory.
@@ -1562,6 +1647,9 @@ module ClientCommands =
           { name = "profiles"
             purpose = "Manage session profiles"
             action = ClientAction.OpenPanel PanelKind.Profiles }
+          { name = "channels"
+            purpose = "Manage group chats and DMs"
+            action = ClientAction.OpenPanel PanelKind.Channels }
           { name = "tools"
             purpose = "Manage allowed tools"
             action = ClientAction.OpenPanel PanelKind.Tools }
@@ -1591,7 +1679,10 @@ module ClientCommands =
             action = ClientAction.Quit } ]
 
     let secondary =
-        [ { name = "rename"
+        [ { name = "back"
+            purpose = "Return to the channel"
+            action = ClientAction.ReturnToChannel }
+          { name = "rename"
             purpose = "Edit the session title"
             action = ClientAction.OpenPanel PanelKind.Rename }
           { name = "fork"

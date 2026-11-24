@@ -602,6 +602,7 @@ module internal TerminalClientRuntime =
             | ClientEffect.CopySelection(key, snapshot) ->
                 let target =
                     match key with
+                    | ReaderKey.Channel _ -> state.selected
                     | ReaderKey.Conversation target
                     | ReaderKey.Panel(target, _, _) -> target
 
@@ -678,20 +679,51 @@ module internal TerminalClientRuntime =
                 | Some HostMode.Standalone -> requestQuitAgent true
                 | _ -> requestExit ()
 
-        let mutable lastSubscribed = None
+        let mutable lastSubscribedSession = None
+        let mutable lastSubscribedChannel = None
+        let mutable channelSubscriptionRequest = None
 
-        let syncSubscription reconnected =
-            if not state.connected then
-                lastSubscribed <- None
-            else
-                let desired = ClientState.desiredSubscription state
-
-                if reconnected || desired <> lastSubscribed then
-                    let request = Request.Subscribe(Guid.NewGuid().ToString("N"), desired)
+        let syncSubscription reconnected reopenedChannel =
+            let sync (desired: string option) previous retry makeRequest onSent =
+                if desired <> previous || (retry && desired.IsSome) then
+                    let id = Guid.NewGuid().ToString("N")
+                    let request = makeRequest id desired
 
                     match sender with
-                    | Some writer when writer.TrySend request -> lastSubscribed <- desired
-                    | _ -> disconnected connection "Could not subscribe to Session updates."
+                    | Some writer when writer.TrySend request ->
+                        onSent id desired
+                        desired
+                    | _ ->
+                        disconnected connection "Could not synchronize live subscriptions."
+                        previous
+                else
+                    previous
+
+            if not state.connected then
+                lastSubscribedSession <- None
+                lastSubscribedChannel <- None
+                channelSubscriptionRequest <- None
+            else
+                lastSubscribedSession <-
+                    sync
+                        (ClientState.desiredSubscription state)
+                        lastSubscribedSession
+                        reconnected
+                        (fun id target -> Request.Subscribe(id, target))
+                        (fun _ _ -> ())
+
+                let retry =
+                    reopenedChannel
+                    && state.subscribedChannel.IsNone
+                    && channelSubscriptionRequest.IsNone
+
+                lastSubscribedChannel <-
+                    sync
+                        (ClientState.desiredChannelSubscription state)
+                        lastSubscribedChannel
+                        (reconnected || retry)
+                        (fun id target -> Request.Channel(id, ChannelRequest.Subscribe target))
+                        (fun id target -> channelSubscriptionRequest <- target |> Option.map (fun cid -> id, cid))
 
         let handle event =
             for id, reply in Option.toList shutdownReply do
@@ -714,9 +746,22 @@ module internal TerminalClientRuntime =
                 | None -> ()
             | _ -> ()
 
+            let event =
+                match event, channelSubscriptionRequest with
+                | ClientEvent.Received(Notification.Channel(id, ChannelReply.Subscribed _)), Some(request, _) when
+                    id = request
+                    ->
+                    channelSubscriptionRequest <- None
+                    event
+                | ClientEvent.Received(Notification.Problem problem), Some(id, cid) when problem.id = Some id ->
+                    channelSubscriptionRequest <- None
+                    ClientEvent.ChannelSubscriptionFailed(cid, problem)
+                | _ -> event
+
             let connected = state.connected
+            let channelOpenVersion = state.channelOpenVersion
             let effects = apply event
-            syncSubscription (not connected && state.connected)
+            syncSubscription (not connected && state.connected) (channelOpenVersion <> state.channelOpenVersion)
             List.iter execute effects
 
         let loadConfiguration () = post ClientEvent.LoadConfiguration
@@ -740,7 +785,7 @@ module internal TerminalClientRuntime =
                     invalidate ())
 
             sender <- Some(createSender connection)
-            syncSubscription true
+            syncSubscription true false
 
         member _.LoadPreferences() =
             preferencesPath
@@ -912,8 +957,7 @@ module internal TerminalClientRuntime =
             // Reader geometry derives from the arranged canvas bounds of this frame.
             ui.LayoutPrepared <-
                 fun bounds ->
-                    let targets =
-                        Set.add (ReaderKey.Conversation state.selected) (preparedReaders |> Map.keys |> Set.ofSeq)
+                    let targets = Set.add state.readerKey (preparedReaders |> Map.keys |> Set.ofSeq)
 
                     let hasTip = (ClientChrome.activity state).IsSome
 

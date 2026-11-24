@@ -5,9 +5,43 @@ open Galatea.Protocol
 /// Explain local prerequisites without hiding commands or predicting backend admission.
 module CommandAvailability =
     let messageReason (state: ClientSnapshot) =
-        ClientDrafts.messageReason state.selected state
+        match state.activeChannel with
+        | Some view -> ClientChannels.postReason state view
+        | None -> ClientDrafts.messageReason state.selected state
 
-    let reason (state: ClientSnapshot) action =
+    let private privatePanel =
+        function
+        | PanelKind.Tools
+        | PanelKind.Close
+        | PanelKind.Rename
+        | PanelKind.Rewind
+        | PanelKind.PromptHistory
+        | PanelKind.Search
+        | PanelKind.ModelPicker -> true
+        | _ -> false
+
+    let surfaceReason (state: ClientSnapshot) action =
+        match state.active, action with
+        | ActiveSurface.Channel _,
+          (ClientAction.CompactContext | ClientAction.CyclePermissionMode | ClientAction.ForkConversation | ClientAction.ForkBeforePrompt _ | ClientAction.RewindPrompt _ | ClientAction.ConfirmCloseSession | ClientAction.SubmitSessionTitle | ClientAction.SetBinding _ | ClientAction.SetShellMode _ | ClientAction.SetShellSharing _ | ClientAction.OpenModelSettings | ClientAction.BrowseSetting _ | ClientAction.BrowseTools | ClientAction.SearchHistory _ | ClientAction.OpenCall _ | ClientAction.InspectConversationItem _ | ClientAction.ToggleDetails _ | ClientAction.LoadHistory _ | ClientAction.LoadRecordText _ | ClientAction.CopyItem _) ->
+            Some "Available in a private Session."
+        | ActiveSurface.Channel _, (ClientAction.OpenPanel panel | ClientAction.SwitchPanel panel) when
+            privatePanel panel
+            ->
+            Some "Available in a private Session."
+        | ActiveSurface.Channel _, (ClientAction.RestoreRecovered _ | ClientAction.CopyRecovered _) ->
+            Some "Available in a private Session."
+        | ActiveSurface.Channel _, ClientAction.RetryPending id when
+            state.pending.TryFind id
+            |> Option.exists (fun pending ->
+                match pending.request with
+                | Request.Message _ -> true
+                | _ -> false)
+            ->
+            Some "Available in a private Session."
+        | _ -> None
+
+    let private otherReason (state: ClientSnapshot) action =
         let view = ClientState.conversation state
 
         let controlsSession =
@@ -30,6 +64,24 @@ module CommandAvailability =
         | ClientAction.OpenPanel PanelKind.Help
         | ClientAction.OpenPanel PanelKind.Status
         | ClientAction.OpenPanel PanelKind.Notice -> None
+        | ClientAction.ReturnToChannel ->
+            if state.channelReturn.IsSome then
+                None
+            else
+                Some "Open a member's Session from a channel first."
+        | ClientAction.StopAgent when state.activeChannel.IsSome ->
+            if (ClientState.runningChannelMembers state).IsEmpty then
+                Some "No channel members are running."
+            else
+                None
+        | ClientAction.CopyLatest when state.activeChannel.IsSome ->
+            if
+                (state.interaction.reader state.readerKey).Entries
+                |> List.exists (fun entry -> entry.kind = TranscriptKind.AssistantMessage && entry.complete)
+            then
+                None
+            else
+                Some "There is no completed reply to copy."
         | ClientAction.CyclePermissionMode when view.session.IsNone -> None
         | ClientAction.BrowseSetting(PanelField.Session SettingField.Workdir) when view.session.IsNone -> None
         | ClientAction.ForkConversation when view.session.IsNone -> Some "Send a message before creating a fork."
@@ -55,3 +107,7 @@ module CommandAvailability =
             Some "This Session has ended."
         | _ when not state.connected -> Some "Reconnect first."
         | _ -> None
+
+    let reason state action =
+        surfaceReason state action
+        |> Option.orElseWith (fun () -> otherReason state action)

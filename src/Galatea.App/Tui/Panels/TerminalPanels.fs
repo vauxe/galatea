@@ -46,6 +46,8 @@ module internal TerminalPanels =
             | PanelState.PromptHistory -> PromptHistoryPanel.view frame
             | PanelState.Settings(settings, _, _) -> SettingsPanel.view frame settings
             | PanelState.SettingsDetail(detail, settings) -> DetailPanels.settings frame detail settings
+            | PanelState.Channels browser -> ChannelPanels.browser frame browser
+            | PanelState.ChannelDetail detail -> ChannelPanels.detail frame detail
             | PanelState.Profiles names -> DetailPanels.profiles frame names
             | PanelState.ProfileDetail detail -> DetailPanels.profile frame detail
             | PanelState.PathPicker picker -> PathPickerPanel.view frame picker
@@ -82,6 +84,13 @@ module internal TerminalPanels =
                         renderDispatch frame (ClientAction.PathPicker action)
                     else
                         cycleDeck delta
+
+                if panel.name = PanelKind.Question && (ClientChannels.questions state).Length > 1 then
+                    for key, delta in [ Key.Left, -1; Key.Right, 1 ] do
+                        bindings.Bind(
+                            KeyPress.Of key,
+                            fun () -> renderDispatch frame (ClientAction.ChannelQuestion delta)
+                        )
 
                 bindings.Bind("Alt+Left", fun () -> navigate -1)
                 bindings.Bind("Alt+Right", fun () -> navigate 1)

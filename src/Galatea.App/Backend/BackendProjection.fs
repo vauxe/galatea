@@ -60,9 +60,9 @@ module internal BackendProjection =
     /// The text a compaction boundary starts with; the terminal client recognizes summaries by it.
     let compactionPrefix = "Conversation summary through position "
 
-    let approveAnswer = "Approve once"
-    let denyAnswer = "Deny"
-    let alwaysAnswer = "Always allow"
+    let approveAnswer = QuestionSnapshot.approveAnswer
+    let denyAnswer = QuestionSnapshot.denyAnswer
+    let alwaysAnswer = QuestionSnapshot.alwaysAnswer
 
     let sessionText (SessionId id) = id
     let messageText (MessageId id) = id

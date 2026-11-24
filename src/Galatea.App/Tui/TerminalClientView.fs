@@ -98,15 +98,58 @@ module internal TerminalClientView =
         |> Ui.fixedHeight 1
 
 
+    let private buildMembers (palette: TerminalPalette) dispatch compact width (view: ChannelView) =
+        let controls =
+            [ for member_ in view.snapshot.members do
+                  let label = safe (ChannelPanels.memberText member_)
+
+                  let tone =
+                      if member_.question.IsSome then
+                          palette.Attention
+                      elif member_.state = Some SessionRunState.Running then
+                          palette.Accent
+                      else
+                          palette.Foreground
+
+                  if member_.actor_kind = ChannelActorKind.Session then
+                      yield
+                          Ui.styledButton
+                              (TerminalTheme.foreground tone)
+                              (ClientChrome.abbreviate (max 1 (width - 4)) label)
+                              (fun () -> dispatch (ClientAction.OpenChannelSession member_.actor_id))
+                          |> Ui.key ("channel:member:" + member_.actor_id)
+                          |> Ui.bind TerminalKeys.configureControl
+                  else
+                      yield
+                          Ui.spans Ellipsis [ [ Ui.span label (TerminalTheme.foreground tone) ] ]
+                          |> Ui.fixedHeight 1 ]
+
+        if compact then
+            Ui.flow controls
+            |> Ui.scroll
+            |> Ui.key "channel.members"
+            |> Ui.pad 1 1 0 0
+            |> Ui.fixedHeight 1
+        else
+            Ui.vertical
+                [ Ui.spans Ellipsis [ [ TerminalTheme.strong palette "Members" ] ]
+                  |> Ui.fixedHeight 1
+                  yield! controls ]
+            |> Ui.scroll
+            |> Ui.key "channel.members"
+            |> Ui.pad 1 1 1 0
+            |> Ui.fixedWidth width
+            |> Ui.fillHeight
+
     let private composerWidget (palette: TerminalPalette) dispatch (snapshot: ClientSnapshot) =
-        let conversation = ClientState.conversation snapshot
+        let shell = ClientState.shellMode snapshot
         let editor = ClientState.composerEditor snapshot
 
         let setEditor value =
             dispatch (ClientAction.SetEditor(ClientState.composerKey snapshot, value))
 
         let prompt =
-            if conversation.shellMode then "┃! "
+            if shell then "┃! "
             elif ClientState.executionActive snapshot then "┃· "
             else "┃ "
 
@@ -137,7 +180,7 @@ module internal TerminalClientView =
 
             if
                 editor.Length = 0
-                && not conversation.shellMode
+                && not shell
                 && snapshot.panel.IsNone
                 && not (ClientState.omniPaletteVisible snapshot)
             then
@@ -200,7 +243,7 @@ module internal TerminalClientView =
               Prompt = prompt
               PromptStyle =
                 TerminalTheme.foreground (
-                    if conversation.shellMode then
+                    if shell then
                         palette.Attention
                     elif ClientState.composerFocused snapshot then
                         palette.Accent
@@ -214,12 +257,16 @@ module internal TerminalClientView =
                         TextAttributes.None
                 )
               Placeholder =
-                if conversation.shellMode then
+                if shell then
                     "Enter a shell command"
                 else if not snapshot.connected then
                     "Offline · reconnect to send"
                 else
-                    "Message Galatea"
+                    match snapshot.activeChannel with
+                    | Some view ->
+                        ClientChannels.postReason snapshot view
+                        |> Option.defaultValue ("Message #" + safe view.snapshot.title)
+                    | None -> "Message Galatea"
               Wrap = true
               Multiline = true
               MaximumRows = 6 }
@@ -229,7 +276,7 @@ module internal TerminalClientView =
     let private conversationWidget (inputs: FrameInputs) (snapshot: ClientSnapshot) backdropActive columns =
         let dispatch = inputs.dispatch
         let conversation = ClientState.conversation snapshot
-        let readerKey = ReaderKey.Conversation snapshot.selected
+        let readerKey = snapshot.readerKey
         let reader = snapshot.interaction.reader readerKey
         let currentReader () = inputs.currentReader readerKey
 
@@ -243,6 +290,7 @@ module internal TerminalClientView =
             if
                 not backdropActive
                 && snapshot.panel.IsNone
+                && snapshot.activeChannel.IsNone
                 && conversation.session.IsNone
                 && reader.Entries.IsEmpty
             then
@@ -282,9 +330,11 @@ module internal TerminalClientView =
             setReader
             inputs.copy
             (fun () -> dispatch (ClientAction.CopySelection readerKey))
-            (ClientAction.ToggleDetails >> dispatch)
+            (fun id ->
+                if snapshot.activeChannel.IsNone then
+                    dispatch (ClientAction.ToggleDetails id))
             (fun () ->
-                if conversation.cursor.IsSome then
+                if snapshot.activeChannel.IsNone && conversation.cursor.IsSome then
                     dispatch (ClientAction.LoadHistory(conversation.cursor, None)))
             (fun target -> dispatch (ClientAction.OpenConversationLink(snapshot.selected, target)))
             (fun () -> dispatch (ClientAction.FocusRegion FocusRegion.Composer))
@@ -375,17 +425,30 @@ module internal TerminalClientView =
         let dispatch = inputs.dispatch
         let escape () = dispatch ClientAction.Escape
         let framePulse = inputs.pulse
-        let conversation = ClientState.conversation snapshot
-        let reader = snapshot.interaction.reader (ReaderKey.Conversation snapshot.selected)
+        let shell = ClientState.shellMode snapshot
+        let reader = snapshot.interaction.reader (snapshot.readerKey)
         let layout = ClientComposer.layout columns lines snapshot
 
-        let childSessions = ClientChrome.childSessions snapshot
-        let parentSessionId = ClientState.selectedSession snapshot |> Option.bind _.parent
+        let channel = snapshot.activeChannel
+
+        let childSessions =
+            if channel.IsSome then
+                []
+            else
+                ClientChrome.childSessions snapshot
+
+        let parentSessionId =
+            if channel.IsSome then
+                None
+            else
+                ClientState.selectedSession snapshot |> Option.bind _.parent
+
         let frameOmni = snapshot.interaction.omniPalette
         let frameSlashCompletion = CommandSuggestions.slash snapshot
 
         let emptyLanding =
-            reader.Entries.IsEmpty
+            channel.IsNone
+            && reader.Entries.IsEmpty
             && snapshot.panel.IsNone
             && frameOmni.IsNone
             && frameSlashCompletion.IsNone
@@ -475,7 +538,7 @@ module internal TerminalClientView =
 
         let hasRackSignals =
             (not backdropActive || not emptyLanding)
-            && (not childSessions.IsEmpty || parentSessionId.IsSome)
+            && (channel.IsSome || not childSessions.IsEmpty || parentSessionId.IsSome)
 
         let liveRackVisible =
             snapshot.panel.IsNone
@@ -484,7 +547,9 @@ module internal TerminalClientView =
             && hasRackSignals
 
         let subagentStripVisible =
-            not liveRackVisible && hasRackSignals && conversationRows >= 8
+            not liveRackVisible
+            && hasRackSignals
+            && conversationRows >= (if channel.IsSome then 4 else 8)
 
         let conversationView =
             let padding = if conversationRows >= 8 then 1 else 0
@@ -493,7 +558,10 @@ module internal TerminalClientView =
             let withRack =
                 if liveRackVisible then
                     let rack =
-                        buildLiveRack inputs.palette dispatch effectiveWorkRows parentSessionId childSessions 28
+                        match channel with
+                        | Some view -> buildMembers inputs.palette dispatch false 28 view
+                        | None ->
+                            buildLiveRack inputs.palette dispatch effectiveWorkRows parentSessionId childSessions 28
 
                     Ui.horizontal [ padded |> Ui.fillWidth; rack ] |> Ui.fill
                 else
@@ -502,7 +570,9 @@ module internal TerminalClientView =
             let content =
                 if subagentStripVisible then
                     Ui.vertical
-                        [ buildSubagentStrip inputs.palette parentSessionId childSessions
+                        [ (match channel with
+                           | Some view -> buildMembers inputs.palette dispatch true (max 1 (columns - 2)) view
+                           | None -> buildSubagentStrip inputs.palette parentSessionId childSessions)
                           withRack |> Ui.fill ]
                     |> Ui.fill
                 else
@@ -540,7 +610,9 @@ module internal TerminalClientView =
                         if gatePanel.name = PanelKind.Question then
                             let isApproval =
                                 match gatePanel.state with
-                                | PanelState.Question(Some q) -> (ClientState.userApprovalCall q.id snapshot).IsSome
+                                | PanelState.Question(Some q) ->
+                                    (snapshot.activeChannel.IsSome && QuestionSnapshot.isApproval q)
+                                    || (ClientState.userApprovalCall q.id snapshot).IsSome
                                 | _ -> false
 
                             if isApproval then
@@ -605,9 +677,7 @@ module internal TerminalClientView =
                   reconnect = (fun () -> dispatch ClientAction.Reconnect)
                   jumpToLatest = (fun () -> dispatch ClientAction.JumpToLatest) }
 
-        let tooSmall =
-            columns < (if conversation.shellMode then 28 else 20)
-            || lines < layout.minimumRows
+        let tooSmall = columns < (if shell then 28 else 20) || lines < layout.minimumRows
 
         let conversationLayers =
             if tooSmall then
@@ -684,7 +754,7 @@ module internal TerminalClientView =
         let layers =
             match backdrop with
             | Some({ uiHidden = true }, character, _) ->
-                let reader = snapshot.interaction.reader (ReaderKey.Conversation snapshot.selected)
+                let reader = snapshot.interaction.reader (snapshot.readerKey)
 
                 [ character
                   avatarHint inputs.palette columns dispatch snapshot reader
@@ -705,6 +775,9 @@ module internal TerminalClientView =
             if backdrop.IsSome then
                 bindAction bindings KeyActionId.ToggleUiOverlay (fun () ->
                     dispatch (ClientAction.Avatar AvatarAction.ToggleUiOverlay))
+
+            if ClientState.panelFree snapshot && snapshot.channelReturn.IsSome then
+                bindings.Bind("Alt+Left", fun () -> dispatch ClientAction.ReturnToChannel)
 
             bindAction bindings KeyActionId.OpenModelPicker (fun () -> dispatch ClientAction.OpenModelSettings)
             bindAction bindings KeyActionId.OmniPalette (fun () -> dispatch ClientAction.ToggleOmniPalette)

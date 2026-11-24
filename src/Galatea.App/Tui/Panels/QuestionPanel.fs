@@ -10,15 +10,26 @@ module internal QuestionPanel =
     let view (frame: PanelRenderFrame) (question: QuestionSnapshot option) =
         let state = frame.state
         let dispatch = renderDispatch frame
-        let view = ClientState.conversation state
-        let draftFor = renderDraftFor frame
+        let channelQuestion = ClientChannels.currentQuestion state
+
+        let target =
+            match state.active with
+            | ActiveSurface.Channel _ ->
+                channelQuestion
+                |> Option.map (fun (sid, handle, value) -> sid, Some handle, value)
+            | ActiveSurface.Session _ ->
+                (ClientState.conversation state).session
+                |> Option.bind (fun sid -> question |> Option.map (fun value -> sid, None, value))
+
         let button = renderButton frame
         let listNamed = renderListNamed frame
         let display = renderDisplay frame
 
         let pending = ClientState.pendingAnswers state
+        let waiting = ClientChannels.questions state
+        let pendingDisplay = if channelQuestion.IsSome then [] else pending
 
-        [ for id, question, answer in pending do
+        [ for id, _, question, answer in pendingDisplay do
               yield
                   (display
                       (ReaderSlot.Recovered id)
@@ -32,14 +43,46 @@ module internal QuestionPanel =
                    else
                        button (PanelButton.ReconnectAnswer id) "Reconnect" (fun () -> dispatch ClientAction.Reconnect))
 
-          match question, view.session with
-          | Some question, Some session ->
+          match target with
+          | Some(session, handle, question) ->
               let active =
-                  ClientState.selectedSession state
-                  |> Option.bind _.question
-                  |> Option.exists (fun current -> current.id = question.id)
+                  handle.IsSome
+                  || (ClientState.selectedSession state
+                      |> Option.bind _.question
+                      |> Option.exists (fun current -> current.id = question.id))
 
-              let approvalCall = ClientState.userApprovalCall question.id state
+              let approvalCall =
+                  if handle.IsSome then
+                      None
+                  else
+                      ClientState.userApprovalCall question.id state
+
+              let approval =
+                  approvalCall.IsSome || (handle.IsSome && QuestionSnapshot.isApproval question)
+
+              for name in Option.toList handle do
+                  if waiting.Length > 1 then
+                      let index = waiting |> List.findIndex (fun (sid, _, _) -> sid = session)
+
+                      yield
+                          buttons
+                              [ button (PanelButton.Detail "previous-member") "‹" (fun () ->
+                                    dispatch (ClientAction.ChannelQuestion -1))
+                                text (sprintf "%d/%d" (index + 1) waiting.Length)
+                                button (PanelButton.Detail "next-member") "›" (fun () ->
+                                    dispatch (ClientAction.ChannelQuestion 1)) ]
+
+                  let label =
+                      "@" + name + (if approval then " · Approval required" else " · Question")
+
+                  yield renderSectionHeader frame label
+
+                  yield
+                      buttons
+                          [ button (PanelButton.Detail "open-member-session") ("Open @" + name + " Session") (fun () ->
+                                dispatch (ClientAction.OpenChannelSession session))
+                            button (PanelButton.Detail "cancel-member-turn") "Cancel turn" (fun () ->
+                                dispatch (ClientAction.CancelChannelMember session)) ]
 
               let choices =
                   question.options
@@ -81,7 +124,10 @@ module internal QuestionPanel =
               let submit answer =
                   dispatch (ClientAction.AnswerQuestion(session, question.id, answer))
 
-              if pending |> List.exists (fun (_, id, _) -> id = question.id) then
+              if
+                  pending
+                  |> List.exists (fun (_, sid, id, _) -> sid = session && id = question.id)
+              then
                   ()
               elif not active then
                   yield (text "This question was already resolved. Your draft was kept.")
@@ -92,7 +138,7 @@ module internal QuestionPanel =
                               dispatch (ClientAction.OpenPanel PanelKind.Question)))
               else
                   let hintText =
-                      if approvalCall.IsSome then
+                      if approval then
                           "↑↓ select · Enter confirm"
                       elif question.options.IsEmpty then
                           "Enter submit · Esc close"
@@ -117,9 +163,9 @@ module internal QuestionPanel =
                                |> List.mapi (fun index option ->
                                    question.id + ":" + string<int> index,
                                    option,
-                                   (fun () -> submit question.options[index])))
+                                   (fun () -> question.options |> List.tryItem index |> Option.iter submit)))
                           |> Ui.bind (fun bindings ->
-                              if approvalCall.IsNone then
+                              if not approval then
                                   bindings.Text <-
                                       Some(fun part ->
                                           if
@@ -138,8 +184,21 @@ module internal QuestionPanel =
                       dispatch (ClientAction.SubmitQuestionAnswer(session, question.id))
 
                   let entryElement =
-                      renderEntryAccept frame "Your answer" field (draftFor field) submitAnswer
+                      let answerFrame =
+                          { frame with
+                              panel =
+                                  { frame.panel with
+                                      owner = ClientState.answerOwner session state } }
+
+                      renderEntryAccept answerFrame "Your answer" field (renderDraftFor answerFrame field) submitAnswer
 
                   yield entryElement
-          | _ when pending.IsEmpty -> yield (text "There is no unanswered question in this Session.")
+          | None when pending.IsEmpty ->
+              yield
+                  (text (
+                      if state.activeChannel.IsSome then
+                          "No channel members are waiting for an answer."
+                      else
+                          "There is no unanswered question in this Session."
+                  ))
           | _ -> () ]

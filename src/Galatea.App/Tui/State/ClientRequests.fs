@@ -34,7 +34,9 @@ module internal ClientRequests =
         | request ->
             let source =
                 match request, pending.context with
-                | Request.Answer(_, _, question, _), _ -> RequestSource.Answer question
+                | Request.Answer(_, session, question, _), _ -> RequestSource.Answer(session, question)
+                | Request.Control(_, ControlRequest.Cancel session), RequestContext.ChannelCancel ->
+                    RequestSource.ChannelCancel session
                 | Request.Settings(_, SettingsRequest.Get _), RequestContext.SettingsRead panel ->
                     RequestSource.SettingsPanel panel
                 | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, field, _) }),
@@ -49,14 +51,14 @@ module internal ClientRequests =
         let feedback =
             ClientFeedback.report owner (string<int64> (state.feedback.sequence + 1L)) (Some target) text state.feedback
 
-        if target = state.selected then
+        if target = state.active.target then
             { feedback with
                 actionOwner = Some owner }
         else
             feedback
 
     let localFeedback action text (state: ClientSnapshot) =
-        localFeedbackFor state.selected action text state
+        localFeedbackFor state.active.target action text state
 
     let requestFeedback (pending: PendingRequest) id text (state: ClientSnapshot) =
         let owner = requestOwner pending
@@ -149,7 +151,7 @@ module internal ClientRequests =
             { state with
                 messageOrder = order
                 feedback =
-                    if initiatedByUser && target = state.selected then
+                    if initiatedByUser && target = state.active.target then
                         { state.feedback with
                             actionOwner = Some owner }
                     else
@@ -164,12 +166,15 @@ module internal ClientRequests =
                     |> Map.add id pending }
             |> (fun next ->
                 match panelScope with
-                | Some _ ->
-                    ClientPanels.update
+                | Some scope ->
+                    ClientPanels.map
                         (fun panel ->
-                            { panel with
-                                request = Some id
-                                notice = None })
+                            if panel.scope = scope then
+                                { panel with
+                                    request = Some id
+                                    notice = None }
+                            else
+                                panel)
                         next
                 | None -> next),
             [ ClientEffect.Send request ]

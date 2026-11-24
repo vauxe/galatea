@@ -37,6 +37,12 @@ module internal ClientManagementReplies =
                 complete
                     (fun panel ->
                         match panel.state with
+                        | PanelState.ChannelDetail(ChannelDetail.Add(cid, ChannelMemberSource.Profile, _)) ->
+                            { panel with
+                                state =
+                                    PanelState.ChannelDetail(
+                                        ChannelDetail.Add(cid, ChannelMemberSource.Profile, names)
+                                    ) }
                         | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) ->
                             { panel with
                                 state = PanelState.SettingsDetail(SettingsDetail.SessionProfile names, None) }
@@ -176,6 +182,7 @@ module internal ClientManagementReplies =
 
         let keepEditor key _ =
             match key with
+            | EditorKey.ChannelMessage _ -> true
             | EditorKey.Message target
             | EditorKey.Shell target
             | EditorKey.Panel(target, _) -> keep target
@@ -183,6 +190,13 @@ module internal ClientManagementReplies =
         let interaction = state.interaction
         let feedback = state.feedback
         let selectedDeleted = not (keep state.selected)
+
+        let channelFeedback =
+            function
+            | FeedbackOwner.ChannelDraft _ -> true
+            | FeedbackOwner.Local(_, operation)
+            | FeedbackOwner.Request(_, operation, _) -> operation.isChannel
+            | _ -> false
 
         let next =
             { state with
@@ -216,6 +230,7 @@ module internal ClientManagementReplies =
                             interaction.readers
                             |> Map.filter (fun key _ ->
                                 match key with
+                                | ReaderKey.Channel _ -> true
                                 | ReaderKey.Conversation target
                                 | ReaderKey.Panel(target, _, _) -> keep target)
                         clipboardPending = interaction.clipboardPending |> Option.filter (fun data -> keep data.target)
@@ -225,8 +240,11 @@ module internal ClientManagementReplies =
                     { feedback with
                         conditions =
                             feedback.conditions
-                            |> Map.filter (fun _ condition -> Option.forall keep condition.target)
-                        actionOwner = if selectedDeleted then None else feedback.actionOwner } }
+                            |> Map.filter (fun owner condition ->
+                                channelFeedback owner || Option.forall keep condition.target)
+                        actionOwner =
+                            feedback.actionOwner
+                            |> Option.filter (fun owner -> not selectedDeleted || channelFeedback owner) } }
             |> ClientPanels.map panelUpdate
 
         let next =
@@ -235,7 +253,12 @@ module internal ClientManagementReplies =
                 let workdir = (conversation state).workdir
 
                 { next with
-                    selected = id
+                    active =
+                        match next.active with
+                        | ActiveSurface.Session _ -> ActiveSurface.Session id
+                        | ActiveSurface.Channel _ -> next.active
+                    lastSession = id
+                    channelReturn = None
                     conversations = next.conversations.Add(id, draft next workdir)
                     presentationUpdates = next.presentationUpdates.Add id }
                 |> ClientPanels.showConversation

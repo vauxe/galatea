@@ -65,8 +65,10 @@ module ClientBottomPane =
             else
                 None
 
+        let shell = ClientState.shellMode state
+
         let sendRestriction =
-            if hasDraft && not conversation.shellMode then
+            if (hasDraft || state.activeChannel.IsSome) && not shell then
                 CommandAvailability.messageReason state
             else
                 None
@@ -129,11 +131,12 @@ module ClientBottomPane =
                     [ hint KeyActionId.ComposerSend "insert"
                       Some "Tab insert"
                       hint KeyActionId.PanelDismiss "back" ]
-        | _ when not conversation.shellMode && not state.connected ->
-            fit (Some FooterAction.Reconnect) [ Some "Offline" ]
+        | _ when not shell && not state.connected -> fit (Some FooterAction.Reconnect) [ Some "Offline" ]
         | _, _, Some restriction ->
             { text = "Cannot send: " + singleLine restriction
-              action = Some FooterAction.Status }
+              action = defaultAction |> Option.orElse (Some FooterAction.Status) }
+        | Some notice, _, _ when notice = ClientFeedback.unconfiguredModelHint && state.activeChannel.IsSome ->
+            fit defaultAction [ hint KeyActionId.ComposerSend "Send" ]
         | Some notice, _, _ when
             notice = ClientFeedback.unconfiguredModelHint
             && not hasDraft
@@ -167,7 +170,15 @@ module ClientBottomPane =
                 defaultAction
                 [ hint KeyActionId.PanelAccept "Activate"
                   hint KeyActionId.PanelDismiss "Back" ]
-        | None, _, _ when conversation.shellMode ->
+        | None, _, _ when state.activeChannel.IsSome ->
+            fit
+                defaultAction
+                [ if hasDraft then
+                      hint KeyActionId.ComposerSend "Send"
+                  if not hasDraft && ClientState.executionActive state then
+                      hint KeyActionId.PanelDismiss "Interrupt"
+                  Some "/channels" ]
+        | None, _, _ when shell ->
             fit
                 defaultAction
                 [ if editor.Length > 0 && not (ClientState.executionActive state) then
@@ -238,22 +249,42 @@ module ClientBottomPane =
                     "Answer question",
                     (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.Question)))
 
+        let abbreviateTitle = singleLine >> ClientChrome.abbreviate (max 8 (columns / 3))
+
         let horizon =
             let spans =
-                ClientChrome.horizonSpans
-                    palette
-                    (columns - attentionRoom)
-                    pulseFrame
-                    (not mainActivityVisible)
-                    snapshot
+                match snapshot.activeChannel with
+                | Some view ->
+                    [ TerminalTheme.strong palette ("#" + singleLine view.snapshot.title)
+                      TerminalTheme.secondary
+                          palette
+                          (if view.snapshot.archived then
+                               " · archived"
+                           else
+                               " · " + view.snapshot.kind.key) ]
+                | None ->
+                    ClientChrome.horizonSpans
+                        palette
+                        (columns - attentionRoom)
+                        pulseFrame
+                        (not mainActivityVisible)
+                        snapshot
 
             Ui.horizontal
-                [ Ui.spans Clip [ spans ] |> Ui.fillWidth
-                  if not snapshot.attention.IsEmpty then
-                      Ui.styledButton (TerminalTheme.foreground palette.Attention) attentionLabel (fun () ->
-                          actions.dispatch ClientAction.OpenAttention)
-                      |> Ui.key "status.attention"
-                      |> Ui.bind (TerminalKeys.configureControl) ]
+                [ yield Ui.spans Clip [ spans ] |> Ui.fillWidth
+                  for returning in Option.toList snapshot.channelReturn do
+                      match snapshot.channels.TryFind returning.channelId with
+                      | Some channel ->
+                          yield
+                              button "channel:back" ("Back to #" + abbreviateTitle channel.snapshot.title) (fun () ->
+                                  actions.dispatch ClientAction.ReturnToChannel)
+                      | None -> ()
+                  if snapshot.activeChannel.IsNone && not snapshot.attention.IsEmpty then
+                      yield
+                          Ui.styledButton (TerminalTheme.foreground palette.Attention) attentionLabel (fun () ->
+                              actions.dispatch ClientAction.OpenAttention)
+                          |> Ui.key "status.attention"
+                          |> Ui.bind (TerminalKeys.configureControl) ]
             |> Ui.key "composer:horizon"
             |> Ui.fixedHeight layout.composerGapRows
 
@@ -278,7 +309,7 @@ module ClientBottomPane =
                             Ui.empty |> Ui.fillWidth ]
                       |> Ui.inRegion FocusRegion.Conversation
                       |> Ui.fixedHeight 1
-                  if conversation.shellMode then
+                  if ClientState.shellMode snapshot then
                       let compactShell = columns < 60
 
                       let sharingLabel =
@@ -338,17 +369,36 @@ module ClientBottomPane =
                           else
                               palette.Muted
 
-                      (match supportingAction with
-                       | Some(key, label, action) ->
+                      let supportingLine =
+                          Ui.spans Ellipsis [ [ Ui.span supportingText (TerminalTheme.foreground supportingColor) ] ]
+
+                      let senderControl =
+                          snapshot.activeChannel
+                          |> Option.bind (fun view ->
+                              let handles = ClientChannels.humans view
+
+                              match ClientChannels.sender view with
+                              | Some handle when handles.Length > 1 ->
+                                  let index = handles |> List.findIndex ((=) handle)
+                                  let next = handles[(index + 1) % handles.Length]
+
+                                  Some(
+                                      button "channel:sender" ("As @" + handle) (fun () ->
+                                          actions.dispatch (ClientAction.ChannelSender next))
+                                  )
+                              | _ -> None)
+
+                      (match supportingAction, senderControl with
+                       | None, None -> supportingLine
+                       | _ ->
                            Ui.horizontal
-                               [ button key label action
-                                 Ui.text " " |> Ui.fixedWidth 1
-                                 Ui.spans
-                                     Ellipsis
-                                     [ [ Ui.span supportingText (TerminalTheme.foreground supportingColor) ] ]
-                                 |> Ui.fillWidth ]
-                       | None ->
-                           Ui.spans Ellipsis [ [ Ui.span supportingText (TerminalTheme.foreground supportingColor) ] ])
+                               [ for key, label, action in Option.toList supportingAction do
+                                     yield button key label action
+                                     yield Ui.text " " |> Ui.fixedWidth 1
+                                 for sender in Option.toList senderControl do
+                                     yield sender
+                                     yield Ui.text " " |> Ui.fixedWidth 1
+                                 yield supportingLine |> Ui.fillWidth ])
                       |> Ui.pad 1 1 0 0
                       |> Ui.key "footer.supporting"
                       |> Ui.fixedHeight 1

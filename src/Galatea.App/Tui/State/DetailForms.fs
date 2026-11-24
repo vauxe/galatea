@@ -495,3 +495,75 @@ module internal DetailForms =
 
                 [ hookSection group config (replace index value (hookList group config)) ])
         | _ -> Error "This page has no global settings to save."
+
+    let channelFields (snapshot: ChannelSnapshot option) =
+        [ text "title" "Title" (snapshot |> Option.map _.title |> raw)
+          text
+              "ttl"
+              "Relay budget (1–32)"
+              (snapshot
+               |> Option.map _.ttl_budget
+               |> Option.defaultValue ChannelLimits.defaultTtl
+               |> string<int>)
+          for channel in Option.toList snapshot do
+              toggle "archived" "Archived" (boolText channel.archived) ]
+
+    let channelMemberFields source workdir =
+        [ match source with
+          | ChannelMemberSource.Human -> text "handle" "Human handle" ""
+          | ChannelMemberSource.Session ->
+              text "session" "Open root Session ID" ""
+              text "handle" "Handle (optional)" ""
+          | ChannelMemberSource.Profile ->
+              text "profile" "Profile" ""
+              path "channel-workdir" "Working directory" workdir
+              text "handle" "Handle (optional)" ""
+              text "provider" "Provider override" ""
+              text "model" "Model override" ""
+              text "effort" "Reasoning effort override" "" ]
+
+    let channelValues panel =
+        result {
+            let! title = ChannelLimits.title ((read panel "title").Trim())
+
+            let! ttl =
+                match Int32.TryParse(read panel "ttl", NumberStyles.Integer, CultureInfo.InvariantCulture) with
+                | true, value -> ChannelLimits.ttl value
+                | _ -> Error "Relay budget must be an integer between 1 and 32."
+
+            return title, ttl, read panel "archived" = "true"
+        }
+
+    let channelMember source panel (sessions: Map<string, SessionSnapshot>) =
+        let value key = (read panel key).Trim()
+        let handle = value "handle" |> optional
+
+        result {
+            for name in Option.toList handle do
+                let! _ = CollaborationChecks.handle "Handle" name
+                ()
+
+            match source with
+            | ChannelMemberSource.Human ->
+                let! name = handle |> ofOption "Enter a human handle."
+                return ChannelMemberSpec.Human name
+            | ChannelMemberSource.Session ->
+                let sid = value "session"
+
+                let openRoot =
+                    sessions.TryFind sid
+                    |> Option.exists (fun s -> s.parent.IsNone && s.state <> SessionRunState.Closed)
+
+                do! check openRoot "Choose an open root Session."
+                return ChannelMemberSpec.Session(sid, handle)
+            | ChannelMemberSource.Profile ->
+                let! name = CollaborationChecks.profileName "Profile" (value "profile")
+                let directory = value "channel-workdir"
+                do! check (System.IO.Path.IsPathFullyQualified directory) "Choose a working directory."
+
+                let provider, model, effort =
+                    value "provider" |> optional, value "model" |> optional, value "effort" |> optional
+
+                do! RequestChecks.modelOptions provider model effort
+                return ChannelMemberSpec.Profile(name, directory, handle, provider, model, effort)
+        }

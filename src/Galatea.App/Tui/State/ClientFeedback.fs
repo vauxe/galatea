@@ -12,6 +12,12 @@ type ClientOperation =
     | Control
     | Profiles
     | HostStatus
+    | ChannelManagement
+    | ChannelList
+    | ChannelHistory
+    | ChannelPost
+    | ChannelSubscription
+    | ChannelAnswer
     | DeleteSession
     | History
     | Configuration
@@ -28,6 +34,16 @@ type ClientOperation =
     | Preferences
     | Avatar
     | Settings of SettingsOperation
+
+    member this.isChannel =
+        match this with
+        | ClientOperation.ChannelManagement
+        | ClientOperation.ChannelList
+        | ClientOperation.ChannelHistory
+        | ClientOperation.ChannelPost
+        | ClientOperation.ChannelSubscription
+        | ClientOperation.ChannelAnswer -> true
+        | _ -> false
 
     static member ofHistory(request: HistoryRead) =
         match request.view with
@@ -48,13 +64,17 @@ type ClientOperation =
         | Request.Profile _ -> ClientOperation.Profiles
         | Request.HostStatus _ -> ClientOperation.HostStatus
         | Request.DeleteSession _ -> ClientOperation.DeleteSession
-        | Request.Channel _
+        | Request.Channel(_, ChannelRequest.List _) -> ClientOperation.ChannelList
+        | Request.Channel(_, ChannelRequest.History _) -> ClientOperation.ChannelHistory
+        | Request.Channel(_, ChannelRequest.Post _) -> ClientOperation.ChannelPost
+        | Request.Channel _ -> ClientOperation.ChannelManagement
         | Request.Subscribe _
         | Request.QuitAgent _ -> ClientOperation.Control
 
 [<RequireQualifiedAccess>]
 type RequestSource =
-    | Answer of question: string
+    | Answer of session: string * question: string
+    | ChannelCancel of session: string
     | Operation
     | SettingsPanel of PanelKind
     | RecordText of record: RecordId * entry: string * field: RecordField
@@ -66,6 +86,7 @@ type FeedbackOwner =
     | StartupNotice of instance: string * index: int
     | Local of target: string * action: ClientOperation
     | Message of target: string * id: string
+    | ChannelDraft of channelId: string * id: string
     | Request of target: string * operation: ClientOperation * source: RequestSource
 
 /// One unresolved condition per owning operation surface, not a notification history.
@@ -142,7 +163,7 @@ module ClientFeedback =
                 transient = None }
         | None -> { feedback with transient = None }
 
-    let select target feedback =
+    let selectWhere visible target feedback =
         let priority owner condition =
             if owner = FeedbackOwner.Connection then
                 0
@@ -159,13 +180,16 @@ module ClientFeedback =
         let selected =
             feedback.conditions
             |> Map.toList
-            |> List.filter (fun (_, condition) -> not condition.dismissed)
+            |> List.filter (fun (owner, condition) -> visible owner && not condition.dismissed)
             |> List.sortBy (fun (owner, condition) ->
                 priority owner condition, Some owner <> feedback.current, condition.order)
             |> List.tryHead
 
         { feedback with
             current = selected |> Option.map fst }
+
+    let select target feedback =
+        selectWhere (fun _ -> true) target feedback
 
     let details (feedback: ClientFeedback) =
         let conditions = feedback.conditions |> Map.toList |> List.sortBy (snd >> _.order)

@@ -28,6 +28,7 @@ module internal PathPickerTarget =
 
         match field with
         | PanelField.ProfileDirectory -> target "Session directory" folder false
+        | PanelField.Detail "channel-workdir" -> target "Working directory" folder false
         | PanelField.Detail "auth-file" -> target "Auth file" (file [ ".json" ]) true
         | PanelField.Detail "token-file" -> target "Token file" (file []) true
         | PanelField.Session SettingField.Workdir -> target SettingField.Workdir.label folder false

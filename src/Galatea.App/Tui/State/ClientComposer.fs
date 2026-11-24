@@ -6,19 +6,31 @@ open Galatea.Terminal
 
 /// Snapshot queries shared by input routing, frame composition, and reader preparation.
 module ClientComposer =
-    let jumpVisible state =
-        let conversation = ClientState.conversation state
-
-        not conversation.items.IsEmpty
-        && (state.interaction.readers.TryFind(ReaderKey.Conversation state.selected)
+    let jumpVisible (state: ClientSnapshot) =
+        (match state.activeChannel with
+         | Some view -> not view.messages.IsEmpty || not view.streams.IsEmpty
+         | None -> not (ClientState.conversation state).items.IsEmpty)
+        && (state.interaction.readers.TryFind state.readerKey
             |> Option.exists (fun reader -> not reader.Follow))
 
-    /// Paths found for the query the reference popup currently shows.
-    let referenceCandidates (state: ClientSnapshot) =
+    let referencePaths (state: ClientSnapshot) =
         state.panel
         |> Option.bind _.referenceSearch
         |> Option.bind _.paths
         |> Option.defaultValue []
+
+    let referenceMembers (state: ClientSnapshot) =
+        match state.activeChannel, state.panel |> Option.bind _.referenceSearch with
+        | Some view, Some search ->
+            [ if view.snapshot.kind = ChannelKind.Group then
+                  yield "all"
+              yield! List.map (fun (member_: ChannelMember) -> member_.handle) view.snapshot.members ]
+            |> List.distinct
+            |> List.filter (fun handle -> handle.StartsWith(search.query, System.StringComparison.OrdinalIgnoreCase))
+        | _ -> []
+
+    let referenceCandidates state =
+        List.distinct (referenceMembers state @ referencePaths state)
 
     let referenceSelected state =
         let candidates = referenceCandidates state
@@ -41,19 +53,21 @@ module ClientComposer =
         | _ -> None
 
     let layout columns rows state =
-        let conversation = ClientState.conversation state
+        let shell = ClientState.shellMode state
         let current = ClientState.composerEditor state
         // The editor prompt occupies two cells. Use exactly the same width as UiLayout.
         let draftRows = (EditorLayout.rows current.Text (max 1 (columns - 2)) true).Length
         // Focus changes must not move the editor in short windows.
         let supporting =
-            state.notice.IsSome
+            state.activeChannel.IsSome
+            || state.channelReturn.IsSome
+            || state.notice.IsSome
             || not state.connected
             || current.Length > 0
             || state.panel.IsSome
             || ClientState.hasQuestions state
-            || conversation.shellMode
+            || shell
             || ClientState.executionActive state
             || (current.Length > 0 && (CommandAvailability.messageReason state).IsSome)
 
-        TerminalLayout.calculate rows draftRows supporting conversation.shellMode (jumpVisible state)
+        TerminalLayout.calculate rows draftRows supporting shell (jumpVisible state)

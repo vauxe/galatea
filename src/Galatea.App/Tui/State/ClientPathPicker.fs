@@ -46,7 +46,9 @@ module internal ClientPathPicker =
         match state.panel, PathPickerTarget.tryCreate field, field with
         | Some { state = PanelState.ProfileDetail(ProfileDetail.Edit _) }, Some target, PanelField.ProfileDirectory ->
             openPicker target workdir "" state
-        | Some({ state = PanelState.SettingsDetail _
+        | Some({ state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Add(_,
+                                                                                                  ChannelMemberSource.Profile,
+                                                                                                  _))
                  request = None } as origin),
           Some target,
           PanelField.Detail _ -> openPicker target (ClientEditors.pageText origin field "") "" state
@@ -91,7 +93,8 @@ module internal ClientPathPicker =
         | PanelField.ProfileDirectory, Some { state = PanelState.ProfileDetail(ProfileDetail.Edit name) } ->
             let next, configured = ClientState.startProfile name value next
             next, effects @ configured
-        | PanelField.Detail _, Some { state = PanelState.SettingsDetail _ } ->
+        | PanelField.Detail _,
+          Some { state = PanelState.SettingsDetail _ | PanelState.ChannelDetail(ChannelDetail.Add _) } ->
             ClientPanelUpdate.update PanelOwner.Active (PanelAction.SetFieldText(picker.target.field, value)) next,
             effects
         | field, _ ->

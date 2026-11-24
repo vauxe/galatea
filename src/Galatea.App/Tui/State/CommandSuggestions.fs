@@ -8,7 +8,7 @@ module internal CommandSuggestions =
 
     let private choicesForQuery query (snapshot: ClientSnapshot) =
         let conversation = ClientState.conversation snapshot
-        let reader = snapshot.interaction.reader (ReaderKey.Conversation snapshot.selected)
+        let reader = snapshot.interaction.reader (snapshot.readerKey)
 
         let suggestion disabledReason (name, description, action) =
             { name = ClientChrome.singleLine name
@@ -22,7 +22,9 @@ module internal CommandSuggestions =
             |> List.choose (fun (id, request) ->
                 match request.request with
                 | Request.Message message when
-                    request.target = snapshot.selected && ClientState.admissionUnknown id snapshot
+                    snapshot.activeChannel.IsNone
+                    && request.target = snapshot.selected
+                    && ClientState.admissionUnknown id snapshot
                     ->
                     Some(
                         "Retry message · " + ClientChrome.abbreviate 60 message.text,
@@ -42,7 +44,7 @@ module internal CommandSuggestions =
         let recoveries =
             snapshot.recoveredDrafts
             |> List.collect (fun (id, recovered) ->
-                if recovered.target <> snapshot.selected then
+                if snapshot.activeChannel.IsSome || recovered.target <> snapshot.selected then
                     []
                 else
                     let description =
@@ -55,7 +57,7 @@ module internal CommandSuggestions =
 
         let contextualActions =
             [ match reader.FocusedEntryId with
-              | Some id ->
+              | Some id when snapshot.activeChannel.IsNone ->
                   let label =
                       reader.Entries
                       |> List.tryFind (fun entry -> entry.id = id)
@@ -96,7 +98,11 @@ module internal CommandSuggestions =
                    [])
 
         let sessionJumpActions () =
-            let currentSessionId = ClientState.selectedSession snapshot |> Option.map _.session
+            let currentSessionId =
+                if snapshot.activeChannel.IsNone then
+                    ClientState.selectedSession snapshot |> Option.map _.session
+                else
+                    None
 
             snapshot.sessions
             |> Map.toList
@@ -132,14 +138,16 @@ module internal CommandSuggestions =
                 "Model: " + modelId,
                 (if active then "Current model" else "Switch to this model"),
                 ClientAction.SetBinding(None, Some modelId, None))
-            |> List.map (
-                suggestion (
-                    if not snapshot.connected && conversation.session.IsSome then
-                        Some "Reconnect to change the model"
-                    else
-                        None
-                )
-            )
+            |> List.map (fun ((_, _, action) as choice) ->
+                let reason =
+                    CommandAvailability.surfaceReason snapshot action
+                    |> Option.orElseWith (fun () ->
+                        if not snapshot.connected && conversation.session.IsSome then
+                            Some "Reconnect to change the model"
+                        else
+                            None)
+
+                suggestion reason choice)
 
         let registry (commands: ClientCommand list) =
             commands
@@ -175,11 +183,10 @@ module internal CommandSuggestions =
         |> Option.defaultValue completion
 
     let slash (state: ClientSnapshot) =
-        let conv = ClientState.conversation state
         let ed = ClientState.composerEditor state
 
         if
-            conv.shellMode
+            ClientState.shellMode state
             || ClientState.omniPaletteVisible state
             || not (ed.Text.StartsWith("/", StringComparison.Ordinal))
             || state.interaction.slashDismissed = Some ed.Text

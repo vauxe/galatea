@@ -85,6 +85,8 @@ module ClientTransition =
             []
 
         match event with
+        | ClientEvent.Act action when (CommandAvailability.surfaceReason state action).IsSome ->
+            finish (actNotice (CommandAvailability.surfaceReason state action |> Option.get))
         | ClientEvent.Act ClientAction.Escape when state.interaction.avatar |> Option.exists _.uiHidden ->
             act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
         | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.PasteComposerText _ as action) when
@@ -296,7 +298,7 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.ComposerBackspace ->
             let editor = composerEditor state
 
-            if (conversation state).shellMode && editor.Length = 0 then
+            if shellMode state && editor.Length = 0 then
                 act (ClientAction.SetShellMode false) state
             else
                 setComposer (editor.DeleteBackward())
@@ -433,7 +435,10 @@ module ClientTransition =
             finish (actAppendQuestionAnswer question text)
         | ClientEvent.Act(ClientAction.SubmitQuestionAnswer(session, question)) ->
             finish (fun state ->
-                actAnswerQuestion session question (panelText (PanelField.QuestionAnswer question) "" state) state)
+                let text =
+                    ClientEditors.panelText (answerOwner session state) (PanelField.QuestionAnswer question) "" state
+
+                actAnswerQuestion session question text state)
         | ClientEvent.Act ClientAction.SubmitSessionTitle -> finish actSubmitSessionTitle
         | ClientEvent.Act(ClientAction.OpenLink target) -> finish (fun state -> state, [ ClientEffect.OpenLink target ])
         | ClientEvent.Act ClientAction.OpenModelSettings when state.interaction.avatar |> Option.exists _.uiHidden ->
@@ -442,6 +447,12 @@ module ClientTransition =
         | ClientEvent.Act ClientAction.OpenModelSettings -> finish actOpenModelSettings
         | ClientEvent.Act(ClientAction.OpenAvatarSettings field) -> finish (actOpenAvatarSettings field)
         | ClientEvent.Act(ClientAction.Detail action) -> finish (ClientDetails.act action)
+        | ClientEvent.Act(ClientAction.Channel action) -> finish (ClientChannelDetails.act action)
+        | ClientEvent.Act(ClientAction.OpenChannelSession sid) -> finish (ClientChannels.openSession sid)
+        | ClientEvent.Act ClientAction.ReturnToChannel -> finish ClientChannels.returnToChannel
+        | ClientEvent.Act(ClientAction.ChannelSender handle) -> finish (ClientChannels.selectSender handle)
+        | ClientEvent.Act(ClientAction.ChannelQuestion delta) -> finish (ClientChannels.stepQuestion delta)
+        | ClientEvent.Act(ClientAction.CancelChannelMember sid) -> finish (ClientChannels.cancelMember sid)
         | ClientEvent.Act(ClientAction.ModelPicker action) -> finish (actModelPicker action)
         | ClientEvent.Act ClientAction.BrowseTools -> finish actBrowseTools
         | ClientEvent.Act ClientAction.SubmitInlineSetting -> finish actSubmitInline
@@ -518,6 +529,7 @@ module ClientTransition =
             finish (onClipboardFinished operation target result)
         | ClientEvent.GitBranchRead(target, id, directory, branch) ->
             finish (onGitBranchRead target id directory branch)
+        | ClientEvent.ChannelSubscriptionFailed(cid, problem) -> finish (ClientChannels.subscriptionFailed cid problem)
         | ClientEvent.Disconnected reason -> finish (onDisconnected reason)
         | ClientEvent.Reconnected -> finish onReconnected
         | ClientEvent.ShellOutput(target, id, text) ->

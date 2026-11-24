@@ -147,7 +147,7 @@ module ClientChrome =
             agent
 
     /// The activity identity changes only when the observed work changes, not on each delta.
-    let activity (state: ClientSnapshot) =
+    let private sessionActivity (state: ClientSnapshot) =
         let view = ClientState.conversation state
 
         match view.shellRunning with
@@ -222,6 +222,14 @@ module ClientChrome =
                 prefix columns marker
             else
                 marker + suffix (columns - TextWidth.measure marker) basename
+
+    let activity (state: ClientSnapshot) =
+        match state.activeChannel with
+        | Some view ->
+            match ClientState.runningChannelMembers state with
+            | [] -> None
+            | running -> Some(view.snapshot.channel_id, sprintf "%d working" running.Length)
+        | None -> sessionActivity state
 
     [<RequireQualifiedAccess>]
     type private StatusRole =

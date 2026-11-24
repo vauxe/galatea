@@ -39,7 +39,9 @@ module internal ClientDrafts =
         if not state.connected then
             Some "Reconnect to send."
         elif
-            selectedSession { state with selected = target }
+            selectedSession
+                { state with
+                    active = ActiveSurface.Session target }
             |> Option.exists (fun session -> session.state = SessionRunState.Closed)
         then
             Some "This chat has ended. Start a new chat."
@@ -228,7 +230,7 @@ module internal ClientDrafts =
             | Request.Answer _ ->
                 { state with
                     feedback =
-                        if pending.target = state.selected then
+                        if pending.target = state.active.target then
                             { state.feedback with
                                 actionOwner = Some(requestOwner pending) }
                         else

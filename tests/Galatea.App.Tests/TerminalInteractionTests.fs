@@ -487,6 +487,7 @@ let private completionTests =
                     "model"
                     "config"
                     "profiles"
+                    "channels"
                     "tools"
                     "avatar"
                     "status"

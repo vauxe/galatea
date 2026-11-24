@@ -13,8 +13,14 @@ module internal ClientActions =
     open ClientNotifications
 
     let actNotice text (state: ClientSnapshot) =
+        let operation =
+            if state.activeChannel.IsSome then
+                ClientOperation.ChannelManagement
+            else
+                ClientOperation.Notice
+
         { state with
-            feedback = localFeedback ClientOperation.Notice text state },
+            feedback = localFeedback operation text state },
         []
 
     let actDisableAvatar problem (state: ClientSnapshot) =
@@ -48,7 +54,9 @@ module internal ClientActions =
 
         let next =
             { state with
-                selected = id
+                active = ActiveSurface.Session id
+                lastSession = id
+                channelReturn = None
                 conversations = state.conversations.Add(id, draft state state.workdir)
                 presentationUpdates = state.presentationUpdates.Add id
                 feedback = { state.feedback with transient = None } }
@@ -179,7 +187,7 @@ module internal ClientActions =
     let actRefreshReferencePaths (state: ClientSnapshot) =
         match state.panel, state.interaction.referenceOrigin with
         | Some { state = PanelState.Reference _ }, Some(target, start) when target = state.selected ->
-            let editor = state.interaction.editor (EditorKey.composer target false)
+            let editor = composerEditor state
 
             match referenceQuery start editor with
             | Some query -> searchPaths 0 query state
@@ -196,11 +204,28 @@ module internal ClientActions =
             state
 
     let private openPanel openPage name (state: ClientSnapshot) =
+        let state =
+            match name, state.active with
+            | PanelKind.Settings, ActiveSurface.Channel _ ->
+                { state with
+                    active = ActiveSurface.Session state.lastSession
+                    channelReturn = None }
+                |> ClientPanels.showConversation
+            | _ -> state
+
         let state = clearPanelFeedback name state
 
         let page =
             if name = PanelKind.Question then
-                PanelState.Question(selectedSession state |> Option.bind _.question)
+                let question =
+                    match state.active with
+                    | ActiveSurface.Channel _ ->
+                        channelQuestions state
+                        |> List.tryHead
+                        |> Option.map (fun (_, _, question) -> question)
+                    | ActiveSurface.Session _ -> selectedSession state |> Option.bind _.question
+
+                PanelState.Question question
             elif name = PanelKind.Diagnostics then
                 let inspection =
                     state.panel
@@ -235,6 +260,7 @@ module internal ClientActions =
             | PanelKind.Status when next.connected ->
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.HostStatus id) next
+            | PanelKind.Channels when next.connected -> ClientChannels.list None next
             | PanelKind.Profiles when next.connected ->
                 let id, next = requestId next
                 sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
@@ -245,8 +271,15 @@ module internal ClientActions =
             | PanelKind.Reference -> actRefreshReferencePaths next
             | _ -> next, []
 
-    let actOpenPanel name state =
-        if List.contains name [ PanelKind.PathPicker; PanelKind.SettingsDetail; PanelKind.ProfileDetail ] then
+    let actOpenPanel name (state: ClientSnapshot) =
+        if
+            List.contains
+                name
+                [ PanelKind.PathPicker
+                  PanelKind.SettingsDetail
+                  PanelKind.ProfileDetail
+                  PanelKind.ChannelDetail ]
+        then
             state, []
         else
             let state =
@@ -258,7 +291,14 @@ module internal ClientActions =
             openPanel ClientPanels.openPanel name state
 
     let actSwitchPanel name state =
-        if List.contains name [ PanelKind.PathPicker; PanelKind.SettingsDetail; PanelKind.ProfileDetail ] then
+        if
+            List.contains
+                name
+                [ PanelKind.PathPicker
+                  PanelKind.SettingsDetail
+                  PanelKind.ProfileDetail
+                  PanelKind.ChannelDetail ]
+        then
             state, []
         else
             openPanel ClientPanels.switch name state
@@ -476,7 +516,7 @@ module internal ClientActions =
             []
 
     let actJumpToLatest (state: ClientSnapshot) =
-        let rKey = ReaderKey.Conversation state.selected
+        let rKey = state.readerKey
 
         let reader = (state.interaction.reader rKey).JumpToLatest()
 
@@ -486,53 +526,80 @@ module internal ClientActions =
                     { state.interaction with
                         readers = state.interaction.readers.Add(rKey, reader) } }
 
-        next
-        |> change state.selected (fun view ->
-            { view with
-                reveal = None
-                desiredHistoryTarget = None })
+        (match state.active with
+         | ActiveSurface.Channel _ -> next
+         | ActiveSurface.Session key ->
+             next
+             |> change key (fun view ->
+                 { view with
+                     reveal = None
+                     desiredHistoryTarget = None }))
         |> ClientPanels.showConversation,
         []
 
     let actAppendQuestionAnswer question text (state: ClientSnapshot) =
         let field = PanelField.QuestionAnswer question
-        let editor = ClientEditors.panelEditor state.selected field "" state
+
+        let owner =
+            ClientChannels.currentQuestion state
+            |> Option.map (fun (sid, _, _) -> sid)
+            |> Option.defaultValue state.selected
+
+        let editor = ClientEditors.panelEditor owner field "" state
 
         ClientPanelUpdate.update
-            (PanelOwner.Conversation state.selected)
+            (PanelOwner.Conversation owner)
             (PanelAction.SetField(field, editor.Replace(editor.Text + text)))
             state,
         []
 
     let actAnswerQuestion session question text (state: ClientSnapshot) =
-        let active = selectedSession state
-
         let current =
-            active
-            |> Option.exists (fun value ->
-                value.session = session
-                && (value.question |> Option.exists (fun value -> value.id = question)))
+            match state.active with
+            | ActiveSurface.Channel _ ->
+                channelQuestions state
+                |> List.exists (fun (sid, _, current) -> sid = session && current.id = question)
+            | ActiveSurface.Session _ ->
+                selectedSession state
+                |> Option.exists (fun value ->
+                    value.session = session
+                    && (value.question |> Option.exists (fun value -> value.id = question)))
+
+        let operation =
+            if state.activeChannel.IsSome then
+                ClientOperation.ChannelAnswer
+            else
+                ClientOperation.Answer
 
         if not current then
             { state with
-                feedback = localFeedback ClientOperation.Answer "This question was already resolved." state },
+                feedback = localFeedback operation "This question was already resolved." state },
             []
         elif
             String.IsNullOrWhiteSpace text
             || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
         then
             { state with
-                feedback =
-                    localFeedback ClientOperation.Answer "Enter a nonempty answer within the message size limit." state },
+                feedback = localFeedback operation "Enter a nonempty answer within the message size limit." state },
             []
-        elif pendingAnswers state |> List.exists (fun (_, id, _) -> id = question) then
+        elif
+            state.pending
+            |> Map.exists (fun _ pending ->
+                match pending.request with
+                | Request.Answer(_, sid, number, _) -> sid = session && number = question
+                | _ -> false)
+        then
             state, []
         else
             let state =
-                ClientEditors.setPanelText state.selected (PanelField.QuestionAnswer question) text state
+                ClientEditors.setPanelText (answerOwner session state) (PanelField.QuestionAnswer question) text state
 
             let id, next = requestId state
-            sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
+            let request = Request.Answer(id, session, question, text)
+
+            match state.active with
+            | ActiveSurface.Session _ -> sendRequest RequestContext.Default request next
+            | ActiveSurface.Channel cid -> sendAs cid None (RequestContext.ChannelAnswer cid) request next
 
     let actInspectConversationItem id (state: ClientSnapshot) =
         let reader = state.interaction.reader (ReaderKey.Conversation state.selected)
@@ -605,7 +672,7 @@ module internal ClientActions =
             ClientReads.loadText id field next
         | _ -> next, []
 
-    let actCopyLatest (state: ClientSnapshot) =
+    let private copyLatestSession (state: ClientSnapshot) =
         let latest =
             ConversationItems.ordered (conversation state)
             |> List.tryFindBack (fun i -> i.kind = ItemKind.Assistant && i.state = ItemState.Complete)
@@ -617,6 +684,18 @@ module internal ClientActions =
                 pendingCopy = None
                 feedback = localFeedback ClientOperation.Copy "No completed reply is available to copy." state },
             []
+
+    let actCopyLatest (state: ClientSnapshot) =
+        match state.active with
+        | ActiveSurface.Session _ -> copyLatestSession state
+        | ActiveSurface.Channel _ ->
+            let latest =
+                (state.interaction.reader state.readerKey).Entries
+                |> List.tryFindBack (fun e -> e.kind = TranscriptKind.AssistantMessage && e.complete)
+
+            match latest with
+            | Some reply -> { state with pendingCopy = None }, [ ClientEffect.Copy(state.selected, reply.text) ]
+            | None -> validationFailed ClientOperation.Copy "No completed reply is available to copy." state
 
     let actBrowseInput direction (state: ClientSnapshot) =
         match inputNavigation direction state with
@@ -660,7 +739,7 @@ module internal ClientActions =
         | Some(target, start), Some panel when
             panel.name = PanelKind.Reference
             && target = next.selected
-            && key = (EditorKey.composer target false)
+            && key = composerKey next
             ->
             match referenceQuery start editor with
             | None ->
@@ -680,7 +759,7 @@ module internal ClientActions =
     let actCompleteReference path (state: ClientSnapshot) =
         match state.interaction.referenceOrigin, state.panel with
         | Some(target, start), Some { state = PanelState.Reference _ } when target = state.selected ->
-            let key = EditorKey.composer target false
+            let key = composerKey state
             let editor = state.interaction.editor key
 
             if start < editor.Length && start <= editor.Cursor then
@@ -693,8 +772,8 @@ module internal ClientActions =
         | _ -> state, []
 
     let actInsertComposerText part (state: ClientSnapshot) =
-        let view = conversation state
-        let key = (EditorKey.composer state.selected view.shellMode)
+        let shell = shellMode state
+        let key = composerKey state
 
         let editor = state.interaction.editor key
 
@@ -703,13 +782,15 @@ module internal ClientActions =
 
         let canComplete =
             not editor.HasSelection
-            && not view.shellMode
+            && not shell
             && (position = 0 || Char.IsWhiteSpace before[before.Length - 1])
             && before.Split("```").Length % 2 = 1
             && before.Split('`').Length % 2 = 1
 
-        if part = "!" && position = 0 && not view.shellMode then
-            actSetShellMode true state
+        if part = "!" && position = 0 && not shell then
+            match state.active with
+            | ActiveSurface.Channel _ -> actNotice "Available in a private Session." state
+            | ActiveSurface.Session _ -> actSetShellMode true state
         else
             let inserted = editor.Insert part
 
@@ -795,7 +876,7 @@ module internal ClientActions =
                 next,
             [ ClientEffect.RunShell(state.selected, id, view.workdir, command, view.shareShell) ]
 
-    let actSubmitComposer (state: ClientSnapshot) =
+    let private submitSessionComposer (state: ClientSnapshot) =
         let view = conversation state
         let key = (EditorKey.composer state.selected view.shellMode)
 
@@ -822,6 +903,11 @@ module internal ClientActions =
 
             submitDraft id state.selected key text editor.Version next
 
+    let actSubmitComposer (state: ClientSnapshot) =
+        match state.active with
+        | ActiveSurface.Channel _ -> ClientChannels.post (resolveLocal ClientOperation.ChannelPost state)
+        | ActiveSurface.Session _ -> submitSessionComposer state
+
     let actSessionControl create (state: ClientSnapshot) =
         if (conversation state).session.IsNone then
             { state with
@@ -843,7 +929,9 @@ module internal ClientActions =
         ClientDetails.sessionPermission next state
 
     let actStopAgent (state: ClientSnapshot) =
-        if (conversation state).session.IsSome && hasPendingCancel state.selected state then
+        if state.activeChannel.IsSome then
+            ClientChannels.cancelRunning state
+        elif (conversation state).session.IsSome && hasPendingCancel state.selected state then
             state, []
         else
             actSessionControl ControlRequest.Cancel state
@@ -851,7 +939,7 @@ module internal ClientActions =
     let actInterrupt (state: ClientSnapshot) =
         let view = conversation state
 
-        if view.shellMode then
+        if shellMode state then
             match view.shellRunning with
             | Some id when not view.shellPending ->
                 change state.selected (fun v -> { v with shellPending = true }) state,
@@ -975,8 +1063,7 @@ module internal ClientActions =
                     { state.interaction with
                         backtrackPrimed = false } }
 
-        let view = conversation unprimed
-        let convReaderKey = ReaderKey.Conversation unprimed.selected
+        let convReaderKey = unprimed.readerKey
 
         let convReader = unprimed.interaction.reader convReaderKey
 
@@ -1008,9 +1095,14 @@ module internal ClientActions =
                     actReturnToSearch unprimed
                 elif not (composerFocused unprimed) then
                     unprimed, []
+                elif unprimed.activeChannel.IsSome then
+                    if (composerEditor unprimed).Length = 0 then
+                        ClientChannels.cancelRunning unprimed
+                    else
+                        unprimed, []
                 elif executionActive unprimed then
                     actInterrupt unprimed
-                elif view.shellMode then
+                elif shellMode unprimed then
                     actSetShellMode false unprimed
                 elif canBacktrack state then
                     actBacktrackEscape state
@@ -1020,6 +1112,11 @@ module internal ClientActions =
     let actHandleInterrupt (state: ClientSnapshot) =
         match tryDismissInteraction state with
         | Some result -> result
+        | None when state.activeChannel.IsSome ->
+            if (composerEditor state).Length = 0 then
+                ClientChannels.cancelRunning state
+            else
+                state, []
         | None when executionActive state -> actInterrupt state
         | None ->
             let key = composerKey state
@@ -1034,11 +1131,28 @@ module internal ClientActions =
     let actDismissOrInterrupt (state: ClientSnapshot) =
         match tryDismissInteraction state with
         | Some result -> result
+        | None when state.activeChannel.IsSome ->
+            if (composerEditor state).Length = 0 then
+                ClientChannels.cancelRunning state
+            else
+                state, []
         | None when executionActive state -> actInterrupt state
         | None -> state, []
 
     let finish before next effects =
-        let next = next |> selectFeedback |> invalidateWorkspace before
+        let next =
+            next
+            |> ClientChannels.reconcileQuestion before
+            |> selectFeedback
+            |> invalidateWorkspace before
+
+        let previousChannel = desiredChannelSubscription before
+
+        let next =
+            if previousChannel <> desiredChannelSubscription next then
+                ClientChannels.leaveSubscription previousChannel next
+            else
+                next
 
         let rec refresh current =
             match current.metadataRefresh with

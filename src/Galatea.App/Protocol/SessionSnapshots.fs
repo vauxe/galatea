@@ -26,6 +26,16 @@ type QuestionSnapshot =
       text: string
       options: string list }
 
+module internal QuestionSnapshot =
+    let denyAnswer = "Deny"
+    let approveAnswer = "Approve once"
+    let alwaysAnswer = "Always allow"
+
+    let isApproval (question: QuestionSnapshot) =
+        question.text.StartsWith("Authorize ", StringComparison.Ordinal)
+        && (question.options = [ denyAnswer; approveAnswer ]
+            || question.options = [ denyAnswer; approveAnswer; alwaysAnswer ])
+
 /// One Session as the host reports it: its settings, derived state, spend, and the message at its head.
 /// Budgets belong to the root Session; a child charges its root.
 type SessionSnapshot =

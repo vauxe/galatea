@@ -98,7 +98,7 @@ module internal ClientNotifications =
         let view = conversation next
 
         if
-            key = next.selected
+            next.active = ActiveSurface.Session key
             && question.IsSome
             && previousQuestion <> (question |> Option.map _.id)
             && next.panel.IsNone
@@ -129,7 +129,7 @@ module internal ClientNotifications =
 
         let stateChangeFeedback =
             match previousOpt with
-            | Some previous when key = state.selected ->
+            | Some previous when state.active = ActiveSurface.Session key ->
                 if previous.binding.model <> snapshot.binding.model then
                     Some(sprintf "Session model: %s." snapshot.binding.model)
                 elif previous.binding.reasoning_effort <> snapshot.binding.reasoning_effort then
@@ -393,7 +393,8 @@ module internal ClientNotifications =
         let next, returnEffects =
             match next.panel with
             | Some panel when
-                panel.owner = pending.target
+                next.activeChannel.IsNone
+                && panel.owner = pending.target
                 && (match panel.state with
                     | PanelState.Question(Some value) -> value.id = question
                     | _ -> false)
@@ -402,12 +403,18 @@ module internal ClientNotifications =
             | _ -> next, []
 
         let next =
-            { next with
-                feedback = ClientFeedback.progress "Answer recorded." next.feedback }
+            match pending.context with
+            | RequestContext.ChannelAnswer cid when desiredChannelSubscription next <> Some cid -> next
+            | _ ->
+                { next with
+                    feedback = ClientFeedback.progress "Answer recorded." next.feedback }
 
-        let next, metadataEffects = requestSessionMetadata false pending.target session next
-        let next, historyEffects = history false pending.target None None next
-        next, returnEffects @ metadataEffects @ historyEffects
+        match pending.context with
+        | RequestContext.ChannelAnswer cid -> ClientChannels.settleAnswer cid session question next, returnEffects
+        | _ ->
+            let next, metadataEffects = requestSessionMetadata false pending.target session next
+            let next, historyEffects = history false pending.target None None next
+            next, returnEffects @ metadataEffects @ historyEffects
 
     let private receivedAccepted id session input sequence (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -418,12 +425,16 @@ module internal ClientNotifications =
 
             match pending.request with
             | Request.Message message -> acceptedMessage id session input sequence pending message next
-            | Request.Control(_, ControlRequest.Fork _) when next.selected = pending.target && pending.current ->
+            | Request.Control(_, ControlRequest.Fork _) when
+                next.active = ActiveSurface.Session pending.target && pending.current
+                ->
                 selectSession false session next
             | Request.Control(_, ControlRequest.Rewind _) -> acceptedRewind active session pending next
             | Request.Control(_, ControlRequest.Bind _)
             | Request.Control(_, ControlRequest.Budget _) -> next, []
             | Request.Answer(_, _, question, _) -> acceptedAnswer session question pending next
+            | Request.Control(_, ControlRequest.Cancel _) when pending.context = RequestContext.ChannelCancel ->
+                next, []
             | _ ->
                 { next with
                     feedback = ClientFeedback.progress "Sent · waiting for reply" next.feedback },
@@ -504,32 +515,36 @@ module internal ClientNotifications =
                     next
 
             let next =
-                change
-                    request.target
-                    (fun v ->
-                        let failedDefaults =
-                            request.context = RequestContext.Configuration
-                            && currentDefaults request initialState
-
-                        { v with
-                            providerChoice =
-                                if failedDefaults then
-                                    v.providerChoice.withDefault None
-                                else
-                                    v.providerChoice
-                            modelChoice =
-                                if failedDefaults then
-                                    v.modelChoice.withDefault None
-                                else
-                                    v.modelChoice
-                            effortChoice =
-                                if failedDefaults then
-                                    v.effortChoice.withDefault None
-                                else
-                                    v.effortChoice })
+                if request.context <> RequestContext.Configuration then
                     next
+                else
+                    change
+                        request.target
+                        (fun v ->
+                            let failedDefaults =
+                                request.context = RequestContext.Configuration
+                                && currentDefaults request initialState
+
+                            { v with
+                                providerChoice =
+                                    if failedDefaults then
+                                        v.providerChoice.withDefault None
+                                    else
+                                        v.providerChoice
+                                modelChoice =
+                                    if failedDefaults then
+                                        v.modelChoice.withDefault None
+                                    else
+                                        v.modelChoice
+                                effortChoice =
+                                    if failedDefaults then
+                                        v.effortChoice.withDefault None
+                                    else
+                                        v.effortChoice })
+                        next
 
             match request.request with
+            | Request.Channel(_, operation) -> ClientChannels.fail problemId operation problem.text next, []
             | Request.Message message ->
                 let waiting =
                     if message.target.IsSelector then
@@ -1167,7 +1182,7 @@ module internal ClientNotifications =
 
         // The selected conversation reads its history once, so later synchronization knows where it stands.
         if
-            target = next.selected
+            next.active = ActiveSurface.Session target
             && next.connected
             && next.conversations.TryFind target
                |> Option.exists (fun view -> not view.historyLoaded && view.historyRequest.IsNone)
@@ -1206,7 +1221,7 @@ module internal ClientNotifications =
         | Notification.ChannelUpdated _
         | Notification.ChannelDeleted _
         | Notification.ChannelMessage _
-        | Notification.ChannelDelta _
+        | Notification.ChannelDelta _ -> ClientChannels.receive notification state
         | Notification.Subscribed _ -> state, []
         | Notification.Quitting _ ->
             { state with
@@ -1448,7 +1463,7 @@ module internal ClientNotifications =
                 (fun panel ->
                     { panel with
                         request = panel.request |> Option.filter retained.ContainsKey })
-                next,
+                (ClientChannels.disconnected state.pending next),
             []
 
     let onReconnected (state: ClientSnapshot) =
@@ -1466,20 +1481,27 @@ module internal ClientNotifications =
                         ("Reconnected.")
                         (ClientFeedback.resolve FeedbackOwner.Connection state.feedback) }
 
-        match next.panel with
-        | Some({ state = PanelState.Settings _ | PanelState.ModelPicker _ | PanelState.SettingsDetail(SettingsDetail.Collection _,
-                                                                                                      _) } as panel) ->
-            querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
-        | Some { state = PanelState.Status } ->
-            let id, next = requestId next
-            sendRequest RequestContext.Default (Request.HostStatus id) next
-        | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) } ->
-            let id, next = requestId next
-            sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
-        | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading name) } ->
-            let id, next = requestId next
-            sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
-        | _ -> next, []
+        let next, browser = ClientChannels.list None next
+
+        let refreshed, effects =
+            match next.panel with
+            | Some({ state = PanelState.Settings _ | PanelState.ModelPicker _ | PanelState.SettingsDetail(SettingsDetail.Collection _,
+                                                                                                          _) } as panel) ->
+                querySettings (RequestContext.SettingsRead panel.name) (SettingsRequest.Get None) next
+            | Some { state = PanelState.Status } ->
+                let id, next = requestId next
+                sendRequest RequestContext.Default (Request.HostStatus id) next
+            | Some { state = PanelState.Profiles _ | PanelState.SettingsDetail(SettingsDetail.SessionProfile _, _) | PanelState.ChannelDetail(ChannelDetail.Add(_,
+                                                                                                                                                                ChannelMemberSource.Profile,
+                                                                                                                                                                _)) } ->
+                let id, next = requestId next
+                sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.List)) next
+            | Some { state = PanelState.ProfileDetail(ProfileDetail.Loading name) } ->
+                let id, next = requestId next
+                sendRequest RequestContext.Default (Request.Profile(id, ProfileRequest.Get name)) next
+            | _ -> next, []
+
+        refreshed, browser @ effects
 
     let onShellFinished target id share result (state: ClientSnapshot) =
         let entry, message = ClientShell.capture id share result

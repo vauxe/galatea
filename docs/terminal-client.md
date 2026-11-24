@@ -90,6 +90,20 @@ Inspector, Tools, Model, Profiles, path pickers, and browsers open as full-width
 - **Resume chat (`/resume`)**. **Search…** filters loaded chats by title, excerpt, ID, or directory. Press `Enter` in the search field to query the host. **Delete** asks for confirmation before removing the focused Session and its descendants. Open Sessions require **Force delete**. A refusal due to an active descendant offers **Force delete subtree** as a second confirmation.
 - **Alerts**: Select text inside Alerts to copy it; use `/copy` or code-block copy buttons for conversation text.
 
+### Channels
+
+Run `/channels` to open the channel browser. Select a group or DM to open its timeline, or choose **Manage** for the highlighted channel. Use **Load more** to page through the list. The browser refreshes when the connection returns.
+
+Choose **New group** or **New DM**, set the title and relay budget (1–32), and add members. A DM requires two members. A member can be a human handle, an open root Session, or a new Session from a profile. Choose the working directory in the folder picker and optionally override the profile's provider, model, and reasoning effort. In **Manage**, edit the title, relay budget, and archive state, then choose **Save**. Use the member controls to add, remove, mute, or trigger members. Deleting a channel requires confirmation and preserves its members' private Sessions.
+
+The timeline shows committed messages and live assistant text, each labeled with the sender's handle. On wide terminals the member rack sits beside the timeline. On narrow terminals the member strip sits above it. Activate a Session member to see its private chat, tool context, and subagents. Use **Back to #channel**, `/back`, or `Alt+Left` with the panels closed to return to the same scroll position. New messages continue arriving while you view a member's Session.
+
+Type `@` to complete a member handle or a workspace path. Groups also offer `@all`. Press **Enter** to post up to 16 KiB of UTF-8 text. If the channel has multiple humans, activate **As @handle** to cycle the sender. Archived channels and DMs missing a member block posting. The composer keeps unsent text. A refused or unconfirmed post goes back into an empty draft or appears in Alerts if newer text already occupies the draft.
+
+When a member needs approval or asks a question, the dock shows its handle, prompt, and choices. Use the member switcher or **Left** and **Right** from the choice list to navigate multiple waiting members. Submitting an answer advances to the next member. **Open @handle Session** shows private context, and **Cancel turn** stops that member. With an empty channel composer, **Esc** or **Ctrl+C** stops the channel's running members. Session-only commands show a private Session requirement. `/config` returns to the last Session and `/clear` starts a new one.
+
+See [Channels in the client protocol](client.md#channels) for mention routing, relays, and channel persistence.
+
 ### Configuration and profile forms
 
 Global Config rows open details for providers, the default model, the classifier model, permissions, the shell environment, MCP mounts, and lifecycle hooks. Provider changes update references from both model sections in the same save. The model forms support context and output limits and a **Clear model** action. Edit each permission rule list and the environment whitelist one entry per line. MCP forms show fields for the chosen transport and authentication. The restart banner appears when saved mounts differ from the running host. Hook entries run in the displayed order. Move them up or down in their group. Stop hooks have command and timeout fields.
@@ -124,6 +138,7 @@ Type `/` at composer start or press `Ctrl+P` to open the two-column command menu
 | `/model` | Switch model and reasoning effort |
 | `/config` (`/settings`) | Edit Session, Global, and Avatar settings |
 | `/profiles` | Manage role templates and start a draft from one |
+| `/channels` | Browse and manage groups and DMs |
 | `/tools` (`/permissions`, `/access`) | Manage allowed tools for the Session |
 | `/avatar` | Open Avatar settings in Config |
 | `/status` | Inspect Session, connection, model, and usage |
@@ -134,6 +149,6 @@ Type `/` at composer start or press `Ctrl+P` to open the two-column command menu
 | `/search` | Search text in the current chat |
 | `/exit` (`/quit`) | Leave Galatea (prompts when work is running) |
 
-Search in `Ctrl+P` or `/` for secondary commands: `rename`, `fork`, `warnings`, `stop`, `close`, `help`, `stop-host`, `answer`, `permission-mode`, plus **Hide UI** / **Show UI**, **Avatar: Display**, **Avatar: Diagnostics**, and **Avatar: Reset camera** when an avatar is configured.
+Search in `Ctrl+P` or `/` for secondary commands: `back`, `rename`, `fork`, `warnings`, `stop`, `close`, `help`, `stop-host`, `answer`, `permission-mode`, plus **Hide UI** / **Show UI**, **Avatar: Display**, **Avatar: Diagnostics**, and **Avatar: Reset camera** when an avatar is configured.
 
 Read-only Status and Alerts stay usable offline, and backend rules remain authoritative when executing any selected action.

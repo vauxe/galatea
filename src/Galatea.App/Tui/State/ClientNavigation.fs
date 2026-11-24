@@ -91,6 +91,22 @@ module ClientNavigation =
                     |> List.tryHead
                     |> Option.map (fun field -> entry field.key)
                 | _ -> None)
+        | PanelKind.Channels ->
+            match state.panel |> Option.map _.state with
+            | Some(PanelState.Channels browser) when not browser.ids.IsEmpty ->
+                Some(PanelControlKey.list PanelKind.Channels PanelListSlot.Main)
+            | _ -> Some(PanelControlKey.button PanelKind.Channels (PanelButton.Detail "new-group"))
+        | PanelKind.ChannelDetail ->
+            let entry field =
+                PanelControlKey.entry PanelKind.ChannelDetail (PanelField.Detail field)
+
+            match state.panel |> Option.map _.state with
+            | Some(PanelState.ChannelDetail(ChannelDetail.Create _ | ChannelDetail.Manage _)) -> Some(entry "title")
+            | Some(PanelState.ChannelDetail(ChannelDetail.Add _)) ->
+                Some(PanelControlKey.button PanelKind.ChannelDetail (PanelButton.Detail "source-Human"))
+            | Some(PanelState.ChannelDetail(ChannelDetail.ConfirmDelete _)) ->
+                Some(PanelControlKey.button PanelKind.ChannelDetail (PanelButton.Detail "cancel-delete"))
+            | _ -> None
         | PanelKind.Profiles -> Some(PanelControlKey.list PanelKind.Profiles PanelListSlot.Main)
         | PanelKind.ProfileDetail ->
             match state.panel |> Option.map _.state with
@@ -166,7 +182,7 @@ module ClientNavigation =
                 before.interaction.omniPalette.IsSome
                 && next.interaction.omniPalette.IsNone
                 && not panelChanged
-                && before.selected = next.selected
+                && before.active = next.active
             then
                 let focus =
                     FocusReturns.omni before.interaction.focusReturns
@@ -196,7 +212,7 @@ module ClientNavigation =
                         next
                 | Some focus, _, _ -> setFocus true focus next
                 | None, _, _ ->
-                    if before.selected <> next.selected then
+                    if before.active <> next.active then
                         let next = clearOrigin next
 
                         match newPanel with
@@ -256,6 +272,44 @@ module ClientNavigation =
 
         let result =
             match event, before.panel, next.panel with
+            | ClientEvent.Received(Galatea.Protocol.Notification.Channel(id, Galatea.Protocol.ChannelReply.Listed _)),
+              Some { state = PanelState.Channels previous
+                     scope = previousScope
+                     request = Some request },
+              Some { state = PanelState.Channels browser
+                     scope = currentScope
+                     request = None } when
+                previousScope = currentScope
+                && request = id
+                && previous.ids.IsEmpty
+                && not browser.ids.IsEmpty
+                && [ PanelButton.Detail "new-group"; PanelButton.Back ]
+                   |> List.exists (fun button ->
+                       (origin before).key = Some(PanelControlKey.button PanelKind.Channels button))
+                ->
+                focusOpenedPanel PanelKind.Channels result
+            | ClientEvent.Received(Galatea.Protocol.Notification.ChannelDeleted _),
+              Some { state = PanelState.Channels previous },
+              Some { state = PanelState.Channels current } when not previous.ids.IsEmpty && current.ids.IsEmpty ->
+                focusOpenedPanel PanelKind.Channels result
+            | ClientEvent.Received(Galatea.Protocol.Notification.Channel _),
+              _,
+              Some { state = PanelState.ChannelDetail _ }
+            | ClientEvent.Received(Galatea.Protocol.Notification.ChannelUpdated _),
+              _,
+              Some { state = PanelState.ChannelDetail _ }
+            | ClientEvent.Received(Galatea.Protocol.Notification.ChannelDeleted _),
+              _,
+              Some { state = PanelState.ChannelDetail _ } -> setFocus true (origin result) result
+            | _, Some { state = PanelState.Question prior }, Some { state = PanelState.Question current } when
+                prior <> current && next.activeChannel.IsSome
+                ->
+                panelFocus
+                    (match current with
+                     | Some q when not q.options.IsEmpty -> PanelControlKey.list PanelKind.Question PanelListSlot.Main
+                     | Some q -> PanelControlKey.entry PanelKind.Question (PanelField.QuestionAnswer q.id)
+                     | None -> PanelControlKey.button PanelKind.Question PanelButton.Back)
+                    result
             | ClientEvent.PathPickerRead _,
               Some({ state = PanelState.PathPicker previous } as from),
               Some({ state = PanelState.PathPicker ready } as destination) when

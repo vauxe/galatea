@@ -21,7 +21,7 @@ module internal NoticePanel =
           yield (display ReaderSlot.Summary "Notice" content)
 
           for id, recovered in state.recoveredDrafts do
-              if recovered.target = state.selected then
+              if state.activeChannel.IsNone && recovered.target = state.selected then
                   yield (display (ReaderSlot.Recovered id) "Recovered message" recovered.editor.Text)
 
                   yield (text (sprintf "Delivery: %s" recovered.admission.label))
@@ -31,7 +31,11 @@ module internal NoticePanel =
                           dispatch (ClientAction.RestoreRecovered id)))
 
           for KeyValue(id, pending) in state.pending do
-              if pending.target = state.selected && ClientState.admissionUnknown id state then
+              if
+                  state.activeChannel.IsNone
+                  && pending.target = state.selected
+                  && ClientState.admissionUnknown id state
+              then
                   match pending.request with
                   | Request.Message _ ->
                       if state.connected then
