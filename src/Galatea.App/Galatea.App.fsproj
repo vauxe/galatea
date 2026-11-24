@@ -29,6 +29,7 @@
     <Compile Include="Protocol/HistoryResponse.fs" />
     <Compile Include="Protocol/SessionSnapshots.fs" />
     <Compile Include="Protocol/CapabilityPage.fs" />
+    <Compile Include="Protocol/Collaboration.fs" />
     <Compile Include="Protocol/Protocol.fs" />
     <Compile Include="Protocol/ClientProtocol.fs" />
 
@@ -187,14 +188,17 @@
 
     <Compile Include="Config.fs" />
     <Compile Include="ClientSettings.fs" />
-    <Compile Include="Maintenance.fs" />
     <Compile Include="ScriptClient.fs" />
     <Compile Include="AuthCommands.fs" />
 
+    <Compile Include="Backend/Profiles.fs" />
+    <Compile Include="Backend/ChannelStore.fs" />
+    <Compile Include="Maintenance.fs" />
     <Compile Include="Backend/AgentInstructions.fs" />
     <Compile Include="Backend/BackendContent.fs" />
     <Compile Include="Backend/BackendProjection.fs" />
     <Compile Include="Backend/BackendPresentation.fs" />
+    <Compile Include="Backend/ChannelRouting.fs" />
     <Compile Include="Backend/Composition.fs" />
     <Compile Include="Backend/AgentBackend.fs" />
 

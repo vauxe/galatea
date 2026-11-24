@@ -1950,6 +1950,153 @@ let private lifecycleRegressions =
               Expect.contains (f.Bodies s.id) (MessageBody.Notice "Interrupted.") "the interrupt is recorded"
           }
 
+      testCaseTask "an interrupted unmounted channel input is discarded while ordinary input drains before retry"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+
+              let isolated text =
+                  f.host.SendIsolated(s.id, [ Part.Text text ])
+
+              f.host.Bind(
+                  s.id,
+                  fun settings ->
+                      Expect.isOk (isolated "cancelled channel input") "scheduled while holding the host gate"
+                      send f s.id "ordinary input"
+                      f.host.Interrupt s.id
+                      Ok settings
+              )
+              |> Result.defaultWith failtest
+
+              do! settle f
+              Expect.isEmpty f.model.Requests "the cancelled worker never entered the model"
+              Expect.isNone (f.host.IsolatedInput s.id) "released the cancelled scope"
+              Expect.hasLength (f.store.Log s.id |> List.filter _.queued) 1 "only ordinary input stays queued"
+              f.model.Reply(fun _ -> turn "ordinary response" [])
+              Expect.equal (isolated "retry this wake") (Error IsolatedSendError.Busy) "ordinary work starts first"
+              do! settle f
+              f.model.Reply(fun _ -> turn "channel response" [])
+              Expect.isOk (isolated "next channel input") "the channel can wake the Session again"
+              do! settle f
+
+              let observed =
+                  f.model.Requests
+                  |> List.map (fun request -> request.messages |> List.last |> _.body)
+
+              Expect.equal
+                  observed
+                  [ MessageBody.Input(Source.User, [ Part.Text "ordinary input" ])
+                    MessageBody.Input(Source.User, [ Part.Text "next channel input" ]) ]
+                  "cancelled input never attaches"
+          }
+
+      testCaseTask "the isolated completion event reaches subscribers before the private rerun"
+      <| fun () ->
+          task {
+              let finalPublished =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let releasePublication =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let releaseModel =
+                  TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              use f =
+                  fixture (fun config ->
+                      { config with
+                          publish =
+                              fun event ->
+                                  config.publish event
+
+                                  match event with
+                                  | Event.SessionChanged _ when releaseModel.Task.IsCompleted ->
+                                      if finalPublished.TrySetResult() then
+                                          releasePublication.Task.WaitAsync(within).GetAwaiter().GetResult()
+                                  | _ -> () })
+
+              let s = createdIn f (settings PermissionMode.Ask)
+
+              f.model.ReplyAsync(fun _ token ->
+                  task {
+                      do! releaseModel.Task.WaitAsync token
+                      return turn "public response" []
+                  })
+
+              f.model.Reply(fun _ -> turn "private response" [])
+              Expect.isOk (f.host.SendIsolated(s.id, [ Part.Text "channel input" ])) "starts an isolated turn"
+              do! eventually (fun () -> f.model.Requests.Length = 1) "public model entered"
+              send f s.id "private input"
+              releaseModel.SetResult()
+
+              try
+                  do! finalPublished.Task.WaitAsync within
+                  Expect.isNone (f.host.IsolatedInput s.id) "receipt is released before completion publication"
+                  Expect.hasLength f.model.Requests 1 "the next model request waits for the event"
+                  let! stepsIdle = f.host.WhenStepsIdle TimeSpan.Zero
+                  Expect.isFalse stepsIdle "publication is still in progress"
+              finally
+                  releasePublication.SetResult()
+
+              do! settle f
+              let events = List.ofSeq f.events
+
+              let completed =
+                  events
+                  |> List.findIndex (function
+                      | Event.SessionChanged id when id = s.id -> true
+                      | _ -> false)
+
+              let attached =
+                  events
+                  |> List.findIndex (function
+                      | Event.MessageAppended stored ->
+                          stored.message.body = MessageBody.Input(Source.User, [ Part.Text "private input" ])
+                      | _ -> false)
+
+              Expect.isLessThan completed attached "completion precedes private attachment"
+          }
+
+      testCaseTask "startup discards only unmounted channel receipts and closes them without replay"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              let now = DateTimeOffset.UnixEpoch
+
+              let channel =
+                  f.store.QueueIsolated(s.id, [ Part.Text "abandoned channel input" ], now)
+
+              let ordinary =
+                  f.store.Queue(s.id, MessageBody.Input(Source.User, [ Part.Text "ordinary input" ]), now)
+                  |> Result.defaultWith failtest
+
+              use reopened = Store.Open f.directory
+              use recovered = new Host(reopened, f.config)
+              Expect.isFalse (recovered.Busy()) "recovery leaves the Session idle"
+              Expect.equal (reopened.Log s.id) [ ordinary ] "crash cleanup removes the isolated receipt"
+              Expect.isEmpty f.model.Requests "startup does not replay either input"
+
+              let closed = createdIn f (settings PermissionMode.Ask)
+
+              f.host.Bind(
+                  s.id,
+                  fun settings ->
+                      Expect.isOk
+                          (f.host.SendIsolated(closed.id, [ Part.Text "closed channel input" ]))
+                          "scheduled under gate"
+
+                      f.host.Close closed.id
+                      Ok settings
+              )
+              |> Result.defaultWith failtest
+
+              do! settle f
+              Expect.isFalse (reopened.Log closed.id |> List.exists _.queued) "closing drops the unmounted receipt"
+              Expect.isFalse (reopened.Log s.id |> List.contains channel) "no persisted abandoned receipt"
+          }
+
       testCaseTask "interrupting a parked turn pairs its question and leaves queued input alone"
       <| fun () ->
           task {

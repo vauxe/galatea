@@ -28,6 +28,7 @@ type internal FieldText =
 type internal ProjectionContext =
     {
         instance: string
+        profile: SessionId -> string option
         /// What a call acts on, for summaries: a path or command extracted by its tool.
         subject: string -> string -> string option
         /// The allow rules for a call in the reviewed Session and working directory.
@@ -277,7 +278,7 @@ module internal BackendProjection =
         |> Option.map (fun turn -> callKey turn task.callId)
         |> Option.defaultValue ("task/" + taskText task.id)
 
-    let private question context (task: TaskRecord) : QuestionSnapshot option =
+    let question context (task: TaskRecord) : QuestionSnapshot option =
         match task.state with
         | TaskState.WaitingForAnswer ->
             Loop.askUser task.arguments
@@ -338,6 +339,8 @@ module internal BackendProjection =
           preview = preview summary.firstUserParts
           parent = session.parent |> Option.map sessionText
           root = sessionText session.root
+          profile = context.profile session.id
+          workspace_write = if session.workspaceWrite then Some true else None
           head = session.head |> Option.map messageText
           state = runState state
           stepping = stepping

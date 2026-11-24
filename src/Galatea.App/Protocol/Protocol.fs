@@ -8,17 +8,41 @@ open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.App.Common.ResultWorkflow
 
-/// Where a message goes. A selector names a root Session; a new Session needs `workdir`
-/// and can choose its model. An existing Session is addressed by its ID alone.
+type SessionSetup =
+    { workdir: string option
+      provider: string option
+      model: string option
+      reasoning_effort: string option
+      instructions: string option
+      profile: string option
+      raw_prompt: bool option
+      tools: string list option
+      permission_mode: SessionPermissionMode option }
+
+module SessionSetup =
+    let empty =
+        { workdir = None
+          provider = None
+          model = None
+          reasoning_effort = None
+          instructions = None
+          profile = None
+          raw_prompt = None
+          tools = None
+          permission_mode = None }
+
+    let validate setup =
+        result {
+            do! RequestChecks.modelOptions setup.provider setup.model setup.reasoning_effort
+            let! _ = RequestChecks.instructions setup.instructions
+            let! _ = traverseOption (CollaborationChecks.profileName "$.profile") setup.profile
+            do! CollaborationChecks.tools setup.tools
+        }
+
+/// Where a message goes. A selector names a root Session; a new Session needs a working directory.
 [<RequireQualifiedAccess>]
 type MessageTarget =
-    | Selector of
-        selector: string *
-        workdir: string option *
-        provider: string option *
-        model: string option *
-        reasoningEffort: string option *
-        instructions: string option
+    | Selector of selector: string * setup: SessionSetup
     | Session of id: string
 
 type Message =
@@ -29,34 +53,25 @@ type Message =
       context_only: bool }
 
 module Message =
-    let private ofSelector pick message =
-        match message.target with
-        | MessageTarget.Selector(selector, workdir, provider, model, effort, instructions) ->
-            pick selector workdir provider model effort instructions
-        | MessageTarget.Session _ -> None
-
     let selector message =
-        ofSelector (fun s _ _ _ _ _ -> Some s) message
+        match message.target with
+        | MessageTarget.Selector(selector, _) -> Some selector
+        | MessageTarget.Session _ -> None
 
     let sessionId message =
         match message.target with
         | MessageTarget.Session id -> Some id
         | MessageTarget.Selector _ -> None
 
-    let workdir message =
-        ofSelector (fun _ w _ _ _ _ -> w) message
+    let private setting pick message =
+        match message.target with
+        | MessageTarget.Selector(_, setup) -> pick setup
+        | MessageTarget.Session _ -> None
 
-    let provider message =
-        ofSelector (fun _ _ p _ _ _ -> p) message
-
-    let instructions message =
-        ofSelector (fun _ _ _ _ _ i -> i) message
-
-    let model message =
-        ofSelector (fun _ _ _ m _ _ -> m) message
-
-    let reasoningEffort message =
-        ofSelector (fun _ _ _ _ e _ -> e) message
+    let workdir = setting _.workdir
+    let provider = setting _.provider
+    let model = setting _.model
+    let reasoningEffort = setting _.reasoning_effort
 
 type RenameRequest = { session_id: string; title: string }
 
@@ -69,6 +84,8 @@ type Request =
     | Control of id: string * request: ControlRequest
     | ReadHistory of id: string * request: HistoryRead
     | Settings of id: string * request: SettingsRequest
+    | Profile of id: string * request: ProfileRequest
+    | Channel of id: string * request: ChannelRequest
     | Subscribe of id: string * session: string option
     | HostStatus of id: string
     | DeleteSession of id: string * session: string * force: bool
@@ -84,6 +101,8 @@ module Request =
         | Request.Control(id, _)
         | Request.ReadHistory(id, _)
         | Request.Settings(id, _)
+        | Request.Profile(id, _)
+        | Request.Channel(id, _)
         | Request.Subscribe(id, _)
         | Request.HostStatus id
         | Request.DeleteSession(id, _, _)
@@ -99,6 +118,8 @@ module Request =
         | Request.Settings _ -> "settings"
         | Request.Sessions _ -> "sessions"
         | Request.Rename _ -> "renamed"
+        | Request.Profile _ -> "profile"
+        | Request.Channel _ -> "channel"
         | Request.Subscribe _ -> "subscribed"
         | Request.HostStatus _ -> "host_status"
         | Request.DeleteSession _ -> "deleted"
@@ -163,6 +184,12 @@ type Notification =
     | Sessions of id: string * items: SessionPage
     | Capabilities of id: string * items: CapabilityPage
     | Renamed of id: string * session: string
+    | Profile of id: string * items: ProfileReply
+    | Channel of id: string * items: ChannelReply
+    | ChannelUpdated of snapshot: ChannelSnapshot
+    | ChannelDeleted of channel_id: string
+    | ChannelMessage of channel_id: string * session_id: string option * handle: string * message: ChannelMessage
+    | ChannelDelta of channel_id: string * session_id: string * handle: string * text: string
     | Subscribed of id: string * session_id: string option
     | HostStatus of id: string * status: HostStatusSnapshot
     | Deleted of id: string * session_id: string * deleted_count: int
@@ -176,6 +203,8 @@ module Response =
         | Notification.Sessions(id, _) -> Some(id, Some "sessions")
         | Notification.Capabilities(id, _) -> Some(id, Some "capabilities")
         | Notification.Renamed(id, _) -> Some(id, Some "renamed")
+        | Notification.Profile(id, _) -> Some(id, Some "profile")
+        | Notification.Channel(id, _) -> Some(id, Some "channel")
         | Notification.Subscribed(id, _) -> Some(id, Some "subscribed")
         | Notification.HostStatus(id, _) -> Some(id, Some "host_status")
         | Notification.Deleted(id, _, _) -> Some(id, Some "deleted")
@@ -198,6 +227,8 @@ module Response =
                 | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
                 | Request.ReadHistory _, _
                 | _, Notification.History _ -> false
+                | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
+                | Request.Channel(_, req), Notification.Channel(_, reply) -> ChannelRequest.matches req reply
                 | Request.Subscribe(_, target), Notification.Subscribed(_, session) -> target.IsSome = session.IsSome
                 | Request.Rename(_, req), Notification.Renamed(_, session) -> req.session_id = session
                 | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
@@ -250,7 +281,11 @@ module RequestWire =
           model: string option
           reasoning_effort: string option
           instructions: string option
-          context_only: bool option }
+          context_only: bool option
+          profile: string option
+          raw_prompt: bool option
+          tools: string list option
+          permission_mode: SessionPermissionMode option }
 
     type Rename =
         { kind: string
@@ -297,30 +332,23 @@ module Protocol =
             let! selector = wire.session |> traverseOption (identity "$.session")
             let! sessionId = wire.session_id |> traverseOption (identity "$.session_id")
 
+            let setup =
+                { workdir = wire.workdir
+                  provider = wire.provider
+                  model = wire.model
+                  reasoning_effort = wire.reasoning_effort
+                  instructions = wire.instructions
+                  profile = wire.profile
+                  raw_prompt = wire.raw_prompt
+                  tools = wire.tools
+                  permission_mode = wire.permission_mode }
+
             match selector, sessionId with
             | Some selector, None ->
-                do! RequestChecks.modelOptions wire.provider wire.model wire.reasoning_effort
-                let! _ = RequestChecks.instructions wire.instructions
-
-                return
-                    MessageTarget.Selector(
-                        selector,
-                        wire.workdir,
-                        wire.provider,
-                        wire.model,
-                        wire.reasoning_effort,
-                        wire.instructions
-                    )
+                do! SessionSetup.validate setup
+                return MessageTarget.Selector(selector, setup)
             | None, Some id ->
-                do!
-                    check
-                        (wire.workdir.IsNone
-                         && wire.provider.IsNone
-                         && wire.model.IsNone
-                         && wire.reasoning_effort.IsNone
-                         && wire.instructions.IsNone)
-                        "$.session_id cannot be combined with workdir, provider, model, reasoning_effort, or instructions."
-
+                do! check (setup = SessionSetup.empty) "$.session_id cannot be combined with Session creation options."
                 return MessageTarget.Session id
             | _ -> return! Error "$ requires exactly one of session and session_id."
         }
@@ -372,6 +400,12 @@ module Protocol =
           HistoryRead.decode
           >> Result.map (fun request -> Request.ReadHistory(id, request))
           "rename", rename id
+          "profile",
+          ProfileRequest.decode
+          >> Result.map (fun request -> Request.Profile(id, request))
+          "channel",
+          ChannelRequest.decode
+          >> Result.map (fun request -> Request.Channel(id, request))
           "subscribe", subscribe id
           "host_status",
           (fun root ->

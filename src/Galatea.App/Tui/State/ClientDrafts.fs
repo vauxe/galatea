@@ -114,11 +114,11 @@ module internal ClientDrafts =
                     | None ->
                         MessageTarget.Selector(
                             target,
-                            Some view.workdir,
-                            view.providerChoice.explicitValue,
-                            view.modelChoice.explicitValue,
-                            view.effortChoice.explicitValue,
-                            None
+                            { SessionSetup.empty with
+                                workdir = Some view.workdir
+                                provider = view.providerChoice.explicitValue
+                                model = view.modelChoice.explicitValue
+                                reasoning_effort = view.effortChoice.explicitValue }
                         )
                   text = text
                   attachments = []

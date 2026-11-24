@@ -67,7 +67,7 @@ Recovery clears `needs_recovery` in the same transaction as its repairs. When a 
 
 `Context.build` assembles a `ModelRequest` from the instruction prefix, offered tool specs (sorted by ordinal name), and the active path from `head` back to the latest `Summary`.
 
-The host freezes the rendered instruction prefix on a Session's first request and reuses it for context estimates. Working-directory changes, full compaction, rewind, or Session close invalidate the snapshot. Session instructions are stored in SQLite independently of the message path. Microcompaction preserves the prefix. Full compaction and host recovery rebuild it using the same stored text. Once 256 snapshots are cached, inserting another evicts snapshots for Sessions without an active step.
+The host freezes the rendered instruction prefix on a Session's first request and reuses it for context estimates. Working-directory or tool selection changes, full compaction, rewind, and Session close invalidate the snapshot. Session instructions are stored in SQLite independently of the message path. Microcompaction preserves the prefix. Full compaction and host recovery rebuild it using the same stored text. Once 256 snapshots are cached, inserting another evicts snapshots for Sessions without an active step.
 
 ### Microcompaction
 
@@ -99,6 +99,8 @@ Each Session runs at most one model step at a time. Pure loop decisions live in 
 9. **Continue or stop**: A complete tool turn starts another step. A root turn without calls ends the loop once its `Stop` hook passes or reaches its revision limit.
 
 If a call needs user input, the other admissible calls complete their normal batches first. The turn parks with the prompts open. An approved call enters `Approved` and executes after those batches. Approved calls run one at a time and count as active work even while another prompt is waiting for the user. Once all waits settle, the host commits the results together before attaching queued input or making another model request. If tool admission fails after the assistant turn commits, the host cancels uncommitted prompts and pairs every issued call before recording the error notice.
+
+The channel router uses `Host.SendIsolated` to start a turn on an idle Session. An active or suspended turn returns a retryable busy result. If ordinary input is waiting for a step, the host starts that step before accepting a channel turn. The host attaches the isolated input on its own and defers ordinary input while the turn runs or awaits approval. Tool results for calls in the turn still attach normally. The host publishes the completion event before starting the next step. An isolated input that has yet to attach is discarded on interrupt, close, or startup recovery. Ordinary context-only input stays queued until a later wake.
 
 Tool text results exceeding the inline limit (30,000 UTF-16 code units by default) are saved to a Session file. The preview ends at a Unicode character boundary at or below the smaller of 2,000 code units and the inline limit. Each attachment save reserves a distinct name within the invocation, and each task serializes appends to its own output file. When a background task finishes, the host queues `Input(Task id, …)` with the task ID and outcome (the output path was already given in `TaskReply.Started`) and wakes the Session.
 

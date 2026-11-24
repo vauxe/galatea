@@ -4,6 +4,7 @@ open System
 open System.IO
 open Expecto
 open Galatea.App.Fixtures
+open Galatea.App.Backend
 open Galatea.App.Common
 open Galatea.App.Providers
 
@@ -88,6 +89,75 @@ let tests =
                         Expect.isError
                             (Maintenance.backup source (Path.Combine(root, "archive")))
                             "an open store cannot be copied consistently"))
+                testCase "invalid restore sources leave the target untouched" (fun () ->
+                    withDirectorySync "galatea-restore-path-" (fun root ->
+                        let archive = Path.Combine(root, "archive")
+                        let target = Path.Combine(archive, "nested")
+                        Expect.isError (Maintenance.restore target archive) "missing source"
+                        Expect.isFalse (Directory.Exists archive) "no directory or lock was created"
+                        use _store = Galatea.Agent.Store.Open archive
+
+                        let alias = Path.Combine(root, "alias")
+                        Directory.CreateSymbolicLink(alias, archive) |> ignore
+                        let linkedTarget = Path.Combine(alias, "nested")
+
+                        Expect.isError
+                            (Maintenance.restore linkedTarget archive)
+                            "source and target overlap through a link"
+
+                        Expect.isFalse (Directory.Exists target) "overlap was refused before claiming the supervisor"))
+                testCase "a failed channel copy leaves neither store published and supports retry" (fun () ->
+                    withDirectorySync "galatea-maintenance-rollback-" (fun root ->
+                        let source = Path.Combine(root, "source")
+                        AgentDirectory.initialize source
+                        seed source |> ignore
+                        let channels = ChannelDatabase.path (Config.storeDirectory source)
+                        File.WriteAllText(channels, "not a SQLite database")
+                        let archive = Path.Combine(root, "archive")
+                        Directory.CreateDirectory archive |> ignore
+                        Expect.isError (Maintenance.backup source archive) "channel backup fails"
+                        Expect.isEmpty (Directory.GetFileSystemEntries archive) "existing empty archive stays empty"
+                        Expect.isEmpty (Directory.GetDirectories(root, ".galatea-copy-*")) "no backup staging remains"
+
+                        File.Delete channels
+
+                        do
+                            use _channels = ChannelStore.Open(Config.storeDirectory source)
+                            ()
+
+                        Maintenance.backup source archive |> ok
+                        let archiveChannels = ChannelDatabase.path archive
+                        File.WriteAllText(archiveChannels, "not a SQLite database")
+                        let target = Path.Combine(root, "target")
+                        let targetStore = Config.storeDirectory target
+                        Expect.isError (Maintenance.restore target archive) "channel restore fails"
+                        Expect.isFalse (Directory.Exists targetStore) "no half-restored store is visible"
+
+                        Expect.isFalse
+                            (File.Exists(Path.Combine(target, "config.json")))
+                            "no configuration was installed"
+
+                        Expect.isFalse (Directory.Exists target) "no target directory or supervisor lock was created"
+
+                        Expect.isEmpty
+                            (Directory.GetDirectories(root, ".galatea-copy-*"))
+                            "no restore staging remains"
+
+                        File.Copy(channels, archiveChannels, overwrite = true)
+
+                        let invalidTarget = Path.Combine(root, "invalid-target")
+                        Directory.CreateDirectory(Path.Combine(invalidTarget, "config.json")) |> ignore
+
+                        Expect.isError
+                            (Maintenance.restore invalidTarget archive)
+                            "default settings cannot be installed"
+
+                        Expect.isFalse
+                            (Directory.Exists(Config.storeDirectory invalidTarget))
+                            "no store was published"
+
+                        Maintenance.restore target archive |> ok
+                        Expect.isTrue (File.Exists(ChannelDatabase.path targetStore)) "retry publishes both databases"))
                 testCase "backup cannot silently initialize a missing store" (fun () ->
                     let root = TestPaths.temporaryPath "galatea-missing-"
                     Expect.isError (Maintenance.backup root (root + "-backup")) "missing source refuses"

@@ -51,7 +51,8 @@ let private context: ProjectionContext =
       subject = fun _ arguments -> Some arguments
       suggest = fun _ _ _ -> None
       estimateContext = fun session path -> Context.estimate (Context.build session.settings "" [] path)
-      contextWindow = fun _ -> 1000L }
+      contextWindow = fun _ -> 1000L
+      profile = fun _ -> None }
 
 let private turn text calls =
     MessageBody.Assistant
@@ -762,7 +763,12 @@ type private Client(connection: IClientConnection) =
 let private message id selector workdir text =
     Request.Message
         { id = id
-          target = MessageTarget.Selector(selector, Some workdir, None, None, None, None)
+          target =
+            MessageTarget.Selector(
+                selector,
+                { SessionSetup.empty with
+                    workdir = Some workdir }
+            )
           text = text
           attachments = []
           context_only = false }
@@ -1153,11 +1159,10 @@ let private e2eTests =
                                                 target =
                                                   MessageTarget.Selector(
                                                       "explicit",
-                                                      Some workdir,
-                                                      Some "small",
-                                                      Some "custom",
-                                                      None,
-                                                      None
+                                                      { SessionSetup.empty with
+                                                          workdir = Some workdir
+                                                          provider = Some "small"
+                                                          model = Some "custom" }
                                                   )
                                                 text = "create with another provider"
                                                 attachments = []
@@ -1199,11 +1204,9 @@ let private e2eTests =
                                         target =
                                           MessageTarget.Selector(
                                               "main",
-                                              Some workdir,
-                                              None,
-                                              None,
-                                              None,
-                                              Some supplemental
+                                              { SessionSetup.empty with
+                                                  workdir = Some workdir
+                                                  instructions = Some supplemental }
                                           )
                                         text = "check history"
                                         context_only = true
@@ -1220,11 +1223,9 @@ let private e2eTests =
                                           target =
                                               MessageTarget.Selector(
                                                   "main",
-                                                  Some workdir,
-                                                  None,
-                                                  None,
-                                                  None,
-                                                  Some "different"
+                                                  { SessionSetup.empty with
+                                                      workdir = Some workdir
+                                                      instructions = Some "different" }
                                               ) }
 
                                   let! changed = client.Ask(Request.Message changedRequest)
@@ -1466,7 +1467,12 @@ let private e2eTests =
                   task {
                       let submitted =
                           { id = "capture"
-                            target = MessageTarget.Selector("main", Some workdir, None, None, None, None)
+                            target =
+                              MessageTarget.Selector(
+                                  "main",
+                                  { SessionSetup.empty with
+                                      workdir = Some workdir }
+                              )
                             text = "命令"
                             attachments = []
                             context_only = true }
@@ -2641,7 +2647,14 @@ let private summaryTests =
                         close = fun () -> Task.CompletedTask }
 
                   use service =
-                      new AgentService(directory, ClientSettings.State(directory, config), store, transport, services)
+                      new AgentService(
+                          directory,
+                          ClientSettings.State(directory, config),
+                          store,
+                          transport,
+                          services,
+                          ignore
+                      )
 
                   let askArguments = """{"question":"Which colour?","options":["Blue","Green"]}"""
                   addTask permission "probe" "file" (TaskState.Done(Outcome.Returned []))
@@ -2777,7 +2790,8 @@ let private configTests =
                               ClientSettings.State(directory, config),
                               store,
                               transport,
-                              services
+                              services,
+                              ignore
                           )
 
                       let current = service.Host.CreateSession settings |> Result.defaultWith failtest
@@ -2953,7 +2967,7 @@ let private instructionTests =
                   File.WriteAllText(Path.Combine(root, "AGENTS.md"), "excluded-non-repository-parent")
                   File.WriteAllText(Path.Combine(data, "AGENTS.md"), "included-user-file")
 
-                  let instructions = AgentInstructions.build data working None
+                  let instructions = AgentInstructions.build data working Set.empty None None
 
                   let expected =
                       [ "included-user-file"
@@ -2969,7 +2983,7 @@ let private instructionTests =
                   Expect.equal positions (List.sort positions) "workspace instructions follow root-to-working order"
                   Expect.isFalse (instructions.Contains "excluded-outer-file") "the nearest Git root wins"
 
-                  let instructions = AgentInstructions.build data standalone None
+                  let instructions = AgentInstructions.build data standalone Set.empty None None
                   Expect.stringContains instructions "included-standalone" "the working directory always applies"
 
                   Expect.isFalse
@@ -3004,7 +3018,7 @@ let private instructionTests =
                       "same names in different paths are isolated"
 
                   Expect.stringContains
-                      (AgentInstructions.build data workdir None)
+                      (AgentInstructions.build data workdir Set.empty None None)
                       ("Project memory file (optional persistent notes across sessions): " + path)
                       "the path is visible before creation")
 
@@ -3018,7 +3032,7 @@ let private instructionTests =
                   let prefix = "Project memory (" + path + "):\n"
 
                   let read () =
-                      let instructions = AgentInstructions.build root root None
+                      let instructions = AgentInstructions.build root root Set.empty None None
                       Expect.stringContains instructions prefix "memory is loaded"
                       instructions.Substring(instructions.IndexOf(prefix, StringComparison.Ordinal) + prefix.Length)
 
@@ -3048,7 +3062,7 @@ let private instructionTests =
                   File.CreateSymbolicLink(path, target) |> ignore
 
                   let skipped () =
-                      let instructions = AgentInstructions.build data root None
+                      let instructions = AgentInstructions.build data root Set.empty None None
                       Expect.stringContains instructions ("Project memory (" + path + ") was skipped") "skip note"
                       Expect.isFalse (instructions.Contains "external contents") "does not read through the link"
 

@@ -48,20 +48,32 @@ module ClientProtocol =
                 : RequestWire.Rename
             )
         | Request.Sessions(id, query) -> SessionsQuery.encode id query
+        | Request.Profile(id, request) -> ProfileRequest.encode id request
+        | Request.Channel(id, request) -> ChannelRequest.encode id request
         | Request.Message message ->
+            let selector, session, setup =
+                match message.target with
+                | MessageTarget.Selector(selector, setup) -> Some selector, None, setup
+                | MessageTarget.Session session -> None, Some session, SessionSetup.empty
+
+
             HostJson.serialize (
                 { kind = "message"
                   id = message.id
-                  session = Message.selector message
-                  session_id = Message.sessionId message
+                  session = selector
+                  session_id = session
                   text = message.text
-                  workdir = Message.workdir message
+                  workdir = setup.workdir
                   attachments = Some message.attachments
-                  provider = Message.provider message
-                  instructions = Message.instructions message
-                  model = Message.model message
-                  reasoning_effort = Message.reasoningEffort message
-                  context_only = Some message.context_only }
+                  provider = setup.provider
+                  instructions = setup.instructions
+                  model = setup.model
+                  reasoning_effort = setup.reasoning_effort
+                  context_only = Some message.context_only
+                  profile = setup.profile
+                  raw_prompt = setup.raw_prompt
+                  tools = setup.tools
+                  permission_mode = setup.permission_mode }
                 : RequestWire.Submit
             )
 
@@ -77,7 +89,7 @@ module ClientProtocol =
 
         if root.ValueKind = JsonValueKind.Object then
             match memberText HostJson.tag with
-            | Some("history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted") ->
+            | Some("history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted" | "profile" | "channel") ->
                 memberText "id"
             | _ -> None
         else

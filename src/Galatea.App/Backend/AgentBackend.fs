@@ -25,9 +25,15 @@ type internal AgentService
         configuration: ClientSettings.State,
         store: Store,
         transport: ClientTransport,
-        services: Services
+        services: Services,
+        failed: exn -> unit
     ) as this =
-    let model, tools = services.model, services.tools
+    let channels = ChannelStore.Open store.Directory
+
+    let channelTool =
+        ChannelTool.create (fun session target contents -> this.SendChannel(session, target, contents))
+
+    let model, tools = services.model, channelTool :: services.tools
     let gate = transport.PublicationGate
     let sessionChanges = new ReaderWriterLockSlim()
     let mutable presentation = Presentation.empty
@@ -121,7 +127,12 @@ type internal AgentService
         { HostConfig.defaults model tools with
             instructions =
                 fun session ->
-                    AgentInstructions.build directory session.settings.directory session.settings.instructions
+                    AgentInstructions.build
+                        directory
+                        session.settings.directory
+                        session.settings.tools
+                        (channels.Profile(BackendProjection.sessionText session.root))
+                        session.settings.instructions
             childTools = services.childTools
             writableChildTools = services.writableChildTools
             childDirectory = HostFilePath.childDirectory directory
@@ -158,6 +169,7 @@ type internal AgentService
 
     let context: ProjectionContext =
         { instance = transport.Instance
+          profile = BackendProjection.sessionText >> channels.Profile >> Option.bind _.name
           // A display subject: the command or path exactly as the call wrote it.
           subject = fun _ arguments -> CallArguments.displaySubject arguments
           suggest = suggest
@@ -165,6 +177,79 @@ type internal AgentService
           // Compaction runs when the request plus the reserved output reaches the window, so clients
           // measure context against the input budget that remains.
           contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings }
+
+    let memberStatus key =
+        let id = SessionId key
+
+        store.Session id
+        |> Option.filter (fun session -> session.parent.IsNone)
+        |> Option.bind (fun _ -> agent.State id)
+        |> Option.map (fun state ->
+            let question =
+                match state with
+                | SessionState.WaitingForUser tasks ->
+                    tasks
+                    |> List.tryPick (fun id -> store.Task id |> Option.bind (BackendProjection.question context))
+                | _ -> None
+
+            { state = BackendProjection.runState state
+              stepping = agent.IsStepping id
+              isolatedInput = agent.IsolatedInput id |> Option.map BackendProjection.messageText
+              question = question })
+
+    let driver =
+        { send =
+            fun session contents ->
+                agent.SendIsolated(SessionId session, [ Part.Text contents ])
+                |> Result.map (fun receipt -> BackendProjection.messageText receipt.message.id)
+          cancel = SessionId >> agent.Interrupt
+          status = memberStatus
+          answer =
+            fun _ id approval ->
+                let task = TaskId id
+
+                match approval with
+                | Approval.Reply text -> agent.Respond(task, text)
+                | Approval.Always rules ->
+                    agent.Answer(task, true, beforeApprove = (fun () -> configuration.AllowAlways rules))
+                | Approval.Once -> agent.Answer(task, true)
+                | Approval.Deny -> agent.Answer(task, false) }
+
+    let primaryHandle (session: Session) =
+        let id = BackendProjection.sessionText session.id
+
+        (channels.Profile id |> Option.bind _.name)
+        |> Option.orElseWith (fun () ->
+            session.selector
+            |> Option.filter (fun name -> Result.isOk (CollaborationChecks.handle "$.handle" name)))
+        |> Option.defaultValue id
+
+    let router =
+        new ChannelRouter(
+            channels,
+            gate,
+            driver,
+            transport.Publish,
+            (fun id ->
+                store.Session(SessionId id)
+                |> Option.filter (fun session -> session.parent.IsNone && not session.closed)
+                |> Option.map primaryHandle),
+            (fun handle ->
+                store.Sessions()
+                |> List.choose (fun session ->
+                    if
+                        session.parent.IsNone
+                        && not session.closed
+                        && (ChannelRouting.sameHandle handle (primaryHandle session)
+                            || Option.exists (ChannelRouting.sameHandle handle) session.selector)
+                    then
+                        Some(BackendProjection.sessionText session.id)
+                    else
+                        None)),
+            failed
+        )
+
+    do router.Reconcile()
 
     let publishSession id =
         lock gate (fun () ->
@@ -182,7 +267,33 @@ type internal AgentService
                     None
 
             transition (Presentation.event context (fileLength id) event observed)
-            |> publishAll)
+            |> publishAll
+
+            let channelEvent =
+                match event with
+                | Event.MessageAppended stored ->
+                    match stored.message.body with
+                    | MessageBody.Input(Source.Harness "hook:stop", _) -> None
+                    | MessageBody.Input _ ->
+                        Some(ChannelMemberEvent.Input(BackendProjection.messageText stored.message.id))
+                    | MessageBody.Assistant turn ->
+                        let text =
+                            if turn.calls.IsEmpty then
+                                Some(BackendProjection.textOf turn.parts)
+                            else
+                                None
+
+                        Some(ChannelMemberEvent.Assistant text)
+                    | MessageBody.Notice _ -> Some ChannelMemberEvent.Notice
+                    | _ -> None
+                | Event.Delta(_, false, text) -> Some(ChannelMemberEvent.Delta text)
+                | Event.TaskChanged _
+                | Event.PermissionRequested _ -> Some ChannelMemberEvent.TaskChanged
+                | Event.SessionChanged _ -> Some ChannelMemberEvent.StateChanged
+                | _ -> None
+
+            channelEvent
+            |> Option.iter (fun event -> router.OnEvent(BackendProjection.sessionText id, event)))
 
     member _.Host = agent
 
@@ -194,8 +305,31 @@ type internal AgentService
 
     member _.Context = context
 
-    /// Saves allow rules in the user configuration and applies the saved rules to later decisions.
-    member _.AllowAlways(added: string list) = configuration.AllowAlways added
+    member _.SessionProfile id =
+        channels.Profile(BackendProjection.sessionText id)
+
+    member _.PrimaryHandle session = primaryHandle session
+
+    member _.SendChannel(session, target, contents) : Result<ChannelMessage, string> =
+        router.Send(BackendProjection.sessionText session, target, contents)
+
+    member _.ChannelRequest(request, prepareMember) = router.Request(request, prepareMember)
+
+    member _.ChannelWorkReady = router.HasReadyWork
+
+    member _.ProfileRequest request =
+        lock gate (fun () ->
+            match request with
+            | ProfileRequest.List -> Profiles.list directory |> Result.map ProfileReply.Listed
+            | ProfileRequest.Get name -> Profiles.get directory name |> Result.map ProfileReply.Found
+            | ProfileRequest.Save profile -> Profiles.save directory profile |> Result.map ProfileReply.Saved
+            | ProfileRequest.Delete name -> Profiles.delete directory name |> Result.map ProfileReply.Deleted)
+
+    member _.CancelSession id =
+        driver.cancel (BackendProjection.sessionText id)
+
+    member _.Answer(session, task, approval) =
+        driver.answer (BackendProjection.sessionText session) (BackendProjection.taskText task) approval
 
 
     member _.RootToolNames = toolNames rootCatalog
@@ -211,7 +345,9 @@ type internal AgentService
               SettingsSnapshot.noModelNotice
           yield! services.notices ]
 
-    member _.CloseSession id = agent.Close id
+    member _.CloseSession id =
+        agent.Close id
+        router.RemoveSession(BackendProjection.sessionText id, false)
 
     member _.ChangeSession(write: unit -> 'T) =
         sessionChanges.EnterReadLock()
@@ -230,6 +366,10 @@ type internal AgentService
                 agent.Delete(session.id, force)
                 |> Result.map (fun ids ->
                     transition (fun current -> (), Presentation.removeSessions ids current)
+
+                    ids
+                    |> List.iter (fun id -> router.RemoveSession(BackendProjection.sessionText id, true))
+
                     session.id, ids.Length))
         finally
             sessionChanges.ExitWriteLock()
@@ -238,6 +378,13 @@ type internal AgentService
         store.Observe id
         |> Option.map (fun (session, log, tasks) -> BackendProjection.ofLog session log tasks)
         |> ofOption "Session is unavailable."
+
+    member _.SendInput(id, parts, client, contextOnly) =
+        lock gate (fun () ->
+            if contextOnly then
+                agent.SendContext(id, parts, client)
+            else
+                agent.Send(id, parts, client))
 
     member _.PublishSession id = publishSession id
 
@@ -331,15 +478,23 @@ type internal AgentService
 
     member _.State id = stateOf agent id
 
-    member _.FindOrCreateSession(settings, id, selector, existing: Session -> Result<Session, string>) =
+    member _.FindOrCreateSession(settings, profile, id, selector, title, existing: Session -> Result<Session, string>) =
         lock gate (fun () ->
             match store.Session id with
             | Some session -> existing session
             | None ->
-                agent.CreateSession(settings, id = id, selector = selector)
-                |> Result.map (fun session ->
+                let key = BackendProjection.sessionText id
+                profile |> Option.iter (fun binding -> channels.BindProfile(key, binding))
+
+                match agent.CreateSession(settings, id = id, selector = selector, ?title = title) with
+                | Ok session ->
                     publishSession id
-                    session))
+                    Ok session
+                | Error detail ->
+                    if profile.IsSome then
+                        channels.RemoveSession(key, true) |> ignore
+
+                    Error detail)
 
     /// Resolves a stored ID or derives the ID of a root selector, even before creation.
     member _.SubscriptionTarget(text: string) =
@@ -358,9 +513,14 @@ type internal AgentService
                 disposed <- true
 
                 try
+                    router.Stop()
                     (agent :> IDisposable).Dispose()
                 finally
-                    sessionChanges.Dispose()
+                    try
+                        (router :> IDisposable).Dispose()
+                    finally
+                        (channels :> IDisposable).Dispose()
+                        sessionChanges.Dispose()
 
 /// Client requests on the agent core: thin I/O around the pure decisions in `Controls`, `Answers`,
 /// `Listing`, `Capabilities`, and `BackendProjection`.
@@ -383,54 +543,122 @@ module internal AgentRequests =
             return! HostFilePath.fullPath workdir
         }
 
-    let private newSession
-        (service: AgentService)
-        selector
-        (workdir: string option)
-        provider
-        model
-        effort
-        instructions
-        existing
-        =
+    let private prepareSession (service: AgentService) (setup: SessionSetup) =
         result {
-            let! workdir = workdir |> ofOption "New Sessions require an explicit workdir."
+            do! SessionSetup.validate setup
+            let! workdir = setup.workdir |> ofOption "New Sessions require an explicit workdir."
             let! full = existingDirectory workdir
+            let! profile = traverseOption (Profiles.get service.Directory) setup.profile
             let! config = service.Configuration.Reload()
             let! defaults = Config.projectModel service.Directory full config
+
+            let choose requested field =
+                requested |> Option.orElseWith (fun () -> profile |> Option.bind field)
+
+            let provider = choose setup.provider _.provider
+            let model = choose setup.model _.model
+            let effort = choose setup.reasoning_effort _.reasoning_effort
             let! selected = Config.selectModel config defaults provider model (Option.map Some effort)
-            let id = Selectors.session selector
+            let whitelist = choose setup.tools _.tools |> Option.map Set.ofList
+            let available = service.RootToolNames
+
+            do!
+                check
+                    (whitelist |> Option.forall (fun tools -> Set.isSubset tools available))
+                    "The tool whitelist contains an unavailable root tool."
 
             let settings =
                 { providerProfile = Config.snapshotModel selected
-                  instructions = instructions
+                  instructions = choose setup.instructions (fun role -> Some role.system_prompt)
                   model = selected |> Option.map _.model |> Option.orElse model |> Option.defaultValue ""
                   effort = selected |> Option.bind _.reasoningEffort |> Option.orElse effort
                   directory = full
-                  tools = service.RootToolNames
-                  mode = config.permissions.mode }
+                  tools = defaultArg whitelist available
+                  mode =
+                    choose setup.permission_mode _.permission_mode
+                    |> Option.map PermissionModes.toCore
+                    |> Option.defaultValue config.permissions.mode }
 
-            return! service.FindOrCreateSession(settings, id, selector, existing)
+            let binding =
+                if setup.profile.IsSome || setup.raw_prompt = Some true then
+                    Some
+                        { name = setup.profile
+                          rawPrompt =
+                            setup.raw_prompt
+                            |> Option.orElseWith (fun () -> profile |> Option.bind _.raw_prompt)
+                            |> Option.defaultValue false }
+                else
+                    None
+
+            return settings, binding, (profile |> Option.bind _.display_name)
         }
 
     let private target (service: AgentService) (request: Galatea.Protocol.Message) =
         match request.target with
         | MessageTarget.Session id -> service.Resolve id
-        | MessageTarget.Selector(selector, workdir, provider, model, effort, instructions) ->
+        | MessageTarget.Selector(selector, setup) ->
             result {
-                do! RequestChecks.modelOptions provider model effort
-                let! _ = RequestChecks.instructions instructions
-
                 let existing session =
                     check
-                        (provider.IsNone && model.IsNone && effort.IsNone && instructions.IsNone)
-                        "Provider, model and instructions are accepted only with a new root selector."
+                        ({ setup with workdir = None } = SessionSetup.empty)
+                        "Model, instructions and profile options are accepted only with a new root selector."
                     |> Result.map (fun () -> session)
 
-                match service.Store.Session(Selectors.session selector) with
+                let id = Selectors.session selector
+
+                match service.Store.Session id with
                 | Some session -> return! existing session
-                | None -> return! newSession service selector workdir provider model effort instructions existing
+                | None ->
+                    let! settings, binding, title = prepareSession service setup
+                    return! service.FindOrCreateSession(settings, binding, id, selector, title, existing)
             }
+
+    let private prepareMember (service: AgentService) spec =
+        let validate = CollaborationChecks.handle "$.handle"
+
+        result {
+            match spec with
+            | ChannelMemberSpec.Human handle ->
+                let! handle = validate handle
+
+                return
+                    ChannelRouting.memberOf ChannelActorKind.Human (handle.ToLowerInvariant()) handle, (fun () -> Ok())
+            | ChannelMemberSpec.Session(id, requested) ->
+                let! session =
+                    service.Store.Session(SessionId id)
+                    |> ofOption "The root Session is unavailable."
+
+                do! check (session.parent.IsNone && not session.closed) "Only open root Sessions can join a channel."
+                let! handle = validate (defaultArg requested (service.PrimaryHandle session))
+                return ChannelRouting.memberOf ChannelActorKind.Session id handle, (fun () -> Ok())
+            | ChannelMemberSpec.Profile(profile, workdir, requested, provider, model, effort) ->
+                let! handle = validate (defaultArg requested profile)
+
+                let setup =
+                    { SessionSetup.empty with
+                        profile = Some profile
+                        workdir = Some workdir
+                        provider = provider
+                        model = model
+                        reasoning_effort = effort }
+
+                let! settings, binding, title = prepareSession service setup
+                let selector = handle + "-" + Guid.NewGuid().ToString("N")
+                let id = Selectors.session selector
+
+                let create () =
+                    service.FindOrCreateSession(
+                        settings,
+                        binding,
+                        id,
+                        selector,
+                        title |> Option.orElse (Some handle),
+                        (fun _ -> Error "The generated root selector is already in use.")
+                    )
+                    |> Result.map ignore
+
+                return ChannelRouting.memberOf ChannelActorKind.Session (text id) handle, create
+        }
 
     /// Hash length-prefixed fields with distinct tags for options and target cases.
     let private requestDigest (request: Galatea.Protocol.Message) =
@@ -453,14 +681,32 @@ module internal AgentRequests =
             Option.iter write value
 
         match request.target with
-        | MessageTarget.Selector(selector, workdir, provider, model, effort, instructions) ->
+        | MessageTarget.Selector(selector, setup) ->
             number 0
             stringValue selector
-            optional stringValue workdir
-            optional stringValue model
-            optional stringValue effort
-            optional stringValue provider
-            optional stringValue instructions
+            optional stringValue setup.workdir
+            optional stringValue setup.model
+            optional stringValue setup.reasoning_effort
+            optional stringValue setup.provider
+            optional stringValue setup.instructions
+
+            if
+                setup.profile.IsSome
+                || setup.raw_prompt.IsSome
+                || setup.tools.IsSome
+                || setup.permission_mode.IsSome
+            then
+                number -1
+                optional stringValue setup.profile
+                optional flag setup.raw_prompt
+
+                optional
+                    (fun tools ->
+                        number (List.length tools)
+                        List.iter stringValue tools)
+                    setup.tools
+
+                optional (fun (mode: SessionPermissionMode) -> stringValue mode.key) setup.permission_mode
         | MessageTarget.Session id ->
             number 1
             stringValue id
@@ -476,7 +722,7 @@ module internal AgentRequests =
     let private namedSession (service: AgentService) (request: Galatea.Protocol.Message) =
         match request.target with
         | MessageTarget.Session id -> service.Resolve id |> Result.toOption |> Option.map _.id
-        | MessageTarget.Selector(selector, _, _, _, _, _) -> Some(Selectors.session selector)
+        | MessageTarget.Selector(selector, _) -> Some(Selectors.session selector)
 
     let private admit (service: AgentService) (request: Galatea.Protocol.Message) (client: ClientRequest) =
         result {
@@ -495,11 +741,7 @@ module internal AgentRequests =
             let files = BackendFiles.save (service.Store.SessionDirectory session.id) plans
             let! parts = BackendContent.messageParts request.text files
 
-            let! stored =
-                if request.context_only then
-                    service.Host.SendContext(session.id, parts, client)
-                else
-                    service.Host.Send(session.id, parts, client)
+            let! stored = service.SendInput(session.id, parts, client, request.context_only)
 
             service.PublishSession session.id
 
@@ -527,7 +769,14 @@ module internal AgentRequests =
             do! check (service.Store.Session id).IsNone "The fork selector already names a Session."
 
             let! created =
-                service.Host.CreateSession(source.settings, ?title = source.title, id = id, selector = selector)
+                service.FindOrCreateSession(
+                    source.settings,
+                    service.SessionProfile source.id,
+                    id,
+                    selector,
+                    source.title,
+                    (fun _ -> Error "The fork selector already names a Session.")
+                )
 
             BackendFiles.copyFolders
                 (service.Store.SessionDirectory source.id)
@@ -551,7 +800,7 @@ module internal AgentRequests =
 
             match action with
             | ControlAction.Stop ->
-                agent.Interrupt session.id
+                service.CancelSession session.id
                 return acknowledge session
             | ControlAction.Close ->
                 service.CloseSession session.id
@@ -617,12 +866,7 @@ module internal AgentRequests =
             let! view = service.Observe session.id
             let! task, approval = Answers.decide service.Context view question reply
 
-            match approval with
-            | Approval.Reply text -> do! service.Host.Respond(task, text)
-            | Approval.Always rules ->
-                do! service.Host.Answer(task, true, beforeApprove = (fun () -> service.AllowAlways rules))
-            | Approval.Once -> do! service.Host.Answer(task, true)
-            | Approval.Deny -> do! service.Host.Answer(task, false)
+            do! service.Answer(session.id, task, approval)
 
             service.PublishSession session.id
             return accepted id session.id question view.historyPosition
@@ -692,6 +936,12 @@ module internal AgentRequests =
             | Request.Sessions(id, query) -> return! sessions service id query
             | Request.Subscribe(id, target) ->
                 return Notification.Subscribed(id, target |> Option.map (service.SubscriptionTarget >> text))
+            | Request.Profile(id, request) ->
+                let! reply = service.ProfileRequest request
+                return Notification.Profile(id, reply)
+            | Request.Channel(id, request) ->
+                let! reply = service.ChangeSession(fun () -> service.ChannelRequest(request, prepareMember service))
+                return Notification.Channel(id, reply)
             | Request.HostStatus id ->
                 let! status = service.HostStatus cancellation
                 return Notification.HostStatus(id, status)
@@ -728,12 +978,15 @@ module internal AgentRequests =
     /// Waits until the host is idle, then reports accepted work that still needs the user.
     let waitForCompletion (service: AgentService) (admitted: string list) (cancellation: CancellationToken) =
         task {
-            let mutable idle = admitted.IsEmpty
+            let mutable idle = admitted.IsEmpty && not service.ChannelWorkReady
 
             while not idle do
                 cancellation.ThrowIfCancellationRequested()
                 let! settled = service.Host.WhenStepsIdle(TimeSpan.FromSeconds 1.)
-                idle <- settled
+                idle <- settled && not service.ChannelWorkReady
+
+                if settled && not idle then
+                    do! Task.Delay(10, cancellation)
 
             let roots =
                 admitted
@@ -778,7 +1031,7 @@ module internal AgentBackend =
                 while not cancellation.IsCancellationRequested do
                     do! Task.Delay(period, cancellation)
 
-                    if transport.Clients > 0 || service.Host.Busy() then
+                    if transport.Clients > 0 || service.Host.Busy() || service.ChannelWorkReady then
                         quiet.Restart()
                     elif quiet.Elapsed >= timeout then
                         stop ()
@@ -819,7 +1072,19 @@ module internal AgentBackend =
                             use transport: ClientTransport = create config
                             use shutdown = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                            use service = new AgentService(directory, configuration, store, transport, services)
+                            let routingFailure = TaskCompletionSource<exn>()
+
+                            use service =
+                                new AgentService(
+                                    directory,
+                                    configuration,
+                                    store,
+                                    transport,
+                                    services,
+                                    (fun failure ->
+                                        routingFailure.TrySetResult failure |> ignore
+                                        shutdown.Cancel())
+                                )
 
                             let handlers =
                                 { request = ClientHandlers.respond (AgentRequests.handle service)
@@ -848,7 +1113,11 @@ module internal AgentBackend =
                             do! watcher
 
                             do! transport.Complete()
-                            return outcome
+
+                            if routingFailure.Task.IsCompletedSuccessfully then
+                                return Error routingFailure.Task.Result.Message
+                            else
+                                return outcome
             with
             // A stop signal during startup (for example while MCP servers start) is an ordinary shutdown.
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> return Ok()

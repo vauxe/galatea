@@ -37,7 +37,12 @@ module internal ScriptClient =
             true,
             Request.Message
                 { id = Guid.NewGuid().ToString("N")
-                  target = MessageTarget.Selector(selector, directory, None, None, None, None)
+                  target =
+                    MessageTarget.Selector(
+                        selector,
+                        { SessionSetup.empty with
+                            workdir = directory }
+                    )
                   text = line
                   attachments = []
                   context_only = false }

@@ -61,6 +61,14 @@ module internal NotificationRouting =
         | Notification.Task task -> Some task.session
         | _ -> None
 
+    let detailChannel =
+        function
+        | Notification.ChannelDelta(channel, _, _, _)
+        | Notification.ChannelMessage(channel, _, _, _)
+        | Notification.ChannelDeleted channel -> Some channel
+        | Notification.ChannelUpdated snapshot -> Some snapshot.channel_id
+        | _ -> None
+
 module internal NotificationLine =
     /// Encodes a notification once for every receiver. An object over the client
     /// line limit becomes a problem that keeps its request correlation.

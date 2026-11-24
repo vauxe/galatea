@@ -80,6 +80,8 @@ let private session =
           permission_mode = SessionPermissionMode.Ask }
       question = None
       root = "s"
+      profile = None
+      workspace_write = None
       head = None
       budget_limit = Some 100L
       instance = "fixture"
@@ -1833,11 +1835,8 @@ let tests =
                                                                   target =
                                                                     MessageTarget.Selector(
                                                                         "main",
-                                                                        Some root,
-                                                                        None,
-                                                                        None,
-                                                                        None,
-                                                                        None
+                                                                        { SessionSetup.empty with
+                                                                            workdir = Some root }
                                                                     )
                                                                   text = String('中', 180000)
                                                                   attachments = []

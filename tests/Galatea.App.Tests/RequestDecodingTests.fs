@@ -70,9 +70,17 @@ let private requests: (string * Request) list =
       )
       "message selector",
       message
-          (MessageTarget.Selector("main", Some directory, Some "provider", Some "model", Some "high", Some "附加指令"))
+          (MessageTarget.Selector(
+              "main",
+              { SessionSetup.empty with
+                  workdir = Some directory
+                  provider = Some "provider"
+                  model = Some "model"
+                  reasoning_effort = Some "high"
+                  instructions = Some "附加指令" }
+          ))
           id
-      "message selector bare", message (MessageTarget.Selector("main", None, None, None, None, None)) id
+      "message selector bare", message (MessageTarget.Selector("main", SessionSetup.empty)) id
       "message session", message (MessageTarget.Session "s") id
       "context-only message", message (MessageTarget.Session "s") (fun message -> { message with context_only = true })
       "control cancel", Request.Control("c", ControlRequest.Cancel "s")
@@ -291,7 +299,7 @@ let tests =
 
               refuses
                   (Some "x")
-                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, subscribe, host_status, delete_session"
+                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, profile, channel, subscribe, host_status, delete_session"
                   """{"kind":"nope","id":"x"}"""
 
               refuses
@@ -327,7 +335,14 @@ let tests =
           testCase "Session instruction text is bounded and accepts strict UTF-8 only"
           <| fun () ->
               let encode instructions =
-                  message (MessageTarget.Selector("main", Some directory, None, None, None, Some instructions)) id
+                  message
+                      (MessageTarget.Selector(
+                          "main",
+                          { SessionSetup.empty with
+                              workdir = Some directory
+                              instructions = Some instructions }
+                      ))
+                      id
                   |> ClientProtocol.encode
 
               let maximum = String('界', ClientLimits.maxInstructionsUtf8Bytes / 3) + "a"

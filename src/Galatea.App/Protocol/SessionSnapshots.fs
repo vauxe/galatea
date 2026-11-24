@@ -37,6 +37,8 @@ type SessionSnapshot =
         preview: string
         parent: string option
         root: string
+        profile: string option
+        workspace_write: bool option
         /// The newest message on the active path; a rewind moves it to an earlier message.
         head: string option
         state: SessionRunState

@@ -41,6 +41,8 @@ Every request JSON object requires `kind` and a nonempty `id`. Unknown, duplicat
 | `rename` | Change a Session's display title | `renamed` |
 | `history` | Read conversation pages, retained text slices, or a user input draft | `history` |
 | `settings` | Read or update backend configuration, or inspect available tools | `settings` or `capabilities` |
+| `profile` | List, read, save, or delete root Session templates | `profile` |
+| `channel` | Manage members, post, trigger, read, or subscribe to a channel | `channel` |
 | `quit_agent` | Shut down the host and all its Sessions | `quitting` |
 
 ### Subscriptions
@@ -71,8 +73,9 @@ Pass `session_id` as a canonical Session ID or root selector (which resolves det
 A `message` request carries `text`, optional `attachments` (local paths copied into the Session, such as images), optional `context_only` (records local shell output without waking the model), and a target via either `session` (selector) or `session_id` (canonical ID). File references stay inline as `@path` text for the agent's own tools.
 
 - Creating a new root Session requires `session` and an absolute existing `workdir`.
-- A new selector accepts optional `provider`, `model`, `reasoning_effort`, and `instructions`. Provider names refer to the host's configured definitions. Instructions must be strict UTF-8 and fit in 64 KiB. The Session stores the complete text in its [system prompt prefix](configuration.md#user-and-workspace-instructions).
-- Use only the identifier when targeting an existing Session by `session_id`. An existing selector accepts `workdir` for redelivery compatibility. Provider, model, effort, and instructions on a selector require creation unless the host has already accepted that exact request.
+- A new selector accepts optional `profile`, `raw_prompt`, `provider`, `model`, `reasoning_effort`, `permission_mode`, `tools`, and `instructions`. Explicit settings override [profile defaults](configuration.md#profiles). Provider names refer to the host's configured definitions. An empty tool list offers no tools. Instructions must be strict UTF-8 and fit in 64 KiB.
+- The Session stores the selected text for its [system prompt prefix](configuration.md#user-and-workspace-instructions). A true `raw_prompt` uses that text as the complete system prompt. With a profile and a false `raw_prompt`, the selected text replaces the default persona and the host includes its tool and workspace guidance.
+- Use only the identifier when targeting an existing Session by `session_id`. An existing selector accepts `workdir` for redelivery compatibility. The other creation fields require a new selector or redelivery of the exact accepted request.
 
 The host commits before sending `accepted`. Reusing `id` with the same payload returns the original receipt; reusing `id` with a different payload is refused. Input sent during an active model step queues until the step ends without interrupting it.
 
@@ -112,6 +115,59 @@ A Session in `waiting` state exposes the oldest open prompt in `question` (`id`,
 {"kind":"answer","id":"a1","session_id":"main","question_id":"<messageId>/<callId>","text":"Approve once"}
 ```
 
+## Profiles
+
+Send `kind: "profile"` with an `operation` and `id`. The reply carries the same `id` and an `items` object with its own `kind`.
+
+| `operation` | fields | reply `items.kind` and fields |
+|---|---|---|
+| `list` | | `listed` with `names` |
+| `get` | `name` | `found` with `profile` |
+| `save` | `profile` | `saved` with `profile` |
+| `delete` | `name` | `deleted` with `name` |
+
+A profile object requires `name` and `system_prompt`. Optional fields are boolean `raw_prompt`, `display_name`, `provider`, `model`, `reasoning_effort`, `permission_mode`, and the `tools` list. Save validates the full object before replacing the profile. Profile names use lowercase ASCII identifiers. The prompt accepts up to 64 KiB of UTF-8. Display and model identifiers must be nonblank and at most 256 UTF-8 bytes. Tool names use the same limit and must be unique within the list of up to 4,096 entries. See [Profiles](configuration.md#profiles) for filename rules and file limits.
+
+```json
+{"kind":"profile","id":"p1","operation":"save","profile":{"name":"reviewer","system_prompt":"Review the evidence.","raw_prompt":false,"tools":["read"]}}
+```
+
+## Channels
+
+Send `kind: "channel"` with an `operation` and `id`. The reply carries the same `id` and an `items` object with its own `kind`. Operations on one room use the canonical `channel_id` returned at creation.
+
+| `operation` | additional fields | reply `items.kind` and fields |
+|---|---|---|
+| `list` | Optional `after` channel ID and `page_size` | `listed` with `channels` and optional `next_after` |
+| `create` | `channel_kind` (`group` or `dm`), `title`, optional `ttl_budget` and `members` | `created` with `snapshot` |
+| `get` | `channel_id` | `found` with `snapshot` |
+| `update` | `channel_id` and at least one of `title`, `ttl_budget`, and `archived` | `updated` with `snapshot` |
+| `delete` | `channel_id` | `deleted` with `channel_id` |
+| `add_member` | `channel_id`, `member_spec` | `member_added` with `snapshot` |
+| `remove_member` | `channel_id`, `handle` | `member_removed` with `snapshot` |
+| `set_muted` | `channel_id`, `handle`, `muted` | `muted` with `snapshot` |
+| `post` | `channel_id`, `content`, optional human `handle` | `posted` with `message` |
+| `trigger` | `channel_id`, Session member `handle` | `triggered` with `channel_id` and `handle` |
+| `history` | `channel_id`, optional exclusive `after` sequence and `page_size` | `history` with `page` containing `channel_id`, `messages`, and optional `next_after` |
+| `subscribe` | `channel_id` or `null` to cancel | `subscribed` with `snapshot` when subscribed |
+
+A member spec has its own `kind`. A `human` supplies `handle`. A `session` supplies an open root's canonical `session_id` and can override its default `handle`. A `profile` supplies `profile` and an absolute `workdir` to create a fresh root. It can override `handle`, `provider`, `model`, and `reasoning_effort`. Handles are case-insensitive within the room and reserve `all`. The decoder rejects malformed member specs with `invalid_request`. The host checks Session and profile availability and whether the working directory exists. A group created with an empty or omitted member list starts with human `user`. A DM starts with two members. Posting to an incomplete DM requires adding a second member.
+
+```json
+{"kind":"channel","id":"c1","operation":"create","channel_kind":"group","title":"Review","members":[{"kind":"human","handle":"user"},{"kind":"profile","profile":"reviewer","workdir":"/work/project"}]}
+{"kind":"channel","id":"c2","operation":"post","channel_id":"<channel-id>","content":"@reviewer Please review the change."}
+```
+
+A snapshot includes `channel_id`, `kind`, `title`, `ttl_budget`, `archived`, creation and update times in Unix milliseconds, `latest_seq`, and `members`. Members have `actor_kind`, `actor_id`, `handle`, `muted`, `last_seen_seq`, and `joined_at`. A new membership starts with an unread timeline. Session members also have live `state`. An active channel turn exposes its pending `question` only in the originating channel. The question includes the Session question ID, the text and options from `ask_user`, or the permission prompt with the tool arguments and available decisions. Use `answer` or `control: "cancel"` with that member's Session ID.
+
+Messages carry `channel_id`, a strictly increasing `seq`, `id`, `sender_kind` (`human`, `session`, or `system`), `sender_id`, optional `session_id`, `handle`, `content`, recognized `mentions`, and `created_at`. Sequence numbers can have gaps. Page forward with `next_after`. A page holds at most 16 results. Content is limited to 16 KiB and groups to 16 members. A `post` without `handle` uses the sole human member.
+
+A connection can follow one channel independently of its Session subscription. After `subscribed` arrives, the connection receives channel messages, provisional assistant text deltas, and snapshot updates for that channel. On reconnect or selection changes, query channel history after the latest held sequence to repair gaps. Deltas carry provisional assistant text from the active channel turn. Subsequent private continuations, including background tool and child reports, stay in the Session. Channel snapshots update independently of the conversation history.
+
+A post makes text visible to room members. A group wakes only explicitly mentioned unmuted Sessions. A human `@all` can wake all unmuted Sessions in a group. A DM wakes its other unmuted Session member. A human can also request a response from an unmuted Session with `trigger`. Every human post or trigger starts a relay with the channel's budget (default 6, range 1–32). Each queued Agent-to-Agent wake spends one step, including wakes from posts sent across channels in the same turn. A channel gets one system notice per relay when its budget first prevents an automatic wake there. Busy members retain pending wakes. An earlier turn that reads a mention also covers its pending wake. An explicit `trigger` still requests a response.
+
+Closing or deleting a Session removes its room memberships. Removing either member of a DM revokes its pending wakes and active public reply scope. Archiving a channel stops new posts and wakes. Deleting a channel removes its timeline and memberships while preserving the Sessions and their histories.
+
 ## Notifications
 
 | `kind` | meaning |
@@ -129,6 +185,11 @@ A Session in `waiting` state exposes the oldest open prompt in `question` (`id`,
 | `host_status` | Reply to `host_status`: `id` and `status`. |
 | `deleted` | Reply to `delete_session`: `id`, canonical `session_id`, and `deleted_count`. |
 | `sessions`, `history`, `settings`, `capabilities` | Query replies with `id` and typed `items`. |
+| `profile`, `channel` | Correlated replies with `id` and typed `items`. |
+| `channel_updated` | Updated channel `snapshot`. |
+| `channel_deleted` | Removed `channel_id`. |
+| `channel_message` | Committed channel `message` with top-level `channel_id`, optional `session_id`, and `handle`. |
+| `channel_delta` | Provisional assistant `text` with `channel_id`, `session_id`, and `handle`. |
 | `renamed` | Reply to `rename`: `id` and `session`. |
 
 Problem codes (`problem.code`):
@@ -153,6 +214,8 @@ Problem codes (`problem.code`):
 | `binding` | Optional provider name, model, reasoning effort, working directory, selected tools, and `permission_mode` (`auto`, `ask`, or `bypass`). |
 | `question` | Oldest open permission prompt or `ask_user` question, if any. |
 | `root`, `budget_limit`, `tokens_charged` | Root Session ID (budget owner), optional limit, and recorded spend (root spend includes descendants). |
+| `profile` | Name of the bound root Session profile, when present. |
+| `workspace_write` | `true` for a child with a writable workspace. Omitted otherwise. |
 | `head` | Newest message ID on the active path (omitted before the first message). |
 | `context` | `window_tokens` (`contextWindow - reservedOutput`) and optional `estimated_tokens` (included on live snapshots and single-Session queries, omitted on handshake and list pages). |
 | `instance` | Publishing host instance ID. |

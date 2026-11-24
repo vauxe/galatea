@@ -16,12 +16,14 @@ tui.json                     # terminal client preferences
 AGENTS.md                    # optional user instructions
 memory/<workspace>/MEMORY.md # optional workspace memory
 skills/<skill>/SKILL.md      # installed Skills
+profiles/<name>.md           # root Session templates
 chatgpt/default.json         # ChatGPT registration (when used)
 chatgpt/host-id
 host.sock                    # private shared host socket
 supervisor.lock              # exclusive host lock for this directory
 supervisor.log               # background host diagnostics
 agent/agent.sqlite           # Sessions, selectors, messages, tasks (SQLite WAL)
+agent/channels.sqlite        # channel timelines, memberships, and profile bindings (SQLite WAL)
 agent/store.lock
 agent/sessions/<id>/         # task outputs, saved results, attachments
 ```
@@ -32,7 +34,7 @@ The first launch creates an empty `config.json` and a fresh store without overwr
 
 Each ordinary model turn begins with an instruction prefix in this order:
 
-1. Bundled runtime instructions shipped inside the binary.
+1. The default persona and runtime guidance for the Session’s selected tools.
 2. The Session's working directory.
 3. `<GALATEA_HOME>/AGENTS.md`, if present.
 4. The Session's optional `instructions` text.
@@ -41,7 +43,29 @@ Each ordinary model turn begins with an instruction prefix in this order:
 
 A `.git` directory or file (including worktrees) marks a Git root. Galatea searches up to 128 parent directories from the working directory; without a Git root, it checks only the working directory's `AGENTS.md`. Instruction files must be valid UTF-8, are capped at 64 KiB each, and are read without following symlinks. Unreadable or skipped files are noted in the prefix.
 
-The host freezes the prefix per Session on its first request; changes take effect on a new Session, working-directory change, full compaction, rewind, or cache eviction of an idle Session. The bundled contract takes precedence. User and Session instructions guide the model ahead of workspace files. [Permissions](agent.md#permissions) enforce tool authority independently of the prefix. See [Session creation](client.md#messages) for the instruction field.
+The host freezes the prefix per Session on its first request. It refreshes the prefix on a new Session, a change to the working directory or selected tools, full compaction, rewind, or cache eviction of an idle Session. The bundled contract takes precedence. User and Session instructions guide the model ahead of workspace files. [Permissions](agent.md#permissions) enforce tool authority independently of the prefix. See [Session creation](client.md#messages) for the instruction field.
+
+### Profiles
+
+Profiles are reusable templates for creating root Sessions. Put a template in `<GALATEA_HOME>/profiles/<name>.md` or manage it through the [profile protocol](client.md#profiles). The host reads the latest file when creating a Session. The Session retains its selected prompt and settings when the template later changes or is deleted.
+
+```markdown
+---
+name: reviewer
+display_name: Code reviewer
+provider: personal
+model: example-model
+reasoning_effort: high
+permission_mode: ask
+tools: [read]
+raw_prompt: false
+---
+Review the change and explain concrete risks.
+```
+
+The YAML frontmatter requires `name` to match the filename. Use 1–64 lowercase ASCII letters, digits, underscores, or hyphens, starting with a letter or digit. The name `all` is reserved. The host rejects linked profile files and a linked profiles directory. It accepts up to 256 profiles, 80 KiB per file, and 64 KiB of strict UTF-8 Markdown per prompt. The remaining frontmatter fields are optional. An absent `tools` uses the normal root tool set. `tools: []` creates a chat-only role.
+
+The Markdown body replaces the built-in persona and retains environment and selected tool guidance. Set `raw_prompt: true` to send the Markdown body verbatim as the system prompt, without reading user or workspace `AGENTS.md` or `MEMORY.md`. Clients can override the profile's prompt, flags, and binding fields at creation. A Session without a named profile keeps the built-in persona when `raw_prompt` is false, and appends its Session instructions. Children inherit the root's persona and raw prompt mode. Raw mode changes prompt assembly only. Tool selection and permissions still apply.
 
 ### Workspace memory
 
@@ -237,9 +261,9 @@ For a remote server without a browser:
 
 ## Store and backup
 
-The store uses SQLite WAL schema version 6 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Copying `agent.sqlite` alone is not a consistent backup.
+The store uses SQLite WAL schema version 6 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
 
-- **Backup**: Stop all hosts and run `galatea backup <destination>`. Recovers pending WAL data if the host crashed and copies the database via the SQLite backup API plus all Session directories into an empty or absent destination, excluding workspace files, config, credentials, Skills, `AGENTS.md`, and memory.
+- **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.
 
 Inspect a closed store read-only with:

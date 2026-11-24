@@ -47,13 +47,14 @@ module internal RequestChecks =
         check (not (isBlank value)) (path + " must be nonempty.")
         |> Result.map (fun () -> value)
 
+    let instructionText path text =
+        check
+            (utf8Length text
+             |> Option.exists (fun length -> length <= ClientLimits.maxInstructionsUtf8Bytes))
+            (path + " must be valid UTF-8 and at most 64 KiB.")
+
     let instructions value =
-        value
-        |> traverseOption (fun text ->
-            check
-                (utf8Length text
-                 |> Option.exists (fun length -> length <= ClientLimits.maxInstructionsUtf8Bytes))
-                "$.instructions must be valid UTF-8 and at most 64 KiB.")
+        traverseOption (instructionText "$.instructions") value
 
     let modelOptions provider model effort =
         result {

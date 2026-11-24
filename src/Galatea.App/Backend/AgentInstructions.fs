@@ -58,7 +58,18 @@ module internal AgentInstructions =
                 |> Option.defaultWith (fun () -> invalidOp "Missing bundled instructions.")
 
              use reader = new StreamReader(stream)
-             reader.ReadToEnd())
+
+             reader.ReadToEnd().ReplaceLineEndings("\n").Split("\n## ", StringSplitOptions.RemoveEmptyEntries)
+             |> Array.map (fun section ->
+                 let section =
+                     if section.StartsWith("## ", StringComparison.Ordinal) then
+                         section.Substring 3
+                     else
+                         section
+
+                 let header = section.IndexOf '\n'
+                 section.Substring(0, header), section.Substring(header + 1).Trim())
+             |> Map.ofArray)
 
     /// A regular instruction file as text, or a note explaining why it was left out.
     let private readFile label (path: string) read =
@@ -132,20 +143,32 @@ module internal AgentInstructions =
 
         up (Path.TrimEndingDirectorySeparator working) [] 128
 
-    let build (directory: string) (working: string) (instructions: string option) =
-        let memory = memoryPath directory working
+    let build directory working (tools: Set<string>) (profile: SessionProfile option) instructions =
+        match profile with
+        | Some { rawPrompt = true } -> defaultArg instructions ""
+        | _ ->
+            let memory = memoryPath directory working
+            let sections = operating.Value
+            let persona = profile |> Option.bind _.name |> Option.bind (fun _ -> instructions)
 
-        [ yield operating.Value
-          yield "Working directory: " + working
-          yield!
-              readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
-              |> Option.toList
-          for text in Option.toList instructions do
-              yield "Session instructions:\n" + text
-          for folder in folders working do
+            [ yield defaultArg persona sections["persona"]
+              yield sections["environment"]
+              if not tools.IsEmpty then
+                  yield sections["tools"]
+              for name in tools do
+                  if name <> "persona" && name <> "environment" && name <> "tools" then
+                      yield! sections.TryFind name |> Option.toList
+              yield "Working directory: " + working
               yield!
-                  readInstruction "Workspace instructions" (Path.Combine(folder, "AGENTS.md"))
+                  readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
                   |> Option.toList
-          yield "Project memory file (optional persistent notes across sessions): " + memory
-          yield! projectMemory directory working memory |> Option.toList ]
-        |> String.concat "\n\n"
+              if persona.IsNone then
+                  for text in Option.toList instructions do
+                      yield "Session instructions:\n" + text
+              for folder in folders working do
+                  yield!
+                      readInstruction "Workspace instructions" (Path.Combine(folder, "AGENTS.md"))
+                      |> Option.toList
+              yield "Project memory file (optional persistent notes across sessions): " + memory
+              yield! projectMemory directory working memory |> Option.toList ]
+            |> String.concat "\n\n"

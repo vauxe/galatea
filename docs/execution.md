@@ -21,6 +21,10 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 
 The final tool batch of a model turn uses the inline waits above; earlier batches wait for inline adapters to finish before starting the next batch. An already admitted call that outlives its inline wait continues in the background, streaming output to `tasks/<task>.out` in the Session directory where `read` can inspect it live.
 
+### Channel messages
+
+The root-only `channel_send` tool takes `target` and `message`. Use `#<channel_id>` to post to a room the root belongs to or `@handle` to reuse or open a DM with another root. An ambiguous handle requires a channel ID. The call returns after committing the message and queuing permitted wakes. It does not wait for the recipient. [Channels](client.md#channels) defines the relay budget and public timeline.
+
 ### File tools
 
 File tools run on the host under the backend account and resolve paths relative to the Session's working directory (use `shell` with tools like `rg` or `grep` for search).

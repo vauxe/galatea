@@ -52,6 +52,7 @@ let private run argv =
               TerminalPtyTests.tests
               ClientTransportTests.tests
               AgentBackendTests.tests
+              CollaborationTests.tests
               RequestDecodingTests.tests
               ReplyDecodingTests.tests
               ProtocolSchemaTests.tests

@@ -36,6 +36,8 @@ let private makeSession state tokensCharged budgetLimit _balance estimatedTokens
           permission_mode = SessionPermissionMode.Ask }
       question = None
       root = "sess-01"
+      profile = None
+      workspace_write = None
       head = None
       budget_limit = budgetLimit
       instance = "inst-1"

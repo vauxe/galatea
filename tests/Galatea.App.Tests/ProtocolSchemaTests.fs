@@ -13,7 +13,14 @@ let private schemaPath =
     Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../src/Galatea.App/Protocol/protocol.schema.json"))
 
 let private requestModules =
-    set [ "RequestWire"; "ControlWire"; "SessionsWire"; "HistoryWire"; "SettingsWire" ]
+    set
+        [ "RequestWire"
+          "ControlWire"
+          "SessionsWire"
+          "HistoryWire"
+          "SettingsWire"
+          "ProfileWire"
+          "ChannelWire" ]
 
 let private flags = BindingFlags.Public ||| BindingFlags.NonPublic
 
@@ -44,6 +51,50 @@ let private isOption target = isGeneric target typedefof<option<_>>
 
 let private generate () =
     let definitions = JsonObject()
+
+    let nonBlankText () =
+        let schema = valueSchema "string"
+        schema["pattern"] <- JsonValue.Create @"\S"
+        schema
+
+    let identity () =
+        let schema = nonBlankText ()
+        schema["maxLength"] <- JsonValue.Create 256
+        schema["description"] <- JsonValue.Create "At most 256 UTF-8 bytes."
+        schema
+
+    let collaborationField typeName fieldName : JsonNode option =
+        match typeName, fieldName with
+        | ("Profile" | "ProfileWire.Named"), "name"
+        | ("ChannelMemberSpec" | "RequestWire.Submit"), "profile" ->
+            let schema = valueSchema "string"
+            schema["pattern"] <- JsonValue.Create CollaborationChecks.profileNamePattern
+            let reserved = JsonObject()
+            reserved["const"] <- JsonValue.Create "all"
+            schema["not"] <- reserved
+            Some schema
+        | "Profile", ("display_name" | "provider" | "model" | "reasoning_effort")
+        | "ChannelMemberSpec", ("session_id" | "provider" | "model" | "reasoning_effort") -> Some(identity ())
+        | "ChannelMemberSpec", "workdir" -> Some(nonBlankText ())
+        | "ChannelMemberSpec", "handle" ->
+            let schema = valueSchema "string"
+            schema["pattern"] <- JsonValue.Create @"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\s\S])"
+            let reserved = JsonObject()
+            reserved["pattern"] <- JsonValue.Create @"^[aA][lL][lL](?![\s\S])"
+            schema["not"] <- reserved
+            Some schema
+        | "Profile", "system_prompt" ->
+            let schema = valueSchema "string"
+            schema["maxLength"] <- JsonValue.Create ClientLimits.maxInstructionsUtf8Bytes
+            schema["description"] <- JsonValue.Create "At most 64 KiB of UTF-8."
+            Some schema
+        | "Profile", "tools" ->
+            let schema = valueSchema "array"
+            schema["maxItems"] <- JsonValue.Create 4096
+            schema["uniqueItems"] <- JsonValue.Create true
+            schema["items"] <- identity ()
+            Some schema
+        | _ -> None
 
     let rec shape (target: Type) : JsonNode =
         if target = typeof<JsonElement> then
@@ -88,13 +139,13 @@ let private generate () =
 
                 definitions[target.Name] <-
                     if FSharpType.IsRecord(target, flags) then
-                        objectShape (FSharpType.GetRecordFields(target, flags)) None
+                        objectShape target.Name (FSharpType.GetRecordFields(target, flags)) None
                     else
                         let union = JsonObject()
                         let cases = JsonArray()
 
                         for case in FSharpType.GetUnionCases(target, flags) do
-                            cases.Add(objectShape (case.GetFields()) (Some(HostJson.caseName case.Name)))
+                            cases.Add(objectShape target.Name (case.GetFields()) (Some(HostJson.caseName case.Name)))
 
                         union["oneOf"] <- cases
                         union
@@ -103,7 +154,7 @@ let private generate () =
             reference["$ref"] <- JsonValue.Create("#/$defs/" + target.Name)
             reference
 
-    and objectShape (fields: PropertyInfo array) tag =
+    and objectShape typeName (fields: PropertyInfo array) tag =
         let schema = valueSchema "object"
         let properties = JsonObject()
         let required = ResizeArray<string>()
@@ -115,7 +166,10 @@ let private generate () =
             required.Add HostJson.tag
 
         for field in fields do
-            properties[field.Name] <- shape field.PropertyType
+            properties[field.Name] <-
+                match collaborationField typeName field.Name with
+                | Some schema -> schema
+                | None -> shape field.PropertyType
 
             if not (isOption field.PropertyType) && field.PropertyType <> typeof<JsonElement> then
                 required.Add field.Name
@@ -133,10 +187,12 @@ let private generate () =
     |> Array.sortBy (fun target -> (nonNull target.DeclaringType).Name + "." + target.Name)
     |> Array.iter (fun target ->
         let name = (nonNull target.DeclaringType).Name + "." + target.Name
-        let definition = objectShape (FSharpType.GetRecordFields(target, flags)) None
+        let definition = objectShape name (FSharpType.GetRecordFields(target, flags)) None
 
         if target = typeof<SettingsWire.Update> then
-            let values = objectShape (FSharpType.GetRecordFields(typeof<ConfigDto>, flags)) None
+            let values =
+                objectShape "ConfigDto" (FSharpType.GetRecordFields(typeof<ConfigDto>, flags)) None
+
             values["minProperties"] <- JsonValue.Create 1
 
             for field in (nonNull values["properties"]).AsObject() |> Seq.toList do

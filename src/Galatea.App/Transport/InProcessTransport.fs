@@ -31,6 +31,7 @@ module internal InProcessTransport =
         let mutable queued = 0
         let mutable closed = false
         let mutable subscribed: string option = None
+        let mutable channelSubscription: string option = None
 
         let complete () =
             lock gate (fun () ->
@@ -96,6 +97,9 @@ module internal InProcessTransport =
                                     match result with
                                     | Notification.Accepted(_, session, _, _) -> admitted.Add session |> ignore
                                     | Notification.Subscribed(_, target) -> subscribed <- target
+                                    | Notification.Channel(_, ChannelReply.Subscribed target) ->
+                                        channelSubscription <-
+                                            target |> Option.map (fun snapshot -> snapshot.channel_id)
                                     | _ -> ()
 
                                     publish result)
@@ -133,9 +137,13 @@ module internal InProcessTransport =
 
             member _.Publish notification =
                 let session = NotificationRouting.detailSession notification
+                let channel = NotificationRouting.detailChannel notification
 
                 lock gate (fun () ->
-                    if session.IsNone || subscribed = session then
+                    if
+                        (session.IsNone || subscribed = session)
+                        && (channel.IsNone || channelSubscription = channel)
+                    then
                         publish notification)
 
             member _.Run(current, cancellation) =

@@ -58,6 +58,7 @@ Product features that build on these facts—the terminal client, avatar, shared
 |  STORAGE  (Single Source of Truth, survives host crash or exit)             |
 |   - agent/agent.sqlite (WAL, split R/W conns, schema v6):                   |
 |       sessions, messages, tasks, trigram search index                       |
+|   - agent/channels.sqlite (WAL): channels, members, messages, bindings     |
 |   - agent/sessions/<id>/: attachments, saved results, task output files     |
 +=============================================================================+
 ```
@@ -86,6 +87,14 @@ A **Session** is one conversation with its settings; a child Session belongs to 
 Messages form a parent-linked tree. The Session points to its `head`, and the active conversation is the walk from `head` back to the latest summary. Rewind moves `head` to an earlier message; fork creates a new Session rooted at that prefix. Neither replays tools.
 
 A **task** represents one tool invocation or child agent, recording its call, permission state, output file, and outcome. Session display state (`idle`, `running`, `waiting`, or `closed`) is derived on demand and never stored.
+
+## Collaboration
+
+A profile is a static role template. A root Session owns its model context, work directory, tools, and private child tree. One root can participate in multiple channels while keeping the same context. Direct user input goes to the Session. A channel is a separate append-only timeline shared by a group or a DM pair.
+
+The App owns the channel database and a member driver with operations for input, cancellation, state, and approvals. It uses the native Host for the current driver. It admits at most one channel turn per Session at a time and advances that member's cursor after input is queued. Each admission uses the newest unread messages within the input bound. It reports any omitted older unread messages in the input. The Host's isolated input admission defers later private client input while a channel turn is active or waiting for approval.
+
+Wakes are independent of message visibility. Human posts and explicit triggers start a relay. Agent-to-Agent wakes, including those from `channel_send` in other channels, consume the same relay's budget. The App correlates the final assistant reply with the channel that admitted the turn. Reasoning, tool records, child output, and direct replies stay in Session history. A same-channel `channel_send` takes the place of the automatic final reply.
 
 ## Loop
 
@@ -194,7 +203,7 @@ Budgets are post-hoc: once recorded spend reaches the budget, no new step starts
 | `src/Galatea.App/Providers` | Provider kinds, model adapters, capability catalog, and ChatGPT OAuth credentials |
 | `src/Galatea.App/Tools` | File tools, sandboxed shell, lifecycle hooks, MCP mounts, and Skills |
 | `src/Galatea.App/Transport` | Host discovery, Unix socket NDJSON, and in-process client connections |
-| `src/Galatea.App/Backend` | Client protocol on the core host: projection, presentation, and composition |
+| `src/Galatea.App/Backend` | Profiles, channel persistence and routing, and client projection on the core host |
 | `src/Galatea.App` | Configuration, settings, maintenance, auth commands, script client, host supervision, and CLI entry |
 | `src/Galatea.App/Protocol` | Client wire types and JSON codecs |
 | `src/Galatea.App/Terminal` | Input decoding, editing, layout, cell drawing, frame output, and bounded output capture |

@@ -1171,6 +1171,12 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
+        | Notification.Profile _
+        | Notification.Channel _
+        | Notification.ChannelUpdated _
+        | Notification.ChannelDeleted _
+        | Notification.ChannelMessage _
+        | Notification.ChannelDelta _
         | Notification.Subscribed _
         | Notification.HostStatus _
         | Notification.Deleted _ -> state, []

@@ -29,6 +29,9 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 ## Client
 
+- Profiles and channels are available through the client protocol. The terminal has no profile editor, channel list, or group conversation panel.
+- Committed channel messages and cursors survive restart. Pending channel wakes and reply scopes are held in memory and do not replay after restart. Startup removes any isolated input that was still waiting to attach.
+
 - The settings protocol exposes all backend configuration sections. The bundled TUI edits model and provider settings. WebUI and separately packaged clients are not implemented.
 - Attachments without displayable text appear as references; the terminal loads full retained text incrementally.
 - `@path` completion reads the local working directory, so it assumes the client runs on the same machine as the host.

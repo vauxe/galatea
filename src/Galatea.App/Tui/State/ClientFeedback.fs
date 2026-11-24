@@ -42,6 +42,8 @@ type ClientOperation =
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
+        | Request.Profile _
+        | Request.Channel _
         | Request.Subscribe _
         | Request.HostStatus _
         | Request.DeleteSession _

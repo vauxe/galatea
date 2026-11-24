@@ -10,6 +10,403 @@
     "internal"
   ],
   "$defs": {
+    "ChannelMemberSpec": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "human"
+            },
+            "handle": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+              "not": {
+                "pattern": "^[aA][lL][lL](?![\\s\\S])"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "handle"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "session"
+            },
+            "session_id": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            },
+            "handle": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+              "not": {
+                "pattern": "^[aA][lL][lL](?![\\s\\S])"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "session_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "profile"
+            },
+            "profile": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+              "not": {
+                "const": "all"
+              }
+            },
+            "workdir": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "handle": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?![\\s\\S])",
+              "not": {
+                "pattern": "^[aA][lL][lL](?![\\s\\S])"
+              }
+            },
+            "provider": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            },
+            "model": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            },
+            "reasoning_effort": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 256,
+              "description": "At most 256 UTF-8 bytes."
+            }
+          },
+          "required": [
+            "kind",
+            "profile",
+            "workdir"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ChannelWire.AddMember": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": {
+          "type": "string"
+        },
+        "member_spec": {
+          "$ref": "#/$defs/ChannelMemberSpec"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_id",
+        "member_spec"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.Create": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_kind": {
+          "type": "string",
+          "enum": [
+            "group",
+            "dm"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "ttl_budget": {
+          "type": "integer"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChannelMemberSpec"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_kind",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.Handle": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_id",
+        "handle"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.History": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": {
+          "type": "string"
+        },
+        "after": {
+          "type": "integer"
+        },
+        "page_size": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_id"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.List": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "after": {
+          "type": "string"
+        },
+        "page_size": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.Post": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_id",
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.SetMuted": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "muted": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_id",
+        "handle",
+        "muted"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.Subscribe": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": true
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.Target": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_id"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelWire.Update": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "channel_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "ttl_budget": {
+          "type": "integer"
+        },
+        "archived": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "channel_id"
+      ],
+      "additionalProperties": false
+    },
     "ControlWire.Bind": {
       "type": "object",
       "properties": {
@@ -286,6 +683,146 @@
       ],
       "additionalProperties": false
     },
+    "ProfileWire.List": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation"
+      ],
+      "additionalProperties": false
+    },
+    "ProfileWire.Named": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "const": "all"
+          }
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "Profile": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "const": "all"
+          }
+        },
+        "display_name": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "model": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "reasoning_effort": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "ask",
+            "bypass"
+          ]
+        },
+        "tools": {
+          "type": "array",
+          "maxItems": 4096,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "\\S",
+            "maxLength": 256,
+            "description": "At most 256 UTF-8 bytes."
+          }
+        },
+        "raw_prompt": {
+          "type": "boolean"
+        },
+        "system_prompt": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "At most 64 KiB of UTF-8."
+        }
+      },
+      "required": [
+        "name",
+        "system_prompt"
+      ],
+      "additionalProperties": false
+    },
+    "ProfileWire.Save": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "profile": {
+          "$ref": "#/$defs/Profile"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "operation",
+        "profile"
+      ],
+      "additionalProperties": false
+    },
     "RequestWire.Answer": {
       "type": "object",
       "properties": {
@@ -434,6 +971,30 @@
         },
         "context_only": {
           "type": "boolean"
+        },
+        "profile": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}(?![\\s\\S])",
+          "not": {
+            "const": "all"
+          }
+        },
+        "raw_prompt": {
+          "type": "boolean"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "ask",
+            "bypass"
+          ]
         }
       },
       "required": [
@@ -1132,6 +1693,139 @@
             "kind",
             "id",
             "session"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "profile"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/ProfileReply"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "channel"
+            },
+            "id": {
+              "type": "string"
+            },
+            "items": {
+              "$ref": "#/$defs/ChannelReply"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "items"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "channel_updated"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "channel_deleted"
+            },
+            "channel_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "channel_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "channel_message"
+            },
+            "channel_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "handle": {
+              "type": "string"
+            },
+            "message": {
+              "$ref": "#/$defs/ChannelMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "channel_id",
+            "handle",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "channel_delta"
+            },
+            "channel_id": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "handle": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "channel_id",
+            "session_id",
+            "handle",
+            "text"
           ],
           "additionalProperties": false
         },
@@ -2098,6 +2792,12 @@
         "root": {
           "type": "string"
         },
+        "profile": {
+          "type": "string"
+        },
+        "workspace_write": {
+          "type": "boolean"
+        },
         "head": {
           "type": "string"
         },
@@ -2333,6 +3033,475 @@
         "description",
         "source",
         "selected"
+      ],
+      "additionalProperties": false
+    },
+    "ProfileReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "listed"
+            },
+            "names": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "kind",
+            "names"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "found"
+            },
+            "profile": {
+              "$ref": "#/$defs/Profile"
+            }
+          },
+          "required": [
+            "kind",
+            "profile"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "saved"
+            },
+            "profile": {
+              "$ref": "#/$defs/Profile"
+            }
+          },
+          "required": [
+            "kind",
+            "profile"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "deleted"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ChannelReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "listed"
+            },
+            "channels": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ChannelSnapshot"
+              }
+            },
+            "next_after": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "channels"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "created"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "found"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "updated"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "deleted"
+            },
+            "channel_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "channel_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "member_added"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "member_removed"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "muted"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "posted"
+            },
+            "message": {
+              "$ref": "#/$defs/ChannelMessage"
+            }
+          },
+          "required": [
+            "kind",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "triggered"
+            },
+            "channel_id": {
+              "type": "string"
+            },
+            "handle": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "channel_id",
+            "handle"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "history"
+            },
+            "page": {
+              "$ref": "#/$defs/ChannelHistory"
+            }
+          },
+          "required": [
+            "kind",
+            "page"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "subscribed"
+            },
+            "snapshot": {
+              "$ref": "#/$defs/ChannelSnapshot"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ChannelSnapshot": {
+      "type": "object",
+      "properties": {
+        "channel_id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "group",
+            "dm"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "ttl_budget": {
+          "type": "integer"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "created_at": {
+          "type": "integer"
+        },
+        "updated_at": {
+          "type": "integer"
+        },
+        "latest_seq": {
+          "type": "integer"
+        },
+        "members": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChannelMember"
+          }
+        }
+      },
+      "required": [
+        "channel_id",
+        "kind",
+        "title",
+        "ttl_budget",
+        "archived",
+        "created_at",
+        "updated_at",
+        "latest_seq",
+        "members"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelMember": {
+      "type": "object",
+      "properties": {
+        "actor_kind": {
+          "type": "string",
+          "enum": [
+            "human",
+            "session",
+            "system"
+          ]
+        },
+        "actor_id": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "muted": {
+          "type": "boolean"
+        },
+        "last_seen_seq": {
+          "type": "integer"
+        },
+        "joined_at": {
+          "type": "integer"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "running",
+            "waiting",
+            "closed"
+          ]
+        },
+        "question": {
+          "$ref": "#/$defs/QuestionSnapshot"
+        }
+      },
+      "required": [
+        "actor_kind",
+        "actor_id",
+        "handle",
+        "muted",
+        "last_seen_seq",
+        "joined_at"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelMessage": {
+      "type": "object",
+      "properties": {
+        "channel_id": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sender_kind": {
+          "type": "string",
+          "enum": [
+            "human",
+            "session",
+            "system"
+          ]
+        },
+        "sender_id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "handle": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "mentions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "created_at": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel_id",
+        "seq",
+        "id",
+        "sender_kind",
+        "sender_id",
+        "handle",
+        "content",
+        "mentions",
+        "created_at"
+      ],
+      "additionalProperties": false
+    },
+    "ChannelHistory": {
+      "type": "object",
+      "properties": {
+        "channel_id": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChannelMessage"
+          }
+        },
+        "next_after": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel_id",
+        "messages"
       ],
       "additionalProperties": false
     },

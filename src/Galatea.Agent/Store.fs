@@ -189,7 +189,7 @@ type Store
                   "@client", optional (client |> Option.map _.id)
                   "@digest", optional (client |> Option.map _.digest)
                   "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
-                  "@queued", box (if queued then 1L else 0L)
+                  "@queued", box queued
                   "@kind", box (MessageClassification.kind body |> MessageKind.name)
                   "@error", box (MessageClassification.hasError body)
                   "@body", box (Json.write body)
@@ -204,7 +204,7 @@ type Store
         |> ignore
 
         { sequence = sequence
-          queued = queued
+          queued = queued <> 0L
           message =
             { id = MessageId id
               session = SessionId session
@@ -225,8 +225,8 @@ type Store
               "@id", box session ]
         |> ignore
 
-    let queueMessage transaction (SessionId id as session) client origin body now =
-        let stored = insertMessage transaction session None true client origin body now
+    let queueMessage transaction (SessionId id as session) queued client origin body now =
+        let stored = insertMessage transaction session None queued client origin body now
 
         execute
             transaction
@@ -292,7 +292,7 @@ type Store
 
         let appended =
             [ for body, origin, now in bodies do
-                  let message = insertMessage transaction session head false None origin body now
+                  let message = insertMessage transaction session head 0L None origin body now
                   head <- Some message.message.id
                   dirty <- dirty || needsRecovery body
                   yield message ]
@@ -557,7 +557,7 @@ type Store
 
     let queueFromAgent transaction child origin parent prompt now =
         let body = MessageBody.Input(Source.Agent parent, [ Part.Text prompt ])
-        queueMessage transaction child None (Some origin) body now
+        queueMessage transaction child 1L None (Some origin) body now
 
     let createTask transaction session origin (call: ToolCall) state =
         let id = newId ()
@@ -897,25 +897,53 @@ type Store
     member _.Queue(session, body: MessageBody, now: DateTimeOffset, ?client: ClientRequest) =
         write (fun transaction ->
             match client with
-            | None -> Ok(queueMessage transaction session None None body now)
+            | None -> Ok(queueMessage transaction session 1L None None body now)
             | Some request ->
                 match byClientId transaction session request.id with
                 | Some(existing, digest) when digest = Some request.digest -> Ok existing
                 | Some _ -> Error "This request ID was already used for different content."
-                | None -> Ok(queueMessage transaction session client None body now))
+                | None -> Ok(queueMessage transaction session 1L client None body now))
+
+    // An unmounted channel receipt cannot attach as ordinary input, including after restart.
+    member internal _.QueueIsolated(session, parts, now) =
+        write (fun transaction ->
+            queueMessage transaction session 2L None None (MessageBody.Input(Source.User, parts)) now)
+
+    member internal _.DiscardIsolatedInputs(?receipt: MessageId) =
+        write (fun transaction ->
+            let filter, parameters =
+                match receipt with
+                | Some(MessageId id) -> "queued = 2 AND id = @receipt", [ "@receipt", box id ]
+                | None -> "queued = 2", []
+
+            execute
+                transaction
+                ("DELETE FROM messages_fts WHERE rowid IN (SELECT seq FROM messages WHERE "
+                 + filter
+                 + ");")
+                parameters
+            |> ignore
+
+            execute transaction ("DELETE FROM messages WHERE " + filter + ";") parameters
+            |> ignore)
 
     /// The message a client request identity produced, with its sequence and content digest.
     member _.Received(session, clientId: string) =
         read (fun transaction -> byClientId transaction session clientId)
 
     /// Attaches queued input after the head in arrival order and returns it.
-    member _.AttachQueued(SessionId id as session) =
+    member _.AttachQueued(SessionId id as session, ?isolated: MessageId) =
         write (fun transaction ->
+            let filter, parameters =
+                match isolated with
+                | Some(MessageId receipt) -> "queued = 2 AND id = @receipt", [ "@receipt", box receipt ]
+                | None -> "queued = 1", []
+
             let queued =
                 query
                     transaction
-                    $"SELECT %s{storedMessageColumns} FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
-                    [ "@session", box id ]
+                    $"SELECT %s{storedMessageColumns} FROM messages WHERE session_id = @session AND %s{filter} ORDER BY seq;"
+                    (("@session", box id) :: parameters)
                     readStoredMessage
 
             match queued with
@@ -950,12 +978,13 @@ type Store
                 setHead transaction session last.message dirty
                 attached)
 
-    member internal _.HasQueued(SessionId id) =
+    member internal _.HasQueued(SessionId id, ?requiringStep: bool) =
         read (fun transaction ->
             query
                 transaction
-                "SELECT 1 FROM messages WHERE session_id = @session AND queued = 1 LIMIT 1;"
-                [ "@session", box id ]
+                """SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
+                   AND (@requiringStep = 0 OR kind <> 'harness') LIMIT 1;"""
+                [ "@session", box id; "@requiringStep", box (defaultArg requiringStep false) ]
                 ignore
             |> List.isEmpty
             |> not)

@@ -22,7 +22,7 @@ module internal SocketInput =
             new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
         let shutdown = new CancellationTokenSource()
-        let clients = Dictionary<ClientOutput, string option>()
+        let clients = Dictionary<ClientOutput, string option * string option>()
 
         let finished =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -40,11 +40,15 @@ module internal SocketInput =
 
         let publish notification =
             let session = NotificationRouting.detailSession notification
+            let channel = NotificationRouting.detailChannel notification
             let line = lazy (NotificationLine.encode notification)
 
             lock publicationGate (fun () ->
-                for KeyValue(writer, subscribed) in clients do
-                    if session.IsNone || subscribed = session then
+                for KeyValue(writer, (selectedSession, selectedChannel)) in clients do
+                    if
+                        (session.IsNone || selectedSession = session)
+                        && (channel.IsNone || selectedChannel = channel)
+                    then
                         writer.Send line.Value)
 
         let serve (handlers: ClientHandlers) (socket: Socket) cancellation =
@@ -86,7 +90,16 @@ module internal SocketInput =
                             match response with
                             | Notification.Subscribed(_, target) ->
                                 lock publicationGate (fun () ->
-                                    clients[writer] <- target
+                                    let _, channel = clients[writer]
+                                    clients[writer] <- target, channel
+                                    send response)
+                            | Notification.Channel(_, ChannelReply.Subscribed target) ->
+                                lock publicationGate (fun () ->
+                                    let session, _ = clients[writer]
+
+                                    clients[writer] <-
+                                        session, (target |> Option.map (fun snapshot -> snapshot.channel_id))
+
                                     send response)
                             | Notification.Quitting _ ->
                                 publish response
@@ -162,7 +175,7 @@ module internal SocketInput =
                     try
                         lock publicationGate (fun () ->
                             handlers.snapshots () |> List.iter send
-                            clients.Add(writer, None))
+                            clients.Add(writer, (None, None)))
 
                         let processing = dispatch ()
                         do! receive ()

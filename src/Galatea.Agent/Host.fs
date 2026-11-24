@@ -17,6 +17,11 @@ type private SuspendedTurn =
       interrupted: bool
       settled: TaskCompletionSource<unit> }
 
+[<RequireQualifiedAccess>]
+type IsolatedSendError =
+    | Busy
+    | Unavailable of string
+
 /// Stateless compute over a shared store. Scheduling facts live in one immutable `HostState` value updated by
 /// pure transitions; the remaining fields are live resources (cancellation, completion signals, running work). Every fact needed to continue a Session is in the store.
 type Host(store: Store, config: HostConfig) as this =
@@ -24,7 +29,9 @@ type Host(store: Store, config: HostConfig) as this =
 
     let startedAt = config.clock ()
 
-    do Recovery.recover store (store.RecoveryCandidates()) startedAt
+    do
+        store.DiscardIsolatedInputs()
+        Recovery.recover store (store.RecoveryCandidates()) startedAt
 
     let gate = obj ()
     let mutable state = HostState.empty
@@ -38,6 +45,8 @@ type Host(store: Store, config: HostConfig) as this =
     let shutdown = new CancellationTokenSource()
     let taskRunner = new HostTaskRunner(store, config, gate, shutdown.Token)
     let stepTokens = Dictionary<SessionId, CancellationTokenSource>()
+    let isolatedInputs = Dictionary<SessionId, MessageId>()
+    let stepPublications = Dictionary<SessionId, TaskCompletionSource<unit>>()
     let childWaiters = Dictionary<SessionId, TaskCompletionSource<Outcome>>()
     let work = Dictionary<SessionId, HashSet<Task>>()
     let closing = obj ()
@@ -227,7 +236,22 @@ type Host(store: Store, config: HostConfig) as this =
     let scheduleLoop id progressed =
         let token = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
         stepTokens.Add(id, token)
-        track id (Task.Run(Func<Task>(fun () -> this.RunLoop(id, token, progressed))))
+
+        // Publishing can call back into the host. Wait for the event without holding the host gate.
+        let previousPublication =
+            match stepPublications.TryGetValue id with
+            | true, published -> published.Task :> Task
+            | _ -> Task.CompletedTask
+
+        track
+            id
+            (Task.Run(
+                Func<Task>(fun () ->
+                    task {
+                        do! previousPublication
+                        do! this.RunLoop(id, token, progressed)
+                    })
+            ))
 
     let wake id =
         lock gate (fun () ->
@@ -1062,14 +1086,33 @@ type Host(store: Store, config: HostConfig) as this =
                     deliver parent (MessageBody.Input(Source.Agent id, [ Part.Text text ]))
                 | _ -> ())
 
+    let releaseIsolatedInput id =
+        match isolatedInputs.TryGetValue id with
+        | true, receipt ->
+            store.DiscardIsolatedInputs(receipt)
+            isolatedInputs.Remove id
+        | _ -> false
+
     let finishStep id (token: CancellationTokenSource) progressed =
+        let published =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
         try
             lock gate (fun () ->
                 stepTokens.Remove id |> ignore
 
+                let released = not (suspended.ContainsKey id) && releaseIsolatedInput id
+                stepPublications.Add(id, published)
+
                 let again =
                     transition (fun current ->
                         let next, again = HostState.loopEnded id current
+
+                        let again =
+                            again
+                            || (released
+                                && not token.IsCancellationRequested
+                                && store.HasQueued(id, requiringStep = true))
 
                         if again && not shutdown.IsCancellationRequested && isOpen id then
                             HostState.wake id next
@@ -1083,7 +1126,13 @@ type Host(store: Store, config: HostConfig) as this =
 
                     if progressed && (session id).parent.IsSome then
                         childFinished id)
+
+            publish (Event.SessionChanged id)
         finally
+            lock gate (fun () ->
+                stepPublications.Remove id |> ignore
+                published.SetResult())
+
             token.Dispose()
 
     let runLoop id (token: CancellationTokenSource) previouslyProgressed =
@@ -1109,7 +1158,12 @@ type Host(store: Store, config: HostConfig) as this =
                                     token.Token.ThrowIfCancellationRequested()
 
                                     if isOpen id then
-                                        let attached = store.AttachQueued id
+                                        let isolated =
+                                            match isolatedInputs.TryGetValue id with
+                                            | true, input -> Some input
+                                            | _ -> None
+
+                                        let attached = store.AttachQueued(id, ?isolated = isolated)
 
                                         if
                                             attached
@@ -1163,15 +1217,13 @@ type Host(store: Store, config: HostConfig) as this =
 
                     transition (fun s -> HostState.interrupt id s, ())
             finally
-                try
-                    finishStep id token progressed
-                finally
-                    publish (Event.SessionChanged id)
+                finishStep id token progressed
         }
 
     let stopClosed id =
         let token, tasks, changed, messages =
             lock gate (fun () ->
+                releaseIsolatedInput id |> ignore
                 updateState (HostState.interrupt id)
 
                 let token =
@@ -1256,6 +1308,32 @@ type Host(store: Store, config: HostConfig) as this =
 
                 stored))
 
+    /// Starts a channel turn once ordinary work has drained.
+    member _.SendIsolated(id, parts: Part list) =
+        lock gate (fun () ->
+            requireOpen id
+            |> Result.mapError IsolatedSendError.Unavailable
+            |> Result.bind (fun _ ->
+                if shutdown.IsCancellationRequested then
+                    Error(IsolatedSendError.Unavailable "The host is stopping.")
+                elif isStepping id || suspended.ContainsKey id then
+                    Error IsolatedSendError.Busy
+                elif store.HasQueued(id, requiringStep = true) then
+                    wake id
+                    Error IsolatedSendError.Busy
+                else
+                    let stored = store.QueueIsolated(id, parts, now ())
+                    isolatedInputs.Add(id, stored.message.id)
+                    updateState (HostState.resetStopBlocks id)
+                    wake id
+                    Ok stored))
+
+    member _.IsolatedInput(id: SessionId) =
+        lock gate (fun () ->
+            match isolatedInputs.TryGetValue id with
+            | true, input -> Some input
+            | _ -> None)
+
     member _.SendContext(id, parts: Part list, ?client: ClientRequest) =
         lock gate (fun () ->
             requireOpen id
@@ -1287,13 +1365,14 @@ type Host(store: Store, config: HostConfig) as this =
                 change current.settings
                 |> Result.bind (fun next ->
                     let directoryChanged = next.directory <> current.settings.directory
+                    let instructionsChanged = directoryChanged || next.tools <> current.settings.tools
 
                     if directoryChanged && suspended.ContainsKey id then
                         Error "Finish the waiting turn before changing the working directory."
                     else
                         store.Bind(id, fun _ -> next)
                         |> Result.map (fun () ->
-                            if directoryChanged then
+                            if instructionsChanged then
                                 instructionSnapshots.Remove id |> ignore))))
 
     member _.Answer(id: TaskId, allow: bool, ?beforeApprove: unit -> Result<unit, string>) =
@@ -1421,7 +1500,11 @@ type Host(store: Store, config: HostConfig) as this =
         lock gate (fun () ->
             match requireOpen id with
             | Error message -> Error message
-            | Ok _ when suspended.ContainsKey id || not (transition (HostState.tryBegin id)) ->
+            | Ok _ when
+                suspended.ContainsKey id
+                || stepPublications.ContainsKey id
+                || not (transition (HostState.tryBegin id))
+                ->
                 Error "The Session is busy; interrupt it or wait before compacting."
             | Ok current ->
                 let token = CancellationTokenSource.CreateLinkedTokenSource shutdown.Token
@@ -1449,10 +1532,7 @@ type Host(store: Store, config: HostConfig) as this =
                                 append id (MessageBody.Notice("Compaction failed: " + failure.Message))
                                 |> ignore
                         finally
-                            try
-                                finishStep id token false
-                            finally
-                                publish (Event.SessionChanged id)
+                            finishStep id token false
                     }
 
                 track id (Task.Run(fun () -> run () :> Task))
@@ -1515,7 +1595,10 @@ type Host(store: Store, config: HostConfig) as this =
         waitForIdle timeout (fun () ->
             lock gate (fun () ->
                 if state.stepping.IsEmpty then
-                    [| for KeyValue(id, turn) in suspended do
+                    [| for published in stepPublications.Values do
+                           yield published.Task :> Task
+
+                       for KeyValue(id, turn) in suspended do
                            let pending =
                                turn.replies
                                |> List.choose (function
