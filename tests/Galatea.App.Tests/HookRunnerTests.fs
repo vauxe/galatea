@@ -85,7 +85,22 @@ let tests =
                     Expect.equal (HookRunner.decide 0 " ") (HookOutcome.Continue None) "blank success"
                     Expect.equal (HookRunner.decide 2 " reason ") (HookOutcome.Block "reason") "block reason"
                     Expect.equal (HookRunner.decide 2 "") (HookOutcome.Block "Blocked by hook.") "default reason"
-                    Expect.equal (HookRunner.decide 3 "error") (HookOutcome.Continue None) "other exits are nonblocking" ]
+                    Expect.equal (HookRunner.decide 3 "error") (HookOutcome.Continue None) "other exits are nonblocking"
+
+                testCase "a pre-cancelled hook chain returns caller cancellation"
+                <| fun () ->
+                    use cancellation = new CancellationTokenSource()
+                    cancellation.Cancel()
+
+                    let runner =
+                        HookRunner.create
+                            { HooksConfiguration.empty with
+                                stop = [ write "exit 0" 5_000 ] }
+
+                    let running =
+                        runner (HookEvent.Stop(session, "/unused", "answer")) cancellation.Token
+
+                    Expect.isTrue running.IsCanceled "caller cancellation is preserved" ]
           testList
               "integration"
               [ integration
@@ -215,6 +230,29 @@ let tests =
                                 false
 
                         Expect.isFalse alive "descendant was stopped"
+                    })
+                integration "caller cancellation interrupts the running hook and stops the hook chain" (fun directory ->
+                    task {
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                        let runner =
+                            HookRunner.create
+                                { HooksConfiguration.empty with
+                                    stop = [ write "touch started; sleep 30" 10_000; write "touch ran-later" 5_000 ] }
+
+                        let running =
+                            runner (HookEvent.Stop(session, directory, "answer")) cancellation.Token
+
+                        while not (File.Exists(Path.Combine(directory, "started"))) do
+                            do! Task.Delay(10, cancellation.Token)
+
+                        cancellation.Cancel()
+
+                        try
+                            let! _ = running
+                            failtest "caller cancellation was lost"
+                        with :? OperationCanceledException ->
+                            Expect.isFalse (File.Exists(Path.Combine(directory, "ran-later"))) "no later hook runs"
                     })
                 integration "POSIX hook capture keeps at most 64 KiB and drains the pipe" (fun directory ->
                     task {

@@ -138,7 +138,7 @@ module internal ResponsesDialect =
               | None -> ()
               "summary", text "auto" ]
 
-        (node
+        node
             [ "model", text model.model
               "stream", boolean true
               "input", input
@@ -151,8 +151,7 @@ module internal ResponsesDialect =
               if not subscription then
                   "tools", array tools
                   "max_output_tokens", number model.configuration.maxOutputTokens
-              "reasoning", node reasoning ])
-            .ToJsonString()
+              "reasoning", node reasoning ]
 
     /// `input_tokens` counts all input tokens, including cached ones.
     let usage root =

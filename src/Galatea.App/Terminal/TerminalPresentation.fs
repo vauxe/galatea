@@ -31,6 +31,8 @@ type internal TerminalPresentation<'Layout>() =
     let mutable generation = 0L
     let mutable baselineVersion = 0L
     let mutable displayed: (int64 * Frame * 'Layout) option = None
+    let first = CellBuffer(0, 0)
+    let second = CellBuffer(0, 0)
     let mutable writing: PresentationWrite<'Layout> option = None
 
     let requireIdle () =
@@ -62,6 +64,17 @@ type internal TerminalPresentation<'Layout>() =
     member _.IsIdle = writing.IsNone
     member _.Displayed = displayed |> Option.map (fun (_, _, layout) -> layout)
     member _.Reset() = generation <- generation + 1L
+
+    member _.NextBuffer(width, height) =
+        requireIdle ()
+
+        let buffer =
+            match displayed with
+            | Some(_, frame, _) when obj.ReferenceEquals(frame.Cells, first) -> second
+            | _ -> first
+
+        buffer.Reset(width, height)
+        buffer
 
     member _.Prepare(options, frame, layout, startedAt) =
         requireIdle ()

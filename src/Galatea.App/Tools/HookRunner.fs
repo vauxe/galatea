@@ -169,7 +169,10 @@ module internal HookRunner =
                 finally
                     launched.release ()
             with
-            | :? OperationCanceledException when deadline.IsCancellationRequested -> return HookOutcome.Continue None
+            | :? OperationCanceledException when
+                deadline.IsCancellationRequested && not cancellation.IsCancellationRequested
+                ->
+                return HookOutcome.Continue None
             | :? IOException
             | :? Win32Exception
             | :? UnauthorizedAccessException
@@ -192,7 +195,7 @@ module internal HookRunner =
 
         let rec runHooks input feedback =
             function
-            | _ when cancellation.IsCancellationRequested -> Task.FromResult(HookOutcome.Continue None)
+            | _ when cancellation.IsCancellationRequested -> Task.FromCanceled<HookOutcome>(cancellation)
             | [] ->
                 feedback
                 |> List.rev

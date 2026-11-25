@@ -398,11 +398,20 @@ module internal BackendProjection =
 
     /// The assistant turn on the chain that issued `callId` before `index`.
     let private issuer (chain: StoredMessage array) index callId =
-        chain[.. index - 1]
-        |> Array.tryFindBack (fun stored ->
+        let mutable i = index - 1
+        let mutable found = None
+
+        while i >= 0 && found.IsNone do
+            let stored = chain[i]
+
             match stored.message.body with
-            | MessageBody.Assistant turn -> turn.calls |> List.exists (fun call -> call.id = callId)
-            | _ -> false)
+            | MessageBody.Assistant turn when turn.calls |> List.exists (fun call -> call.id = callId) ->
+                found <- Some stored
+            | _ -> ()
+
+            i <- i - 1
+
+        found
 
     /// A page of chain messages in `(after, snapshot]`, oldest first, with the tasks they refer to.
     /// A search matches message text and keeps each matching result's issuing turn.
@@ -509,45 +518,23 @@ module internal BackendProjection =
             return built
         }
 
-    /// The stored message a record names, and the call within it when the record is a call key.
-    let private locate (view: SessionView) (record: RecordId) =
-        let messageId, callId =
-            match record.value.Split('/', 2) with
-            | [| assistant; call |] -> assistant, Some call
-            | _ -> record.value, None
-
-        view.chain
-        |> List.tryFind (fun stored -> messageText stored.message.id = messageId)
-        |> Option.map (fun stored -> stored, callId)
-        |> ofOption "Conversation record is unavailable."
-
-    /// The outcome of a call on the chain, from its result or from the task the result started.
-    let private callOutcome (view: SessionView) (assistant: StoredMessage) (callId: string) =
-        view.chain
-        |> List.skipWhile (fun stored -> stored.message.id <> assistant.message.id)
-        |> List.tryPick (fun stored ->
-            match stored.message.body with
-            | MessageBody.Result(reply, TaskReply.Finished outcome) when reply = callId -> Some outcome
-            | MessageBody.Result(reply, TaskReply.Started(task, _)) when reply = callId ->
-                view.tasks
-                |> List.tryPick (fun record ->
-                    match record.state with
-                    | TaskState.Done outcome when record.id = task -> Some outcome
-                    | _ -> None)
-            | _ -> None)
+    let recordKey (record: RecordId) =
+        match record.value.Split('/', 2) with
+        | [| assistant; call |] -> MessageId assistant, Some call
+        | _ -> MessageId record.value, None
 
     /// The full text behind one record field, before any record cap.
-    let fieldText (view: SessionView) (record: RecordId) (field: RecordField) =
+    let fieldText storedRecord callId field =
         result {
-            let! stored, callId = locate view record
+            let! stored, outcome = storedRecord |> ofOption "Conversation record is unavailable."
 
             match field, callId, stored.message.body with
             | RecordField.Arguments, Some callId, MessageBody.Assistant turn ->
                 match turn.calls |> List.tryFind (fun call -> call.id = callId) with
                 | Some call -> return FieldText.Inline call.arguments
                 | None -> return! Error "Conversation record is unavailable."
-            | RecordField.Text, Some callId, MessageBody.Assistant _ ->
-                match callOutcome view stored callId with
+            | RecordField.Text, Some _, MessageBody.Assistant _ ->
+                match outcome with
                 | Some outcome -> return FieldText.Inline(outcomeText outcome)
                 | None -> return! Error "This call has no result yet."
             | RecordField.Reasoning, None, MessageBody.Assistant turn ->
@@ -566,47 +553,73 @@ module internal BackendProjection =
             | _ -> return! Error "This field has no retained text."
         }
 
-    /// A UTF-8 byte range of text that starts and ends on character boundaries.
-    let slice record field (text: string) (offset: int64) (maximum: int) : Result<RecordTextSlice, string> =
+    let validTextRange offset maximum =
+        check (offset >= 0L && maximum >= 1 && maximum <= 16_384) "Record text bounds are invalid."
+
+    let sliceWindow
+        record
+        field
+        offset
+        maximum
+        total
+        (bytes: byte array)
+        start
+        count
+        : Result<RecordTextSlice, string> =
         result {
-            do! check (offset >= 0L && maximum >= 1 && maximum <= 16_384) "Record text bounds are invalid."
-            let bytes = Encoding.UTF8.GetBytes text
-            let total = int64 bytes.Length
-            do! check (offset <= total) "Record text offset exceeds its length."
-            let start = int offset
+            let limit = start + count
 
             let isContinuation index =
-                index < bytes.Length && bytes[index] &&& 0xC0uy = 0x80uy
+                index < limit && bytes[index] &&& 0xC0uy = 0x80uy
 
             do! check (not (isContinuation start)) "Record text offset is not on a character boundary."
-            let mutable ending = min bytes.Length (start + maximum)
+            let mutable ending = start + min count maximum
 
             while ending > start && isContinuation ending do
                 ending <- ending - 1
 
-            if ending = start && start < bytes.Length then
+            if ending = start && count > 0 then
                 // One character wider than the window still makes progress.
                 ending <- start + 1
 
                 while isContinuation ending do
                     ending <- ending + 1
 
+            let next = offset + int64 (ending - start)
+
+            let! text =
+                try
+                    Ok(Utf8.decodeSpan (ReadOnlySpan(bytes, start, ending - start)))
+                with :? DecoderFallbackException ->
+                    Error "Saved content is not valid UTF-8."
+
             return
                 { record = record
                   field = field
                   range_start = offset
-                  range_end = int64 ending
+                  range_end = next
                   total_bytes = total
-                  complete = int64 ending = total
-                  text = Encoding.UTF8.GetString(bytes, start, ending - start) }
+                  complete = next = total
+                  text = text }
+        }
+
+    /// A UTF-8 byte range of text that starts and ends on character boundaries.
+    let slice record field (text: string) (offset: int64) (maximum: int) =
+        result {
+            do! validTextRange offset maximum
+            let bytes = Encoding.UTF8.GetBytes text
+            let total = int64 bytes.Length
+            do! check (offset <= total) "Record text offset exceeds its length."
+            let start = int offset
+            return! sliceWindow record field offset maximum total bytes start (bytes.Length - start)
         }
 
     /// The text of a user input on the active chain, for restoring it to the composer.
-    let inputDraft (view: SessionView) (record: RecordId) =
-        view.chain
-        |> List.tryPick (fun stored ->
+    let inputDraft (storedRecord: (StoredMessage * Outcome option) option) (record: RecordId) =
+        storedRecord
+        |> Option.bind (fun (stored, _) ->
             match stored.message.body with
-            | MessageBody.Input(Source.User, parts) when messageText stored.message.id = record.value ->
+            | MessageBody.Input(Source.User, parts) ->
                 Some
                     { input = record.value
                       text =

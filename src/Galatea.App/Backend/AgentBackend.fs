@@ -362,13 +362,14 @@ module internal AgentRequests =
     let private answer (service: AgentService) id selected question reply =
         result {
             let! session = service.Resolve selected
-            let! view = service.Observe session.id
-            let! task, approval = Answers.decide service.Context view question reply
+
+            let tasks, position = service.Store.ObserveUnfinishedTasks session.id
+            let! task, approval = Answers.decide service.Context tasks question reply
 
             do! service.Answer(task, approval)
 
             service.PublishSession session.id
-            return accepted id session.id question view.historyPosition
+            return accepted id session.id question position
         }
 
     let private rename (service: AgentService) id (request: RenameRequest) =
@@ -398,28 +399,48 @@ module internal AgentRequests =
     let private history (service: AgentService) (request: HistoryRead) =
         result {
             let! session = service.Resolve request.session
-            let! view = service.Observe session.id
-            let folder = service.Store.SessionDirectory session.id
 
             match request.view with
             | HistoryReadView.Conversation query ->
+                let! view = service.Observe session.id
+
                 return!
                     BackendProjection.page service.Context (service.FileLength session.id) view query
                     |> Result.map HistoryReply.Conversation
             | HistoryReadView.RecordText(record, field, range) ->
-                let! source = BackendProjection.fieldText view record field
+                let message, call = BackendProjection.recordKey record
+                let resultCall = if field = RecordField.Text then call else None
+                let stored = service.Store.ReadRecord(session.id, message, ?callId = resultCall)
+                let! source = BackendProjection.fieldText stored call field
 
-                let! full =
+                let slice =
                     match source with
-                    | FieldText.Inline value -> Ok value
+                    | FieldText.Inline value ->
+                        BackendProjection.slice record field value range.offset range.maximumBytes
                     | FieldText.Stored(FileRef reference) ->
-                        BackendFiles.resolve folder reference |> Result.bind BackendFiles.readText
+                        result {
+                            do! BackendProjection.validTextRange range.offset range.maximumBytes
+                            let! path = BackendFiles.resolve (service.Store.SessionDirectory session.id) reference
 
-                return!
-                    BackendProjection.slice record field full range.offset range.maximumBytes
-                    |> Result.map HistoryReply.RecordText
+                            // Keep enough lookahead to detect a boundary or finish one wide scalar.
+                            let! total, bytes = BackendFiles.readWindow range.offset (range.maximumBytes + 4) path
+
+                            return!
+                                BackendProjection.sliceWindow
+                                    record
+                                    field
+                                    range.offset
+                                    range.maximumBytes
+                                    total
+                                    bytes
+                                    0
+                                    bytes.Length
+                        }
+
+                return! Result.map HistoryReply.RecordText slice
             | HistoryReadView.InputDraft record ->
-                return! BackendProjection.inputDraft view record |> Result.map HistoryReply.InputDraft
+                let stored = service.Store.ReadRecord(session.id, MessageId record.value)
+                return! BackendProjection.inputDraft stored record |> Result.map HistoryReply.InputDraft
         }
 
     let private handleSync (service: AgentService) request (cancellation: CancellationToken) =
@@ -453,26 +474,7 @@ module internal AgentRequests =
             | Request.HostStatus id ->
                 let! status = service.HostStatus cancellation
                 return Notification.HostStatus(id, status)
-            | Request.DeleteSession(id, target, force) ->
-                match service.DeleteSession(target, force) with
-                | Ok(session, count) -> return Notification.Deleted(id, text session, count)
-                | Error refusal ->
-                    let code, detail =
-                        match refusal with
-                        | DeleteSessionError.NotFound -> ProblemCode.NotFound, "Session is unavailable."
-                        | DeleteSessionError.ActiveSubtree ->
-                            ProblemCode.ActiveSubtree,
-                            "The Session or a descendant is still open or active. Stop it first or pass --force."
-                        | DeleteSessionError.Stopping ->
-                            ProblemCode.Unavailable,
-                            "The Session is still stopping. Retry deletion once its work exits."
-
-                    return
-                        Notification.Problem
-                            { id = Some id
-                              session = None
-                              code = code
-                              text = detail }
+            | Request.DeleteSession _ -> return invalidOp "Delete requests use the asynchronous handler."
             | Request.ReadHistory(id, request) ->
                 return!
                     history service request
@@ -494,10 +496,41 @@ module internal AgentRequests =
             | Request.QuitAgent id -> return Notification.Quitting id
         }
 
+    let private deleteSession (service: AgentService) id target force cancellation =
+        task {
+            (cancellation: CancellationToken).ThrowIfCancellationRequested()
+
+            match! service.DeleteSession(target, force) with
+            | Ok(session, count) -> return Ok(Notification.Deleted(id, text session, count))
+            | Error refusal ->
+                let code, detail =
+                    match refusal with
+                    | DeleteSessionError.NotFound -> ProblemCode.NotFound, "Session is unavailable."
+                    | DeleteSessionError.ActiveSubtree ->
+                        ProblemCode.ActiveSubtree,
+                        "The Session or a descendant is still open or active. Stop it first or pass --force."
+                    | DeleteSessionError.Stopping ->
+                        ProblemCode.Unavailable, "The Session is still stopping. Retry deletion once its work exits."
+
+                return
+                    Ok(
+                        Notification.Problem
+                            { id = Some id
+                              session = None
+                              code = code
+                              text = detail }
+                    )
+        }
+
     /// Storage and filesystem work stays off the client loop.
     let handle service request (cancellation: CancellationToken) =
         match request with
         | Request.QuitAgent _ -> Task.FromResult(handleSync service request cancellation)
+        | Request.DeleteSession(id, target, force) ->
+            Task.Run<Result<Notification, string>>(
+                (fun () -> deleteSession service id target force cancellation),
+                cancellation
+            )
         | _ -> Task.Run((fun () -> handleSync service request cancellation), cancellation)
 
     /// Waits until the host is idle, then reports accepted work that still needs the user.
@@ -520,7 +553,9 @@ module internal AgentRequests =
                 |> Set.ofList
 
             return
-                service.Store.Sessions()
+                service.Store.OpenRootSessions()
+                |> List.filter (fun session -> roots.Contains session.id)
+                |> List.collect (fun session -> session :: service.Store.Descendants session.id)
                 |> List.map (fun session -> session, service.State session.id)
                 |> Completion.check roots
         }
@@ -529,9 +564,7 @@ module internal AgentRequests =
         [ Notification.Host
               { instance = service.Context.instance
                 mode = mode }
-          yield!
-              service.Snapshots(includeClosed = false)
-              |> List.map (fun row -> Notification.Session row.snapshot)
+          yield! service.OpenSessionSnapshots()
           for index, notice in List.indexed service.Notices do
               if not (String.IsNullOrWhiteSpace notice) then
                   Notification.StartupNotice(service.Context.instance, index, notice) ]

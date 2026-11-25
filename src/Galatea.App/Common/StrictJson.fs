@@ -1,10 +1,12 @@
 namespace Galatea.App.Common
 
 open System
+open System.Buffers.Text
 open System.Collections
 open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Reflection
+open System.Runtime.InteropServices
 open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
@@ -173,13 +175,68 @@ module StrictJson =
 
         required.ToArray(), byName
 
+    let private codeUnit (raw: ReadOnlySpan<byte>) start =
+        let mutable code = 0us
+        let mutable consumed = 0
+        Utf8Parser.TryParse(raw.Slice(start, 4), &code, &consumed, 'X') |> ignore
+        char code
+
+    // JsonDocument verifies escape syntax, but GetString fails on an unpaired surrogate escape.
+    let private pairedEscapes (raw: ReadOnlySpan<byte>) =
+        let finish = raw.Length - 1
+        let mutable offset = 1
+        let mutable valid = true
+
+        while valid && offset < finish do
+            let slash = raw.Slice(offset, finish - offset).IndexOf(0x5Cuy)
+
+            if slash < 0 then
+                offset <- finish
+            else
+                offset <- offset + slash + 2
+
+                if raw[offset - 1] = byte 'u' then
+                    let code = codeUnit raw offset
+                    offset <- offset + 4
+
+                    if Char.IsHighSurrogate code then
+                        valid <-
+                            offset + 6 <= finish
+                            && raw[offset] = 0x5Cuy
+                            && raw[offset + 1] = byte 'u'
+                            && Char.IsLowSurrogate(codeUnit raw (offset + 2))
+
+                        offset <- offset + 6
+                    else
+                        valid <- not (Char.IsLowSurrogate code)
+
+        valid
+
     /// The text of a string element. Text with an unpaired surrogate escape is not valid text.
     let text (element: JsonElement) =
         if element.ValueKind = JsonValueKind.String then
-            try
-                JsonSerializer.Deserialize<string>(element, options) |> Option.ofObj
-            with :? JsonException ->
+            let raw = JsonMarshal.GetRawUtf8Value(element)
+
+            if Unicode.Utf8.IsValid raw && pairedEscapes raw then
+                Some(element.GetString() |> nonNull)
+            else
                 None
+        else
+            None
+
+    let internal trySingle (element: JsonElement) =
+        if element.ValueKind = JsonValueKind.Number then
+            match element.TryGetSingle() with
+            | true, value -> Some value
+            | false, _ -> None
+        else
+            None
+
+    let internal tryInt32 (element: JsonElement) =
+        if element.ValueKind = JsonValueKind.Number then
+            match element.TryGetInt32() with
+            | true, value -> Some value
+            | false, _ -> None
         else
             None
 
@@ -286,15 +343,18 @@ module StrictJson =
         with :? JsonException ->
             Error "$ is not valid JSON"
 
+    let private deserializeElement<'T> (raw: string) : 'T =
+        match JsonSerializer.Deserialize<'T>(raw, strictElementOptions) with
+        | null -> invalidOp "Expected a JSON element, including for JSON null."
+        | value -> value
+
     /// Parse external JSON with unique members and valid UTF-16 names.
     let internal parseElement (kind: string) (raw: string | null) : Result<JsonElement, string> =
         match Option.ofObj raw with
         | None -> Error(kind + " must be valid JSON")
         | Some raw ->
             try
-                JsonSerializer.Deserialize(raw, typeof<JsonElement>, strictElementOptions)
-                |> unbox<JsonElement>
-                |> Ok
+                Ok(deserializeElement<JsonElement> raw)
             with :? JsonException ->
                 Error(kind + " must be valid JSON")
 

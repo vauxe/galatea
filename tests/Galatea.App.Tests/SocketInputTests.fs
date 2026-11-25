@@ -9,6 +9,7 @@ open System.Threading.Tasks
 open Microsoft.Data.Sqlite
 open Expecto
 open Galatea.Protocol
+open Galatea.Agent
 open Galatea.Tui
 open Galatea.App.Backend
 open Galatea.App.Common
@@ -142,6 +143,140 @@ let tests =
                                   refused <- true
 
                       Expect.isTrue refused "overflow receives a problem before closure"
+                  }))
+          testCaseTask "a Rename during connect follows the initial snapshot exactly once" (fun () ->
+              withDirectory "socket-snapshot-" (fun directory ->
+                  task {
+                      use _claim = BackendDiscovery.claimSupervisor directory |> ok
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                      use transport = SocketInput.create directory 1 ignore
+                      use release = new ManualResetEventSlim(false)
+                      use store = Store.Open(Config.storeDirectory directory)
+                      let configuration = ClientSettings.State(directory, Config.parse "{}" |> ok)
+
+                      let settings: Settings =
+                          { providerProfile = None
+                            instructions = None
+                            model = "fake"
+                            effort = None
+                            directory = directory
+                            tools = Set.empty
+                            mode = PermissionMode.Ask }
+
+                      let session =
+                          store.CreateSession(settings, None, Some "before", DateTimeOffset.UtcNow) |> ok
+
+                      let id = BackendProjection.sessionText session.id
+
+                      let services: Services =
+                          { model = fun _ -> failtest "Rename never invokes the model."
+                            tools = []
+                            childTools = []
+                            writableChildTools = []
+                            stop = fun _ _ _ -> Task.FromResult(Ok())
+                            onSessionCleared = ignore
+                            notices = []
+                            close = fun () -> Task.CompletedTask }
+
+                      use service =
+                          new AgentService(directory, configuration, store, transport, services, ignore)
+
+                      let scanning =
+                          TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let handler =
+                          handlers transport.Instance (ClientHandlers.respond (AgentRequests.handle service))
+
+                      let server =
+                          transport.Run(
+                              { handler with
+                                  snapshots =
+                                      fun () ->
+                                          scanning.SetResult(Monitor.IsEntered transport.PublicationGate)
+                                          release.Wait stop.Token
+                                          AgentRequests.snapshots service transport.Mode () },
+                              stop.Token
+                          )
+
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      use! stream = connectSocket (sharedSocketPath directory) stop.Token
+                                      let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
+
+                                      let! atomic = scanning.Task.WaitAsync stop.Token
+                                      Expect.isTrue atomic "snapshot acquisition shares the publication lock"
+
+                                      let renaming =
+                                          handler.request
+                                              (Request.Rename("rename", { session_id = id; title = "after" }))
+                                              stop.Token
+
+                                      try
+                                          do!
+                                              eventually
+                                                  5.
+                                                  "Rename commits while connect holds the publication lock"
+                                                  (fun () ->
+                                                      store.Session session.id |> Option.bind _.title = Some "after")
+                                      finally
+                                          release.Set()
+
+                                      let! renamed = renaming.WaitAsync stop.Token
+                                      Expect.equal renamed (Notification.Renamed("rename", id)) "Rename completed"
+
+                                      let read () =
+                                          task {
+                                              let! line = receive reader stop.Token
+                                              return ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes line |> ok
+                                          }
+
+                                      let! host = read ()
+                                      Expect.equal host (greeting transport.Instance) "host greeting is first"
+
+                                      let title () =
+                                          task {
+                                              match! read () with
+                                              | Notification.Session snapshot when snapshot.session = id ->
+                                                  return snapshot.title
+                                              | notification ->
+                                                  return failtestf "Expected Session snapshot, got %A" notification
+                                          }
+
+                                      let! initial = title ()
+                                      let! notice = read ()
+
+                                      Expect.equal
+                                          notice
+                                          (Notification.StartupNotice(
+                                              transport.Instance,
+                                              0,
+                                              List.exactlyOne service.Notices
+                                          ))
+                                          "the startup notice belongs to the initial handshake"
+
+                                      let! live = title ()
+
+                                      Expect.equal
+                                          initial
+                                          (Some "before")
+                                          "snapshot precedes the concurrent publication"
+
+                                      Expect.equal live (Some "after") "the live Rename follows the snapshot"
+
+                                      let marker = Notification.StartupNotice(transport.Instance, 1, "after Rename")
+                                      transport.Publish marker
+                                      let! next = read ()
+                                      Expect.equal next marker "no stale or duplicate snapshots follow"
+                                  })
+                              (fun () ->
+                                  task {
+                                      release.Set()
+                                      stop.Cancel()
+                                      let! result = server
+                                      Expect.isOk result "the server shuts down"
+                                  })
                   }))
           testCaseTask "snapshots precede live publications and excess connections are closed" (fun () ->
               withDirectory "socket-limit-" (fun directory ->

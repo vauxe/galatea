@@ -65,6 +65,10 @@ let private noFiles (_: SessionId) (_: FileRef) : byte array = failwith "no file
 
 let private parse (value: string) = JsonNode.Parse value |> nonNull
 
+let private parseRendered (value: JsonObject) =
+    JsonNode.Parse(ReadOnlySpan(JsonSerializer.SerializeToUtf8Bytes value))
+    |> nonNull
+
 /// The node at a dotted path; numeric segments index arrays.
 let private at (path: string) (value: JsonNode) : JsonNode | null =
     let start: JsonNode | null = value
@@ -162,7 +166,7 @@ let private renderingTests =
                                             arguments = "{\"value\":2}" } ] }
                             MessageBody.Result("a", TaskReply.Started(TaskId "t9", FileRef "tasks/t9.out"))
                             MessageBody.Result("b", TaskReply.Finished(Outcome.Failed "boom")) ])
-                  |> parse
+                  |> parseRendered
 
               let input = (nonNull body["input"]).AsArray()
               Expect.equal (str (at "0.role" input)) "developer" "instructions are a developer item"
@@ -196,7 +200,7 @@ let private renderingTests =
 
               let body =
                   ResponsesDialect.render model noImages (request "other-model" [ user "hi" ])
-                  |> parse
+                  |> parseRendered
 
               Expect.equal (str (at "model" body)) "other-model" "settings model"
               Expect.equal (str (at "reasoning.effort" body)) "high" "settings effort"
@@ -220,7 +224,7 @@ let private renderingTests =
                       model
                       noImages
                       (request "fixture-model" [ user "hi"; MessageBody.Assistant turn ])
-                  |> parse
+                  |> parseRendered
 
               let input = (nonNull body["input"]).AsArray()
               Expect.equal (str (at "0.type" input)) "additional_tools" "tools are a developer input item"
@@ -237,7 +241,7 @@ let private renderingTests =
 
               let same =
                   ResponsesDialect.render model noImages (continuation "fixture-model" turn)
-                  |> parse
+                  |> parseRendered
 
               let sameInput = (nonNull same["input"]).AsArray()
               Expect.equal (str (at "2.type" sameInput)) "reasoning" "reasoning replays"
@@ -249,7 +253,7 @@ let private renderingTests =
 
               let changed =
                   ResponsesDialect.render other noImages (continuation "other-model" turn)
-                  |> parse
+                  |> parseRendered
 
               let changedInput = (nonNull changed["input"]).AsArray()
 
@@ -269,7 +273,7 @@ let private renderingTests =
 
               let otherKind =
                   ResponsesDialect.render subscription noImages (continuation "fixture-model" turn)
-                  |> parse
+                  |> parseRendered
 
               Expect.isFalse
                   ((nonNull otherKind["input"]).AsArray()
@@ -286,7 +290,7 @@ let private renderingTests =
 
               let render tools =
                   MessagesDialect.render model noImages { baseRequest with tools = tools }
-                  |> parse
+                  |> parseRendered
 
               Expect.isNull (at "tools" (render [])) "no tools or breakpoint for an empty declaration"
 
@@ -313,7 +317,7 @@ let private renderingTests =
                         MessageBody.Result("call_1", TaskReply.Finished(Outcome.Denied "not allowed"))
                         MessageBody.Input(Source.Task(TaskId "t2"), [ Part.Text "finished" ]) ]
 
-              let body = MessagesDialect.render model noImages continued |> parse
+              let body = MessagesDialect.render model noImages continued |> parseRendered
               let messages = (nonNull body["messages"]).AsArray()
               Expect.equal messages.Count 3 "user, assistant, user"
               let assistant = (nonNull (at "1.content" messages)).AsArray()
@@ -328,7 +332,7 @@ let private renderingTests =
               Expect.isNotNull (at "system.0.cache_control" body) "system is a cache breakpoint"
 
               let other = resolved ProviderKind.Anthropic "other-model"
-              let changed = MessagesDialect.render other noImages continued |> parse
+              let changed = MessagesDialect.render other noImages continued |> parseRendered
               let neutral = (nonNull (at "messages.1.content" changed)).AsArray()
               Expect.equal (str (at "0.type" neutral)) "text" "another model receives no thinking"
               Expect.equal (str (at "1.type" neutral)) "tool_use" "neutral call"
@@ -358,7 +362,7 @@ let private renderingTests =
                           Context.trimForCompaction original.messages
                           |> Option.defaultWith (fun () -> failtest "Expected a shorter compaction request.") }
 
-              let rendered = MessagesDialect.render model noImages trimmed |> parse
+              let rendered = MessagesDialect.render model noImages trimmed |> parseRendered
               Expect.equal (str (at "messages.0.role" rendered)) "user" "the Messages API receives a user first"
               Expect.equal (str (at "messages.1.role" rendered)) "assistant" "the retained turn follows"
 
@@ -388,7 +392,7 @@ let private renderingTests =
                                   effort = effort } }
 
                   let model = RequestModel.resolve config request.settings
-                  let body = ChatDialect.render model noImages request |> parse
+                  let body = ChatDialect.render model noImages request |> parseRendered
 
                   Expect.equal (at "reasoning_effort" body |> Option.ofObj |> Option.map str) effort "Session effort"
                   Expect.isNull (at "thinking" body) "no vendor-specific toggle"
@@ -400,7 +404,8 @@ let private renderingTests =
               let turn = (ChatDialect.decode model (element chatTurn) |> decoded)
 
               let body =
-                  ChatDialect.render model noImages (continuation "fixture-model" turn) |> parse
+                  ChatDialect.render model noImages (continuation "fixture-model" turn)
+                  |> parseRendered
 
               let messages = (nonNull body["messages"]).AsArray()
               Expect.equal (str (at "0.role" messages)) "system" "system instructions"
@@ -412,7 +417,8 @@ let private renderingTests =
               let other = resolved ProviderKind.OpenAiCompat "other-model"
 
               let changed =
-                  ChatDialect.render other noImages (continuation "other-model" turn) |> parse
+                  ChatDialect.render other noImages (continuation "other-model" turn)
+                  |> parseRendered
 
               Expect.isNull (at "messages.2.reasoning_content" changed) "another model receives no native reasoning"
 
@@ -422,7 +428,8 @@ let private renderingTests =
 
               for turn in [ empty; { turn with native = None } ] do
                   let body =
-                      ChatDialect.render model noImages (continuation "fixture-model" turn) |> parse
+                      ChatDialect.render model noImages (continuation "fixture-model" turn)
+                      |> parseRendered
 
                   Expect.isNull (at "messages.2.reasoning_content" body) "absent and empty native reasoning are omitted"
 
@@ -454,7 +461,8 @@ let private renderingTests =
                         MessageBody.Input(Source.User, [ Part.Image(FileRef "missing.bmp", "image/bmp") ]) ]
 
               let body =
-                  ChatDialect.render model (ImageFiles.load files model images) images |> parse
+                  ChatDialect.render model (ImageFiles.load files model images) images
+                  |> parseRendered
 
               let messages = (nonNull body["messages"]).AsArray()
               Expect.equal requested [ session, "img.png" ] "the image is read from its Session"
@@ -623,7 +631,7 @@ let private decodingTests =
               let history =
                   request "fixture-model" [ user "question"; MessageBody.Assistant turn ]
 
-              let body = ChatDialect.render model noImages history |> parse
+              let body = ChatDialect.render model noImages history |> parseRendered
               Expect.equal (str (at "messages.2.reasoning_content" body)) "first thought" "same model replay"
 
           testCase "Chat stream settles repeated ids and names without concatenation and tolerates missing indexes"
@@ -963,7 +971,7 @@ let private propertyTests =
                               model
                               noImages
                               (request "fixture-model" [ MessageBody.Assistant turn ])
-                          |> parse
+                          |> parseRendered
                           |> at "input"
                           |> nonNull
                           |> _.AsArray()

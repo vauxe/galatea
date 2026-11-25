@@ -4,17 +4,21 @@ module internal UiDefaults =
     let rec private currentEditor key (element: Element) =
         match element.Node with
         | Edit spec when element.Key = key -> Some spec
-        | _ ->
-            match element.Node with
-            | Stack(_, children)
-            | Flow children -> children |> List.tryPick (currentEditor key)
-            | Layers layers -> layers |> List.tryPick (fun layer -> currentEditor key layer.Content)
-            | Padded(_, _, _, _, child)
-            | Bordered(_, child)
-            | Painted(_, child)
-            | Scroll child
-            | Placed(_, _, child) -> currentEditor key child
-            | _ -> None
+        | Stack(_, children)
+        | Flow children -> children |> List.tryPick (currentEditor key)
+        | Layers layers -> layers |> List.tryPick (fun layer -> currentEditor key layer.Content)
+        | Padded(_, _, _, _, child)
+        | Bordered(_, child)
+        | Painted(_, child)
+        | FrostedScrim(_, _, child)
+        | Scroll child
+        | Placed(_, _, child) -> currentEditor key child
+        | Empty
+        | Label _
+        | Canvas _
+        | Button _
+        | ListBox _
+        | Edit _ -> None
 
     /// A control's own input handling, before element configuration.
     let bind

@@ -98,6 +98,23 @@ type internal AvatarView
         then
             coordinator.Wake()
 
+    let reactToHit worldY gaze =
+        let now = clock.Time
+        noteActivity now
+        clickGaze <- Some gaze
+
+        animation <-
+            { animation with
+                Action =
+                    if worldY > renderer.ModelHeight * 0.8f then
+                        Galatea.Avatar.Action.Nod
+                    else
+                        Galatea.Avatar.Action.Wave
+                ActionStart = now }
+
+        publishScene ()
+        invalidate ()
+
     member _.Start() = coordinator.Start()
     member _.Options = options
 
@@ -361,29 +378,13 @@ type internal AvatarView
                 Some(fun args ->
                     hit args
                     |> Option.iter (fun worldY ->
-                        let face = worldY > renderer.ModelHeight * 0.8f
-                        let now = clock.Time
-                        noteActivity now
-
-                        clickGaze <-
-                            Some(
-                                Vector2(
-                                    float32 args.LocalColumn / float32 width * 2.f - 1.f,
-                                    1.f - float32 args.LocalRow / float32 height * 2.f
-                                )
+                        let gaze =
+                            Vector2(
+                                float32 args.LocalColumn / float32 width * 2.f - 1.f,
+                                1.f - float32 args.LocalRow / float32 height * 2.f
                             )
 
-                        animation <-
-                            { animation with
-                                Action =
-                                    if face then
-                                        Galatea.Avatar.Action.Nod
-                                    else
-                                        Galatea.Avatar.Action.Wave
-                                ActionStart = now }
-
-                        publishScene ()
-                        invalidate ()))
+                        reactToHit worldY gaze))
 
             let drag forcePan (start: MouseArgs) =
                 let panning = forcePan || start.Modifiers.HasFlag Modifiers.Shift

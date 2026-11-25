@@ -236,6 +236,20 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
         if visible.Contains(x, y) && (cell.Width < 2 || x + 1 < visible.Right) then
             buffer.Write(x, y, cell.Text, cell.Style, visible.Right, visible.X) |> ignore
 
+    member internal _.PlaceCell(column, row, cell: Cell) =
+        let x, y = bounds.X + column, bounds.Y + row
+
+        if
+            cell.Width > 0
+            && visible.X < visible.Right
+            && y >= visible.Y
+            && y < visible.Bottom
+        then
+            if x >= visible.X && x + cell.Width <= visible.Right then
+                buffer.PlaceCell(x, y, cell)
+            elif x < visible.Right && x + cell.Width > visible.X then
+                buffer.PlaceCell(max x visible.X, y, Cell.space cell.Style)
+
     /// Draw a validated glyph; replace a clipped wide half with a space.
     member _.WriteGlyph(column: int, row: int, glyph: PreparedGlyph, style: Style) =
         let x, y = bounds.X + column, bounds.Y + row
@@ -374,6 +388,7 @@ type Element =
         Width: Size
         Height: Size
         Configure: (Bindings -> unit) list
+        PrepareCanvas: (Rect -> (Painter -> unit) * (Bindings -> unit)) option
     }
 
 and Layer =
@@ -426,7 +441,8 @@ module Ui =
           SkipVerticalNavigation = false
           Width = Size.Fill 1
           Height = Size.Content
-          Configure = [] }
+          Configure = []
+          PrepareCanvas = None }
 
     let empty = element Empty
 
@@ -556,3 +572,8 @@ module Ui =
     let bind configure (element: Element) =
         { element with
             Configure = element.Configure @ [ configure ] }
+
+
+    let internal prepareCanvas prepare (element: Element) =
+        { element with
+            PrepareCanvas = Some prepare }

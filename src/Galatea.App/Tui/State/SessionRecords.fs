@@ -145,18 +145,21 @@ module SessionRecords =
                 (records.messages, messages)
                 ||> List.fold (fun known message ->
                     match known.TryFind message.id with
-                    | Some previous when not previous.queued && message.queued -> known
+                    | Some previous when (not previous.queued && message.queued) || previous = message -> known
                     | _ -> known.Add(message.id, message))
 
-            let view = lazy (timeline updated)
+            if obj.ReferenceEquals(updated, records.messages) then
+                records
+            else
+                let view = lazy (timeline updated)
 
-            { records with
-                messages = updated
-                timeline = view
-                issuingTurns = lazy (let _, _, chain = view.Value in issuingTurns chain)
-                position =
-                    (records.position, messages)
-                    ||> List.fold (fun latest message -> max latest message.sequence) }
+                { records with
+                    messages = updated
+                    timeline = view
+                    issuingTurns = lazy (let _, _, chain = view.Value in issuingTurns chain)
+                    position =
+                        (records.position, messages)
+                        ||> List.fold (fun latest message -> max latest message.sequence) }
 
     /// A task's states only advance; a history page read before a live update cannot move it back.
     let private progress =
@@ -185,8 +188,10 @@ module SessionRecords =
             tasks = known
             liveTasks = live }
 
-    let items (records: SessionRecords) =
-        RecordProjection.items (chain records) (records.tasks |> Map.values |> List.ofSeq)
+    let itemsMatching includeRecord (records: SessionRecords) =
+        RecordProjection.itemsMatching includeRecord (chain records) (records.tasks |> Map.values |> List.ofSeq)
+
+    let items records = itemsMatching (fun _ -> true) records
 
     let call (records: SessionRecords) (task: TaskSnapshot) =
         let byCall, byTask = records.issuingTurns.Value

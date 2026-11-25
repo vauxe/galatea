@@ -31,14 +31,14 @@ type ShellResult =
 
 [<RequireQualifiedAccess>]
 type private ShellCaptureUpdate =
-    | Output of stderr: bool * text: string
+    | Output
     | Tick
 
 /// Each pipe owns its decoder. One consumer owns combined previews.
 module private ShellCapture =
     let read
-        isError
         (stream: Stream)
+        captureGate
         (capture: TerminalOutputCapture)
         (writer: ChannelWriter<ShellCaptureUpdate>)
         cancellation
@@ -53,11 +53,11 @@ module private ShellCapture =
                 if count = 0 then
                     finished <- true
                 elif not capture.Truncated then
-                    capture.Feed(ReadOnlyMemory(buffer, 0, count))
-                    do! writer.WriteAsync(ShellCaptureUpdate.Output(isError, capture.Text), cancellation)
+                    lock captureGate (fun () -> capture.Feed(ReadOnlyMemory(buffer, 0, count)))
+                    do! writer.WriteAsync(ShellCaptureUpdate.Output, cancellation)
 
-            let text = capture.Complete()
-            do! writer.WriteAsync(ShellCaptureUpdate.Output(isError, text), cancellation)
+            lock captureGate (fun () -> capture.Complete() |> ignore)
+            do! writer.WriteAsync(ShellCaptureUpdate.Output, cancellation)
         }
 
     let clock (writer: ChannelWriter<ShellCaptureUpdate>) cancellation =
@@ -78,10 +78,8 @@ module private ShellCapture =
             | :? ChannelClosedException -> ()
         }
 
-    let collect (reader: ChannelReader<ShellCaptureUpdate>) onOutput cancellation =
+    let collect (reader: ChannelReader<ShellCaptureUpdate>) snapshot onOutput cancellation =
         task {
-            let mutable stdout = ""
-            let mutable stderr = ""
             let mutable dirty = false
             let mutable lastPreview = ""
 
@@ -89,7 +87,7 @@ module private ShellCapture =
                 task {
                     if force || dirty then
                         dirty <- false
-                        let text = ShellOutput.format stdout stderr
+                        let text = snapshot ()
 
                         if text <> lastPreview then
                             lastPreview <- text
@@ -108,9 +106,7 @@ module private ShellCapture =
 
                         while reader.TryRead(&update) do
                             match update with
-                            | ShellCaptureUpdate.Output(isError, text) ->
-                                if isError then stderr <- text else stdout <- text
-                                dirty <- true
+                            | ShellCaptureUpdate.Output -> dirty <- true
                             | ShellCaptureUpdate.Tick -> do! publish false
             with :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 ()
@@ -158,11 +154,18 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                     options.FullMode <- BoundedChannelFullMode.Wait
                     let updates = Channel.CreateBounded<ShellCaptureUpdate> options
 
+                    let stdoutGate, stderrGate = obj (), obj ()
+
+                    let snapshot () =
+                        ShellOutput.format
+                            (lock stdoutGate (fun () -> stdout.Text))
+                            (lock stderrGate (fun () -> stderr.Text))
+
                     let outReading =
-                        ShellCapture.read false child.StandardOutput stdout updates.Writer io.Token
+                        ShellCapture.read child.StandardOutput stdoutGate stdout updates.Writer io.Token
 
                     let errReading =
-                        ShellCapture.read true child.StandardError stderr updates.Writer io.Token
+                        ShellCapture.read child.StandardError stderrGate stderr updates.Writer io.Token
 
                     let reading = Task.WhenAll(outReading :> Task, errReading :> Task)
 
@@ -180,7 +183,7 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                     )
                     |> ignore
 
-                    let preview = ShellCapture.collect updates.Reader onOutput io.Token
+                    let preview = ShellCapture.collect updates.Reader snapshot onOutput io.Token
                     let ticking = ShellCapture.clock updates.Writer io.Token
                     let exiting = child.WaitForExitAsync CancellationToken.None
 

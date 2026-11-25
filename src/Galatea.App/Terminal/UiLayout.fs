@@ -367,42 +367,70 @@ module internal UiLayout =
     let wrapLine (line: Span list) (columns: int) =
         let columns = max 1 columns
         let rows = List<Span list>()
-        let current = List<struct (string * Style * int)>()
+        let current = List<struct (int * int * Style * int)>()
         let mutable used = 0
+        let source = line |> List.map _.Text |> String.concat ""
 
-        let isOpening (text: string) =
-            text.Length > 0 && "（［｛「『【〈《〔｟“‘([{".Contains text[0]
+        let isOpening start =
+            "（［｛「『【〈《〔｟“‘([{".Contains source[start]
 
-        let isClosing (text: string) =
-            text.Length > 0 && "，。、；：？！）］｝」』】〉》〕｠”’)]},.;:!?".Contains text[0]
+        let isClosing start =
+            "，。、；：？！）］｝」』】〉》〕｠”’)]},.;:!?".Contains source[start]
 
         let finish () =
             let spans = List<Span>()
 
-            for struct (text, style, _) in current do
-                match spans.Count with
-                | count when count > 0 && spans[count - 1].Style = style ->
-                    spans[count - 1] <-
-                        { spans[count - 1] with
-                            Text = spans[count - 1].Text + text }
-                | _ -> spans.Add { Text = text; Style = style }
+            let mutable index = 0
+
+            while index < current.Count do
+                let struct (start, finish, style, _) = current[index]
+                let mutable ending = finish
+                let mutable segment = start
+                let mutable pieces = ValueNone
+                index <- index + 1
+
+                while index < current.Count
+                      && (let struct (_, _, next, _) = current[index] in next = style) do
+                    let struct (nextStart, finish, _, _) = current[index]
+
+                    if nextStart <> ending then
+                        let builder =
+                            match pieces with
+                            | ValueSome builder -> builder
+                            | ValueNone ->
+                                let builder = Text.StringBuilder()
+                                pieces <- ValueSome builder
+                                builder
+
+                        builder.Append(source, segment, ending - segment) |> ignore
+                        segment <- nextStart
+
+                    ending <- finish
+                    index <- index + 1
+
+                let text =
+                    match pieces with
+                    | ValueSome builder -> builder.Append(source, segment, ending - segment).ToString()
+                    | ValueNone -> source.Substring(start, ending - start)
+
+                spans.Add { Text = text; Style = style }
 
             rows.Add(List.ofSeq spans)
             current.Clear()
             used <- 0
 
-        let add (struct (_, _, width) as cluster) =
+        let add (struct (_, _, _, width) as cluster) =
             current.Add cluster
             used <- used + width
 
-        let place (struct (text, _, width) as cluster) =
+        let place (struct (start, _, _, width) as cluster) =
             if used + width > columns && current.Count > 0 then
-                let struct (lastText, _, lastWidth) = current[current.Count - 1]
+                let struct (lastStart, _, _, lastWidth) = current[current.Count - 1]
 
                 if
                     current.Count > 1
                     && lastWidth + width <= columns
-                    && (isOpening lastText || isClosing text)
+                    && (isOpening lastStart || isClosing start)
                 then
                     let last = current[current.Count - 1]
                     current.RemoveAt(current.Count - 1)
@@ -416,7 +444,6 @@ module internal UiLayout =
 
         // Cluster the full source before applying span styles: a style boundary
         // may fall inside a joined or combining sequence.
-        let source = line |> List.map _.Text |> String.concat ""
         let mutable endOffset = 0
 
         let styleRanges =
@@ -430,7 +457,7 @@ module internal UiLayout =
 
         // Split at whole graphemes, including spaces followed by combining marks.
         let pieces =
-            [ let group = List<struct (string * Style * int)>()
+            [ let group = List<struct (int * int * Style * int)>()
               let mutable spaces = false
               let mutable groupStyle = Style.Default
               let mutable range = 0
@@ -440,14 +467,13 @@ module internal UiLayout =
                       range <- range + 1
 
                   let struct (_, style) = styleRanges[range]
-                  let text = source.Substring(start, length)
-                  let isSpace = text = " "
+                  let isSpace = length = 1 && source[start] = ' '
 
                   if group.Count > 0 && (isSpace <> spaces || style <> groupStyle) then
                       yield List.ofSeq group, spaces
                       group.Clear()
 
-                  group.Add(struct (text, style, TextWidth.cluster source start length))
+                  group.Add(struct (start, start + length, style, TextWidth.cluster source start length))
                   spaces <- isSpace
                   groupStyle <- style
 
@@ -455,7 +481,7 @@ module internal UiLayout =
                   yield List.ofSeq group, spaces ]
 
         for clusters, spaces in pieces do
-            let width = clusters |> List.sumBy (fun struct (_, _, size) -> size)
+            let width = clusters |> List.sumBy (fun struct (_, _, _, size) -> size)
 
             if spaces then
                 if used + width <= columns then
@@ -463,11 +489,11 @@ module internal UiLayout =
                 elif used > 0 then
                     finish ()
             else
-                let struct (first, _, _) = List.head clusters
+                let struct (first, _, _, _) = List.head clusters
 
                 let endsOpening =
                     if current.Count > 0 then
-                        let struct (last, _, _) = current[current.Count - 1]
+                        let struct (last, _, _, _) = current[current.Count - 1]
                         isOpening last
                     else
                         false

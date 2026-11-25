@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Runtime.CompilerServices
 open Galatea.App.Common
 open System.Text
 open Galatea.Protocol
@@ -210,10 +211,13 @@ module internal ClientChannels =
         let append (view: ChannelView) =
             if view.snapshot.members |> List.exists (fun m -> m.actor_id = sid && canStream m) then
                 let previous =
-                    view.streams.TryFind sid |> Option.map _.text |> Option.defaultValue ""
+                    view.streams.TryFind sid
+                    |> Option.defaultWith (fun () ->
+                        { handle = handle
+                          text = ClientText.ofString ""
+                          utf8Bytes = 0L })
 
-                let remaining =
-                    ChannelLimits.maximumContentBytes - int64 (Encoding.UTF8.GetByteCount previous)
+                let remaining = ChannelLimits.maximumContentBytes - previous.utf8Bytes
 
                 let suffix = UnicodeText.prefixUtf8Bytes remaining text
 
@@ -225,7 +229,8 @@ module internal ClientChannels =
                             view.streams.Add(
                                 sid,
                                 { handle = handle
-                                  text = previous + suffix }
+                                  text = ClientText.append suffix previous.text
+                                  utf8Bytes = previous.utf8Bytes + int64 (Encoding.UTF8.GetByteCount suffix) }
                             ) }
             else
                 view
@@ -235,29 +240,71 @@ module internal ClientChannels =
         else
             state
 
+    let private messageEntry (message: ChannelMessage) =
+        { id = message.id
+          kind =
+            match message.sender_kind with
+            | ChannelActorKind.Human -> TranscriptKind.UserMessage
+            | ChannelActorKind.Session -> TranscriptKind.AssistantMessage
+            | ChannelActorKind.System -> TranscriptKind.Notice
+          summary = TranscriptSummary.plain ("@" + message.handle)
+          text = message.content
+          state = ItemState.Complete
+          complete = true
+          expanded = true }
+
+    let private history =
+        ConditionalWeakTable<Map<int64, ChannelMessage>, TranscriptEntry list * Lazy<Map<string, TranscriptEntry>>>()
+
+    let private historyEntries messages =
+        history.GetValue(
+            messages,
+            fun source ->
+                let entries = Map.values source |> Seq.map messageEntry |> List.ofSeq
+                entries, lazy (entries |> List.map (fun entry -> entry.id, entry) |> Map.ofList)
+        )
+
+    let private streamPrefix = "channel-stream:"
+
+    let private streamEntry id (stream: ChannelStream) text =
+        { id = id
+          kind = TranscriptKind.AssistantMessage
+          summary = TranscriptSummary.plain ("@" + stream.handle)
+          text = text
+          state = ItemState.Streaming
+          complete = false
+          expanded = true }
+
+    let tryStream (view: ChannelView) (entryId: string) =
+        if entryId.StartsWith(streamPrefix, StringComparison.Ordinal) then
+            view.streams.TryFind(entryId.Substring streamPrefix.Length)
+        else
+            None
+
+    let tryEntry (view: ChannelView) includeBody entryId =
+        match tryStream view entryId with
+        | Some stream ->
+            let text =
+                if includeBody then
+                    ClientText.materialize stream.text
+                else
+                    ""
+
+            Some(streamEntry entryId stream text)
+        | None ->
+            let _, byId = historyEntries view.messages
+            byId.Value.TryFind entryId
+
     let entries (view: ChannelView) =
-        [ for message in Map.values view.messages do
-              yield
-                  { id = message.id
-                    kind =
-                      match message.sender_kind with
-                      | ChannelActorKind.Human -> TranscriptKind.UserMessage
-                      | ChannelActorKind.Session -> TranscriptKind.AssistantMessage
-                      | ChannelActorKind.System -> TranscriptKind.Notice
-                    summary = TranscriptSummary.plain ("@" + message.handle)
-                    text = message.content
-                    state = ItemState.Complete
-                    complete = true
-                    expanded = true }
-          for KeyValue(sid, stream) in view.streams |> Seq.sortBy (fun (KeyValue(sid, stream)) -> stream.handle, sid) do
-              yield
-                  { id = "channel-stream:" + sid
-                    kind = TranscriptKind.AssistantMessage
-                    summary = TranscriptSummary.plain ("@" + stream.handle)
-                    text = stream.text
-                    state = ItemState.Streaming
-                    complete = false
-                    expanded = true } ]
+        let entries, _ = historyEntries view.messages
+
+        if view.streams.IsEmpty then
+            entries
+        else
+            [ yield! entries
+              for KeyValue(sid, stream) in
+                  view.streams |> Seq.sortBy (fun (KeyValue(sid, stream)) -> stream.handle, sid) do
+                  yield streamEntry (streamPrefix + sid) stream (ClientText.materialize stream.text) ]
 
     let humans (view: ChannelView) =
         view.snapshot.members
@@ -437,6 +484,7 @@ module internal ClientChannels =
                         next.coveredPanels
                         |> List.filter (fun (panel, _) ->
                             panel.name <> PanelKind.Question && panel.name <> PanelKind.Reference) }
+                |> ClientPanels.evictClosedReaders
             | _ -> ClientPanels.showConversation next
         else
             next

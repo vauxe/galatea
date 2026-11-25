@@ -249,23 +249,69 @@ module Sandbox =
     let private exists (path: string) =
         try
             File.GetAttributes path |> ignore
-            true
+            Ok true
         with
         | :? FileNotFoundException
-        | :? DirectoryNotFoundException
-        | :? UnauthorizedAccessException -> false
+        | :? DirectoryNotFoundException -> Ok false
+        | :? IOException
+        | :? UnauthorizedAccessException as failure -> Error failure.Message
 
-    let private hostSockets (policy: SandboxPolicy) =
+    [<DllImport("libc", EntryPoint = "realpath", SetLastError = true)>]
+    extern nativeint private realPath([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, nativeint buffer)
+
+    [<DllImport("libc", EntryPoint = "free")>]
+    extern void private free(nativeint buffer)
+
+    let internal socketPathError error =
+        match error with
+        | 2
+        | 13
+        | 20 -> Ok None // ENOENT, EACCES, ENOTDIR
+        | 36
+        | 40 when OperatingSystem.IsLinux() -> Ok None // ENAMETOOLONG, ELOOP
+        | 62
+        | 63 when OperatingSystem.IsMacOS() -> Ok None // ELOOP, ENAMETOOLONG
+        | _ -> Error(System.ComponentModel.Win32Exception(error).Message)
+
+    let internal hostSockets lines (policy: SandboxPolicy) =
         // Pathname Unix sockets can cross Linux network namespaces even on read-only mounts.
+        let masked path =
+            HostFilePath.within policy.dataDirectory path
+            || (hidesRun policy && HostFilePath.within "/run" path)
+
+        let resolve socket =
+            let resolved = realPath (socket, 0n)
+
+            if resolved = 0n then
+                let error = Marshal.GetLastPInvokeError()
+
+                if masked socket && not (Array.contains ".." (socket.Split('/'))) then
+                    Ok None
+                else
+                    socketPathError error
+                    |> Result.mapError (fun reason -> $"Cannot resolve host socket %s{socket}: %s{reason}")
+            else
+                try
+                    let path = Marshal.PtrToStringUTF8 resolved |> nonNull
+                    Ok(if masked path then None else Some path)
+                finally
+                    free resolved
+
         let sockets =
-            File.ReadLines "/proc/net/unix"
-            |> Seq.choose (fun line ->
+            lines
+            |> Seq.choose (fun (line: string) ->
                 let fields = line.Split(' ', 8, StringSplitOptions.RemoveEmptyEntries)
 
-                if fields.Length = 8 && Path.IsPathFullyQualified fields[7] && exists fields[7] then
+                if fields.Length = 8 && Path.IsPathFullyQualified fields[7] then
                     Some fields[7]
                 else
                     None)
+            |> Seq.distinct
+            |> Seq.choose (fun socket ->
+                match resolve socket with
+                | Ok None -> None
+                | Ok(Some path) -> Some(Ok path)
+                | Error reason -> Some(Error reason))
             |> Seq.distinct
             |> Seq.truncate 4097
             |> List.ofSeq
@@ -273,12 +319,7 @@ module Sandbox =
         if sockets.Length > 4096 then
             Error "Too many host Unix socket paths to mask."
         else
-            traverse HostFilePath.resolveRealPath sockets
-            |> Result.map (
-                List.filter (fun path ->
-                    not (HostFilePath.within policy.dataDirectory path)
-                    && (not (hidesRun policy) || not (HostFilePath.within "/run" path)))
-            )
+            traverse id sockets
 
     let internal command sandbox access workdir tempDirectory invocation =
         match sandbox with
@@ -290,16 +331,21 @@ module Sandbox =
                     if offline access then
                         result {
                             let! filter = offlineFilter ()
-                            let! sockets = hostSockets policy
+                            let! sockets = hostSockets (File.ReadLines "/proc/net/unix") policy
                             return Some filter, sockets
                         }
                     else
                         Ok(None, [])
 
                 // An attempted bind below the .git file of a worktree fails with ENOTDIR.
+                let! readOnlyPaths =
+                    traverse
+                        (fun path -> exists path |> Result.map (fun present -> if present then Some path else None))
+                        policy.readOnlyPaths
+
                 let policy =
                     { policy with
-                        readOnlyPaths = List.filter exists policy.readOnlyPaths
+                        readOnlyPaths = List.choose id readOnlyPaths
                         hiddenSockets = hiddenSockets }
 
                 return program, bubblewrapArguments policy invocation, policy.workdir, filter

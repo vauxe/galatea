@@ -296,7 +296,8 @@ let private storageRegressions =
                     "created_at"
                     "needs_recovery"
                     "last_activity_at"
-                    "workspace_write" ]
+                    "workspace_write"
+                    "first_user_id" ]
                   "Session columns"
 
               Expect.equal
@@ -312,7 +313,10 @@ let private storageRegressions =
                     "kind"
                     "has_error"
                     "body"
-                    "created_at" ]
+                    "created_at"
+                    "first_user_id"
+                    "last_background_id"
+                    "background_task_id" ]
                   "message columns"
 
               Expect.equal
@@ -335,10 +339,12 @@ let private storageRegressions =
 
               Expect.equal
                   (names "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL ORDER BY name;")
-                  [ "messages_session"
+                  [ "messages_queued_user"
+                    "messages_session"
                     "messages_session_queued"
                     "messages_session_time"
                     "sessions_activity"
+                    "sessions_open_roots"
                     "sessions_parent"
                     "sessions_recovery"
                     "tasks_session"
@@ -356,7 +362,38 @@ let tests =
         [ testList "regressions/integration" storageRegressions
           testList
               "integration"
-              [ testCaseTask "WAL readers hold a snapshot while the same Store commits writes"
+              [ testCase "targeted record reads preserve visibility and load only the named call's outcome"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let opening = store.Append(session.id, user "unrelated", now)
+                        let request = call "target"
+                        let turn = store.Append(session.id, assistant [ request ], now)
+                        let outcome = Outcome.Returned [ Part.Text "returned" ]
+
+                        store.Append(session.id, MessageBody.Result(request.id, TaskReply.Finished outcome), now)
+                        |> ignore
+
+                        let queued =
+                            store.Queue(session.id, user "draft", now) |> Result.defaultWith failwith
+
+                        invalidateBody directory opening.message.id
+
+                        Expect.equal
+                            (store.ReadRecord(session.id, turn.message.id, callId = request.id))
+                            (Some(turn, Some outcome))
+                            "read only the requested record and its result"
+
+                        Expect.equal
+                            (store.ReadRecord(session.id, queued.message.id))
+                            (Some(queued, None))
+                            "queued draft"
+
+                        store.MoveHead(session.id, Some opening.message.id) |> ignore
+                        Expect.isNone (store.ReadRecord(session.id, turn.message.id)) "a rewound record is unavailable")
+
+                testCaseTask "WAL readers hold a snapshot while the same Store commits writes"
                 <| fun () ->
                     task {
                         let directory = temporaryDirectory ()
@@ -1373,6 +1410,149 @@ let tests =
                         command.CommandText <- "SELECT count(*) FROM messages_fts;"
                         Expect.equal (command.ExecuteScalar() :?> int64) 0L "subtree deletion removed the index rows"
                         Expect.isEmpty (search filter) "deleted messages no longer match")
+
+                testCase "the persisted user preview follows attached, rewound, forked, and compacted branches"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let root = created store (settings, None, None, now, None)
+                        let child = created store (settings, Some root.id, None, now, None)
+                        let fork = created store (settings, None, None, now, None)
+                        let before = store.Append(root.id, MessageBody.Notice "before input", now)
+
+                        let preview (session: Session) expected =
+                            let summary =
+                                store.ObserveSummaries() |> List.find (fun row -> row.session.id = session.id)
+
+                            let active, _ = store.ObserveActive(session.id).Value
+                            Expect.equal summary.firstUserParts expected "summary preview"
+                            Expect.equal active.firstUserParts expected "active preview"
+
+                        let first = Some [ Part.Text "first" ]
+                        let queued = store.Queue(root.id, user "first", now) |> Result.defaultWith failtest
+                        preview root first
+                        store.AttachQueued root.id |> ignore
+                        preview root first
+
+                        let following = store.Append(root.id, user "new branch input", now)
+
+                        store.AppendSummary(root.id, Some queued.message.id, "summary", [ following.message ], now)
+                        |> ignore
+
+                        preview root first
+
+                        store.AppendBatch(fork.id, store.ActiveBranch root.id)
+                        preview fork first
+
+                        store.MoveHead(root.id, Some before.message.id)
+                        preview root None
+                        let second = Some [ Part.Text "second" ]
+
+                        store.Queue(root.id, user "second", now)
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        store.AttachQueued root.id |> ignore
+                        preview root second
+
+                        store.UpdateSession(root.id, fun current -> { current with closed = true })
+                        |> ignore
+
+                        Expect.equal
+                            (store.OpenRootSessions() |> List.map _.id)
+                            [ fork.id ]
+                            "open roots exclude closed roots and children"
+
+                        preview child None
+
+                        use reopened = Store.Open directory
+
+                        Expect.equal
+                            (reopened.ObserveActive(root.id).Value |> fst).firstUserParts
+                            second
+                            "preview persisted")
+
+                testCase "short literal search filters the indexed body before JSON decoding"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+                        let irrelevant = store.Append(session.id, user "unrelated content", now)
+                        let matching = store.Append(session.id, user "性能 F# é", now)
+                        invalidateBody directory irrelevant.message.id
+
+                        for literal in [ "性"; "性能"; "f#"; "É" ] do
+                            let hits, more =
+                                store.SearchMessages(
+                                    { allMessages with query = literal },
+                                    SessionHistory.tryMatchMessage literal,
+                                    10
+                                )
+
+                            Expect.equal
+                                (hits |> List.map (fun (_, message, _) -> message.id))
+                                [ matching.message.id ]
+                                literal
+
+                            Expect.isFalse more "one indexed candidate")
+
+                testCase "clean marking agrees with full recovery across an older background handle and rewinds"
+                <| fun () ->
+                    withDirectory (fun directory ->
+                        use store = Store.Open directory
+                        let session = created store (settings, None, None, now, None)
+
+                        let task =
+                            issueTask store session.id (call "background") (TaskState.Done Outcome.Cancelled)
+
+                        let started =
+                            store.Append(
+                                session.id,
+                                MessageBody.Result(task.callId, TaskReply.Started(task.id, task.output)),
+                                now
+                            )
+
+                        let latest = store.Append(session.id, assistant [ call "latest" ], now)
+
+                        let paired =
+                            store.Append(
+                                session.id,
+                                MessageBody.Result("latest", TaskReply.Finished Outcome.Cancelled),
+                                now
+                            )
+
+                        let compareWithRecovery () =
+                            let active = store.ActiveBranch session.id
+                            let reports = store.Log session.id |> List.filter _.queued |> List.map _.message
+                            let full = Recovery.plan (store.Tasks session.id) (active @ reports)
+
+                            let dirty =
+                                not (full.settle.IsEmpty && full.results.IsEmpty && full.notices.IsEmpty)
+
+                            store.TryMarkClean(session.id, Recovery.plan)
+
+                            Expect.equal
+                                (store.RecoveryCandidates()
+                                 |> List.exists (fun current -> current.id = session.id))
+                                dirty
+                                "recovery flag matches full plan"
+
+                        compareWithRecovery ()
+
+                        store.Queue(session.id, MessageBody.Input(Source.Task task.id, []), now)
+                        |> Result.defaultWith failtest
+                        |> ignore
+
+                        compareWithRecovery ()
+                        store.AttachQueued session.id |> ignore
+                        store.MoveHead(session.id, Some paired.message.id)
+                        compareWithRecovery ()
+                        store.MoveHead(session.id, Some latest.message.id)
+                        compareWithRecovery ()
+                        store.MoveHead(session.id, Some started.message.id)
+                        compareWithRecovery ()
+                        store.MoveHead(session.id, None)
+                        compareWithRecovery ())
 
                 testCase "selectors persist in SQLite across opens"
                 <| fun () ->

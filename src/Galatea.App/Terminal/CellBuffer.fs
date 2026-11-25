@@ -1,6 +1,7 @@
 namespace Galatea.Terminal
 
 open System
+open System.Globalization
 
 /// One terminal cell. `Width` is 1 or 2 for a cell that starts a character;
 /// 0 marks the right half of the wide character to its left, whose `Text` is
@@ -68,37 +69,49 @@ type GraphicsScrim =
 /// A grid of cells for one frame, indexed by column and row from the top left.
 /// Writes outside the grid are ignored. A wide character is never split: a
 /// write that would leave half of one replaces the remaining half with a space.
-type CellBuffer(width: int, height: int) =
+type CellBuffer(initialWidth: int, initialHeight: int) =
     do
-        if width < 0 || height < 0 then
+        if initialWidth < 0 || initialHeight < 0 then
             invalidArg "width" "Buffer dimensions cannot be negative."
 
-    let cells = Array.create (width * height) Cell.blank
+    let mutable width = initialWidth
+    let mutable height = initialHeight
+    let mutable cells = Array.create (width * height) Cell.blank
     let scrims = ResizeArray<GraphicsScrim>()
-    let mutable backdrop: Cell array option = None
+    let mutable backdrop: Cell array = Array.empty
+    let mutable hasBackdrop = false
     let mutable graphics: GraphicsPlacement voption = ValueNone
 
     let index x y = y * width + x
 
     let coveredByGraphics x y =
-        graphics
-        |> ValueOption.exists (fun placement ->
+        match graphics with
+        | ValueSome placement ->
             x >= placement.Column
             && x < placement.Column + placement.Columns
             && y >= placement.Row
-            && y < placement.Row + placement.Rows)
+            && y < placement.Row + placement.Rows
+        | ValueNone -> false
 
     let scrimBackground x y =
-        scrims
-        |> Seq.tryFindBack (fun scrim ->
-            x >= scrim.Column
-            && x < scrim.Column + scrim.Columns
-            && y >= scrim.Row
-            && y < scrim.Row + scrim.Rows)
-        |> Option.map (fun scrim ->
-            let struct (r, g, b) = scrim.Tint
-            Rgb(r, g, b))
-        |> Option.defaultValue Default
+        let mutable background = Default
+        let mutable i = scrims.Count - 1
+
+        while i >= 0 && background = Default do
+            let scrim = scrims[i]
+
+            if
+                x >= scrim.Column
+                && x < scrim.Column + scrim.Columns
+                && y >= scrim.Row
+                && y < scrim.Row + scrim.Rows
+            then
+                let struct (r, g, b) = scrim.Tint
+                background <- Rgb(r, g, b)
+
+            i <- i - 1
+
+        background
 
     /// Replace the other half of any wide character overlapping (x, y).
     let releaseAt idx x =
@@ -145,9 +158,33 @@ type CellBuffer(width: int, height: int) =
             else
                 cells[idx] <- cell
 
-    member internal _.HasBackdrop = backdrop.IsSome
+    member internal _.Reset(columns, rows) =
+        width <- columns
+        height <- rows
 
-    member internal _.CaptureBackdrop() = backdrop <- Some(Array.copy cells)
+        if cells.Length = columns * rows then
+            Array.Fill(cells, Cell.blank)
+        else
+            cells <- Array.create (columns * rows) Cell.blank
+            backdrop <- Array.empty
+
+        if hasBackdrop then
+            Array.Clear backdrop
+
+        hasBackdrop <- false
+        scrims.Clear()
+        graphics <- ValueNone
+
+    member internal _.HasBackdrop = hasBackdrop
+
+    member internal _.CaptureBackdrop() =
+        if backdrop.Length <> cells.Length then
+            backdrop <- Array.zeroCreate cells.Length
+
+        Array.Copy(cells, backdrop, cells.Length)
+        hasBackdrop <- true
+
+    member internal _.PlaceCell(x, y, cell) = place x y cell
 
     member internal _.GraphicsScrims = List.ofSeq scrims
 
@@ -202,19 +239,20 @@ type CellBuffer(width: int, height: int) =
 
                 let length = x1 - x0 + 1
 
-                match backdrop with
-                | Some baseCells when
-                    style.Background = Default
+                if
+                    hasBackdrop
+                    && style.Background = Default
                     && not (style.Attributes.HasFlag TextAttributes.Reverse)
-                    ->
-                    Array.Copy(baseCells, leftIdx, cells, leftIdx, length)
+                then
+                    Array.Copy(backdrop, leftIdx, cells, leftIdx, length)
 
                     if cells[leftIdx].Width = 0 then
                         cells[leftIdx] <- Cell.space cells[leftIdx].Style
 
                     if cells[rightIdx].Width = 2 then
                         cells[rightIdx] <- Cell.space cells[rightIdx].Style
-                | _ -> Array.Fill(cells, spaceCell, leftIdx, length)
+                else
+                    Array.Fill(cells, spaceCell, leftIdx, length)
 
     /// Dim a clipped rectangle without changing its graphics placement.
     member _.DimRect(x, y, columns, rows, tint: Color, amount: float) =
@@ -250,7 +288,7 @@ type CellBuffer(width: int, height: int) =
 
         if factor > 0. && x0 <= x1 && y0 <= y1 then
             match tint with
-            | Rgb(r, g, b) when backdrop.IsSome || graphics.IsSome ->
+            | Rgb(r, g, b) when hasBackdrop || graphics.IsSome ->
                 scrims.Add
                     { Column = x0
                       Row = y0
@@ -272,9 +310,8 @@ type CellBuffer(width: int, height: int) =
 
                     cells[i] <- dim cells[i]
 
-                    match backdrop with
-                    | Some baseCells -> baseCells[i] <- dim baseCells[i]
-                    | None -> ()
+                    if hasBackdrop then
+                        backdrop[i] <- dim backdrop[i]
 
     /// A conventional modal scrim discards hardware graphics.
     member this.Dim(tint: Color, amount: float) =
@@ -289,36 +326,35 @@ type CellBuffer(width: int, height: int) =
         let right = min width (defaultArg right width)
         let left = max 0 (defaultArg left 0)
         let mutable column = x
-        let mutable stopped = false
+        let mutable start = 0
 
-        for struct (start, length) in TextWidth.clusters text do
-            if not stopped then
-                let columns = TextWidth.cluster text start length
+        while start < text.Length && column < right do
+            let length = StringInfo.GetNextTextElementLength(text, start)
+            let columns = TextWidth.cluster text start length
 
-                if columns > 0 then
-                    if column >= right then
-                        stopped <- true
-                    elif column < left then
-                        // A wide character straddling the left edge shows its visible half as a space.
-                        if column + columns > left then
-                            place left y (Cell.space style)
+            if columns > 0 then
+                if column < left then
+                    // A wide character straddling the left edge shows its visible half as a space.
+                    if column + columns > left then
+                        place left y (Cell.space style)
 
-                        column <- column + columns
-                    elif column + columns > right then
-                        for rest = column to right - 1 do
-                            place rest y (Cell.space style)
+                    column <- column + columns
+                elif column + columns > right then
+                    for rest = column to right - 1 do
+                        place rest y (Cell.space style)
 
-                        column <- right
-                        stopped <- true
-                    else
-                        place
-                            column
-                            y
-                            { Text = TextWidth.display text start length
-                              Width = columns
-                              Style = style }
+                    column <- right
+                else
+                    place
+                        column
+                        y
+                        { Text = TextWidth.display text start length
+                          Width = columns
+                          Style = style }
 
-                        column <- column + columns
+                    column <- column + columns
+
+            start <- start + length
 
         column
 

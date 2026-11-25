@@ -246,9 +246,8 @@ module McpToolAdapters =
         }
 
     type private MountConnection(environment, options: McpMountOptions, first: Connection) =
-        let gate = new SemaphoreSlim(1, 1)
         let shutdown = new CancellationTokenSource()
-        let stopped = shutdown.Token
+        let gate = AsyncResourceGate(shutdown.Token)
         let mutable current = Some first
 
         let disconnect () =
@@ -263,36 +262,31 @@ module McpToolAdapters =
             lazy
                 (task {
                     shutdown.Cancel()
-                    do! gate.WaitAsync()
 
                     try
+                        do! gate.Close()
                         do! disconnect ()
                     finally
-                        gate.Release() |> ignore
                         shutdown.Dispose()
                 }
                 :> Task)
 
         member _.Get(cancellation: CancellationToken) =
-            task {
-                use linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopped)
-                do! gate.WaitAsync linked.Token
-
-                try
-                    linked.Token.ThrowIfCancellationRequested()
-
-                    match current with
-                    | Some connection when not connection.IsClosed -> return connection
-                    | _ ->
-                        do! disconnect ()
-                        use deadline = CancellationTokenSource.CreateLinkedTokenSource linked.Token
-                        deadline.CancelAfter options.discoveryTimeout
-                        let! next = connect environment options deadline.Token
-                        current <- Some next
-                        return next
-                finally
-                    gate.Release() |> ignore
-            }
+            gate.Run(
+                cancellation,
+                fun stopped ->
+                    task {
+                        match current with
+                        | Some connection when not connection.IsClosed -> return connection
+                        | _ ->
+                            do! disconnect ()
+                            use deadline = CancellationTokenSource.CreateLinkedTokenSource stopped
+                            deadline.CancelAfter options.discoveryTimeout
+                            let! next = connect environment options deadline.Token
+                            current <- Some next
+                            return next
+                    }
+            )
 
         member _.Close() = close.Value
 

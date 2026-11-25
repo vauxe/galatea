@@ -149,6 +149,15 @@ type Store
             [ "@session", box id ]
             readStoredMessage
 
+    let latestSequenceIn transaction (SessionId id) =
+        query
+            transaction
+            "SELECT seq FROM messages WHERE session_id = @session ORDER BY seq DESC LIMIT 1;"
+            [ "@session", box id ]
+            (fun reader -> reader.GetInt64 0)
+        |> List.tryHead
+        |> Option.defaultValue 0L
+
     let messagesIn transaction (SessionId id) =
         query
             transaction
@@ -157,6 +166,12 @@ type Store
             readMessage
         |> List.map (fun message -> message.id, message)
         |> Map.ofList
+
+    let backgroundTaskId =
+        function
+        | MessageBody.Result(_, TaskReply.Started(TaskId task, _))
+        | MessageBody.Input(Source.Task(TaskId task), _) -> Some task
+        | _ -> None
 
     let needsRecovery =
         function
@@ -175,11 +190,18 @@ type Store
         (at: DateTimeOffset)
         =
         let id = newId ()
+        let kind = MessageClassification.kind body
 
         let sequence =
             query
                 transaction
-                "INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at) VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @error, @body, @at) RETURNING seq;"
+                """INSERT INTO messages(id, session_id, parent_id, client_id, client_digest, origin_id, queued,
+                       kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id)
+                   VALUES (@id, @session, @parent, @client, @digest, @origin, @queued, @kind, @error, @body, @at,
+                       coalesce((SELECT first_user_id FROM messages WHERE id = @parent), @firstUser),
+                       CASE WHEN @background IS NOT NULL THEN @id
+                            ELSE (SELECT last_background_id FROM messages WHERE id = @parent) END,
+                       @background) RETURNING seq;"""
                 [ "@id", box id
                   "@session", box session
                   "@parent", optional (parent |> Option.map (fun (MessageId p) -> p))
@@ -187,7 +209,9 @@ type Store
                   "@digest", optional (client |> Option.map _.digest)
                   "@origin", optional (origin |> Option.map (fun (MessageId id) -> id))
                   "@queued", box queued
-                  "@kind", box (MessageClassification.kind body |> MessageKind.name)
+                  "@kind", box (MessageKind.name kind)
+                  "@firstUser", optional (if kind = MessageKind.User then Some id else None)
+                  "@background", optional (backgroundTaskId body)
                   "@error", box (MessageClassification.hasError body)
                   "@body", box (Json.write body)
                   "@at", box (toUnix at) ]
@@ -215,6 +239,7 @@ type Store
         execute
             transaction
             """UPDATE sessions SET head_id = @head, last_activity_at = @at,
+                   first_user_id = (SELECT first_user_id FROM messages WHERE id = @head),
                    needs_recovery = max(needs_recovery, @dirty) WHERE id = @id;"""
             [ "@head", box head
               "@at", box (toUnix message.at)
@@ -272,6 +297,7 @@ type Store
         execute
             transaction
             """UPDATE sessions SET head_id = @head,
+                   first_user_id = (SELECT first_user_id FROM messages WHERE id = @head),
                    last_activity_at = coalesce(
                        (SELECT created_at FROM messages WHERE id = @head AND session_id = @id), created_at),
                    needs_recovery = CASE
@@ -410,25 +436,60 @@ type Store
     let queuedIn transaction (SessionId id) =
         query
             transaction
-            $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 ORDER BY seq;"
+            $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1 ORDER BY seq;"
             [ "@session", box id ]
             readMessage
 
     let inputPartsPath = "$." + nameof MessageBody.Input + "[1]"
 
-    let firstUserPartsIn transaction (session: Session) =
+    let previewColumn =
+        """(SELECT json_extract(body, @parts) FROM messages WHERE id = coalesce(
+                sessions.first_user_id,
+                (SELECT id FROM messages WHERE session_id = sessions.id AND queued > 0 AND queued = 1
+                 AND kind = 'user' ORDER BY seq LIMIT 1)))"""
+
+    let readSummaryRow (reader: SqliteDataReader) =
+        readSession reader, ofUnix (reader.GetInt64 12), (text reader 13 |> Option.map Json.read<Part list>)
+
+    let activeRecoveryMessages transaction (SessionId id) =
         query
             transaction
-            (branch
-             + """
-                SELECT json_extract(body, @parts) FROM messages WHERE id = coalesce(
-                    (SELECT id FROM branch WHERE kind = 'user' ORDER BY depth DESC LIMIT 1),
-                    (SELECT id FROM messages WHERE session_id = @session AND queued = 1 AND kind = 'user'
-                     ORDER BY seq LIMIT 1));""")
-            (("@parts", box inputPartsPath)
-             :: branchParameters session.id session.head true false)
-            (fun reader -> Json.read<Part list> (reader.GetString 0))
-        |> List.tryHead
+            ("""WITH RECURSIVE latest(id, parent_id, kind, depth) AS (
+                    SELECT m.id, m.parent_id, m.kind, 0 FROM sessions s JOIN messages m ON m.id = s.head_id
+                    WHERE s.id = @session
+                    UNION ALL
+                    SELECT m.id, m.parent_id, m.kind, l.depth + 1 FROM latest l JOIN messages m ON m.id = l.parent_id
+                    WHERE l.kind <> 'assistant' AND m.session_id = @session AND m.queued = 0
+                )
+                SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
+                FROM latest l CROSS JOIN messages m ON m.id = l.id
+                WHERE l.kind IN ('assistant', 'result') ORDER BY l.depth DESC;""")
+            [ "@session", box id ]
+            readMessage
+
+    let hasUnreportedBackgroundTask transaction (SessionId id) =
+        query
+            transaction
+            """WITH RECURSIVE background(parent_id, kind, task_id) AS (
+                   SELECT event.parent_id, event.kind, event.background_task_id
+                   FROM sessions s JOIN messages head ON head.id = s.head_id
+                   JOIN messages event ON event.id = head.last_background_id WHERE s.id = @session
+                   UNION ALL
+                   SELECT event.parent_id, event.kind, event.background_task_id
+                   FROM background b JOIN messages parent ON parent.id = b.parent_id
+                   JOIN messages event ON event.id = parent.last_background_id
+               ), unreported(task_id) AS (
+                   SELECT task_id FROM background WHERE kind = 'result'
+                   EXCEPT SELECT task_id FROM background WHERE kind = 'task'
+                   EXCEPT SELECT background_task_id FROM messages
+                       WHERE session_id = @session AND queued > 0 AND queued = 1 AND kind = 'task'
+               )
+               SELECT 1 FROM unreported u JOIN tasks t ON t.id = u.task_id
+               WHERE t.session_id = @session LIMIT 1;"""
+            [ "@session", box id ]
+            ignore
+        |> List.isEmpty
+        |> not
 
     let lowerMillis (at: DateTimeOffset) =
         let floor = toUnix at
@@ -446,27 +507,43 @@ type Store
                       " AND last_activity_at <= @until" ]
 
         let parameters =
-            [ for at in Option.toList since -> "@since", box (lowerMillis at)
+            [ yield "@parts", box inputPartsPath
+              for at in Option.toList since -> "@since", box (lowerMillis at)
               for at in Option.toList until -> "@until", box (toUnix at) ]
 
         let openSessions =
-            $"SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 0%s{constraints}"
+            $"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn} FROM sessions WHERE closed = 0%s{constraints}"
 
         let sessions =
             if includeClosed then
                 openSessions
-                + $" UNION ALL SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE closed = 1%s{constraints}"
+                + $" UNION ALL SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn} FROM sessions WHERE closed = 1%s{constraints}"
             else
                 openSessions
 
-        query transaction (sessions + " ORDER BY last_activity_at DESC;") parameters (fun reader ->
-            readSession reader, ofUnix (reader.GetInt64 12))
+        query transaction (sessions + " ORDER BY last_activity_at DESC;") parameters readSummaryRow
 
-    let metadataIn transaction (session, lastActivityAt) : SessionSummaryRecord =
+    let metadata unfinishedTasks (session, lastActivityAt, firstUserParts) : SessionSummaryRecord =
         { session = session
-          firstUserParts = firstUserPartsIn transaction session
+          firstUserParts = firstUserParts
           lastActivityAt = lastActivityAt
-          unfinishedTasks = unfinishedTasksIn transaction session.id }
+          unfinishedTasks = unfinishedTasks }
+
+    let unfinishedTasksBySession transaction rows =
+        let ids =
+            rows
+            |> List.map (fun ((session: Session), _, _) -> let (SessionId id) = session.id in id)
+
+        match ids with
+        | [] -> Map.empty
+        | _ ->
+            query
+                transaction
+                $"SELECT %s{taskColumns} FROM tasks WHERE done = 0 AND session_id IN (SELECT value FROM json_each(@ids)) ORDER BY rowid;"
+                [ "@ids", box (Json.write ids) ]
+                readTask
+            |> List.groupBy _.session
+            |> Map.ofList
 
     let recoveryPlan transaction (current: Session) plan =
         let (SessionId id) = current.id
@@ -474,7 +551,7 @@ type Store
         let queuedReports =
             query
                 transaction
-                $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued = 1 AND kind = 'task' ORDER BY seq;"
+                $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1 AND kind = 'task' ORDER BY seq;"
                 [ "@session", box id ]
                 readMessage
 
@@ -665,6 +742,13 @@ type Store
 
             try
                 readConnection.Open()
+
+                readConnection.CreateFunction<string, string, bool>(
+                    "contains_ordinal_ignore_case",
+                    (fun text literal -> text.Contains(literal, StringComparison.OrdinalIgnoreCase)),
+                    isDeterministic = true
+                )
+
                 use pragmas = readConnection.CreateCommand()
                 pragmas.CommandText <- "PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;"
                 pragmas.ExecuteNonQuery() |> ignore
@@ -704,6 +788,14 @@ type Store
         read (fun transaction -> sessionIn transaction id)
 
     member _.Sessions() = read sessionsIn
+
+    member _.OpenRootSessions() =
+        read (fun transaction ->
+            query
+                transaction
+                $"SELECT %s{sessionColumns} FROM sessions INDEXED BY sessions_open_roots WHERE closed = 0 AND parent_id IS NULL ORDER BY created_at;"
+                []
+                readSession)
 
     member _.RecoveryCandidates() =
         read (fun transaction ->
@@ -898,8 +990,8 @@ type Store
         write (fun transaction ->
             let filter, parameters =
                 match receipt with
-                | Some(MessageId id) -> "queued = 2 AND id = @receipt", [ "@receipt", box id ]
-                | None -> "queued = 2", []
+                | Some(MessageId id) -> "queued > 0 AND queued = 2 AND id = @receipt", [ "@receipt", box id ]
+                | None -> "queued > 0 AND queued = 2", []
 
             execute
                 transaction
@@ -921,8 +1013,8 @@ type Store
         write (fun transaction ->
             let filter, parameters =
                 match isolated with
-                | Some(MessageId receipt) -> "queued = 2 AND id = @receipt", [ "@receipt", box receipt ]
-                | None -> "queued = 1", []
+                | Some(MessageId receipt) -> "queued > 0 AND queued = 2 AND id = @receipt", [ "@receipt", box receipt ]
+                | None -> "queued > 0 AND queued = 1", []
 
             let queued =
                 query
@@ -942,7 +1034,11 @@ type Store
 
                           execute
                               transaction
-                              "UPDATE messages SET queued = 0, parent_id = @parent WHERE id = @id;"
+                              """UPDATE messages SET queued = 0, parent_id = @parent,
+                                     first_user_id = coalesce((SELECT first_user_id FROM messages WHERE id = @parent), first_user_id),
+                                     last_background_id = coalesce(last_background_id,
+                                         (SELECT last_background_id FROM messages WHERE id = @parent))
+                                 WHERE id = @id;"""
                               [ "@parent", optional (head |> Option.map (fun (MessageId p) -> p))
                                 "@id", box message ]
                           |> ignore
@@ -967,7 +1063,7 @@ type Store
         read (fun transaction ->
             query
                 transaction
-                """SELECT 1 FROM messages WHERE session_id = @session AND queued = 1
+                """SELECT 1 FROM messages WHERE session_id = @session AND queued > 0 AND queued = 1
                    AND (@requiringStep = 0 OR kind <> 'harness') LIMIT 1;"""
                 [ "@session", box id; "@requiringStep", box (defaultArg requiringStep false) ]
                 ignore
@@ -1022,12 +1118,12 @@ type Store
                     let ids =
                         sessions |> List.map (fun session -> let (SessionId id) = session.id in id)
 
-                    let candidate, sql = MessageSearch.sql filter
+                    let searchParameter, sql = MessageSearch.sql filter
                     use command = new SqliteCommand(sql, transaction.Connection, transaction)
                     parameter command "@sessions" (box (Json.write ids))
 
-                    for phrase in Option.toList candidate do
-                        parameter command "@ftsQuery" (box phrase)
+                    for name, value in Option.toList searchParameter do
+                        parameter command name (box value)
 
                     for name, value in since do
                         parameter command name value
@@ -1075,16 +1171,55 @@ type Store
             |> List.isEmpty
             |> not)
 
-    /// The latest arrival sequence, or zero before the first message.
-    member _.LatestSequence(SessionId id) =
+    /// Reads one visible record and, when requested, the results of its specific call.
+    member _.ReadRecord(SessionId sid as session, MessageId id, ?callId: string) =
         read (fun transaction ->
+            let parameters = ("@message", box id) :: branchParameters session None true true
+
             query
                 transaction
-                "SELECT seq FROM messages WHERE session_id = @session ORDER BY seq DESC LIMIT 1;"
-                [ "@session", box id ]
-                (fun reader -> reader.GetInt64 0)
+                (branch
+                 + $" SELECT %s{storedMessageColumns} FROM messages WHERE id = @message AND session_id = @session
+                      AND (queued = 1 OR EXISTS (SELECT 1 FROM branch WHERE id = @message));")
+                parameters
+                readStoredMessage
             |> List.tryHead
-            |> Option.defaultValue 0L)
+            |> Option.map (fun stored ->
+                let outcome =
+                    match callId, stored.message.body with
+                    | Some call, MessageBody.Assistant _ ->
+                        query
+                            transaction
+                            (branch
+                             + """ SELECT m.body FROM branch b JOIN messages m ON m.id = b.id
+                                   WHERE b.depth < (SELECT depth FROM branch WHERE id = @message)
+                                     AND b.kind = 'result' AND json_extract(m.body, @resultCall) = @call
+                                   ORDER BY b.depth DESC;""")
+                            ([ "@call", box call; "@resultCall", box StorePath.resultCallId ] @ parameters)
+                            (fun reader -> Json.read<MessageBody> (reader.GetString 0))
+                        |> List.tryPick (function
+                            | MessageBody.Result(_, TaskReply.Finished outcome) -> Some outcome
+                            | MessageBody.Result(_, TaskReply.Started(TaskId task, _)) ->
+                                query
+                                    transaction
+                                    "SELECT state FROM tasks WHERE id = @task AND session_id = @session AND done = 1;"
+                                    [ "@task", box task; "@session", box sid ]
+                                    (fun reader -> Json.read<TaskState> (reader.GetString 0))
+                                |> List.tryPick (function
+                                    | TaskState.Done outcome -> Some outcome
+                                    | _ -> None)
+                            | _ -> None)
+                    | _ -> None
+
+                stored, outcome))
+
+    /// The latest arrival sequence, or zero before the first message.
+    member _.LatestSequence(id) =
+        read (fun transaction -> latestSequenceIn transaction id)
+
+    /// Unfinished tasks and the current arrival sequence from one snapshot.
+    member _.ObserveUnfinishedTasks(id) =
+        read (fun transaction -> unfinishedTasksIn transaction id, latestSequenceIn transaction id)
 
     /// Every message of a Session with its sequence, attached or queued, in arrival order.
     member _.Log(id) =
@@ -1123,7 +1258,7 @@ type Store
                 let detached =
                     query
                         transaction
-                        "SELECT id FROM messages WHERE session_id = @id AND queued = 1 ORDER BY seq;"
+                        "SELECT id FROM messages WHERE session_id = @id AND queued > 0 AND queued = 1 ORDER BY seq;"
                         [ "@id", box id ]
                         (fun reader -> MessageId(reader.GetString 0))
 
@@ -1134,19 +1269,25 @@ type Store
         read (fun transaction ->
             query
                 transaction
-                $"SELECT %s{sessionColumns}, last_activity_at FROM sessions WHERE id = @id;"
-                [ "@id", box id ]
-                (fun reader -> readSession reader, ofUnix (reader.GetInt64 12))
+                $"SELECT %s{sessionColumns}, last_activity_at, %s{previewColumn} FROM sessions WHERE id = @id;"
+                [ "@id", box id; "@parts", box inputPartsPath ]
+                readSummaryRow
             |> List.tryHead
-            |> Option.map (fun ((session, _) as row) ->
-                metadataIn transaction row,
+            |> Option.map (fun ((session, _, _) as row) ->
+                metadata (unfinishedTasksIn transaction session.id) row,
                 pathIn transaction session.id session.head false false
                 @ queuedIn transaction session.id))
 
     member _.ObserveSummaries(?includeClosed: bool, ?rootsOnly: bool, ?since: DateTimeOffset, ?until: DateTimeOffset) =
         read (fun transaction ->
-            activityRowsIn transaction (defaultArg includeClosed true) (defaultArg rootsOnly false) since until
-            |> List.map (metadataIn transaction))
+            let rows =
+                activityRowsIn transaction (defaultArg includeClosed true) (defaultArg rootsOnly false) since until
+
+            let tasks = unfinishedTasksBySession transaction rows
+
+            rows
+            |> List.map (fun ((session, _, _) as row) ->
+                metadata (tasks.TryFind session.id |> Option.defaultValue []) row))
 
     member _.HasUnfinishedTasks() : bool =
         read (fun transaction ->
@@ -1222,9 +1363,10 @@ type Store
                 |> not
 
             if dirty && not (hasUnfinishedIn transaction session) then
-                let current = sessionIn transaction session |> Option.get
-
-                if recoveryPlan transaction current plan |> isEmpty then
+                if
+                    activeRecoveryMessages transaction session |> plan [] |> isEmpty
+                    && not (hasUnreportedBackgroundTask transaction session)
+                then
                     markClean transaction session)
 
     member _.Task(TaskId id) =

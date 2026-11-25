@@ -21,7 +21,8 @@ type internal MemberStatus =
 
 type internal ChannelMemberDriver =
     { send: string -> string -> Result<string, IsolatedSendError>
-      status: string -> MemberStatus option }
+      status: string -> MemberStatus option
+      isolatedInput: string -> string option }
 
 type internal CreatedChannelSession =
     { publish: unit -> unit
@@ -566,17 +567,14 @@ type internal ChannelRouter
                     publishCurrent channel.channel_id
             | _ -> ()
 
-    let activeTurn session =
+    let activeTurn settle session =
         match turns.TryGetValue session with
+        | true, turn when driver.isolatedInput session = Some turn.receipt -> Some turn
         | true, turn ->
-            if
-                driver.status session
-                |> Option.exists (fun current -> current.isolatedInput = Some turn.receipt)
-            then
-                Some turn
-            else
+            if settle then
                 finish session turn
-                None
+
+            None
         | _ -> None
 
     let dispatch session (wake: Wake) =
@@ -1023,7 +1021,12 @@ type internal ChannelRouter
     member _.OnEvent(session, event) =
         lock gate (fun () ->
             if not shutdown.IsCancellationRequested then
-                match event, activeTurn session with
+                let settle =
+                    match event with
+                    | ChannelMemberEvent.Delta _ -> false
+                    | _ -> true
+
+                match event, activeTurn settle session with
                 | ChannelMemberEvent.Input receipt, Some turn when receipt = turn.receipt -> turn.attached <- true
                 | ChannelMemberEvent.Input _, Some turn -> finish session turn
                 | ChannelMemberEvent.Assistant text, Some turn when turn.attached -> turn.finalText <- text
@@ -1037,13 +1040,18 @@ type internal ChannelRouter
 
                 match event with
                 | ChannelMemberEvent.StateChanged ->
-                    if
-                        driver.status session
-                        |> Option.forall (fun state -> not state.stepping && state.state <> SessionRunState.Waiting)
-                    then
-                        directRelays.Remove session |> ignore
+                    match driver.status session with
+                    | Some { state = SessionRunState.Closed } -> clearSession session false
+                    | status ->
+                        if
+                            status
+                            |> Option.forall (fun state ->
+                                not state.stepping && state.state <> SessionRunState.Waiting)
+                        then
+                            directRelays.Remove session |> ignore
 
-                    store.SessionChannels session |> List.iter publishCurrent
+                        store.SessionChannels session |> List.iter publishCurrent
+
                     pulse ()
                 | ChannelMemberEvent.Input _ ->
                     directRelays.Remove session |> ignore
@@ -1057,7 +1065,7 @@ type internal ChannelRouter
         lock gate (fun () ->
             result {
                 do! check (not shutdown.IsCancellationRequested) "Channel routing is stopping."
-                let turn = activeTurn session |> Option.filter _.attached
+                let turn = activeTurn true session |> Option.filter _.attached
 
                 let! ownHandle =
                     primaryHandle session

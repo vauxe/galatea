@@ -379,8 +379,8 @@ module internal ClientState =
     let rewindCandidates (state: ClientSnapshot) =
         let view = conversation state
 
-        view.displayOrder
-        |> List.rev
+        view.displayOrder.Reverse()
+        |> List.ofSeq
         |> List.choose (fun id -> view.items.TryFind id)
         |> List.filter (fun item ->
             item.kind = ItemKind.User
@@ -1104,7 +1104,8 @@ module internal ClientState =
                     interaction =
                         { selected.interaction with
                             terminal = next.interaction.terminal
-                            focusReturns = next.interaction.focusReturns } },
+                            focusReturns = next.interaction.focusReturns } }
+                |> ClientPanels.restoreReaders next,
                 effects
             | _ -> next, []
 

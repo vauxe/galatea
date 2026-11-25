@@ -10,11 +10,14 @@ open System.Threading.Tasks
 open Galatea.Protocol
 
 type internal ClientHandlers =
-    { request: Request -> CancellationToken -> Task<Notification>
-      failed: exn -> unit
-      stop: unit -> unit
-      waitForCompletion: string list -> CancellationToken -> Task<Result<unit, string>>
-      snapshots: unit -> Notification list }
+    {
+        request: Request -> CancellationToken -> Task<Notification>
+        failed: exn -> unit
+        stop: unit -> unit
+        waitForCompletion: string list -> CancellationToken -> Task<Result<unit, string>>
+        /// Reads in-memory state under the transport's publication gate.
+        snapshots: unit -> Notification list
+    }
 
 module internal ClientHandlers =
     /// Applies the host fault policy to one request. Expected refusals and unexpected handler
@@ -134,16 +137,22 @@ type internal ClientOutput
                     else
                         let mutable item = Unchecked.defaultof<string * int64>
 
-                        while queue.Reader.TryRead(&item) do
-                            let text, bytes = item
+                        let mutable count = 0
+                        let mutable bytes = 0L
+                        let timeout = TimeSpan.FromSeconds 10.
 
-                            do!
-                                output
-                                    .WriteLineAsync(text.AsMemory(), stop.Token)
-                                    .WaitAsync(TimeSpan.FromSeconds 10., stop.Token)
+                        while count < 32 && queue.Reader.TryRead(&item) do
+                            let text, size = item
+                            let write = output.WriteLineAsync(text.AsMemory(), stop.Token)
 
-                            do! output.FlushAsync(stop.Token).WaitAsync(TimeSpan.FromSeconds 10., stop.Token)
-                            lock gate (fun () -> queued <- queued - bytes)
+                            if not write.IsCompletedSuccessfully then
+                                do! write.WaitAsync(timeout, stop.Token)
+
+                            count <- count + 1
+                            bytes <- bytes + size
+
+                        do! output.FlushAsync(stop.Token).WaitAsync(timeout, stop.Token)
+                        lock gate (fun () -> queued <- queued - bytes)
             with
             | :? OperationCanceledException -> ()
             | :? IOException

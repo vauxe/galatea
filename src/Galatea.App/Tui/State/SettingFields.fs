@@ -104,25 +104,26 @@ module internal SettingFields =
                 match model with
                 | None -> Error "Choose a provider first."
                 | Some selected ->
-                    let definition = providers[selected.provider]
+                    match Map.tryFind selected.provider providers with
+                    | None -> Error "Choose a configured provider."
+                    | Some definition ->
+                        let model, definition =
+                            match edit with
+                            | SettingEdit.Model(Some value) -> { selected with model = value }, definition
+                            | SettingEdit.ContextWindow value -> { selected with context_window = value }, definition
+                            | SettingEdit.MaxTokens value -> { selected with max_tokens = value }, definition
+                            | SettingEdit.ReasoningEffort value ->
+                                { selected with
+                                    reasoning_effort = value },
+                                definition
+                            | SettingEdit.BaseUrl value -> selected, { definition with base_url = value }
+                            | SettingEdit.KeyEnvironment value -> selected, { definition with key_env = value }
+                            | SettingEdit.AuthFile value -> selected, { definition with auth_file = value }
+                            | _ -> selected, definition
 
-                    let model, definition =
                         match edit with
-                        | SettingEdit.Model(Some value) -> { selected with model = value }, definition
-                        | SettingEdit.ContextWindow value -> { selected with context_window = value }, definition
-                        | SettingEdit.MaxTokens value -> { selected with max_tokens = value }, definition
-                        | SettingEdit.ReasoningEffort value ->
-                            { selected with
-                                reasoning_effort = value },
-                            definition
-                        | SettingEdit.BaseUrl value -> selected, { definition with base_url = value }
-                        | SettingEdit.KeyEnvironment value -> selected, { definition with key_env = value }
-                        | SettingEdit.AuthFile value -> selected, { definition with auth_file = value }
-                        | _ -> selected, definition
-
-                    match edit with
-                    | SettingEdit.Model None -> Error "Enter a model ID."
-                    | _ -> Ok(Some model, Map.add selected.provider definition providers)
+                        | SettingEdit.Model None -> Error "Enter a model ID."
+                        | _ -> Ok(Some model, Map.add selected.provider definition providers)
 
         (Ok(initial.model, initialProviders), edits)
         ||> List.fold (fun state edit -> Result.bind (apply edit) state)

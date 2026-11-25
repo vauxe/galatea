@@ -36,6 +36,7 @@ type private CachedTranscriptEntry =
       width: int
       spineRole: SpineRole
       prepared: TranscriptPrepared
+      wrapped: IReadOnlyDictionary<TranscriptLine array, TranscriptRow list>
       rows: TranscriptRow list }
 
 /// Immutable reading snapshot. Layout rows and their cache are derived values.
@@ -185,16 +186,30 @@ module private TranscriptSnapshot =
                             if found && old.entry.kind = entry.kind && old.entry.text = entry.text then
                                 old.prepared
                             else
-                                TranscriptLayout.prepareCached entry
+                                let previous = if found then Some(old.entry, old.prepared.Value) else None
+                                TranscriptLayout.prepareCached previous entry
 
-                        let rendered =
-                            TranscriptLayout.layoutPrepared width entry prepared
-                            |> TranscriptLayout.presentRows width role entry
+                        let previous =
+                            if
+                                found
+                                && old.entry.kind = entry.kind
+                                && old.width = width
+                                && old.spineRole = role
+                            then
+                                Some old.wrapped
+                            else
+                                None
+
+                        let body, wrapped =
+                            TranscriptLayout.layoutPrepared width role entry prepared previous
+
+                        let rendered = TranscriptLayout.presentRows width role entry body
 
                         { entry = entry
                           width = width
                           spineRole = role
                           prepared = prepared
+                          wrapped = wrapped
                           rows = rendered }
 
                 cache.Add(entry.id, cached)

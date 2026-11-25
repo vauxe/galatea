@@ -3,8 +3,8 @@ namespace Galatea.App.Providers
 open System
 open System.IO
 open System.Net.Http
-open System.Text
 open System.Text.Json
+open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Agent
@@ -45,9 +45,15 @@ module internal ProviderHttpStream =
             | :? TaskCanceledException -> return ""
         }
 
-    let private send (model: RequestModel) (url: string) (headers: (string * string) list) (body: string) cancellation =
+    let private send
+        (model: RequestModel)
+        (url: string)
+        (headers: (string * string) list)
+        (body: JsonObject)
+        cancellation
+        =
         task {
-            let content = new ByteArrayContent(Encoding.UTF8.GetBytes body)
+            let content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes body)
             content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
             use request = new HttpRequestMessage(HttpMethod.Post, url, Content = content)
 
@@ -77,7 +83,7 @@ module internal ProviderHttpStream =
         (model: RequestModel)
         (url: string)
         (headers: (string * string) list)
-        (body: string)
+        (body: JsonObject)
         (onEvent: JsonElement -> Next)
         (cancellation: CancellationToken)
         : Task<Result<unit, Fault>> =

@@ -30,14 +30,13 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
 
     let lifetime = new CancellationTokenSource()
     let token = lifetime.Token
-    let writeGate = new SemaphoreSlim(1, 1)
+    let writeGate = AsyncResourceGate(token)
 
     let incoming =
         Channel.CreateBounded<Notification>(BoundedChannelOptions(8, SingleWriter = true))
 
     let connectionGate = obj ()
     let mutable disconnected = false
-    let mutable closed = 0
 
     do incoming.Writer.TryWrite greeting |> ignore
 
@@ -70,6 +69,16 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 disconnect ()
         }
 
+    let close =
+        lazy
+            (task {
+                disconnect ()
+                do! writeGate.Close()
+                do! receive
+                lifetime.Dispose()
+            }
+            :> Task)
+
     interface IClientConnection with
         member _.Read cancellation =
             task {
@@ -95,22 +104,23 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                               code = ProblemCode.TooLarge
                               text = "Request exceeds its byte limit." }
                 else
-                    use stop = CancellationTokenSource.CreateLinkedTokenSource(cancellation, token)
-                    do! writeGate.WaitAsync stop.Token
+                    return!
+                        writeGate.Run(
+                            cancellation,
+                            fun stop ->
+                                task {
+                                    let bytes = Utf8.encode (encoded + "\n")
 
-                    try
-                        let bytes = Utf8.encode (encoded + "\n")
-
-                        try
-                            do! stream.WriteAsync(bytes.AsMemory(), stop.Token)
-                            do! stream.FlushAsync(stop.Token)
-                            return Ok()
-                        // boundary: A failed write may have left a partial frame on this connection.
-                        with error ->
-                            disconnect ()
-                            return raise error
-                    finally
-                        writeGate.Release() |> ignore
+                                    try
+                                        do! stream.WriteAsync(bytes.AsMemory(), stop)
+                                        do! stream.FlushAsync(stop)
+                                        return Ok()
+                                    // boundary: A failed write may have left a partial frame on this connection.
+                                    with error ->
+                                        disconnect ()
+                                        return raise error
+                                }
+                        )
             }
 
         member _.Reconnect cancellation =
@@ -120,13 +130,7 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                 | Ok path -> return! SocketClientConnection.Attach(directory, path, cancellation)
             }
 
-        member _.Close() =
-            task {
-                if Interlocked.Exchange(&closed, 1) = 0 then
-                    disconnect ()
-                    do! receive
-                    lifetime.Dispose()
-            }
+        member _.Close() = close.Value
 
     static member Attach(directory, path, cancellation: CancellationToken) =
         task {

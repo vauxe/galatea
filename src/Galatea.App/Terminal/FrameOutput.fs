@@ -301,13 +301,70 @@ module FrameOutput =
             .Append('H')
         |> ignore
 
-    /// Whether a grapheme-aware terminal would join `text` to the cluster
-    /// printed just before it. Every joining character is at or above U+0300.
-    let private joins (previous: string) (text: string) =
-        previous <> ""
-        && text.Length > 0
-        && text[0] >= '\u0300'
-        && StringInfo.GetNextTextElementLength(previous + text, 0) > previous.Length
+    let private prepend (text: string) =
+        if text[0] < '\u0600' then
+            false
+        else
+            let mutable first = Rune.ReplacementChar
+            Rune.TryGetRuneAt(text, 0, &first) |> ignore
+
+            match first.Value with
+            | 0x06DD
+            | 0x070F
+            | 0x08E2
+            | 0x0D4E
+            | 0x110BD
+            | 0x110CD
+            | 0x113D1
+            | 0x1193F
+            | 0x11941
+            | 0x11A3A
+            | 0x11D46
+            | 0x11F02 -> true
+            | value ->
+                (value >= 0x0600 && value <= 0x0605)
+                || (value >= 0x0890 && value <= 0x0891)
+                || (value >= 0x111C2 && value <= 0x111C3)
+                || (value >= 0x11A84 && value <= 0x11A89)
+
+    // These are the grapheme break classes that can join across visible cell boundaries.
+    let internal joins (previous: string) (text: string) =
+        if previous.Length = 0 || text.Length = 0 then
+            false
+        else
+            let mutable rune = Rune.ReplacementChar
+            Rune.TryGetRuneAt(text, 0, &rune) |> ignore
+            let code = rune.Value
+
+            let candidate =
+                code = 0x200C
+                || code = 0x200D
+                || code = 0x16D63
+                || (code >= 0x16D67 && code <= 0x16D6A)
+                || (code >= 0x1100 && code <= 0x11FF)
+                || (code >= 0xA960 && code <= 0xA97C)
+                || (code >= 0xD7B0 && code <= 0xD7FB)
+                || (code >= 0xAC00
+                    && code <= 0xD7A3
+                    && ((previous[0] >= '\u1100' && previous[0] <= '\u115f')
+                        || (previous[0] >= '\ua960' && previous[0] <= '\ua97c')))
+                || (code >= 0x1F1E6 && code <= 0x1F1FF)
+                || (code >= 0x1F3FB && code <= 0x1F3FF)
+                || (code >= 0xE0020 && code <= 0xE007F)
+                || (match Rune.GetUnicodeCategory rune with
+                    | UnicodeCategory.NonSpacingMark
+                    | UnicodeCategory.SpacingCombiningMark
+                    | UnicodeCategory.EnclosingMark -> true
+                    | _ -> false)
+                || code = 0x0E33
+                || code = 0x0EB3
+                || code = 0xFF9E
+                || code = 0xFF9F
+                || previous[previous.Length - 1] = '\u200d'
+                || prepend previous
+
+            candidate
+            && StringInfo.GetNextTextElementLength(previous + text, 0) > previous.Length
 
     let inline private coveredBy (placement: GraphicsPlacement voption) x y =
         match placement with
@@ -387,12 +444,22 @@ module FrameOutput =
                     true
                 else
                     // Repaint the raster where an overlay cell has disappeared.
-                    seq {
-                        for y in placement.Row .. min (height - 1) (placement.Row + placement.Rows - 1) do
-                            for x in placement.Column .. min (width - 1) (placement.Column + placement.Columns - 1) do
-                                yield y * width + x
-                    }
-                    |> Seq.exists (fun i -> rawNext[i] = Cell.blank && rawPrev[i] <> Cell.blank))
+                    let right = min width (placement.Column + placement.Columns)
+                    let bottom = min height (placement.Row + placement.Rows)
+                    let mutable y = placement.Row
+                    let mutable repaint = false
+
+                    while not repaint && y < bottom do
+                        let mutable x = placement.Column
+
+                        while not repaint && x < right do
+                            let i = y * width + x
+                            repaint <- rawNext[i] = Cell.blank && rawPrev[i] <> Cell.blank
+                            x <- x + 1
+
+                        y <- y + 1
+
+                    repaint)
 
         if graphicsNeedsUpdate || sixelNeedsUpdate then
             let deleteKitty (old: GraphicsPlacement) =

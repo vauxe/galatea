@@ -12,9 +12,8 @@ open Galatea.App.Transport
 open Galatea.App.Tools
 open Galatea.App.Common.ResultWorkflow
 
-/// Owns the core host for one transport and the backend's presentation state. The state is one immutable
-/// `Presentation` value in a single cell; every change is a pure transition applied under the publication
-/// gate, so samples and publications keep their order. Every durable fact is read from the store.
+/// Owns the core host and presentation state for one transport. The service gate orders observations.
+/// The transport gate pairs each prepared presentation with its notifications.
 type internal AgentService
     (
         directory: string,
@@ -34,7 +33,8 @@ type internal AgentService
             this.ReadChannel(session, target, after, seqs, limit))
 
     let model, tools = services.model, channelTool :: channelReadTool :: services.tools
-    let gate = transport.PublicationGate
+    let gate = obj ()
+    let publicationGate = transport.PublicationGate
     let profileGate = obj ()
     let sessionChanges = new ReaderWriterLockSlim()
     let mutable presentation = Presentation.empty
@@ -85,15 +85,10 @@ type internal AgentService
         let folder = store.SessionDirectory id
         fun (FileRef relative) -> BackendFiles.length (Path.Combine(folder, relative))
 
-    /// Applies a pure transition to the presentation state.
-    let transition (change: Presentation -> 'Result * Presentation) =
-        lock gate (fun () ->
-            let result, next = change presentation
+    let publishPresentation (notifications, next) =
+        lock publicationGate (fun () ->
             presentation <- next
-            result)
-
-    let publishAll notifications =
-        notifications |> List.iter transport.Publish
+            notifications |> List.iter transport.Publish)
 
     let modelProfile = Config.sessionModel
 
@@ -177,18 +172,23 @@ type internal AgentService
           // measure context against the input budget that remains.
           contextWindow = fun session -> contextWindow session.settings - reservedOutput session.settings }
 
+    let publicationContext =
+        { context with
+            estimateContext = fun session path -> agent.EstimateCachedContext(session, path) }
+
+    let isolatedInput key =
+        agent.IsolatedInput(SessionId key) |> Option.map BackendProjection.messageText
+
     let memberStatus key =
         let id = SessionId key
 
-        store.Session id
-        |> Option.filter (fun session -> session.parent.IsNone)
-        |> Option.bind (fun _ -> agent.State id)
+        agent.State(id, rootOnly = true)
         |> Option.map (fun state ->
             let question =
                 match state with
                 | SessionState.WaitingForUser tasks ->
                     presentation.presented.TryFind id
-                    |> Option.bind _.question
+                    |> Option.bind (fst >> _.question)
                     |> Option.filter (fun question ->
                         tasks
                         |> List.exists (fun task ->
@@ -198,7 +198,7 @@ type internal AgentService
 
             { state = BackendProjection.runState state
               stepping = agent.IsStepping id
-              isolatedInput = agent.IsolatedInput id |> Option.map BackendProjection.messageText
+              isolatedInput = isolatedInput key
               question = question })
 
     let driver =
@@ -206,12 +206,35 @@ type internal AgentService
             fun session contents ->
                 agent.SendIsolated(SessionId session, [ Part.Text contents ])
                 |> Result.map (fun receipt -> BackendProjection.messageText receipt.message.id)
-          status = memberStatus }
+          status = memberStatus
+          isolatedInput = isolatedInput }
+
+    let handleOf (session: Session) profile =
+        CollaborationChecks.sessionHandle profile session.selector (BackendProjection.sessionText session.id)
 
     let primaryHandle (session: Session) =
-        let id = BackendProjection.sessionText session.id
+        channels.Profile(BackendProjection.sessionText session.id)
+        |> Option.bind _.name
+        |> handleOf session
 
-        CollaborationChecks.sessionHandle (channels.Profile id |> Option.bind _.name) session.selector id
+    let candidates handle =
+        let roots = store.OpenRootSessions()
+
+        let profiles =
+            channels.Profiles(roots |> List.map (fun session -> BackendProjection.sessionText session.id))
+
+        roots
+        |> List.choose (fun session ->
+            let id = BackendProjection.sessionText session.id
+            let profile = profiles.TryFind id |> Option.bind _.name
+
+            if
+                ChannelRouting.sameHandle handle (handleOf session profile)
+                || Option.exists (ChannelRouting.sameHandle handle) session.selector
+            then
+                Some id
+            else
+                None)
 
     let router =
         new ChannelRouter(
@@ -223,42 +246,57 @@ type internal AgentService
                 store.Session(SessionId id)
                 |> Option.filter (fun session -> session.parent.IsNone && not session.closed)
                 |> Option.map primaryHandle),
-            (fun handle ->
-                store.Sessions()
-                |> List.choose (fun session ->
-                    if
-                        session.parent.IsNone
-                        && not session.closed
-                        && (ChannelRouting.sameHandle handle (primaryHandle session)
-                            || Option.exists (ChannelRouting.sameHandle handle) session.selector)
-                    then
-                        Some(BackendProjection.sessionText session.id)
-                    else
-                        None)),
+            candidates,
             failed
         )
 
-    do router.Reconcile()
+    let snapshotRows includeClosed =
+        let summaries = store.ObserveSummaries(?includeClosed = includeClosed)
 
-    let publishSessionFrom projection id =
+        let profiles =
+            channels.Profiles(summaries |> List.map (fun row -> BackendProjection.sessionText row.session.id))
+
+        let projection =
+            { context with
+                profile = fun id -> profiles.TryFind(BackendProjection.sessionText id) |> Option.bind _.name }
+
+        [ for summary in summaries do
+              let session = summary.session
+              let stepping = agent.IsStepping session.id
+              let state = Loop.sessionState session summary.unfinishedTasks stepping
+              let snapshot = BackendProjection.snapshotSummary projection state stepping summary
+              yield session.id, Listing.row snapshot state summary ]
+        |> List.sortBy (fun (_, row) -> -row.lastActivity, row.snapshot.session)
+
+    do
+        presentation <-
+            { presentation with
+                presented =
+                    snapshotRows (Some false)
+                    |> List.map (fun (id, row) -> id, (row.snapshot, row.lastActivity))
+                    |> Map.ofList }
+
+        router.Reconcile()
+
+    let publishSession id =
         lock gate (fun () ->
             observeActive agent id
-            |> Option.iter (fun observed -> transition (Presentation.session projection observed) |> publishAll))
-
-    let publishSession id = publishSessionFrom context id
+            |> Option.iter (fun observed ->
+                Presentation.session publicationContext observed presentation
+                |> publishPresentation))
 
     member private _.OnEvent event =
         lock gate (fun () ->
             let id = Presentation.sessionOf event
 
             let observed =
-                if Presentation.observes event presentation then
+                if Presentation.observes event then
                     observeActive agent id
                 else
                     None
 
-            transition (Presentation.event context (fileLength id) event observed)
-            |> publishAll
+            Presentation.event publicationContext (fileLength id) event observed presentation
+            |> publishPresentation
 
             let channelEvent =
                 match event with
@@ -277,7 +315,7 @@ type internal AgentService
                         Some(ChannelMemberEvent.Assistant text)
                     | MessageBody.Notice _ -> Some ChannelMemberEvent.Notice
                     | _ -> None
-                | Event.Delta(_, false, text) -> Some(ChannelMemberEvent.Delta text)
+                | Event.Delta(_, _, false, text) -> Some(ChannelMemberEvent.Delta text)
                 | Event.TaskChanged _
                 | Event.PermissionRequested _ -> Some ChannelMemberEvent.TaskChanged
                 | Event.SessionChanged _ -> Some ChannelMemberEvent.StateChanged
@@ -365,22 +403,42 @@ type internal AgentService
                 sessionChanges.ExitReadLock()
 
     member this.DeleteSession(target, force) =
-        sessionChanges.EnterWriteLock()
-
-        try
-            this.Resolve target
-            |> Result.mapError (fun _ -> DeleteSessionError.NotFound)
-            |> Result.bind (fun session ->
-                agent.Delete(session.id, force)
+        let finalize remove =
+            let finish () =
+                remove ()
                 |> Result.map (fun ids ->
-                    transition (fun current -> (), Presentation.removeSessions ids current)
+                    lock gate (fun () ->
+                        publishPresentation ([], Presentation.removeSessions ids presentation)
 
-                    ids
-                    |> List.iter (fun id -> router.RemoveSession(BackendProjection.sessionText id, true))
+                        ids
+                        |> List.iter (fun id -> router.RemoveSession(BackendProjection.sessionText id, true)))
 
-                    session.id, ids.Length))
-        finally
-            sessionChanges.ExitWriteLock()
+                    ids)
+
+            this.ChangeSession(finish, exclusive = true)
+
+        let started =
+            this.ChangeSession(
+                (fun () ->
+                    this.Resolve target
+                    |> Result.mapError (fun _ -> DeleteSessionError.NotFound)
+                    |> Result.map (fun session ->
+                        let deleting = agent.Delete(session.id, force, finalizeDeletion = finalize)
+
+                        if force && (store.Session session.id |> Option.exists _.closed) then
+                            router.RemoveSession(BackendProjection.sessionText session.id, false)
+
+                        session.id, deleting)),
+                exclusive = true
+            )
+
+        task {
+            match started with
+            | Error refusal -> return Error refusal
+            | Ok(id, deleting) ->
+                let! result = deleting
+                return result |> Result.map (fun ids -> id, ids.Length)
+        }
 
     member _.Observe(id) =
         store.Observe id
@@ -400,19 +458,13 @@ type internal AgentService
         observeActive agent id
         |> Option.map (fun observed -> Listing.row (observed.Snapshot context) observed.state observed.summary)
 
-    /// Current snapshots share one store transaction.
+    /// Connect-time snapshots share the lock that orders live transport publications.
+    member _.OpenSessionSnapshots() =
+        lock publicationGate (fun () -> Presentation.openSnapshots presentation)
+
+    /// Current listing rows share one store transaction.
     member _.Snapshots(?includeClosed: bool) =
-        let summaries = store.ObserveSummaries(?includeClosed = includeClosed)
-
-        summaries
-        |> List.map (fun summary ->
-            let session = summary.session
-            let stepping = agent.IsStepping session.id
-            let state = Loop.sessionState session summary.unfinishedTasks stepping
-
-            let snapshot = BackendProjection.snapshotSummary context state stepping summary
-
-            Listing.row snapshot state summary)
+        snapshotRows includeClosed |> List.map snd
 
     member _.HostStatus(cancellation) =
         result {
@@ -486,17 +538,12 @@ type internal AgentService
 
     member _.State id = stateOf agent id
 
-    /// Reads the instructions before the commit so the initial snapshot can estimate context inside the publication gate.
+    /// Reads the instructions before creating the Session so publication can use the cached context estimate.
     member _.PrepareRootSession
         (settings, profile, id, selector, title, existing: Session -> Result<Session, string>, ?publishImmediately: bool) =
         let length = instructions settings profile |> String.length
 
-        let projection =
-            { context with
-                estimateContext =
-                    fun session path -> agent.EstimateContext(session, path, preparedInstructionLength = length) }
-
-        let publish () = publishSessionFrom projection id
+        let publish () = publishSession id
 
         let create () =
             lock gate (fun () ->
@@ -512,7 +559,13 @@ type internal AgentService
 
                     let created =
                         try
-                            agent.CreateSession(settings, id = id, selector = selector, ?title = title)
+                            agent.CreateSession(
+                                settings,
+                                id = id,
+                                selector = selector,
+                                ?title = title,
+                                preparedInstructionLength = length
+                            )
                         with _ ->
                             removeBinding ()
                             reraise ()

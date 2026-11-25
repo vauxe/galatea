@@ -18,6 +18,11 @@ type private SuspendedTurn =
       settled: TaskCompletionSource<unit> }
 
 [<RequireQualifiedAccess>]
+type private InstructionSnapshot =
+    | PreparedLength of int
+    | Rendered of string
+
+[<RequireQualifiedAccess>]
 type DeleteSessionError =
     | NotFound
     | ActiveSubtree
@@ -43,7 +48,7 @@ type Host(store: Store, config: HostConfig) as this =
     let mutable state = HostState.empty
     let suspended = Dictionary<SessionId, SuspendedTurn>()
     let promptNotifications = Dictionary<TaskId, TaskCompletionSource<unit>>()
-    let instructionSnapshots = Dictionary<SessionId, string * string>()
+    let instructionSnapshots = Dictionary<SessionId, string * InstructionSnapshot>()
 
     let mutable stepsIdle =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -56,6 +61,7 @@ type Host(store: Store, config: HostConfig) as this =
     let childWaiters = Dictionary<SessionId, TaskCompletionSource<Outcome>>()
     let work = Dictionary<SessionId, HashSet<Task>>()
     let closing = obj ()
+    let deleting = HashSet<SessionId>()
 
     /// Applies a pure transition atomically and returns its result.
     let transition (change: HostState -> HostState * 'result) =
@@ -160,10 +166,30 @@ type Host(store: Store, config: HostConfig) as this =
             (catalog.Adapters current |> Map.values |> Seq.map _.spec |> Seq.toList)
             current.settings
 
-    let frozenInstructions (current: Session) =
+    let cachedInstructions (current: Session) =
         match instructionSnapshots.TryGetValue current.id with
-        | true, (directory, rendered) when directory = current.settings.directory -> Some rendered
+        | true, (directory, snapshot) when directory = current.settings.directory -> Some snapshot
         | _ -> None
+
+    let frozenInstructions current =
+        match cachedInstructions current with
+        | Some(InstructionSnapshot.Rendered rendered) -> Some rendered
+        | _ -> None
+
+    let cacheInstructions (current: Session) snapshot =
+        if
+            instructionSnapshots.Count >= 256
+            && not (instructionSnapshots.ContainsKey current.id)
+        then
+            let idle =
+                instructionSnapshots.Keys
+                |> Seq.filter (fun id -> not (state.stepping.Contains id))
+                |> Seq.toArray
+
+            for id in idle do
+                instructionSnapshots.Remove id |> ignore
+
+        instructionSnapshots[current.id] <- current.settings.directory, snapshot
 
     let requestBuilder (current: Session) =
         let instructions =
@@ -178,19 +204,7 @@ type Host(store: Store, config: HostConfig) as this =
                     | None ->
                         match store.Session current.id with
                         | Some latest when not latest.closed && latest.settings = current.settings ->
-                            if
-                                instructionSnapshots.Count >= 256
-                                && not (instructionSnapshots.ContainsKey current.id)
-                            then
-                                let idle =
-                                    instructionSnapshots.Keys
-                                    |> Seq.filter (fun id -> not (state.stepping.Contains id))
-                                    |> Seq.toArray
-
-                                for id in idle do
-                                    instructionSnapshots.Remove id |> ignore
-
-                            instructionSnapshots[current.id] <- current.settings.directory, rendered
+                            cacheInstructions current (InstructionSnapshot.Rendered rendered)
                         | _ -> ()
 
                         rendered)
@@ -222,7 +236,11 @@ type Host(store: Store, config: HostConfig) as this =
         | Some _ -> Context.estimateInput false request.instructions.Length request.tools request.messages
 
     let clearContext id =
-        instructionSnapshots.Remove id |> ignore
+        match instructionSnapshots.TryGetValue id with
+        | true, (directory, InstructionSnapshot.Rendered rendered) ->
+            instructionSnapshots[id] <- directory, InstructionSnapshot.PreparedLength rendered.Length
+        | _ -> ()
+
         updateState (HostState.clearMicrocompactCutoff id)
 
     let clearClosed ids =
@@ -384,7 +402,9 @@ type Host(store: Store, config: HostConfig) as this =
                         lock gate (fun () ->
                             cancellation.ThrowIfCancellationRequested()
 
-                            if not (onBranch current.id origin) then
+                            if not (isOpen current.id) then
+                                Error "The Session is closed."
+                            elif not (store.IsOnBranch(current.id, origin)) then
                                 Error "The calling turn is no longer active."
                             elif
                                 writable
@@ -474,13 +494,13 @@ type Host(store: Store, config: HostConfig) as this =
         (task: TaskRecord)
         reviewedPath
         yieldTurn
-        : CancellationToken -> Task<Outcome> =
+        : (string -> unit) -> CancellationToken -> Task<Outcome> =
         match task.name with
-        | BuiltInTool.Agent -> runAgent current origin task.arguments
-        | BuiltInTool.AgentSend -> sendToAgent current origin task.arguments
-        | BuiltInTool.TaskStop -> stopFromTool current task.arguments
+        | BuiltInTool.Agent -> fun _ -> runAgent current origin task.arguments
+        | BuiltInTool.AgentSend -> fun _ -> sendToAgent current origin task.arguments
+        | BuiltInTool.TaskStop -> fun _ -> stopFromTool current task.arguments
         | BuiltInTool.SessionHistory ->
-            fun cancellation ->
+            fun _ cancellation ->
                 cancellation.ThrowIfCancellationRequested()
 
                 Task.FromResult(
@@ -494,9 +514,9 @@ type Host(store: Store, config: HostConfig) as this =
                 )
         | name ->
             match Map.tryFind name (catalog.Adapters current) with
-            | None -> fun _ -> Task.FromResult(Outcome.Failed "This tool is no longer available.")
+            | None -> fun _ _ -> Task.FromResult(Outcome.Failed "This tool is no longer available.")
             | Some adapter ->
-                fun cancellation ->
+                fun write cancellation ->
                     let commitObservation commit =
                         lock gate (fun () ->
                             if onBranch current.id origin then
@@ -507,6 +527,7 @@ type Host(store: Store, config: HostConfig) as this =
                             current
                             task
                             (store.SessionDirectory current.id)
+                            write
                             commitObservation
                             reviewedPath
                             yieldTurn
@@ -533,7 +554,7 @@ type Host(store: Store, config: HostConfig) as this =
             taskRunner.Start(
                 record,
                 canRun,
-                (fun cancellation -> runTool current origin record reviewedPath yieldTurn cancellation),
+                (runTool current origin record reviewedPath yieldTurn),
                 finished,
                 report record
             )
@@ -553,7 +574,9 @@ type Host(store: Store, config: HostConfig) as this =
                 | Some _ -> None
                 | None -> Context.selectMicrocompactCutoff summaryInput
 
-            match! HostModel.summarize config current fallbackCutoff summaryInput cancellation with
+            let after = List.tryLast fullPath |> Option.map _.id
+
+            match! HostModel.summarize config current after fallbackCutoff summaryInput cancellation with
             | Ok turn ->
                 cancellation.ThrowIfCancellationRequested()
                 addSpend current.id turn.usage
@@ -936,6 +959,7 @@ type Host(store: Store, config: HostConfig) as this =
             cancellation.ThrowIfCancellationRequested()
 
             let path = store.Path current.id
+            let after = List.tryLast path |> Option.map _.id
 
             let build cutoff =
                 requestBuilder current (Context.applyMicrocompact cutoff path)
@@ -975,36 +999,40 @@ type Host(store: Store, config: HostConfig) as this =
                                     else
                                         false)
 
-                            return if pinned then Some candidateRequest else None
+                            return if pinned then Some(after, candidateRequest) else None
                         | _ ->
                             let! compacted = compact current candidateRequest.messages cancellation
 
                             return
                                 if compacted then
-                                    Some(requestBuilder current (store.Path current.id))
+                                    let path = store.Path current.id
+                                    Some(List.tryLast path |> Option.map _.id, requestBuilder current path)
                                 else
                                     None
                     }
                 else
-                    Task.FromResult(Some request)
+                    Task.FromResult(Some(after, request))
 
             match prepared with
             | None -> return false
-            | Some request ->
+            | Some(after, request) ->
                 cancellation.ThrowIfCancellationRequested()
 
                 let! result =
                     task {
-                        match! HostModel.stream config current request cancellation with
+                        match! HostModel.stream config current after request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
                             let! compacted = compact current request.messages cancellation
 
                             if compacted then
+                                let path = store.Path current.id
+
                                 return!
                                     HostModel.stream
                                         config
                                         current
-                                        (requestBuilder current (store.Path current.id))
+                                        (List.tryLast path |> Option.map _.id)
+                                        (requestBuilder current path)
                                         cancellation
                             else
                                 return Error error
@@ -1321,23 +1349,46 @@ type Host(store: Store, config: HostConfig) as this =
     member _.EstimateContext(current: Session, path: Message list, ?preparedInstructionLength: int) =
         estimateContext preparedInstructionLength current path
 
+    member _.EstimateCachedContext(current: Session, path: Message list) =
+        let length =
+            match lock gate (fun () -> cachedInstructions current) with
+            | Some(InstructionSnapshot.PreparedLength length) -> length
+            | Some(InstructionSnapshot.Rendered rendered) -> rendered.Length
+            | None ->
+                current.settings.instructions
+                |> Option.map String.length
+                |> Option.defaultValue 0
+
+        estimateContext (Some length) current path
+
     member _.IsStepping(id: SessionId) : bool = isStepping id
 
     /// The derived display state of a Session, or None when it does not exist.
-    member _.State(id: SessionId) =
+    member _.State(id: SessionId, ?rootOnly: bool) =
         store.Session id
+        |> Option.filter (fun current -> not (defaultArg rootOnly false) || current.parent.IsNone)
         |> Option.map (fun current -> Loop.sessionState current (store.UnfinishedTasks id) (isStepping id))
 
     /// Whether a Session is running or waiting for the user. A supervisor stays alive while true.
     member _.Busy() =
         lock gate (fun () -> not state.stepping.IsEmpty || store.HasUnfinishedTasks())
 
-    member _.CreateSession(settings: Settings, ?title: string, ?id: SessionId, ?selector: string) =
-        lock gate (fun () -> store.CreateSession(settings, None, title, now (), ?id = id, ?selector = selector))
+    member _.CreateSession
+        (settings: Settings, ?title: string, ?id: SessionId, ?selector: string, ?preparedInstructionLength: int)
+        =
+        lock gate (fun () ->
+            store.CreateSession(settings, None, title, now (), ?id = id, ?selector = selector)
+            |> Result.map (fun current ->
+                preparedInstructionLength
+                |> Option.iter (InstructionSnapshot.PreparedLength >> cacheInstructions current)
+
+                current))
 
     /// Rolls back creation while the caller still holds exclusive access to the new Session.
     member _.DiscardNewSession(id: SessionId) =
-        lock gate (fun () -> store.Delete id |> ignore)
+        lock gate (fun () ->
+            instructionSnapshots.Remove id |> ignore
+            store.Delete id |> ignore)
 
     member _.Send(id, parts: Part list, ?client: ClientRequest) =
         lock gate (fun () ->
@@ -1499,40 +1550,83 @@ type Host(store: Store, config: HostConfig) as this =
 
             stopping |> List.iter stopClosed)
 
-    member this.Delete(id: SessionId, force: bool) : Result<SessionId list, DeleteSessionError> =
-        let result =
+    member this.Delete
+        (
+            id: SessionId,
+            force: bool,
+            ?finalizeDeletion:
+                (unit -> Result<SessionId list, DeleteSessionError>) -> Result<SessionId list, DeleteSessionError>
+        ) : Task<Result<SessionId list, DeleteSessionError>> =
+        let stopping =
             lock closing (fun () ->
-                let target =
-                    lock gate (fun () -> store.Session id |> Option.map (subtree >> List.exists openOrActive))
+                let target = lock gate (fun () -> store.Session id |> Option.map subtree)
 
                 match target with
                 | None -> Error DeleteSessionError.NotFound
-                | Some true when not force -> Error DeleteSessionError.ActiveSubtree
-                | Some active ->
-                    if active then
-                        this.Close id
+                | Some sessions when sessions |> List.exists (fun session -> deleting.Contains session.id) ->
+                    Error DeleteSessionError.Stopping
+                | Some sessions when not force && List.exists openOrActive sessions ->
+                    Error DeleteSessionError.ActiveSubtree
+                | Some sessions ->
+                    let ids =
+                        if force then
+                            this.Close id
+                            // Closing can capture a child created after the initial subtree read.
+                            id :: (store.Descendants id |> List.map _.id)
+                        else
+                            sessions |> List.map _.id
 
-                    let ids = id :: (store.Descendants id |> List.map _.id)
+                    for session in ids do
+                        deleting.Add session |> ignore
 
-                    let pending () =
-                        lock gate (fun () ->
-                            [| for session in ids do
-                                   match work.TryGetValue session with
-                                   | true, tasks -> yield! tasks |> Seq.filter (fun task -> not task.IsCompleted)
-                                   | false, _ -> () |])
+                    Ok ids)
 
-                    if (waitForIdle (TimeSpan.FromSeconds 5.) pending).GetAwaiter().GetResult() then
-                        Ok(lock gate (fun () -> store.DeleteRows id))
+        task {
+            match stopping with
+            | Error refusal -> return Error refusal
+            | Ok ids ->
+                let activeWork session =
+                    match work.TryGetValue session with
+                    | true, tasks -> tasks |> Seq.filter (fun task -> not task.IsCompleted)
+                    | false, _ -> Seq.empty
+
+                let pending () =
+                    lock gate (fun () -> ids |> Seq.collect activeWork |> Seq.toArray)
+
+                try
+                    do! Task.Yield()
+                    let! idle = waitForIdle (TimeSpan.FromSeconds 5.) pending
+
+                    if not idle then
+                        return Error DeleteSessionError.Stopping
                     else
-                        Error DeleteSessionError.Stopping)
+                        let mutable deleted = []
 
-        result
-        |> Result.map (fun deleted ->
-            try
-                lock gate (fun () -> clearClosed deleted)
-                deleted
-            finally
-                store.DeleteDirectories deleted)
+                        let remove () =
+                            lock closing (fun () ->
+                                lock gate (fun () ->
+                                    match store.Session id with
+                                    | None -> Error DeleteSessionError.NotFound
+                                    | Some current when
+                                        subtree current
+                                        |> List.exists (fun child ->
+                                            openOrActive child || not (Seq.isEmpty (activeWork child.id)))
+                                        ->
+                                        Error DeleteSessionError.Stopping
+                                    | Some _ ->
+                                        deleted <- store.DeleteRows id
+                                        clearClosed deleted
+                                        Ok deleted))
+
+                        try
+                            return defaultArg finalizeDeletion (fun remove -> remove ()) remove
+                        finally
+                            store.DeleteDirectories deleted
+                finally
+                    lock closing (fun () ->
+                        for session in ids do
+                            deleting.Remove session |> ignore)
+        }
 
     /// Summarizes the active path now, as the loop does near the context limit. It occupies the Session
     /// like a step, so Interrupt stops it and input waits for it; a busy Session is refused.

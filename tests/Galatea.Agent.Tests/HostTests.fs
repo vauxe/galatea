@@ -3025,7 +3025,7 @@ let tests =
                         Expect.isTrue
                             (f.events
                              |> Seq.exists (function
-                                 | Event.Delta(_, false, "delta") -> true
+                                 | Event.Delta(_, _, false, "delta") -> true
                                  | _ -> false))
                             "deltas are published"
 
@@ -3789,10 +3789,9 @@ let tests =
                         let unrelated = createdIn f (settings PermissionMode.Ask)
                         let missing = SessionId "missing"
 
-                        Expect.equal
-                            (f.host.Delete(missing, false))
-                            (Error DeleteSessionError.NotFound)
-                            "missing Session refusal"
+                        let! missingResult = f.host.Delete(missing, false)
+
+                        Expect.equal missingResult (Error DeleteSessionError.NotFound) "missing Session refusal"
 
                         f.model.Reply(fun _ -> turn "running a tool" [ call "slow" "slow" "{}" ])
                         send f child.id "work"
@@ -3800,13 +3799,13 @@ let tests =
 
                         Expect.equal (f.host.SessionMetrics child.id) (1, 0) "the current model turn is counted"
 
-                        Expect.equal
-                            (f.host.Delete(root.id, false))
-                            (Error DeleteSessionError.ActiveSubtree)
-                            "open work is preserved"
+                        let! refusal = f.host.Delete(root.id, false)
+
+                        Expect.equal refusal (Error DeleteSessionError.ActiveSubtree) "open work is preserved"
 
                         Expect.isFalse ended.Task.IsCompleted "refusal leaves the child running"
-                        Expect.equal (f.host.Delete(root.id, true)) (Ok [ root.id; child.id ]) "forced subtree deletion"
+                        let! deleted = f.host.Delete(root.id, true)
+                        Expect.equal deleted (Ok [ root.id; child.id ]) "forced subtree deletion"
                         Expect.isTrue ended.Task.IsCompletedSuccessfully "work exits before deletion returns"
 
                         for id in [ root.id; child.id ] do
@@ -3822,6 +3821,70 @@ let tests =
                             Expect.contains cleared id "Session cleanup callback ran"
 
                         Expect.isSome (f.store.Session unrelated.id) "unrelated Session remains open"
+                    }
+
+                testCaseTask "delegation refuses to create a child after its parent is marked closed"
+                <| fun () ->
+                    task {
+                        let preparing =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let release =
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        use f =
+                            fixture (fun config ->
+                                { config with
+                                    childDirectory =
+                                        fun _ _ ->
+                                            preparing.SetResult()
+                                            release.Task.WaitAsync(within).GetAwaiter().GetResult()
+                                            Ok "/work/child" })
+
+                        let root = createdIn f (settings PermissionMode.Ask)
+
+                        f.model.Reply(fun _ ->
+                            turn "delegating" [ call "spawn" "agent" """{"prompt":"work","workdir":"child"}""" ])
+
+                        send f root.id "delegate"
+
+                        try
+                            do! preparing.Task.WaitAsync within
+                            // Pause between marking the parent closed and delivering close cancellation.
+                            f.store.CloseSessions [ root.id ]
+                        finally
+                            release.TrySetResult() |> ignore
+
+                        do! settle f
+                        Expect.isEmpty (f.store.Descendants root.id) "no child was created under a closed parent"
+                        let task = f.store.Tasks root.id |> List.exactlyOne
+
+                        Expect.equal
+                            task.state
+                            (TaskState.Done(Outcome.Failed "The Session is closed."))
+                            "closed refusal"
+                    }
+
+                testCaseTask "final deletion rechecks the subtree after the initial idle wait"
+                <| fun () ->
+                    task {
+                        use f = fixture id
+                        let root = createdIn f (settings PermissionMode.Ask)
+                        f.host.Close root.id
+
+                        let! deletion =
+                            f.host.Delete(
+                                root.id,
+                                false,
+                                finalizeDeletion =
+                                    (fun remove ->
+                                        childOf f root |> ignore
+                                        remove ())
+                            )
+
+                        Expect.equal deletion (Error DeleteSessionError.Stopping) "new open work blocks row removal"
+                        Expect.isSome (f.store.Session root.id) "the parent row is preserved"
+                        Expect.hasLength (f.store.Descendants root.id) 1 "the new child row is preserved"
                     }
 
                 testCaseTask "four child agents finish with only two leaf slots"

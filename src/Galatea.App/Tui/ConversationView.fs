@@ -300,21 +300,28 @@ module ConversationView =
 
             let left = if row.horizontal then state.HorizontalOffset else 0
 
-            for x, cell in row.VisibleCells(left, painter.Width) do
+            let mutable index = row.FirstVisibleCell left
+            let right = left + painter.Width
+
+            while index < row.cells.Length && row.CellColumn(index + 1) <= right do
+                let cell = row.cells[index]
+                let x = row.CellColumn(index) - left
+                index <- index + 1
+
                 if x >= 0 && x + cell.width <= painter.Width then
                     let cursor =
-                        cursorPosition
-                        |> Option.exists (function
-                            | TranscriptPosition.Text pos ->
-                                row.style <> DetailHeader
-                                && pos.entryId = row.entryId
-                                && pos.offset = cell.sourceStart
-                            | TranscriptPosition.Summary pos ->
-                                row.style = DetailHeader
-                                && pos.entryId = row.entryId
-                                && pos.offset = cell.sourceStart)
+                        match cursorPosition with
+                        | Some(TranscriptPosition.Text pos) ->
+                            row.style <> DetailHeader
+                            && pos.entryId = row.entryId
+                            && pos.offset = cell.sourceStart
+                        | Some(TranscriptPosition.Summary pos) ->
+                            row.style = DetailHeader
+                            && pos.entryId = row.entryId
+                            && pos.offset = cell.sourceStart
+                        | None -> false
 
-                    let isSelected = selected ranges row cell
+                    let isSelected = not ranges.IsEmpty && selected ranges row cell
 
                     let promoteStrong = not failed && not policy.needsAttention && row.kind <> Reasoning
 
@@ -364,9 +371,9 @@ module ConversationView =
                                 normal
 
                         if
-                            statusRange
-                            |> Option.exists (fun (start, finish) ->
-                                cell.sourceStart >= start && cell.sourceEnd <= finish)
+                            match statusRange with
+                            | Some(start, finish) -> cell.sourceStart >= start && cell.sourceEnd <= finish
+                            | None -> false
                         then
                             { normal with
                                 Foreground =
@@ -387,7 +394,13 @@ module ConversationView =
                         else
                             drawn
 
-                    painter.Write(x, y, cell.text, style) |> ignore
+                    painter.PlaceCell(
+                        x,
+                        y,
+                        { Text = cell.text
+                          Width = cell.width
+                          Style = style }
+                    )
 
             let x = row.DisplayWidth - left
 
@@ -489,7 +502,6 @@ module ConversationView =
         onBlankClick
         (bindings: Bindings)
         =
-        let mutable pressedLink: (int * int * string * TranscriptPosition) option = None
         let mutable completedLink: (int * int * string * TranscriptPosition) option = None
 
         let state () =
@@ -580,7 +592,7 @@ module ConversationView =
                     (displayed ()).HitTest(start.LocalColumn, start.LocalRow)
                     |> Option.filter (sourceStillAt start.LocalColumn start.LocalRow)
 
-                pressedLink <-
+                let mutable pressedLink =
                     pressed
                     |> Option.bind (fun position ->
                         (displayed ()).LinkAt(start.LocalColumn, start.LocalRow)
@@ -701,22 +713,22 @@ module ConversationView =
 
         let hasTip = spineTip |> Option.exists (fun spans -> not spans.IsEmpty)
 
-        let layout width height =
-            let reader = current ()
+        let layout (reader: TranscriptState) width height =
             reader.Layout(width, transcriptHeight hasTip height reader)
 
-        // Pointer coordinates refer to the painted frame even after a new reader is committed.
-        let mutable displayed = snapshot
+        let live width height = layout (current ()) width height
 
         let configure (bindings: Bindings) =
             let state () =
-                layout bindings.Bounds.Width bindings.Bounds.Height
+                live bindings.Bounds.Width bindings.Bounds.Height
 
             configureReadingKeys state onChange expand onLoadEarlier bindings
+            configureKeys bindings
 
+        let pointer displayed =
             configurePointer
                 (fun () -> displayed)
-                layout
+                live
                 onChange
                 onCopy
                 onCopySelection
@@ -724,19 +736,19 @@ module ConversationView =
                 onLoadEarlier
                 onLink
                 onBlankClick
-                bindings
-
-            configureKeys bindings
 
         Ui.canvas
             { Draw =
                 fun painter ->
-                    displayed <- layout painter.Width painter.Height
-                    draw palette emptySigil spineTip oscilloscope rewindScrub displayed painter
+                    let reader = layout snapshot painter.Width painter.Height
+                    draw palette emptySigil spineTip oscilloscope rewindScrub reader painter
               Measure = fun _ -> 0
               Focusable = true }
         |> Ui.key key
         |> Ui.bind configure
+        |> Ui.prepareCanvas (fun bounds ->
+            let displayed = live bounds.Width bounds.Height
+            (draw palette emptySigil spineTip oscilloscope rewindScrub displayed), pointer displayed)
 
     let elementWithChrome = readingElement
 

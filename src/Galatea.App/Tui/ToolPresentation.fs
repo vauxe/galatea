@@ -3,6 +3,7 @@ namespace Galatea.Tui
 open Galatea.Protocol
 
 open System
+open System.Buffers
 open System.Text.Encodings.Web
 open System.Text.Json
 
@@ -16,6 +17,14 @@ module ToolPresentation =
             NewLine = "\n",
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
         )
+
+    let private numberCharacters = SearchValues.Create("0123456789.eE+-".AsSpan())
+
+    let private numericStart (raw: string) (start: int) =
+        let value = raw.AsSpan(start).TrimEnd()
+
+        (value[0] <> '-' || (value.Length > 1 && Char.IsAsciiDigit value[1]))
+        && not (value.ContainsAnyExcept numberCharacters)
 
     let private pretty (value: JsonElement) =
         JsonSerializer.Serialize(value, jsonOptions)
@@ -93,25 +102,46 @@ module ToolPresentation =
     /// Readable text for tool arguments or results: objects as labelled lines, multi-line strings
     /// as literal blocks, nested values as pretty JSON, and non-JSON text as literal text.
     let readable (raw: string) : string =
-        try
-            use document = JsonDocument.Parse(raw)
-            let root = document.RootElement
+        let mutable start = 0
 
-            match root.ValueKind with
-            | JsonValueKind.Object when root.GetPropertyCount() > 0 ->
-                root.EnumerateObject() |> Seq.map readableMember |> String.concat "\n"
-            | JsonValueKind.String -> literal (root.GetString() |> nonNull)
-            | _ -> literal (pretty root)
-        with :? JsonException ->
-            let start = raw.TrimStart()
+        while start < raw.Length && Char.IsWhiteSpace raw[start] do
+            start <- start + 1
 
+        let fallback () =
             let prefix =
-                if start.StartsWith('{') || start.StartsWith('[') then
+                if start < raw.Length && (raw[start] = '{' || raw[start] = '[') then
                     "Raw text (possibly incomplete JSON):\n"
                 else
                     "Tool text:\n"
 
             prefix + literal raw
+
+        let mayBeJson =
+            start < raw.Length
+            && (match raw[start] with
+                | '{'
+                | '['
+                | '"' -> true
+                | '-' -> numericStart raw start
+                | 't' -> raw.AsSpan(start).TrimEnd().SequenceEqual("true".AsSpan())
+                | 'f' -> raw.AsSpan(start).TrimEnd().SequenceEqual("false".AsSpan())
+                | 'n' -> raw.AsSpan(start).TrimEnd().SequenceEqual("null".AsSpan())
+                | digit -> Char.IsAsciiDigit digit && numericStart raw start)
+
+        if mayBeJson then
+            try
+                use document = JsonDocument.Parse(raw)
+                let root = document.RootElement
+
+                match root.ValueKind with
+                | JsonValueKind.Object when root.GetPropertyCount() > 0 ->
+                    root.EnumerateObject() |> Seq.map readableMember |> String.concat "\n"
+                | JsonValueKind.String -> literal (root.GetString() |> nonNull)
+                | _ -> literal (pretty root)
+            with :? JsonException ->
+                fallback ()
+        else
+            fallback ()
 
     /// Reading order follows the recorded part order. Equal text in two parts is
     /// still two pieces of content, and loaded text replaces only its own preview.

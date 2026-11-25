@@ -523,7 +523,20 @@ let private configurationTab (provider: ProviderKind option) =
 let private unitTests =
     testList
         "unit"
-        [ testCase "the Inspector has two tabs and commands focus their primary controls"
+        [ testCase "settings edits refuse a selected provider that is no longer configured"
+          <| fun () ->
+              let initial = SettingsFixtures.defaults
+
+              let missing =
+                  { initial with
+                      config = { initial.config with providers = None } }
+
+              Expect.equal
+                  (SettingFields.patch missing [ SettingEdit.Model(Some "new") ])
+                  (Error "Choose a configured provider.")
+                  "the stale model selection is an ordinary refusal"
+
+          testCase "the Inspector has two tabs and commands focus their primary controls"
           <| fun () ->
               let initial = ClientState.create "/project" "main"
 

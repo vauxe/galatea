@@ -128,7 +128,27 @@ let tests =
         "frame output"
         [ testList
               "unit"
-              [ testCase "a full frame reproduces every cell, style, link, and the cursor"
+              [ testCase "only true grapheme continuations join an adjacent terminal cell"
+                <| fun () ->
+                    for text in [ "⠿"; "═"; "界"; "a" ] do
+                        Expect.isFalse (FrameOutput.joins "e" text) text
+
+                    for previous, text in [ "e", "\u0301"; "👩", "\u200d"; "👩\u200d", "💻"; "🇯", "🇵"; "ᄀ", "ᅡ" ] do
+                        Expect.isTrue (FrameOutput.joins previous text) (previous + text)
+
+                testCase "Kirat Rai vowels join according to the runtime's grapheme boundaries"
+                <| fun () ->
+                    let vowel = "\U00016D63"
+
+                    for next in [ vowel; "\U00016D67"; "\U00016D68"; "\U00016D69"; "\U00016D6A" ] do
+                        Expect.equal
+                            (System.Globalization.StringInfo.GetNextTextElementLength(vowel + next))
+                            4
+                            "Unicode 16 vowel sequence"
+
+                        Expect.isTrue (FrameOutput.joins vowel next) next
+
+                testCase "a full frame reproduces every cell, style, link, and the cursor"
                 <| fun () ->
                     let link =
                         { Style.Default with

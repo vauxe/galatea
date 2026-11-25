@@ -221,7 +221,7 @@ module FrameAcceptance =
 type FrameCoordinator
     (
         capture: unit -> FrameRequest,
-        render: FrameRequest -> CancellationToken -> CellFrame,
+        render: FrameRequest -> CancellationToken -> Task<CellFrame>,
         notify: unit -> unit,
         failed: unit -> unit,
         targetFps: float
@@ -264,7 +264,7 @@ type FrameCoordinator
                         do! changed.WaitAsync(token)
                     else
                         let startedAt = Stopwatch.GetTimestamp()
-                        let cells = render request token
+                        let! cells = render request token
                         let elapsed = Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds
                         sequence <- sequence + 1L
 

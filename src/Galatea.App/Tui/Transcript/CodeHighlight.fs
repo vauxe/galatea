@@ -246,7 +246,6 @@ module CodeHighlight =
                 | Markup -> starts index "<!--"
                 | _ -> false
 
-            let mutable previousWord = ""
 
             while index < text.Length do
                 let value = text[index]
@@ -302,8 +301,12 @@ module CodeHighlight =
 
                     let key =
                         language.Family = Json
-                        && (let rest = text.Substring(finish).TrimStart()
-                            rest.StartsWith(':'))
+                        && (let mutable next = finish
+
+                            while next < text.Length && Char.IsWhiteSpace text[next] do
+                                next <- next + 1
+
+                            next < text.Length && text[next] = ':')
 
                     mark index finish (if key then TypeName else Literal)
                     index <- finish
@@ -379,7 +382,6 @@ module CodeHighlight =
                             Plain
 
                     mark index finish kind
-                    previousWord <- word
                     index <- finish
                 else
                     index <- index + 1

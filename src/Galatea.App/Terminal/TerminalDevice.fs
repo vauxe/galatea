@@ -167,7 +167,13 @@ type UnixTerminalDevice() =
                                 result <- Some(Array.sub buffer 0 (int count))
                             elif count = 0n then
                                 result <- Some [||]
-                            elif Marshal.GetLastPInvokeError() <> 4 && Marshal.GetLastPInvokeError() <> 11 then
+                            elif
+                                match Marshal.GetLastPInvokeError() with
+                                | 4 -> false
+                                | 11 when OperatingSystem.IsLinux() -> false
+                                | 35 when OperatingSystem.IsMacOS() -> false
+                                | _ -> true
+                            then
                                 raise (IOException "Cannot read from the terminal.")
 
                     result.Value),

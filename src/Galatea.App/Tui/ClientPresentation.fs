@@ -3,6 +3,7 @@ namespace Galatea.Tui
 open Galatea.Protocol
 
 open System
+open System.Runtime.CompilerServices
 open Galatea.Terminal
 
 /// Pure transcript projection and layout preparation, separate from host resources.
@@ -132,7 +133,7 @@ module ClientPresentation =
         | ItemKind.Assistant -> TranscriptKind.AssistantMessage
         | _ -> TranscriptKind.Message
 
-    let private projectEntry (conversation: Conversation) (item: ClientItem) =
+    let private createEntry expanded (item: ClientItem) =
         let itemText = item.text
 
         let kind = projectKind item
@@ -168,7 +169,19 @@ module ClientPresentation =
                 item.state <> ItemState.Running
             else
                 not outcome.active
-          expanded = conversation.expanded.Contains item.id }
+          expanded = expanded }
+
+    let private entryCache =
+        ConditionalWeakTable<ClientItem, Lazy<TranscriptEntry> * Lazy<TranscriptEntry>>()
+
+    let private projectEntry (conversation: Conversation) (item: ClientItem) =
+        let collapsed, expanded =
+            entryCache.GetValue(item, fun source -> lazy (createEntry false source), lazy (createEntry true source))
+
+        if conversation.expanded.Contains item.id then
+            expanded.Value
+        else
+            collapsed.Value
 
     let private revealEntry (conversation: Conversation) =
         conversation.reveal
@@ -204,7 +217,9 @@ module ClientPresentation =
         conversation.items.TryFind id |> Option.map (projectEntry conversation)
 
     let private plainBody (item: ClientItem) =
-        (item.kind = ItemKind.User || item.kind = ItemKind.Assistant)
+        (item.kind = ItemKind.User
+         || item.kind = ItemKind.Assistant
+         || item.kind = ItemKind.Reasoning)
         && item.parts.IsEmpty
         && item.fullText.IsEmpty
         && item.availability <> Some ContentAvailability.Chunked
@@ -351,6 +366,43 @@ module ClientPresentation =
 
         readers
 
+    let private projectChannelReader prior view (reader: TranscriptState) =
+        let lookup = ClientChannels.tryEntry view true
+        let summaryLookup = ClientChannels.tryEntry view false
+
+        let validCursor (position: TranscriptPosition) =
+            match position with
+            | TranscriptPosition.Text source ->
+                let length =
+                    match ClientChannels.tryStream view source.entryId with
+                    | Some stream -> Some(ClientText.length stream.text)
+                    | None -> lookup source.entryId |> Option.map (fun entry -> entry.text.Length)
+
+                length
+                |> Option.exists (fun size -> source.offset >= 0 && source.offset <= size)
+            | TranscriptPosition.Summary source ->
+                summaryLookup source.entryId
+                |> Option.exists (fun entry ->
+                    let summary = TranscriptSummaryLayout.summarySource entry
+                    summary <> "" && source.offset >= 0 && source.offset <= summary.Length)
+
+        let tryAppend id source =
+            match
+                prior |> Option.bind (fun old -> ClientChannels.tryStream old id), ClientChannels.tryStream view id
+            with
+            | Some old, Some next when ClientText.sameSource source old.text ->
+                ClientText.tryAppended old.text next.text
+                |> Option.map (fun suffix -> next.text, suffix)
+            | _ -> None
+
+        reader.SetEntriesDeferred(
+            lazy (ClientChannels.entries view),
+            lookup = lookup,
+            summaryLookup = summaryLookup,
+            validCursor = validCursor,
+            tryAppend = tryAppend
+        )
+
     /// Consume the targets reported by conversation owners in this transition.
     let present targets previous (state: ClientSnapshot) =
         let readers, conversations =
@@ -396,7 +448,7 @@ module ClientPresentation =
                             || not (obj.ReferenceEquals(prior.streams, view.streams))))
 
                 if changed then
-                    readers.Add(key, (state.interaction.reader key).SetEntries(ClientChannels.entries view))
+                    readers.Add(key, projectChannelReader old view (state.interaction.reader key))
                 else
                     readers
             | None -> readers

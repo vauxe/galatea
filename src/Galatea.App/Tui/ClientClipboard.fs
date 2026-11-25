@@ -5,6 +5,7 @@ open System.Diagnostics
 open System.IO
 open System.Text
 open System.Threading
+open System.Threading.Tasks
 
 /// Copy text through the platform clipboard helper.
 module ClientClipboard =
@@ -38,42 +39,64 @@ module ClientClipboard =
         else
             Ok()
 
-    /// Feeds `text` to one helper. Ok means the helper exited with code 0.
-    let private runHelper (info: ProcessStartInfo) (text: string) (launched: Process option ref) =
-        use helper = new Process(StartInfo = info)
+    let private stop (helper: Process) =
+        try
+            if not helper.HasExited then
+                helper.Kill(true)
+        // boundary: Best-effort cleanup after a failed helper; the helper failure is already recorded.
+        with _ ->
+            ()
 
-        if not (helper.Start()) then
-            Error "Could not start clipboard helper."
-        else
-            launched.Value <- Some helper
-            use drainCancellation = new CancellationTokenSource()
-
-            let drain (stream: Stream) =
-                stream.CopyToAsync(Stream.Null, drainCancellation.Token) |> ignore
-
-            drain helper.StandardOutput.BaseStream
-            drain helper.StandardError.BaseStream
-
-            let transfer =
-                task {
-                    do! helper.StandardInput.WriteAsync text
-                    helper.StandardInput.Close()
-                    do! helper.WaitForExitAsync()
-                }
-
+    let internal drainOutput (stream: Stream) (cancellation: CancellationToken) =
+        task {
             try
-                if not (transfer.Wait 5000) then
-                    helper.Kill(true)
-                    Error "Clipboard helper timed out."
-                // wl-copy and xclip may leave a background clipboard owner
-                // holding these pipes. The launcher exit reports success;
-                // discarded output need not reach EOF.
-                elif helper.ExitCode = 0 then
-                    Ok()
-                else
-                    Error("exited with code " + helper.ExitCode.ToString())
-            finally
+                do! stream.CopyToAsync(Stream.Null, cancellation)
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
+            | :? IOException -> ()
+        }
+
+    /// Feeds text to one helper. The launcher can exit while its background owner still holds the pipes.
+    let private runHelper (info: ProcessStartInfo) (text: string) (cancellation: CancellationToken) =
+        task {
+            use helper = new Process(StartInfo = info)
+
+            if not (helper.Start()) then
+                return Error "Could not start clipboard helper."
+            else
+                use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                deadline.CancelAfter(TimeSpan.FromSeconds 5.)
+                use drainCancellation = new CancellationTokenSource()
+
+                let stdout = drainOutput helper.StandardOutput.BaseStream drainCancellation.Token
+                let stderr = drainOutput helper.StandardError.BaseStream drainCancellation.Token
+
+                let! result =
+                    task {
+                        try
+                            do! helper.StandardInput.WriteAsync(text.AsMemory(), deadline.Token)
+                            do! helper.StandardInput.FlushAsync(deadline.Token)
+                            helper.StandardInput.Close()
+                            do! helper.WaitForExitAsync(deadline.Token)
+
+                            if helper.ExitCode = 0 then
+                                return Ok()
+                            else
+                                return Error("exited with code " + helper.ExitCode.ToString())
+                        with
+                        | :? OperationCanceledException when deadline.IsCancellationRequested ->
+                            stop helper
+                            return Error "Clipboard helper timed out or was cancelled."
+                        // boundary: Clipboard helper process attempt stops its subprocess and returns failure evidence.
+                        | failure ->
+                            stop helper
+                            return Error failure.Message
+                    }
+
                 drainCancellation.Cancel()
+                do! Task.WhenAll(stdout :> Task, stderr :> Task)
+                return result
+        }
 
     let private startInfo (executable: string) arguments =
         let info = ProcessStartInfo(executable, UseShellExecute = false)
@@ -88,41 +111,30 @@ module ClientClipboard =
 
         info
 
-    let private stop (launched: Process option ref) =
-        launched.Value
-        |> Option.iter (fun helper ->
+    let private tryHelper text cancellation (executable: string, arguments) =
+        task {
             try
-                if not helper.HasExited then
-                    helper.Kill(true)
-            // boundary: Best-effort cleanup after a failed helper; the helper failure is already recorded.
-            with _ ->
-                ())
+                let! result = runHelper (startInfo executable arguments) text cancellation
+                return Result.mapError (fun reason -> executable + ": " + reason) result
+            // boundary: A helper can fail to start or drain its redirected output.
+            with failure ->
+                return Error(executable + ": " + failure.Message)
+        }
 
-    /// One helper attempt. An external program can fail in many ways, so every failure is kept as evidence.
-    let private tryHelper text (executable: string, arguments) =
-        let launched = ref None
+    let copyText (text: string) (cancellation: CancellationToken) =
+        let rec attempt failures candidates =
+            task {
+                cancellation.ThrowIfCancellationRequested()
 
-        try
-            runHelper (startInfo executable arguments) text launched
-            |> Result.mapError (fun reason -> executable + ": " + reason)
-        // boundary: Clipboard helper process attempt stops its subprocess and returns failure evidence.
-        with failure ->
-            stop launched
-            Error(executable + ": " + failure.Message)
-
-    /// Native clipboard helpers use stdin; copied text never enters a shell
-    /// command. A failed helper is an explicit failure, not a reported copy.
-    let copyText (text: string) =
-        match checkCopyText text, clipboardCandidates () with
-        | Error problem, _ -> Error problem
-        | Ok(), [] -> Error "No graphical clipboard session is available."
-        | Ok(), candidates ->
-            let rec attempt failures =
-                function
-                | [] -> Error("System clipboard is unavailable: " + String.concat "; " (List.rev failures))
+                match candidates with
+                | [] -> return Error("System clipboard is unavailable: " + String.concat "; " (List.rev failures))
                 | candidate :: rest ->
-                    match tryHelper text candidate with
-                    | Ok() -> Ok()
-                    | Error failure -> attempt (failure :: failures) rest
+                    match! tryHelper text cancellation candidate with
+                    | Ok() -> return Ok()
+                    | Error failure -> return! attempt (failure :: failures) rest
+            }
 
-            attempt [] candidates
+        match checkCopyText text, clipboardCandidates () with
+        | Error problem, _ -> Task.FromResult(Error problem)
+        | Ok(), [] -> Task.FromResult(Error "No graphical clipboard session is available.")
+        | Ok(), candidates -> attempt [] candidates

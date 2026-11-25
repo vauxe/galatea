@@ -38,6 +38,9 @@ module internal WorkerProcess =
         work.ContinueWith((fun (finished: Task) -> finished.Exception |> ignore), TaskContinuationOptions.OnlyOnFaulted)
         |> ignore
 
+    let private readControl stream limit token =
+        WorkerProtocol.read stream limit token (fun kind body -> kind, body.ToArray())
+
     let private killSelf () =
         use current = Process.GetCurrentProcess()
         current.Kill()
@@ -51,7 +54,7 @@ module internal WorkerProcess =
 
             use startup = new CancellationTokenSource(deadlines.Startup)
             do! pipe.ConnectAsync startup.Token
-            let! kind, body = WorkerProtocol.read pipe WorkerProtocol.controlLimit startup.Token
+            let! kind, body = readControl pipe WorkerProtocol.controlLimit startup.Token
 
             if kind <> WorkerProtocol.initialize then
                 raise (InvalidDataException "Expected avatar initialization.")
@@ -73,7 +76,7 @@ module internal WorkerProcess =
                     let mutable stopping = false
 
                     while true do
-                        let! kind, body = WorkerProtocol.read pipe WorkerProtocol.requestLimit CancellationToken.None
+                        let! kind, body = readControl pipe WorkerProtocol.requestLimit CancellationToken.None
 
                         if kind = WorkerProtocol.stop && body.Length = 0 && not stopping then
                             stopping <- true
@@ -358,7 +361,7 @@ type internal IAvatarRenderer =
     inherit IDisposable
     abstract Description: string
     abstract ModelHeight: float32
-    abstract Render: FrameRequest * CancellationToken -> CellFrame
+    abstract Render: FrameRequest * CancellationToken -> Task<CellFrame>
     abstract Pan: int * int * int * int * SceneState -> SceneState
 
 /// Construction is pure; the render coordinator starts and initializes the child.
@@ -438,7 +441,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
 
     let receive (connection: Stream) expected limit token =
         task {
-            let! kind, body = WorkerProtocol.read connection limit token
+            let! kind, body = WorkerProtocol.read connection limit token (fun kind body -> kind, body.ToArray())
 
             if kind = WorkerProtocol.error then
                 raise (IOException("Avatar worker: " + Encoding.UTF8.GetString body))
@@ -535,16 +538,16 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
         | None -> state
 
     member _.Render(request: FrameRequest, token: CancellationToken) =
-        lock lifecycle (fun () ->
-            requireOpen ()
+        task {
+            lock lifecycle (fun () ->
+                requireOpen ()
 
-            if rendering then
-                invalidOp "The avatar renderer already has a frame in progress."
+                if rendering then
+                    invalidOp "The avatar renderer already has a frame in progress."
 
-            rendering <- true)
+                rendering <- true)
 
-        let operation =
-            task {
+            try
                 try
                     token.ThrowIfCancellationRequested()
 
@@ -576,23 +579,20 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                             else
                                 max 4096 (WorkerProtocol.dimensions request.Columns request.Rows)
 
-                        let! kind, body = WorkerProtocol.read connection limit timeout.Token
+                        return!
+                            WorkerProtocol.read connection limit timeout.Token (fun kind body ->
+                                if kind = WorkerProtocol.error then
+                                    raise (IOException("Avatar worker: " + Encoding.UTF8.GetString body.Span))
 
-                        if kind = WorkerProtocol.error then
-                            raise (IOException("Avatar worker: " + Encoding.UTF8.GetString body))
-
-                        return WorkerProtocol.decodeFrameWithKind kind request.Columns request.Rows body
+                                WorkerProtocol.decodeFrameWithKind kind request.Columns request.Rows body)
                     with :? OperationCanceledException when not token.IsCancellationRequested ->
                         return raise (TimeoutException "Avatar worker rendering timed out.")
                 with error ->
                     lock lifecycle (fun () -> closeLocked true |> ignore)
                     return raise error
-            }
-
-        try
-            operation.GetAwaiter().GetResult()
-        finally
-            lock lifecycle (fun () -> rendering <- false)
+            finally
+                lock lifecycle (fun () -> rendering <- false)
+        }
 
     interface IAvatarRenderer with
         member this.Description = this.Description

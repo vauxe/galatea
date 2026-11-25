@@ -647,8 +647,70 @@ let private targetTests =
               Expect.isError ((FileTools.edit h.tracker).target s "[]") "arguments must be an object"
           } ]
 
+let private socketDiscovery =
+    fileCase "offline socket discovery skips unrelated looping paths"
+    <| fun h ->
+        task {
+            let loop = Path.Combine(h.sessionDirectory, "loop")
+            Directory.CreateSymbolicLink(loop, "loop") |> ignore
+
+            let path = Path.Combine(h.directory, "valid.sock")
+
+            use socket =
+                new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+
+            socket.Bind(UnixDomainSocketEndPoint path)
+
+            let policy =
+                { workdir = h.directory
+                  tempDirectory = h.directory
+                  dataDirectory = h.sessionDirectory
+                  readOnlyPaths = []
+                  hiddenSockets = []
+                  access = ShellAccess.Workspace NetworkAccess.Offline }
+
+            let listing file =
+                "0: 00000002 00000000 00010000 0001 01 1 " + file
+
+            Expect.equal
+                (Sandbox.hostSockets [ listing loop; listing (Path.Combine(loop, "stale.sock")); listing path ] policy)
+                (HostFilePath.resolveRealPath path |> Result.map List.singleton)
+                "a healthy socket still gets masked"
+        }
+
 let private sandboxTests =
-    [ testCase "bubblewrap mounts writable paths before nested read-only paths"
+    [ testCase "host socket discovery only skips unconnectable errno values"
+      <| fun () ->
+          for errno in [ 2; 13; 20 ] do
+              Expect.equal (Sandbox.socketPathError errno) (Ok None) "missing or inaccessible"
+
+          if OperatingSystem.IsLinux() then
+              for errno in [ 36; 40 ] do
+                  Expect.equal (Sandbox.socketPathError errno) (Ok None) "overlong or looping"
+
+          for errno in [ 5; 12; 24; 116 ] do
+              Expect.isError (Sandbox.socketPathError errno) "an unexpected filesystem failure refuses the sandbox"
+      fileCase "symlink resolution spends one budget across parents and targets"
+      <| fun h ->
+          task {
+              let path index =
+                  Path.Combine(h.directory, $"s%d{index}")
+
+              Directory.CreateSymbolicLink(path 0, ".") |> ignore
+
+              for index in 1..12 do
+                  let prior = $"s%d{index - 1}"
+                  Directory.CreateSymbolicLink(path index, prior + "/" + prior) |> ignore
+
+              let root = HostFilePath.resolveRealPath h.directory
+              Expect.equal (HostFilePath.resolveRealPath (path 4)) root "31 expansions still fit"
+              Expect.isError (HostFilePath.resolveRealPath (path 5)) "63 expansions exceed 40"
+              let timer = Stopwatch.StartNew()
+              Expect.isError (HostFilePath.resolveRealPath (path 12)) "must stop at 40 expansions"
+              Expect.isLessThan timer.Elapsed (TimeSpan.FromSeconds 3.) "bounded lookup"
+          }
+
+      testCase "bubblewrap mounts writable paths before nested read-only paths"
       <| fun () ->
           let policy =
               { workdir = "/project space"
@@ -1656,6 +1718,23 @@ let private propertyTests =
                   && ToolPaths.resolveReadable (fun _ -> true) s path = expected)
           )
 
+      testCase "shell capture keeps its head, wrapped tail and exact omitted count"
+      <| fun () ->
+          let retained = StringBuilder()
+          let capture = ShellCapture(10, fun chunk -> retained.Append(chunk) |> ignore)
+          capture.Add "012"
+          capture.Add "345678"
+          Expect.equal capture.Text "012345678" "the whole output fits"
+          capture.Add "9abcdefghijk"
+          capture.Add "lm"
+
+          Expect.equal
+              capture.Text
+              "01234\n[... 13 characters omitted; the task output file holds the full output ...]\nijklm"
+              "a large chunk and subsequent wrap retain only the newest tail"
+
+          Expect.equal (retained.ToString()) "0123456789abcdefghijklm" "every chunk reaches the output sink"
+
       testCase "shell outcomes report the exit, timeout, process failure, and capture loss"
       <| fun () ->
           Expect.equal
@@ -1758,4 +1837,4 @@ let tests =
                @ pathPermissionTests
                @ skillTests
                @ optionalToolTests)
-          testList "integration" (fifoTests @ [ shellBoundary ] @ shellTests @ mountPolicyTests) ]
+          testList "integration" (fifoTests @ [ shellBoundary; socketDiscovery ] @ shellTests @ mountPolicyTests) ]

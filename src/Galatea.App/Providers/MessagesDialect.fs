@@ -25,8 +25,7 @@ module internal MessagesDialect =
                 | :? JsonObject as fields ->
                     let required =
                         match value["required"] with
-                        | :? JsonArray as names ->
-                            names |> Seq.map (fun name -> (nonNull name).GetValue<string>()) |> Set.ofSeq
+                        | :? JsonArray as names -> names |> Seq.choose tryString |> Set.ofSeq
                         | _ -> Set.empty
 
                     fields
@@ -98,9 +97,8 @@ module internal MessagesDialect =
 
     /// Empty text blocks are rejected by the API and never rendered.
     let private nonEmptyText (value: JsonNode) =
-        match value["type"], value["text"] with
-        | :? JsonValue as kind, (:? JsonValue as content) when kind.GetValue<string>() = "text" ->
-            content.GetValue<string>() <> ""
+        match tryString value["type"], tryString value["text"] with
+        | Some "text", Some content -> content <> ""
         | _ -> true
 
     /// The (role, block) entries one stored message contributes.
@@ -157,11 +155,8 @@ module internal MessagesDialect =
         |> List.map (fun (role, blocks) -> role, List.rev blocks)
 
     let private cacheable (value: JsonNode) =
-        match value["type"] with
-        | :? JsonValue as kind when
-            (let name = kind.GetValue<string>() in name = "thinking" || name = "redacted_thinking")
-            ->
-            false
+        match tryString value["type"] with
+        | Some("thinking" | "redacted_thinking") -> false
         | _ -> nonEmptyText value
 
     let render (model: RequestModel) (images: Images) (request: ModelRequest) =
@@ -183,7 +178,7 @@ module internal MessagesDialect =
         |> List.tryLast
         |> Option.iter (fun value -> value["cache_control"] <- node [ "type", text "ephemeral" ])
 
-        (node
+        node
             [ if not declared.IsEmpty then
                   "tools", array declared
               if not (String.IsNullOrEmpty request.instructions) then
@@ -202,8 +197,7 @@ module internal MessagesDialect =
               "stream", boolean true
               match model.effort with
               | Some effort -> "output_config", node [ "effort", text effort ]
-              | None -> () ])
-            .ToJsonString()
+              | None -> () ]
 
     /// Messages reports uncached input separately; `Usage.input` counts all input tokens.
     let usage root =

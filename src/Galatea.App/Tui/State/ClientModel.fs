@@ -2,6 +2,7 @@ namespace Galatea.Tui
 
 open Galatea.App.Common
 open System
+open System.Collections.Immutable
 open System.IO
 open System.Text
 open Galatea.Avatar
@@ -161,7 +162,10 @@ type ChannelReturn =
     { channelId: string
       bookmark: TranscriptBookmark }
 
-type ChannelStream = { handle: string; text: string }
+type ChannelStream =
+    { handle: string
+      text: ClientText
+      utf8Bytes: int64 }
 
 type ChannelView =
     { snapshot: ChannelSnapshot
@@ -589,7 +593,7 @@ type Conversation =
       modelChoice: BindingChoice
       effortChoice: BindingChoice
       items: Map<string, ClientItem>
-      displayOrder: string list
+      displayOrder: ImmutableList<string>
       cursor: string option
       historyLoaded: bool
       historyThrough: int64 option
@@ -631,12 +635,12 @@ module ConversationItems =
 
     /// New historical records can fill gaps without reordering already shown items.
     let ordered (view: Conversation) =
-        let existing = view.displayOrder |> List.choose view.items.TryFind
+        let existing = view.displayOrder |> Seq.choose view.items.TryFind |> List.ofSeq
 
         if existing.Length = view.items.Count then
             existing
         else
-            let known = Set.ofList view.displayOrder
+            let known = Set.ofSeq view.displayOrder
 
             let incoming =
                 view.items
@@ -650,8 +654,10 @@ module ConversationItems =
         let order =
             if view.items.ContainsKey item.id then
                 view.displayOrder
+            elif view.displayOrder.Count = view.items.Count then
+                view.displayOrder.Add item.id
             else
-                (ordered view |> List.map _.id) @ [ item.id ]
+                (ordered view |> Seq.map _.id |> ImmutableList.CreateRange).Add item.id
 
         let items = view.items.Add(item.id, item)
 
@@ -662,14 +668,14 @@ module ConversationItems =
     let remove ids (view: Conversation) =
         { view with
             items = view.items |> Map.filter (fun id _ -> not (Set.contains id ids))
-            displayOrder = view.displayOrder |> List.filter (fun id -> not (Set.contains id ids)) }
+            displayOrder = view.displayOrder.RemoveAll(fun id -> Set.contains id ids) }
 
     /// Merge a whole page once; existing display slots never move.
     let mergeHistory items (view: Conversation) =
         let updated = { view with items = items }
 
         { updated with
-            displayOrder = ordered updated |> List.map _.id }
+            displayOrder = ordered updated |> Seq.map _.id |> ImmutableList.CreateRange }
 
     let rename oldId newId (view: Conversation) =
         match view.items.TryFind oldId with
@@ -682,8 +688,9 @@ module ConversationItems =
                         .Add(newId, view.items.TryFind newId |> Option.defaultValue { item with id = newId })
                 displayOrder =
                     view.displayOrder
-                    |> List.map (fun id -> if id = oldId then newId else id)
-                    |> List.distinct }
+                    |> Seq.map (fun id -> if id = oldId then newId else id)
+                    |> Seq.distinct
+                    |> ImmutableList.CreateRange }
 
 type ClientFocus =
     { key: string option
@@ -1147,12 +1154,45 @@ module internal ClientPanels =
             { next with
                 coveredPanels = (panel, focus) :: state.coveredPanels }
 
+    let evictClosedReaders (state: ClientSnapshot) =
+        let remaining =
+            [ yield! Option.toList state.panel
+              for panel, _ in state.coveredPanels -> panel ]
+            |> List.map (fun panel -> panel.owner, panel.name)
+            |> Set.ofList
+
+        let readers =
+            state.interaction.readers
+            |> Map.filter (fun key _ ->
+                match key with
+                | ReaderKey.Panel(owner, kind, _) -> remaining.Contains(owner, kind)
+                | _ -> true)
+
+        { state with
+            interaction =
+                { state.interaction with
+                    readers = readers } }
+
+    let restoreReaders (previous: ClientSnapshot) (state: ClientSnapshot) =
+        let readers =
+            (state.interaction.readers, previous.interaction.readers)
+            ||> Map.fold (fun readers key reader ->
+                match key with
+                | ReaderKey.Panel _ -> readers.Add(key, reader)
+                | _ -> readers)
+
+        { state with
+            interaction =
+                { state.interaction with
+                    readers = readers } }
+        |> evictClosedReaders
+
     let pop (state: ClientSnapshot) =
         let next, _ = deactivate state
 
         match state.coveredPanels with
-        | (panel, _) :: rest -> activate panel { next with coveredPanels = rest }
-        | [] -> next
+        | (panel, _) :: rest -> activate panel { next with coveredPanels = rest } |> evictClosedReaders
+        | [] -> evictClosedReaders next
 
     let showConversation state =
         let next, _ = deactivate state
@@ -1165,13 +1205,14 @@ module internal ClientPanels =
                         next.interaction.focusReturns
                         |> FocusReturns.setSurface None
                         |> FocusReturns.setSearch None } }
+        |> evictClosedReaders
 
     let switch page (state: ClientSnapshot) =
         let next =
             if (FocusReturns.search state.interaction.focusReturns).IsSome then
                 showConversation state
             else
-                deactivate state |> fst
+                deactivate state |> fst |> evictClosedReaders
 
         activate (ClientPanel.create state.selected page) next
 

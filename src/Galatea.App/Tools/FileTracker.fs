@@ -8,18 +8,13 @@ open System.Threading
 open Galatea.Agent
 open Galatea.App.Common
 
-type internal FileFingerprint =
-    { length: int64
-      lastWriteUtcTicks: int64
-      sha256: byte array }
-
 module internal FileTracker =
     [<Literal>]
     let maximumTextBytes = 20 * 1024 * 1024
 
 type internal FileTracker() =
     let gate = obj ()
-    let observed = Dictionary<SessionId, Dictionary<string, FileFingerprint>>()
+    let observed = Dictionary<SessionId, Dictionary<string, byte array>>()
     let pathLocks = Dictionary<string, SemaphoreSlim * int>(StringComparer.Ordinal)
 
     let deleted =
@@ -29,12 +24,7 @@ type internal FileTracker() =
         "The file changed on disk since this Session last read or wrote it (modified externally or by another Session). Read it again before modifying."
 
     member _.Record(session: SessionId, canonicalPath: string, bytes: byte array, ?commit: (unit -> unit) -> unit) =
-        let info = FileInfo canonicalPath
-
-        let fingerprint =
-            { length = if info.Exists then info.Length else bytes.LongLength
-              lastWriteUtcTicks = info.LastWriteTimeUtc.Ticks
-              sha256 = SHA256.HashData bytes }
+        let fingerprint = SHA256.HashData bytes
 
         let store () =
             lock gate (fun () ->
@@ -42,7 +32,7 @@ type internal FileTracker() =
                     match observed.TryGetValue session with
                     | true, files -> files
                     | false, _ ->
-                        let files = Dictionary<string, FileFingerprint>(StringComparer.Ordinal)
+                        let files = Dictionary<string, byte array>(StringComparer.Ordinal)
                         observed.Add(session, files)
                         files
 
@@ -52,7 +42,7 @@ type internal FileTracker() =
         | Some commit -> commit store
         | None -> store ()
 
-    member _.VerifyUnchanged(session: SessionId, canonicalPath: string) : Result<unit, string> =
+    member _.VerifyUnchanged(session: SessionId, canonicalPath: string) : Result<byte array option, string> =
         let recorded =
             lock gate (fun () ->
                 match observed.TryGetValue session with
@@ -63,7 +53,7 @@ type internal FileTracker() =
                 | false, _ -> None)
 
         match recorded with
-        | None -> Ok()
+        | None -> Ok None
         | Some _ when not (File.Exists canonicalPath) -> Error deleted
         | Some fingerprint ->
             try
@@ -72,8 +62,8 @@ type internal FileTracker() =
 
                 let hash = SHA256.HashData current
 
-                if CryptographicOperations.FixedTimeEquals(hash.AsSpan(), fingerprint.sha256.AsSpan()) then
-                    Ok()
+                if CryptographicOperations.FixedTimeEquals(hash.AsSpan(), fingerprint.AsSpan()) then
+                    Ok(Some current)
                 else
                     Error changed
             with
@@ -84,33 +74,35 @@ type internal FileTracker() =
             | :? UnauthorizedAccessException as failure -> Error $"%s{canonicalPath}: %s{failure.Message}"
 
     member _.WithPathLock(canonicalPath: string, work: unit -> 'T, ?cancellation: CancellationToken) =
-        let semaphore =
-            lock gate (fun () ->
-                match pathLocks.TryGetValue canonicalPath with
-                | true, (semaphore, count) ->
-                    pathLocks[canonicalPath] <- semaphore, count + 1
-                    semaphore
-                | false, _ ->
-                    let semaphore = new SemaphoreSlim(1, 1)
-                    pathLocks.Add(canonicalPath, (semaphore, 1))
-                    semaphore)
-
-        try
-            semaphore.Wait(defaultArg cancellation CancellationToken.None)
+        task {
+            let semaphore =
+                lock gate (fun () ->
+                    match pathLocks.TryGetValue canonicalPath with
+                    | true, (semaphore, count) ->
+                        pathLocks[canonicalPath] <- semaphore, count + 1
+                        semaphore
+                    | false, _ ->
+                        let semaphore = new SemaphoreSlim(1, 1)
+                        pathLocks.Add(canonicalPath, (semaphore, 1))
+                        semaphore)
 
             try
-                work ()
-            finally
-                semaphore.Release() |> ignore
-        finally
-            lock gate (fun () ->
-                let _, count = pathLocks[canonicalPath]
+                do! semaphore.WaitAsync(defaultArg cancellation CancellationToken.None)
 
-                if count = 1 then
-                    pathLocks.Remove canonicalPath |> ignore
-                    semaphore.Dispose()
-                else
-                    pathLocks[canonicalPath] <- semaphore, count - 1)
+                try
+                    return work ()
+                finally
+                    semaphore.Release() |> ignore
+            finally
+                lock gate (fun () ->
+                    let _, count = pathLocks[canonicalPath]
+
+                    if count = 1 then
+                        pathLocks.Remove canonicalPath |> ignore
+                        semaphore.Dispose()
+                    else
+                        pathLocks[canonicalPath] <- semaphore, count - 1)
+        }
 
     member _.ClearSession(session: SessionId) =
         lock gate (fun () -> observed.Remove session |> ignore)

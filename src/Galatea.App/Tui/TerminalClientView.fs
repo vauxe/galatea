@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Runtime.CompilerServices
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -15,6 +16,21 @@ module internal TerminalClientView =
           currentReader: ReaderKey -> TranscriptState
           prepareReader: ReaderKey -> TranscriptState -> unit
           renderAvatar: (int -> int -> AvatarInteraction -> Element * Element option) option }
+
+    let private streaming =
+        ConditionalWeakTable<Map<string, ClientItem>, StrongBox<bool>>()
+
+    let private assistantStreaming items =
+        streaming
+            .GetValue(
+                items,
+                fun source ->
+                    StrongBox(
+                        source
+                        |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Streaming)
+                    )
+            )
+            .Value
 
     let private safe = CommandSuggestions.safe
     let private bindAction = TerminalKeys.bindAction
@@ -298,7 +314,9 @@ module internal TerminalClientView =
             else
                 None
 
-        let choreo = OscilloscopeView.choreography snapshot
+        let choreo =
+            OscilloscopeView.choreographyWithStreaming (Some(assistantStreaming conversation.items)) snapshot
+
         let rewindScrub = RewindPanel.rewindScrub snapshot
 
         let spineTip =
@@ -370,9 +388,17 @@ module internal TerminalClientView =
                 entry.kind = TranscriptKind.AssistantMessage
                 && not (String.IsNullOrWhiteSpace entry.text))
             |> Option.bind (fun entry ->
-                entry.text.Split('\n')
-                |> Array.map _.Trim()
-                |> Array.tryFindBack (fun line -> line <> ""))
+                let text = entry.text
+                let mutable finish = text.Length
+
+                while finish > 0 && Char.IsWhiteSpace text[finish - 1] do
+                    finish <- finish - 1
+
+                if finish = 0 then
+                    None
+                else
+                    let start = text.LastIndexOf('\n', finish - 1) + 1
+                    Some(text.AsSpan(start, finish - start).TrimStart().ToString()))
 
         match ClientChrome.activity snapshot with
         | Some(_, desc) ->

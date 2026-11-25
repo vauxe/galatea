@@ -402,7 +402,7 @@ type private FakeRenderer(?fail: bool, ?disposeFailure: string) =
                 data[i * 5 + 4] <-
                     BitConverter.SingleToUInt32Bits(if i / request.Columns < request.Rows / 2 then 9.f else 3.f)
 
-            frame
+            Task.FromResult frame
 
         member _.Pan(_, _, dx, dy, state) =
             { state with
@@ -493,7 +493,69 @@ let tests =
         "avatar"
         [ testList
               "unit"
-              [ testCase "avatar drag covers the full backdrop height"
+              [ testCase "a reverse-ordered 10000-bone chain evaluates parent first"
+                <| fun () ->
+                    let last = 9999
+
+                    let source =
+                        { model with
+                            Bones =
+                                Array.init (last + 1) (fun index ->
+                                    bone "" (Vector3(float32 index, 0.f, 0.f)) (if index = last then -1 else index + 1)) }
+
+                    let pose = Animator.Evaluator(source).Evaluate Scene.initial
+                    Expect.hasLength pose.Matrices (last + 1) "the whole hierarchy is evaluated"
+                    Expect.equal pose.Matrices[0] Matrix4x4.Identity "the deepest rest transform cancels its bind pose"
+
+                testCaseTask "external avatar profiles report missing fields without property lookup exceptions"
+                <| fun () ->
+                    temporary (fun root ->
+                        task {
+                            let path = Path.Combine(root, "profile.json")
+                            let digest = String.replicate 64 "A"
+
+                            let source =
+                                { model with
+                                    SourceSha256 = Some digest }
+
+                            File.WriteAllText(path, "{}")
+
+                            let check result =
+                                match result with
+                                | Error detail ->
+                                    Expect.stringContains detail "modelSha256" "the missing field is named"
+                                | Ok _ -> failtest "the invalid profile loaded"
+
+                            check (MaterialProfile.tryLoad source (Some path))
+                            check (SecondaryMotion.tryLoad source path)
+
+                            File.WriteAllText(
+                                path,
+                                JsonSerializer.Serialize
+                                    {| modelSha256 = digest
+                                       springs = [| {| bone = 0 |} |]
+                                       colliders = ([||]: obj array) |}
+                            )
+
+                            Expect.isError
+                                (SecondaryMotion.tryLoad source path)
+                                "incomplete nested motion entries are rejected"
+
+                            File.WriteAllText(
+                                path,
+                                JsonSerializer.Serialize
+                                    {| model = source.Name
+                                       modelSha256 = digest
+                                       lighting = {| direction = [| "invalid"; "0"; "0" |] |}
+                                       materials = ([||]: obj array) |}
+                            )
+
+                            match MaterialProfile.tryLoad source (Some path) with
+                            | Error detail ->
+                                Expect.stringContains detail "direction" "wrong primitive type names its field"
+                            | Ok _ -> failtest "invalid lighting loaded"
+                        })
+                testCase "avatar drag covers the full backdrop height"
                 <| fun () ->
                     use renderer = new FakeRenderer()
                     use view = new AvatarView(options, renderer, ignore)
@@ -2030,7 +2092,7 @@ let tests =
                     let encoded = WorkerProtocol.encodeFrame frame
 
                     use decoded =
-                        WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 encoded
+                        WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 (ReadOnlyMemory encoded)
 
                     Expect.equal decoded.GraphicsPngBase64 (Some payload) "PNG base64 payload preserved"
                     let image = TerminalFrame.Image decoded
@@ -2042,7 +2104,11 @@ let tests =
                     Expect.throwsT<InvalidDataException>
                         (fun () ->
                             use _bad =
-                                WorkerProtocol.decodeFrameWithKind WorkerProtocol.graphicsFrame 2 1 corrupted
+                                WorkerProtocol.decodeFrameWithKind
+                                    WorkerProtocol.graphicsFrame
+                                    2
+                                    1
+                                    (ReadOnlyMemory corrupted)
 
                             ())
                         "a truncated Kitty payload fails its declared length"
@@ -2221,7 +2287,7 @@ let tests =
                     let wire = WorkerProtocol.encodeFrame frame
 
                     use decoded =
-                        WorkerProtocol.decodeFrameWithKind WorkerProtocol.sixelFrame cols rows wire
+                        WorkerProtocol.decodeFrameWithKind WorkerProtocol.sixelFrame cols rows (ReadOnlyMemory wire)
 
                     Expect.equal decoded.GraphicsFormat GraphicsFormat.SixelDcs "Sixel format preserved across IPC"
                     Expect.equal decoded.GraphicsPayload (Some sixelText) "Sixel payload preserved across IPC"
@@ -2235,7 +2301,11 @@ let tests =
                     Expect.throwsT<InvalidDataException>
                         (fun () ->
                             use _bad =
-                                WorkerProtocol.decodeFrameWithKind WorkerProtocol.sixelFrame cols rows injected
+                                WorkerProtocol.decodeFrameWithKind
+                                    WorkerProtocol.sixelFrame
+                                    cols
+                                    rows
+                                    (ReadOnlyMemory injected)
 
                             ())
                         "a malformed Sixel terminator fails framing"

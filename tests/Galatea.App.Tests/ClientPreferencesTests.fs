@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Text.Json
+open System.Threading
 open Expecto
 open Galatea.Avatar
 open Galatea.Terminal
@@ -24,6 +25,9 @@ let private temporary action =
         action root
     finally
         Directory.Delete(root, true)
+
+let private copyText text =
+    ClientClipboard.copyText text CancellationToken.None
 
 let tests =
     testList
@@ -320,118 +324,159 @@ let tests =
                           palette.Muted
                           palette.Foreground
                           (sprintf "%s at %A distinguishes muted from primary text" label depth)
-          testCase "clipboard refuses bytes that native text tools cannot preserve"
-          <| fun () -> Expect.isError (ClientClipboard.copyText "part\000part") "NUL copy is explicit failure"
+          testCaseTask "clipboard refuses bytes that native text tools cannot preserve"
+          <| fun () ->
+              task {
+                  let! result = copyText "part\000part"
+                  Expect.isError result "NUL copy is explicit failure"
+              }
           // PATH and display variables also affect other tests that launch child processes.
           testSequenced
-          <| (testCase "clipboard launcher may leave output pipes with its background owner"
+          <| (testCaseTask "clipboard launcher may leave output pipes with its background owner"
               <| fun () ->
-                  if OperatingSystem.IsLinux() then
-                      temporary (fun root ->
-                          let helper = Path.Combine(root, "wl-copy")
-                          File.WriteAllText(helper, "#!/bin/sh\nsleep 30 &\necho $! > \"$0.pid\"\ncat > \"$0.text\"\n")
+                  task {
+                      if OperatingSystem.IsLinux() then
+                          do!
+                              Fixtures.withDirectory "galatea-clipboard-" (fun root ->
+                                  task {
+                                      let helper = Path.Combine(root, "wl-copy")
 
-                          File.SetUnixFileMode(
-                              helper,
-                              UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                          )
+                                      File.WriteAllText(
+                                          helper,
+                                          "#!/bin/sh\nsleep 30 &\necho $! > \"$0.pid\"\ncat > \"$0.text\"\n"
+                                      )
 
-                          let priorPath = Environment.GetEnvironmentVariable "PATH"
-                          let priorWayland = Environment.GetEnvironmentVariable "WAYLAND_DISPLAY"
-                          let priorDisplay = Environment.GetEnvironmentVariable "DISPLAY"
-                          let priorWslDistro = Environment.GetEnvironmentVariable "WSL_DISTRO_NAME"
-                          let priorWslInterop = Environment.GetEnvironmentVariable "WSL_INTEROP"
+                                      File.SetUnixFileMode(
+                                          helper,
+                                          UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                                      )
 
-                          try
-                              Environment.SetEnvironmentVariable("PATH", root + string Path.PathSeparator + priorPath)
-                              Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", "test-only")
-                              Environment.SetEnvironmentVariable("DISPLAY", null)
-                              Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", null)
-                              Environment.SetEnvironmentVariable("WSL_INTEROP", null)
-                              ClientClipboard.copyText "**中文 🧪**" |> ok
+                                      let priorPath = Environment.GetEnvironmentVariable "PATH"
+                                      let priorWayland = Environment.GetEnvironmentVariable "WAYLAND_DISPLAY"
+                                      let priorDisplay = Environment.GetEnvironmentVariable "DISPLAY"
+                                      let priorWslDistro = Environment.GetEnvironmentVariable "WSL_DISTRO_NAME"
+                                      let priorWslInterop = Environment.GetEnvironmentVariable "WSL_INTEROP"
 
-                              Expect.equal
-                                  (File.ReadAllText(helper + ".text"))
-                                  "**中文 🧪**"
-                                  "stdin preserves exact text"
+                                      try
+                                          Environment.SetEnvironmentVariable(
+                                              "PATH",
+                                              root + string Path.PathSeparator + priorPath
+                                          )
 
-                              File.WriteAllText(helper, "#!/bin/sh\ncat > /dev/null\nexit 7\n")
+                                          Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", "test-only")
+                                          Environment.SetEnvironmentVariable("DISPLAY", null)
+                                          Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", null)
+                                          Environment.SetEnvironmentVariable("WSL_INTEROP", null)
+                                          let! copied = (copyText "**中文 🧪**").WaitAsync(TimeSpan.FromSeconds 5.)
+                                          copied |> ok
 
-                              Expect.isError
-                                  (ClientClipboard.copyText "rejected")
-                                  "nonzero launcher exit stays a failure"
-                          finally
-                              Environment.SetEnvironmentVariable("PATH", priorPath)
-                              Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", priorWayland)
-                              Environment.SetEnvironmentVariable("DISPLAY", priorDisplay)
-                              Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", priorWslDistro)
-                              Environment.SetEnvironmentVariable("WSL_INTEROP", priorWslInterop)
+                                          Expect.equal
+                                              (File.ReadAllText(helper + ".text"))
+                                              "**中文 🧪**"
+                                              "stdin preserves exact text"
 
-                              if File.Exists(helper + ".pid") then
-                                  use owner = Process.GetProcessById(Int32.Parse(File.ReadAllText(helper + ".pid")))
+                                          File.WriteAllText(helper, "#!/bin/sh\ncat > /dev/null\nexit 7\n")
 
-                                  if not owner.HasExited then
-                                      owner.Kill()))
+                                          let! rejected = copyText "rejected"
+                                          Expect.isError rejected "nonzero launcher exit stays a failure"
+                                      finally
+                                          Environment.SetEnvironmentVariable("PATH", priorPath)
+                                          Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", priorWayland)
+                                          Environment.SetEnvironmentVariable("DISPLAY", priorDisplay)
+                                          Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", priorWslDistro)
+                                          Environment.SetEnvironmentVariable("WSL_INTEROP", priorWslInterop)
+
+                                          if File.Exists(helper + ".pid") then
+                                              use owner =
+                                                  Process.GetProcessById(
+                                                      Int32.Parse(File.ReadAllText(helper + ".pid"))
+                                                  )
+
+                                              if not owner.HasExited then
+                                                  owner.Kill()
+                                  })
+                  })
           testSequenced
-          <| (testCase "WSL falls back to PowerShell with UTF-8 stdin"
+          <| (testCaseTask "WSL falls back to PowerShell with UTF-8 stdin"
               <| fun () ->
-                  if OperatingSystem.IsLinux() then
-                      temporary (fun root ->
-                          let helper = Path.Combine(root, "powershell.exe")
+                  task {
+                      if OperatingSystem.IsLinux() then
+                          do!
+                              Fixtures.withDirectory "galatea-clipboard-" (fun root ->
+                                  task {
+                                      let helper = Path.Combine(root, "powershell.exe")
 
-                          File.WriteAllText(
-                              helper,
-                              "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat > \"$0.text\"\n"
-                          )
+                                      File.WriteAllText(
+                                          helper,
+                                          "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\ncat > \"$0.text\"\n"
+                                      )
 
-                          File.SetUnixFileMode(
-                              helper,
-                              UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                          )
+                                      File.SetUnixFileMode(
+                                          helper,
+                                          UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                                      )
 
-                          let priorPath = Environment.GetEnvironmentVariable "PATH"
-                          let priorWayland = Environment.GetEnvironmentVariable "WAYLAND_DISPLAY"
-                          let priorDisplay = Environment.GetEnvironmentVariable "DISPLAY"
-                          let priorWslDistro = Environment.GetEnvironmentVariable "WSL_DISTRO_NAME"
-                          let priorWslInterop = Environment.GetEnvironmentVariable "WSL_INTEROP"
+                                      let priorPath = Environment.GetEnvironmentVariable "PATH"
+                                      let priorWayland = Environment.GetEnvironmentVariable "WAYLAND_DISPLAY"
+                                      let priorDisplay = Environment.GetEnvironmentVariable "DISPLAY"
+                                      let priorWslDistro = Environment.GetEnvironmentVariable "WSL_DISTRO_NAME"
+                                      let priorWslInterop = Environment.GetEnvironmentVariable "WSL_INTEROP"
 
-                          try
-                              Environment.SetEnvironmentVariable("PATH", root + string Path.PathSeparator + priorPath)
-                              Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", null)
-                              Environment.SetEnvironmentVariable("DISPLAY", null)
-                              Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", "Ubuntu")
-                              Environment.SetEnvironmentVariable("WSL_INTEROP", "test-only")
+                                      try
+                                          Environment.SetEnvironmentVariable(
+                                              "PATH",
+                                              root + string Path.PathSeparator + priorPath
+                                          )
 
-                              let text = "复制行 🧪\r\n第二行\n"
-                              ClientClipboard.copyText text |> ok
+                                          Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", null)
+                                          Environment.SetEnvironmentVariable("DISPLAY", null)
+                                          Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", "Ubuntu")
+                                          Environment.SetEnvironmentVariable("WSL_INTEROP", "test-only")
 
-                              Expect.equal
-                                  (File.ReadAllText(helper + ".text"))
-                                  text
-                                  "UTF-8 stdin preserves Unicode and line endings"
+                                          let text = "复制行 🧪\r\n第二行\n"
+                                          let! copied = copyText text
+                                          copied |> ok
 
-                              let arguments = File.ReadAllLines(helper + ".args")
-                              Expect.equal arguments.Length 4 "PowerShell receives the expected argument count"
-                              Expect.equal arguments[0] "-NoProfile" "PowerShell skips profiles"
-                              Expect.equal arguments[1] "-NonInteractive" "PowerShell runs without prompts"
-                              Expect.equal arguments[2] "-Command" "PowerShell receives a command"
+                                          Expect.equal
+                                              (File.ReadAllText(helper + ".text"))
+                                              text
+                                              "UTF-8 stdin preserves Unicode and line endings"
 
-                              Expect.stringContains
-                                  arguments[3]
-                                  "Encoding]::UTF8.GetString"
-                                  "stdin is decoded as UTF-8"
+                                          let arguments = File.ReadAllLines(helper + ".args")
 
-                              Expect.stringContains arguments[3] "Set-Clipboard" "Windows clipboard receives the text"
+                                          Expect.equal
+                                              arguments.Length
+                                              4
+                                              "PowerShell receives the expected argument count"
 
-                              File.WriteAllText(helper, "#!/bin/sh\ncat > /dev/null\nexit 7\n")
+                                          Expect.equal arguments[0] "-NoProfile" "PowerShell skips profiles"
+                                          Expect.equal arguments[1] "-NonInteractive" "PowerShell runs without prompts"
+                                          Expect.equal arguments[2] "-Command" "PowerShell receives a command"
 
-                              match ClientClipboard.copyText "rejected" with
-                              | Error message ->
-                                  Expect.stringContains message "exited with code 7" "helper failure is visible"
-                              | Ok _ -> failtest "a failed Windows clipboard helper cannot report success"
-                          finally
-                              Environment.SetEnvironmentVariable("PATH", priorPath)
-                              Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", priorWayland)
-                              Environment.SetEnvironmentVariable("DISPLAY", priorDisplay)
-                              Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", priorWslDistro)
-                              Environment.SetEnvironmentVariable("WSL_INTEROP", priorWslInterop))) ]
+                                          Expect.stringContains
+                                              arguments[3]
+                                              "Encoding]::UTF8.GetString"
+                                              "stdin is decoded as UTF-8"
+
+                                          Expect.stringContains
+                                              arguments[3]
+                                              "Set-Clipboard"
+                                              "Windows clipboard receives the text"
+
+                                          File.WriteAllText(helper, "#!/bin/sh\ncat > /dev/null\nexit 7\n")
+
+                                          match! copyText "rejected" with
+                                          | Error message ->
+                                              Expect.stringContains
+                                                  message
+                                                  "exited with code 7"
+                                                  "helper failure is visible"
+                                          | Ok _ -> failtest "a failed Windows clipboard helper cannot report success"
+                                      finally
+                                          Environment.SetEnvironmentVariable("PATH", priorPath)
+                                          Environment.SetEnvironmentVariable("WAYLAND_DISPLAY", priorWayland)
+                                          Environment.SetEnvironmentVariable("DISPLAY", priorDisplay)
+                                          Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", priorWslDistro)
+                                          Environment.SetEnvironmentVariable("WSL_INTEROP", priorWslInterop)
+                                  })
+                  }) ]

@@ -256,14 +256,36 @@ type UiApp
             bindings.Clear()
             root, width, height)
 
+    let rec prepareCanvases (node: Arranged) =
+        let element = node.Element
+
+        let prepared =
+            match element.Node, element.PrepareCanvas with
+            | Canvas canvas, Some prepare ->
+                let draw, configure = prepare node.Bounds
+
+                { element with
+                    Node = Canvas { canvas with Draw = draw }
+                    Configure = configure :: element.Configure
+                    PrepareCanvas = None }
+            | _ -> element
+
+        if node.Children.IsEmpty && obj.ReferenceEquals(element, prepared) then
+            node
+        else
+            { node with
+                Element = prepared
+                Children = List.map prepareCanvases node.Children }
+
     let render () =
         let startedAt = Stopwatch.GetTimestamp()
         beforeFrame ()
 
         lock gate (fun () ->
             let root, width, height = prepare ()
+            let root = prepareCanvases root
             let state = interaction ()
-            let buffer = CellBuffer(width, height)
+            let buffer = presentation.NextBuffer(width, height)
 
             let focusPath = HashSet<Arranged>(HashIdentity.Reference)
 

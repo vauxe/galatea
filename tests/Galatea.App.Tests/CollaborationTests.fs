@@ -521,6 +521,11 @@ type private RoutingFixture(directory, sessions: string list) =
             fun session ->
                 match states.TryGetValue session with
                 | true, status -> Some status
+                | _ -> None
+          isolatedInput =
+            fun session ->
+                match states.TryGetValue session with
+                | true, status -> status.isolatedInput
                 | _ -> None }
 
     let router =

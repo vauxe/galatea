@@ -141,7 +141,7 @@ module internal ProviderJson =
               "ipv6"
               "uuid" ]
 
-    let private tryString (node: JsonNode | null) =
+    let tryString (node: JsonNode | null) =
         match node with
         | :? JsonValue as value ->
             match value.TryGetValue<string>() with

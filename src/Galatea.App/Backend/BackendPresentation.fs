@@ -16,7 +16,7 @@ type internal Presentation =
         /// The message each Session's streaming model step follows, from its first delta until its turn is stored.
         steps: Map<SessionId, MessageId option>
         /// The last snapshot published for each Session, so unchanged snapshots are skipped.
-        presented: Map<SessionId, SessionSnapshot>
+        presented: Map<SessionId, SessionSnapshot * int64>
     }
 
 /// What the shell read about one Session after a change.
@@ -34,20 +34,33 @@ module internal Presentation =
         { steps = Map.empty
           presented = Map.empty }
 
+    let openSnapshots presentation =
+        presentation.presented
+        |> Map.values
+        |> Seq.filter (fun (snapshot, _) -> snapshot.state <> SessionRunState.Closed)
+        |> Seq.sortBy (fun (snapshot, lastActivity) -> -lastActivity, snapshot.session)
+        |> Seq.map (fun (snapshot, _) ->
+            Notification.Session
+                { snapshot with
+                    context =
+                        { snapshot.context with
+                            estimated_tokens = None } })
+        |> List.ofSeq
+
     /// The Session an event concerns.
     let sessionOf =
         function
-        | Event.Delta(id, _, _)
+        | Event.Delta(id, _, _, _)
         | Event.Retry(id, _, _, _)
         | Event.SessionChanged id -> id
         | Event.MessageAppended stored -> stored.message.session
         | Event.TaskChanged task
         | Event.PermissionRequested task -> task.session
 
-    /// Whether presenting an event needs current Session facts. A delta needs them only to open its step.
-    let observes event presentation =
+    /// Whether presenting an event needs current Session facts.
+    let observes event =
         match event with
-        | Event.Delta(id, _, _) -> not (presentation.steps.ContainsKey id)
+        | Event.Delta _
         | Event.Retry _ -> false
         | Event.MessageAppended _
         | Event.TaskChanged _
@@ -57,15 +70,16 @@ module internal Presentation =
     /// A snapshot notification when the Session changed since the last one published.
     let session context (observed: Observed) presentation =
         let snapshot = observed.Snapshot context
-
         let id = observed.summary.session.id
+        let entry = snapshot, observed.summary.lastActivityAt.ToUnixTimeMilliseconds()
 
         match presentation.presented.TryFind id with
-        | Some prior when prior = snapshot -> [], presentation
-        | _ ->
-            [ Notification.Session snapshot ],
+        | Some prior when prior = entry -> [], presentation
+        | prior ->
+            [ if prior |> Option.forall (fun (previous, _) -> previous <> snapshot) then
+                  Notification.Session snapshot ],
             { presentation with
-                presented = presentation.presented.Add(id, snapshot) }
+                presented = presentation.presented.Add(id, entry) }
 
     let private snapshotOf context (observed: Observed option) presentation =
         match observed with
@@ -85,16 +99,14 @@ module internal Presentation =
     /// The notifications for one core event, given the Session facts the shell observed after it.
     let event context fileLength (event: Event) (observed: Observed option) presentation =
         match event with
-        | Event.Delta(id, reasoning, text) ->
+        | Event.Delta(id, anchor, reasoning, text) ->
             let after, presentation =
                 match presentation.steps.TryFind id with
                 | Some after -> after, presentation
                 | None ->
-                    let after = observed |> Option.bind _.summary.session.head
-
-                    after,
+                    anchor,
                     { presentation with
-                        steps = presentation.steps.Add(id, after) }
+                        steps = presentation.steps.Add(id, anchor) }
 
             [ Notification.Delta(
                   BackendProjection.sessionText id,
@@ -247,10 +259,10 @@ type internal Approval =
 
 module internal Answers =
     /// The waiting task a question names and how the answer settles it.
-    let decide (context: ProjectionContext) (view: SessionView) (question: string) (reply: string) =
+    let decide (context: ProjectionContext) (tasks: TaskRecord list) (question: string) (reply: string) =
         result {
             let! task =
-                view.tasks
+                tasks
                 |> List.tryFind (fun task ->
                     TaskState.isWaiting task.state && BackendProjection.questionId task = question)
                 |> ofOption "This question is no longer awaiting an answer."

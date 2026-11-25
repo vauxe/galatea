@@ -201,110 +201,115 @@ module RecordProjection =
             availability = Some(availability (entry.call.arguments_complete && (outcome |> Option.forall _.complete))) }
 
     /// Every display item of a conversation, oldest first. `chain` is the active path followed by queued input.
-    let items (chain: MessageSnapshot list) (tasks: TaskSnapshot list) =
+    let internal itemsMatching includeRecord (chain: MessageSnapshot list) (tasks: TaskSnapshot list) =
         let chain = Array.ofList chain
         let callsByAssistant = chainCalls chain tasks
 
         [ for message in chain do
-              let inputId = "input:" + message.id
+              if includeRecord message then
+                  let inputId = "input:" + message.id
 
-              match message.body with
-              | MessageContent.Input(InputSource.User, content, _) ->
-                  let text = textOf content.parts
+                  match message.body with
+                  | MessageContent.Input(InputSource.User, content, _) ->
+                      let text = textOf content.parts
 
-                  yield
-                      { baseItem message inputId ItemKind.User "You" (Some text) content.complete with
-                          state = ItemState.Included
-                          metadata =
-                              Some
-                                  { ItemMetadata.empty with
-                                      starts_turn = Some true } }
-                      |> withParts content
-              | MessageContent.Input(InputSource.Agent _, content, _) ->
-                  yield
-                      baseItem
-                          message
-                          inputId
-                          ItemKind.Message
-                          "Agent message"
-                          (Some(textOf content.parts))
-                          content.complete
-                      |> withParts content
-              | MessageContent.Input(InputSource.Harness name, content, _) ->
-                  let text = textOf content.parts
-
-                  yield
-                      { baseItem message inputId ItemKind.Context name (Some text) content.complete with
-                          state =
-                              if name = "user-shell" then
-                                  ItemState.Shared
-                              else
-                                  ItemState.None
-                          metadata =
-                              if name = "user-shell" then
+                      yield
+                          { baseItem message inputId ItemKind.User "You" (Some text) content.complete with
+                              state = ItemState.Included
+                              metadata =
                                   Some
                                       { ItemMetadata.empty with
-                                          shell = Some(ShellMetadata.Retained None) }
-                              else
-                                  None }
-                      |> withParts content
-              | MessageContent.Input _ -> ()
-              | MessageContent.Assistant(content, reasoning, _) ->
-                  let text = textOf content.parts
-                  let turn = turnAfter message.session message.parent
+                                          starts_turn = Some true } }
+                          |> withParts content
+                  | MessageContent.Input(InputSource.Agent _, content, _) ->
+                      yield
+                          baseItem
+                              message
+                              inputId
+                              ItemKind.Message
+                              "Agent message"
+                              (Some(textOf content.parts))
+                              content.complete
+                          |> withParts content
+                  | MessageContent.Input(InputSource.Harness name, content, _) ->
+                      let text = textOf content.parts
 
-                  match reasoning with
-                  | Some reasoning ->
+                      yield
+                          { baseItem message inputId ItemKind.Context name (Some text) content.complete with
+                              state =
+                                  if name = "user-shell" then
+                                      ItemState.Shared
+                                  else
+                                      ItemState.None
+                              metadata =
+                                  if name = "user-shell" then
+                                      Some
+                                          { ItemMetadata.empty with
+                                              shell = Some(ShellMetadata.Retained None) }
+                                  else
+                                      None }
+                          |> withParts content
+                  | MessageContent.Input _ -> ()
+                  | MessageContent.Assistant(content, reasoning, _) ->
+                      let text = textOf content.parts
+                      let turn = turnAfter message.session message.parent
+
+                      match reasoning with
+                      | Some reasoning ->
+                          yield
+                              { baseItem
+                                    message
+                                    ("stream:" + turn + ":reasoning")
+                                    ItemKind.Reasoning
+                                    "Reasoning"
+                                    (Some reasoning)
+                                    content.complete with
+                                  state = ItemState.Complete
+                                  call = Some turn
+                                  turn = Some turn }
+                      | None -> ()
+
+                      if not (String.IsNullOrEmpty text) then
+                          yield
+                              { baseItem
+                                    message
+                                    ("stream:" + turn)
+                                    ItemKind.Assistant
+                                    "Assistant"
+                                    (Some text)
+                                    content.complete with
+                                  state = ItemState.Complete
+                                  call = Some turn
+                                  turn = Some turn }
+                              |> withParts content
+
+                  | MessageContent.Result _ -> ()
+                  | MessageContent.Summary content ->
+                      // Match the retained text field so loading it preserves source offsets.
+                      let summary = content.text
+
+                      let text =
+                          $"Conversation summary through position %d{message.sequence}.\n\n%s{summary}"
+
                       yield
                           { baseItem
                                 message
-                                ("stream:" + turn + ":reasoning")
-                                ItemKind.Reasoning
-                                "Reasoning"
-                                (Some reasoning)
-                                content.complete with
-                              state = ItemState.Complete
-                              call = Some turn
-                              turn = Some turn }
-                  | None -> ()
-
-                  if not (String.IsNullOrEmpty text) then
-                      yield
-                          { baseItem
-                                message
-                                ("stream:" + turn)
-                                ItemKind.Assistant
-                                "Assistant"
+                                ("stream:" + turnAfter message.session message.parent)
+                                ItemKind.Summary
+                                "Summary"
                                 (Some text)
                                 content.complete with
-                              state = ItemState.Complete
-                              call = Some turn
-                              turn = Some turn }
-                          |> withParts content
+                              state = ItemState.Complete }
+                  | MessageContent.Notice content ->
+                      yield
+                          { baseItem message inputId ItemKind.Notice "Notice" (Some content.text) content.complete with
+                              state = ItemState.Complete }
 
-                  for entry in callsByAssistant message.id do
-                      yield toolItem entry
-              | MessageContent.Result _ -> ()
-              | MessageContent.Summary content ->
-                  // Match the retained text field so loading it preserves source offsets.
-                  let summary = content.text
+              for entry in callsByAssistant message.id do
+                  yield toolItem entry ]
 
-                  let text =
-                      $"Conversation summary through position %d{message.sequence}.\n\n%s{summary}"
-
-                  yield
-                      { baseItem
-                            message
-                            ("stream:" + turnAfter message.session message.parent)
-                            ItemKind.Summary
-                            "Summary"
-                            (Some text)
-                            content.complete with
-                          state = ItemState.Complete }
-              | MessageContent.Notice content ->
-                  yield
-                      { baseItem message inputId ItemKind.Notice "Notice" (Some content.text) content.complete with
-                          state = ItemState.Complete } ]
+    let items chain tasks =
+        itemsMatching (fun _ -> true) chain tasks
 
     let private callState =
         function

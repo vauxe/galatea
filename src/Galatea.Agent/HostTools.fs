@@ -136,14 +136,8 @@ module internal HostTools =
                 if not moved then
                     File.Delete temporary
 
-    let context (current: Session) (task: TaskRecord) sessionDirectory commitObservation reviewedPath yieldTurn =
-        let (FileRef output) = task.output
-        let outputPath = Path.Combine(sessionDirectory, output)
+    let context (current: Session) (task: TaskRecord) sessionDirectory write commitObservation reviewedPath yieldTurn =
         let (TaskId taskId) = task.id
-        let outputGate = obj ()
-
-        let outputDirectory =
-            lazy (Directory.CreateDirectory(Path.GetDirectoryName outputPath |> nonNull))
 
         let savedDirectory =
             lazy (Directory.CreateDirectory(Path.Combine(sessionDirectory, "files")))
@@ -157,11 +151,7 @@ module internal HostTools =
           reviewedPath = reviewedPath
           commitObservation = commitObservation
           yieldTurn = yieldTurn
-          write =
-            fun text ->
-                lock outputGate (fun () ->
-                    outputDirectory.Value |> ignore
-                    File.AppendAllText(outputPath, text))
+          write = write
           save =
             fun name bytes ->
                 let sequence = Interlocked.Increment(&saves)

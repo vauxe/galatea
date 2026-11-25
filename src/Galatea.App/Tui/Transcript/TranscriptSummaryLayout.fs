@@ -306,12 +306,14 @@ module internal TranscriptSummaryLayout =
                 else
                     spec.text
 
-            { text = text
+            let measured = TextWidth.measure text
+
+            { text = if measured = 0 then " " else text
               copyText =
                 if spec.sourceStart < 0 then ""
                 elif spec.text |> Seq.exists Char.IsControl then text
                 else spec.copyText
-              width = max 1 (TextWidth.measure text)
+              width = max 1 measured
               sourceStart = spec.sourceStart
               sourceEnd = spec.sourceEnd
               emphasis =

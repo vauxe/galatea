@@ -53,19 +53,21 @@ module internal HostFilePath =
     let resolveRealPath path =
         let rec resolve remaining (path: string) =
             match Path.GetDirectoryName path with
-            | null -> Ok path
+            | null -> Ok(path, remaining)
             | parent ->
                 resolve remaining parent
-                |> Result.bind (fun parent ->
+                |> Result.bind (fun (parent, remaining) ->
                     let candidate = Path.Combine(parent, Path.GetFileName path |> nonNull)
 
                     match FileInfo(candidate).LinkTarget with
-                    | null -> Ok candidate
+                    | null -> Ok(candidate, remaining)
                     | target when remaining > 0 -> fullPathFrom parent target |> Result.bind (resolve (remaining - 1))
                     | _ -> Error $"Too many symbolic links while resolving %s{path}.")
 
         try
-            fullPath path |> Result.bind (Path.TrimEndingDirectorySeparator >> resolve 40)
+            fullPath path
+            |> Result.bind (Path.TrimEndingDirectorySeparator >> resolve 40)
+            |> Result.map fst
         with
         | :? IOException
         | :? UnauthorizedAccessException as failure -> Error failure.Message

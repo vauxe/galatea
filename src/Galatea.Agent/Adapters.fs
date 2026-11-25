@@ -87,7 +87,7 @@ type Classifier = ClassifyRequest -> CancellationToken -> Task<Result<Verdict * 
 [<RequireQualifiedAccess>]
 type Event =
     | MessageAppended of StoredMessage
-    | Delta of SessionId * reasoning: bool * text: string
+    | Delta of SessionId * after: MessageId option * reasoning: bool * text: string
     | TaskChanged of TaskRecord
     | PermissionRequested of TaskRecord
     | Retry of SessionId * attempt: int * delay: TimeSpan * reason: string

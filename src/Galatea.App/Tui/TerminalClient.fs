@@ -14,7 +14,7 @@ module TerminalClient =
         (createAvatar: Galatea.Avatar.AvatarOptions -> (unit -> unit) -> AvatarView)
         (device: ITerminalDevice)
         (attach: UiApp -> unit)
-        (copyText: string -> Result<unit, string>)
+        (copyText: string -> CancellationToken -> Task<Result<unit, string>>)
         preferencesPath
         workdir
         selector
@@ -69,7 +69,9 @@ module TerminalClient =
         connection
         cancellation
         =
-        runClient createAvatar device attach copyText preferencesPath workdir selector false connection cancellation
+        let copy text _ = Task.FromResult(copyText text)
+
+        runClient createAvatar device attach copy preferencesPath workdir selector false connection cancellation
 
     let internal runWithPreferences device attach copyText preferencesPath workdir selector connection cancellation =
         runWithAvatar AvatarView.create device attach copyText preferencesPath workdir selector connection cancellation

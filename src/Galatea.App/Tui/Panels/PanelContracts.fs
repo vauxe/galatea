@@ -116,11 +116,14 @@ module SessionListPresentation =
 
         let familyOrders = Dictionary<string, int64 * int64 * string>()
 
+        let visiting = HashSet<string>(StringComparer.Ordinal)
+
         let rec groupOrder (item: SessionListEntry) =
             let id = item.snapshot.session
 
             match familyOrders.TryGetValue id with
             | true, value -> value
+            | _ when not (visiting.Add id) -> item.priority, -(item.last_activity), id
             | _ ->
                 let priority, activity =
                     children id
@@ -131,11 +134,16 @@ module SessionListPresentation =
                         (item.priority, -(item.last_activity))
 
                 let value = priority, activity, id
+                visiting.Remove id |> ignore
                 familyOrders.Add(id, value)
                 value
 
-        let rec visibleChildren parent =
-            let siblings = children parent
+        let rec visibleChildren ancestors parent =
+            let ancestors = Set.add parent ancestors
+
+            let siblings =
+                children parent
+                |> List.filter (fun item -> not (ancestors.Contains item.snapshot.session))
 
             siblings
             |> List.mapi (fun index item -> item, index = siblings.Length - 1)
@@ -143,7 +151,7 @@ module SessionListPresentation =
                 let id = item.snapshot.session
 
                 if Set.contains id expanded then
-                    (item, isLast) :: visibleChildren id
+                    (item, isLast) :: visibleChildren ancestors id
                 else
                     [ item, isLast ])
 
@@ -156,7 +164,7 @@ module SessionListPresentation =
             let id = item.snapshot.session
 
             if Set.contains id expanded then
-                (item, false) :: visibleChildren id
+                (item, false) :: visibleChildren Set.empty id
             else
                 [ item, false ])
         |> List.map (fun (item, isLast) -> liveEntry item, isLast)

@@ -39,7 +39,7 @@ module internal TerminalClientRuntime =
     type ClientRun
         (
             device: ITerminalDevice,
-            copyText: string -> Result<unit, string>,
+            copyText: string -> CancellationToken -> Task<Result<unit, string>>,
             preferencesPath: string option,
             workdir: string,
             selector: string,
@@ -346,15 +346,20 @@ module internal TerminalClientRuntime =
                 let id = string<int64> copySequence
                 post (ClientEvent.ClipboardStarted(id, target, selection))
 
-                task {
-                    let! result =
-                        Task.Run(fun () ->
-                            try
-                                copyText text
-                            // boundary: Background clipboard worker converts unexpected exceptions into ClipboardFinished Error.
-                            with failure ->
-                                Error failure.Message)
+                let copy =
+                    Task.Run<Result<unit, string>>(
+                        Func<Task<Result<unit, string>>>(fun () ->
+                            task {
+                                try
+                                    return! copyText text cancellation
+                                // boundary: Background clipboard worker converts unexpected exceptions into ClipboardFinished Error.
+                                with failure ->
+                                    return Error failure.Message
+                            })
+                    )
 
+                task {
+                    let! result = copy
                     do! enqueue cancellation (fun () -> post (ClientEvent.ClipboardFinished(id, target, result)))
                 }
                 |> trackBackground

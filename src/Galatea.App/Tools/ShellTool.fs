@@ -13,32 +13,50 @@ open Galatea.App.Common.ResultWorkflow
 /// Combined command output, written through as it arrives and retained with a bounded head and tail.
 type internal ShellCapture(limit: int, write: string -> unit) =
     let gate = obj ()
+    let half = limit / 2
     let head = StringBuilder()
-    let tail = StringBuilder()
+    let tail = lazy (Array.zeroCreate<char> half)
+    let mutable tailLength = 0
+    let mutable next = 0
     let mutable omitted = 0L
 
     member _.Add(text: string) =
-        lock gate (fun () ->
-            write text
-            let half = limit / 2
-            let room = max 0 (half - head.Length)
-            let leading = min room text.Length
-            head.Append(text, 0, leading) |> ignore
-            tail.Append(text, leading, text.Length - leading) |> ignore
+        write text
 
-            if tail.Length > half then
-                let excess = tail.Length - half
-                tail.Remove(0, excess) |> ignore
-                omitted <- omitted + int64 excess)
+        lock gate (fun () ->
+            let leading = min (half - head.Length) text.Length
+            head.Append(text, 0, leading) |> ignore
+            let count = text.Length - leading
+            let retained = min count half
+            omitted <- omitted + int64 (max 0 (count - (half - tailLength)))
+
+            if retained > 0 then
+                let first = min retained (half - next)
+                let start = text.Length - retained
+                text.CopyTo(start, tail.Value, next, first)
+                text.CopyTo(start + first, tail.Value, 0, retained - first)
+                next <- (next + retained) % half
+                tailLength <- min half (tailLength + retained))
 
     member _.Text =
         lock gate (fun () ->
-            if omitted = 0L then
-                head.ToString() + tail.ToString()
-            else
-                head.ToString()
-                + $"\n[... %d{omitted} characters omitted; the task output file holds the full output ...]\n"
-                + tail.ToString())
+            let output = StringBuilder(head.Length + tailLength)
+            output.Append(head) |> ignore
+
+            if omitted > 0L then
+                output.Append(
+                    $"\n[... %d{omitted} characters omitted; the task output file holds the full output ...]\n"
+                )
+                |> ignore
+
+            if tailLength > 0 then
+                let start = if tailLength = half then next else 0
+                let first = min tailLength (half - start)
+
+                output.Append(tail.Value, start, first).Append(tail.Value, 0, tailLength - first)
+                |> ignore
+
+            output.ToString())
 
 /// How a command ended, as observed by its owner.
 [<RequireQualifiedAccess>]

@@ -85,9 +85,13 @@ module ClientTransition =
                         slashDismissed = Some text } },
             []
 
+        let (|Unavailable|_|) =
+            function
+            | ClientEvent.Act action -> CommandAvailability.surfaceReason state action
+            | _ -> None
+
         match event with
-        | ClientEvent.Act action when (CommandAvailability.surfaceReason state action).IsSome ->
-            finish (actNotice (CommandAvailability.surfaceReason state action |> Option.get))
+        | Unavailable reason -> finish (actNotice reason)
         | ClientEvent.Act ClientAction.Escape when state.interaction.avatar |> Option.exists _.uiHidden ->
             act (ClientAction.Avatar(AvatarAction.SetUiHidden false)) state
         | ClientEvent.Act(ClientAction.TypeComposerText _ | ClientAction.PasteComposerText _ as action) when

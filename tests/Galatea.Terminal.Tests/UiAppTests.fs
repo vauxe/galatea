@@ -264,6 +264,25 @@ let tests =
     testList
         "ui app"
         [ testList
+              "unit"
+              [ testCase "a wide cell straddling a zero-width clip leaves both columns untouched"
+                <| fun () ->
+                    let buffer = CellBuffer(4, 1)
+                    buffer.Write(0, 0, "abcd", Style.Default) |> ignore
+                    let bounds = { X = 0; Y = 0; Width = 4; Height = 1 }
+                    let painter = Painter(buffer, bounds, { bounds with X = 2; Width = 0 })
+
+                    painter.PlaceCell(
+                        1,
+                        0,
+                        { Text = "界"
+                          Width = 2
+                          Style = Style.Default }
+                    )
+
+                    Expect.equal buffer[1, 0].Text "b" "left side of the empty clip"
+                    Expect.equal buffer[2, 0].Text "c" "right side of the empty clip" ]
+          testList
               "integration"
               [ testCaseTask "lifecycle admits startup posts but rejects idle and stopped posts"
                 <| fun () ->
@@ -1764,6 +1783,42 @@ let tests =
                         do! waitScreen device "> hello world"
                         Expect.equal app.FocusedKey "ok" "focus survives a handoff"
                         do! finish app again cancellation
+                    }
+
+                testCaseTask "pointer selection reaches an editor inside a frosted scrim"
+                <| fun () ->
+                    task {
+                        let device = TestTerminalDevice(40, 10)
+                        let sample = Sample()
+                        sample.Editor <- sample.Editor.Insert "hello world"
+
+                        let app =
+                            UiApp(device, fun () -> view sample () |> Ui.frostedScrim (Rgb(10uy, 20uy, 30uy)) 0.5)
+
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! waitScreen device "> hello world"
+                                        device.Push "\u001b[<0;3;2M\u001b[<0;3;2m"
+                                        do! waitUntil "editor click" (fun () -> sample.Editor.Cursor = 0)
+                                        device.Push "\u001b[<0;3;2M\u001b[<0;3;2m"
+
+                                        do!
+                                            waitUntil "editor double click" (fun () ->
+                                                sample.Editor.SelectedText = "hello")
+
+                                        device.Push "\u001b[<0;9;2M\u001b[<32;14;2M\u001b[<0;14;2m"
+                                        do! waitUntil "editor drag" (fun () -> sample.Editor.SelectedText = "world")
+                                    })
+                                (fun () ->
+                                    task {
+                                        app.Stop()
+                                        do! running
+                                    })
                     }
 
                 testCaseTask "input EOF during terminal probing ends the run"

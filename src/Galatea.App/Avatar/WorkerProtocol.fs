@@ -76,7 +76,8 @@ module internal WorkerProtocol =
                 ArrayPool<byte>.Shared.Return rented
         }
 
-    let read (stream: Stream) limit (token: CancellationToken) =
+    /// The decoder may use the rented body only until it returns.
+    let read (stream: Stream) limit (token: CancellationToken) (decode: byte -> ReadOnlyMemory<byte> -> 'T) =
         task {
             let header = Array.zeroCreate<byte> 5
             do! stream.ReadExactlyAsync(header.AsMemory(), token)
@@ -87,9 +88,13 @@ module internal WorkerProtocol =
             if length < 0 || length > limit then
                 raise (InvalidDataException "Avatar worker message exceeds its size limit.")
 
-            let body = Array.zeroCreate<byte> length
-            do! stream.ReadExactlyAsync(body.AsMemory(), token)
-            return header[0], body
+            let body = ArrayPool<byte>.Shared.Rent length
+
+            try
+                do! stream.ReadExactlyAsync(body.AsMemory(0, length), token)
+                return decode header[0] (ReadOnlyMemory(body, 0, length))
+            finally
+                ArrayPool<byte>.Shared.Return body
         }
 
     let private encode action =
@@ -461,7 +466,7 @@ module internal WorkerProtocol =
                     do! write stream gfxKind encoded token
         }
 
-    let decodeFrameWithKind kind columns rows (bytes: byte array) =
+    let decodeFrameWithKind kind columns rows (bytes: ReadOnlyMemory<byte>) =
         let cellBytes = dimensions columns rows
 
         let graphics =
@@ -474,18 +479,19 @@ module internal WorkerProtocol =
                 if bytes.Length < cellBytes + 4 || bytes.Length > maximumGraphicsFrameBytes then
                     raise (InvalidDataException "Avatar graphics frame size is invalid.")
 
-                let payloadLen = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(cellBytes, 4))
+                let payloadLen =
+                    BinaryPrimitives.ReadInt32LittleEndian(bytes.Span.Slice(cellBytes, 4))
 
                 if payloadLen <= 0 || payloadLen <> bytes.Length - cellBytes - 4 then
                     raise (InvalidDataException "Avatar graphics payload length mismatch.")
 
-                let span = ReadOnlySpan<byte>(bytes, cellBytes + 4, payloadLen)
+                let span = bytes.Span.Slice(cellBytes + 4, payloadLen)
 
                 if kind = graphicsFrame then
                     if not (validKittyPng span) then
                         raise (InvalidDataException "Invalid Kitty PNG payload in avatar graphics frame.")
 
-                    Some(GraphicsFormat.KittyPng, Encoding.ASCII.GetString span)
+                    Some GraphicsFormat.KittyPng
                 else
                     if
                         payloadLen < sixelPrefix.Length + 3
@@ -499,23 +505,23 @@ module internal WorkerProtocol =
                     then
                         raise (InvalidDataException "Invalid Sixel DCS framing in avatar graphics payload.")
 
-                    Some(GraphicsFormat.SixelDcs, Encoding.ASCII.GetString span)
+                    Some GraphicsFormat.SixelDcs
             else
                 raise (InvalidDataException "Unexpected avatar frame message kind.")
 
         let result =
             match graphics with
-            | Some(fmt, payload) -> new CellFrame(columns, rows, payload, graphicsFormat = fmt)
+            | Some fmt -> new CellFrame(columns, rows, graphicsFormat = fmt)
             | None -> new CellFrame(columns, rows)
 
         let buffer = result.Buffer
 
         try
             if BitConverter.IsLittleEndian then
-                MemoryMarshal.Cast<byte, uint32>(bytes.AsSpan(0, cellBytes)).CopyTo(buffer)
+                MemoryMarshal.Cast<byte, uint32>(bytes.Span.Slice(0, cellBytes)).CopyTo(buffer)
             else
                 for index in 0 .. cellBytes / 4 - 1 do
-                    buffer[index] <- BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index * 4, 4))
+                    buffer[index] <- BinaryPrimitives.ReadUInt32LittleEndian(bytes.Span.Slice(index * 4, 4))
 
             for offset in 0..5 .. cellBytes / 4 - 1 do
                 let codepoint = int buffer[offset]
@@ -526,10 +532,16 @@ module internal WorkerProtocol =
                 then
                     raise (InvalidDataException "Invalid single-cell glyph in avatar frame.")
 
+            if graphics.IsSome then
+                let payload = bytes.Span.Slice(cellBytes + 4)
+                let retained = ArrayPool<byte>.Shared.Rent payload.Length
+                payload.CopyTo(retained.AsSpan())
+                result.SetGraphicsUtf8(retained, payload.Length)
+
             result
         with _ ->
             (result :> IDisposable).Dispose()
             reraise ()
 
     let decodeFrame columns rows (bytes: byte array) =
-        decodeFrameWithKind frame columns rows bytes
+        decodeFrameWithKind frame columns rows (ReadOnlyMemory bytes)

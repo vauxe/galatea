@@ -67,7 +67,8 @@ module internal BackendContent =
         | AttachmentPlan.Text(content, text) when text.Length <= inlineChars ->
             Part.Text("Attachment " + content.name + ":\n" + text)
         | AttachmentPlan.Text(content, text) ->
-            Part.Saved(file, "Attachment " + content.name + " (saved in full):\n" + text.Substring(0, 2_000))
+            let length = if Char.IsHighSurrogate text[1_999] then 1_999 else 2_000
+            Part.Saved(file, "Attachment " + content.name + " (saved in full):\n" + text.Substring(0, length))
 
     let content =
         function
@@ -174,6 +175,23 @@ module internal BackendFiles =
             return path
         }
 
+    let readWindow offset count path =
+        result {
+            try
+                use input = BoundedIO.openBoundedFile path
+                let total = input.Length
+                do! check (offset <= total) "Record text offset exceeds its length."
+                input.Position <- offset
+
+                let bytes = Array.zeroCreate<byte> (int (min (total - offset) (int64 count)))
+                input.ReadExactly(bytes.AsSpan())
+                return total, bytes
+            with
+            | :? IOException
+            | :? UnauthorizedAccessException
+            | :? NotSupportedException as failure -> return! Error failure.Message
+        }
+
     let length (path: string) =
         try
             let file = FileInfo path
@@ -226,16 +244,6 @@ module internal BackendFiles =
             Ok bytes
         else
             Error "The sessions directory exceeds the status scan limit."
-
-    let readText (path: string) =
-        try
-            File.ReadAllBytes path
-            |> BackendContent.decode
-            |> ofOption "Saved content is not valid UTF-8."
-        with
-        | :? IOException
-        | :? UnauthorizedAccessException
-        | :? NotSupportedException as failure -> Error failure.Message
 
     let copyFolders (source: string) (target: string) (folders: string list) =
         for folder in folders do

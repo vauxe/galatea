@@ -81,7 +81,7 @@ let private stubRenderer () =
         member _.ModelHeight = 10.f
 
         member _.Render(request, _) =
-            new CellFrame(request.Columns, request.Rows)
+            System.Threading.Tasks.Task.FromResult(new CellFrame(request.Columns, request.Rows))
 
         member _.Pan(_, _, _, _, state) = state
         member _.Dispose() = () }
@@ -120,6 +120,104 @@ let tests =
     testList
         "client rendering"
         [ testList
+              "unit"
+              [ testCase "zero-width transcript glyphs display as one column and retain their source"
+                <| fun () ->
+                    for glyph in [ "\u200b"; "\ufeff"; "\u200d"; "\u0301" ] do
+                        let entry =
+                            { id = "zero-width"
+                              kind = TranscriptKind.AssistantMessage
+                              summary = TranscriptSummary.plain glyph
+                              text = glyph
+                              state = ItemState.Complete
+                              complete = true
+                              expanded = true }
+
+                        let cell =
+                            (TranscriptMarkdown.prepareEntry None entry).tail[0].cells |> Array.exactlyOne
+
+                        let literal = TranscriptMarkdown.clusters glyph 0 |> Array.exactlyOne
+                        let summary = TranscriptSummaryLayout.summaryGlyphs 80 "" entry |> Array.exactlyOne
+
+                        for cell in [ cell; literal; summary ] do
+                            Expect.equal (cell.text, cell.width, cell.copyText) (" ", 1, glyph) glyph
+
+                testCase "streaming Markdown reuses completed lines and matches a fresh parse after appends and edits"
+                <| fun () ->
+                    let opening =
+                        "First **paragraph**.\n\n[site](https://example.com)\n\n> Quote\n\n- item\n\n"
+
+                    let fence = "```fsharp\nlet a = 1\n"
+                    let table = "| name | value |\n| --- | --- |\n| a | b |\n"
+
+                    let revisions =
+                        [ opening + fence
+                          opening + fence + "```\n\n" + table
+                          opening + fence + "```\n\n" + table + "\nSecond paragraph\n\nThird line\n"
+                          opening
+                          + fence
+                          + "```\n\n"
+                          + table
+                          + "\nSecond paragraph\n\nThird line\ncontinued"
+                          opening + "Changed heading\n===\n\n" + table
+                          opening + "A [label].\n\nAnother paragraph\n\n"
+                          opening + "A [label].\n\nAnother paragraph\n\n[label]: https://example.com\n" ]
+
+                    for kind in [ TranscriptKind.AssistantMessage; TranscriptKind.Reasoning ] do
+                        let mutable cached = None
+                        let mutable reader = TranscriptState()
+                        let mutable reused = false
+
+                        let allLines (prepared: PreparedTranscriptLines) =
+                            List.rev (prepared.tail :: prepared.finalized) |> Array.concat
+
+                        let visible (state: TranscriptState) =
+                            state.VisibleRows
+                            |> Array.map (fun row ->
+                                row.style,
+                                row.sourceStart,
+                                row.sourceEnd,
+                                row.hardBreakAfter,
+                                (row.VisibleCells(0, 80) |> Seq.toArray))
+
+                        for text in revisions do
+                            let entry =
+                                { id = "stream"
+                                  kind = kind
+                                  summary = TranscriptSummary.plain ""
+                                  text = text
+                                  state = ItemState.Streaming
+                                  complete = false
+                                  expanded = true }
+
+                            let next = TranscriptMarkdown.prepareEntry cached entry
+
+                            cached
+                            |> Option.iter (fun (_, old) ->
+                                reused <-
+                                    reused
+                                    || (old.finalized
+                                        |> List.exists (fun previous ->
+                                            next.finalized
+                                            |> List.exists (fun current -> obj.ReferenceEquals(previous, current)))))
+
+                            Expect.equal
+                                (allLines next)
+                                (allLines (TranscriptMarkdown.prepareEntry None entry))
+                                "cells and source spans"
+
+                            reader <- reader.SetEntries([ entry ]).Layout(37, 100)
+                            let full = TranscriptState().SetEntries([ entry ]).Layout(37, 100)
+
+                            Expect.equal
+                                (visible reader)
+                                (visible full)
+                                "wrapped rows preserve rendering and selection coordinates"
+
+                            cached <- Some(entry, next)
+
+                        Expect.isTrue reused "completed Markdown chunks are retained" ]
+          testList
               "integration"
               [ testCaseTask "arranged conversation draws the committed Markdown layout with an activity tip"
                 <| fun () ->

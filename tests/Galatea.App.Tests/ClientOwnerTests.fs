@@ -23,7 +23,7 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker) =
     let owner =
         ClientRun(
             terminal.Device,
-            copy,
+            (fun text _ -> Task.FromResult(copy text)),
             preferencesPath,
             "/private/tmp",
             "source",
@@ -101,7 +101,19 @@ let private completion () =
 let tests =
     testList
         "client owner/integration"
-        [ testCaseTask
+        [ testCaseTask "clipboard output pipe IOException cannot replace the helper result"
+          <| fun () ->
+              task {
+                  use stream =
+                      { new MemoryStream() with
+                          override _.CopyToAsync(_, _, _) =
+                              Task.FromException(IOException "pipe closed during teardown") }
+
+                  let result = Error "helper exited with code 1"
+                  do! ClientClipboard.drainOutput stream CancellationToken.None
+                  Expect.equal result (Error "helper exited with code 1") "the original outcome is returned after drain"
+              }
+          testCaseTask
               "path picker keeps controls stable, recovers from read failures, and cancels superseded or closed reads"
           <| fun () ->
               task {

@@ -377,6 +377,36 @@ let tests =
                        + field
                        + "}")
 
+          testCase "strict JSON text refuses unpaired UTF-16 surrogate escapes"
+          <| fun () ->
+              for raw in [ "\"\\uD800\""; "\"\\uDC00\""; "\"\\uD800x\""; "\"\\uD800\\uD800\"" ] do
+                  use document = JsonDocument.Parse raw
+                  Expect.isNone (StrictJson.text document.RootElement) raw
+
+              use paired = JsonDocument.Parse "\"\\uD83D\\uDE00\""
+              Expect.equal (StrictJson.text paired.RootElement) (Some "😀") "paired escapes decode"
+
+          testCase "UTF-8 prefixes preserve the original string and stop at whole scalars"
+          <| fun () ->
+              let text = String.Concat("a", "é界", "😀")
+              Expect.isTrue (obj.ReferenceEquals(UnicodeText.prefixUtf8Bytes 15L text, text)) "fast path reuses source"
+
+              Expect.isTrue
+                  (obj.ReferenceEquals(UnicodeText.prefixUtf8Bytes 10L text, text))
+                  "exact byte fit reuses source"
+
+              Expect.equal (UnicodeText.prefixUtf8Bytes 5L text) "aé" "three-byte scalar does not fit"
+              Expect.equal (UnicodeText.prefixUtf8Bytes 9L text) "aé界" "four-byte scalar does not fit"
+              let malformed = String([| char 0xD800; 'x'; char 0xDC00 |])
+              Expect.equal (UnicodeText.scalarCount malformed) 3 "lone surrogates count as individual scalars"
+
+              Expect.equal
+                  (UnicodeText.prefixUtf8Bytes 3L malformed)
+                  (malformed.Substring(0, 1))
+                  "replacement costs three UTF-8 bytes"
+
+              Expect.equal (UnicodeText.prefixScalars 2 malformed) (malformed.Substring(0, 2)) "scalar prefix is safe"
+
           testCase "line limits and invalid text refuse before decoding"
           <| fun () ->
               Expect.equal

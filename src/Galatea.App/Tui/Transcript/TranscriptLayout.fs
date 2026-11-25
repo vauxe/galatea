@@ -1,6 +1,7 @@
 namespace Galatea.Tui
 
 open System
+open System.Collections.Generic
 open Galatea.Terminal
 
 module internal TranscriptLayout =
@@ -10,7 +11,7 @@ module internal TranscriptLayout =
     let private row entry glyphs hardBreak horizontal style start finish =
         TranscriptRow(entry.id, entry.kind, glyphs, hardBreak, horizontal, style, start, finish)
 
-    let prepareCached (entry: TranscriptEntry) : TranscriptPrepared = lazy (prepareEntry entry)
+    let prepareCached previous (entry: TranscriptEntry) : TranscriptPrepared = lazy (prepareEntry previous entry)
 
     let private bodyIndent width kind =
         match kind with
@@ -136,12 +137,25 @@ module internal TranscriptLayout =
         row entry cells true false Omission -1 -1
 
 
-    let layoutPrepared width (entry: TranscriptEntry) (prepared: TranscriptPrepared) =
-        let width = max 1 (width - bodyIndent width entry.kind)
+    let private streamingIndent width role (entry: TranscriptEntry) =
+        let indent = bodyIndent width entry.kind
 
+        if entry.kind = Reasoning && indent = 4 then
+            decoration (
+                if role = SpineRole.Start || role = SpineRole.Middle then
+                    "│ ⋮ "
+                else
+                    "  ⋮ "
+            )
+        elif entry.kind = Reasoning || entry.kind = AssistantMessage then
+            decoration (String.replicate indent " ")
+        else
+            [||]
+
+    let private layoutLines width indent (entry: TranscriptEntry) (lines: TranscriptLine array) =
         let rendered = ResizeArray<TranscriptRow>()
 
-        for line in prepared.Value do
+        for line in lines do
             let { cells = cells
                   breakAfter = hardBreak
                   horizontal = horizontal
@@ -151,7 +165,7 @@ module internal TranscriptLayout =
                 line
 
             if horizontal then
-                rendered.Add(row entry cells hardBreak true style start finish)
+                rendered.Add((row entry cells hardBreak true style start finish).WithPrefix indent)
             else
                 let vocalMeasure =
                     if entry.kind = AssistantMessage || entry.kind = UserMessage then
@@ -172,9 +186,12 @@ module internal TranscriptLayout =
                 let emitSlice content breakAfter sStart sFinish =
                     let item = row entry content breakAfter false style sStart sFinish
 
-                    match quoteRail with
-                    | Some rail -> item.WithPrefix rail
-                    | None -> item
+                    let item =
+                        match quoteRail with
+                        | Some rail -> item.WithPrefix rail
+                        | None -> item
+
+                    item.WithPrefix indent
 
                 let mutable first = 0
                 let mutable columns = 0
@@ -224,6 +241,34 @@ module internal TranscriptLayout =
 
                 flush cells.Length hardBreak
 
+        rendered |> Seq.toList
+
+    let layoutPrepared
+        width
+        role
+        (entry: TranscriptEntry)
+        (prepared: TranscriptPrepared)
+        (previous: IReadOnlyDictionary<TranscriptLine array, TranscriptRow list> option)
+        =
+        let indent = streamingIndent width role entry
+        let width = max 1 (width - bodyIndent width entry.kind)
+        let chunks = prepared.Value
+
+        let wrapped =
+            Dictionary<TranscriptLine array, TranscriptRow list>(HashIdentity.Reference)
+
+        let render lines =
+            let rows =
+                match previous with
+                | Some cache ->
+                    match cache.TryGetValue lines with
+                    | true, rows -> rows
+                    | _ -> layoutLines width indent entry lines
+                | None -> layoutLines width indent entry lines
+
+            wrapped[lines] <- rows
+            rows
+
         let body =
             if
                 (entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted)
@@ -231,36 +276,40 @@ module internal TranscriptLayout =
             then
                 []
             else
-                rendered |> Seq.toList
+                (chunks.tail :: chunks.finalized) |> List.rev |> List.collect render
 
         let header =
             if entry.kind = Tool || entry.kind = Reasoning || entry.kind = Compacted then
                 []
             else
                 headerRows width SpineRole.None entry (entry.kind = Shell)
+                |> List.map (fun row -> row.WithPrefix indent)
 
         let notice = omissionRow width entry
 
-        if entry.kind = Shell && not entry.expanded then
-            if String.IsNullOrEmpty entry.text then
-                header
-            else
-                // The bounded preview shows a live tail or a completed
-                // head and tail. The full literal output remains in text.
-                let channel = notice (if entry.complete then "Output" else "Recent output")
-
-                if body.Length <= 5 then
-                    header @ [ channel ] @ body
-                elif entry.complete then
+        let rows =
+            if entry.kind = Shell && not entry.expanded then
+                if String.IsNullOrEmpty entry.text then
                     header
-                    @ [ channel ]
-                    @ (body |> List.take 2)
-                    @ [ notice "… output omitted (expand)" ]
-                    @ (body |> List.skip (body.Length - 2))
                 else
-                    header @ [ channel ] @ (body |> List.skip (body.Length - 5))
-        else
-            header @ body
+                    // The bounded preview shows a live tail or a completed
+                    // head and tail. The full literal output remains in text.
+                    let channel = notice (if entry.complete then "Output" else "Recent output")
+
+                    if body.Length <= 5 then
+                        header @ [ channel ] @ body
+                    elif entry.complete then
+                        header
+                        @ [ channel ]
+                        @ (body |> List.take 2)
+                        @ [ notice "… output omitted (expand)" ]
+                        @ (body |> List.skip (body.Length - 2))
+                    else
+                        header @ [ channel ] @ (body |> List.skip (body.Length - 5))
+            else
+                header @ body
+
+        rows, (wrapped :> IReadOnlyDictionary<_, _>)
 
     let private compactedSeamRow width (entry: TranscriptEntry) hasBody =
         let width = max 1 width
@@ -346,15 +395,21 @@ module internal TranscriptLayout =
                 else
                     continuation, continuation
 
+            let indentBody first continuation rows =
+                if entry.kind = Reasoning then
+                    rows
+                else
+                    withIndent first continuation rows
+
             if entry.expanded || not hasBody then
-                header @ withIndent first bodyCont body
+                header @ indentBody first bodyCont body
             elif autoFolds then
                 if header.IsEmpty then
-                    withIndent first bodyCont (List.truncate 1 body)
+                    indentBody first bodyCont (List.truncate 1 body)
                 else
                     header
             elif List.length body <= 4 then
-                header @ withIndent first bodyCont body
+                header @ indentBody first bodyCont body
             else
                 let hidden = List.length body - 4
                 let noun = if hidden = 1 then "line" else "lines"
@@ -364,7 +419,7 @@ module internal TranscriptLayout =
                         .WithPrefix
                         first
 
-                header @ [ omitted ] @ withIndent bodyCont bodyCont (List.skip hidden body)
+                header @ [ omitted ] @ indentBody bodyCont bodyCont (List.skip hidden body)
         elif entry.kind = Compacted then
             let hasBody = not body.IsEmpty
             let seam = compactedSeamRow width entry hasBody
@@ -379,7 +434,5 @@ module internal TranscriptLayout =
             // Delivery labels remain above the literal input; its body gets a left beam.
             let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)
             headers @ withIndent beam beam content
-        elif entry.kind = AssistantMessage then
-            withIndent continuation continuation body
         else
             body

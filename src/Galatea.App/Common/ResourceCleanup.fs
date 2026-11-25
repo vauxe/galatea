@@ -45,3 +45,57 @@ module internal ResourceCleanup =
                             + ": cleanup did not finish within the wait limit; resource state is unknown."
                         ))
         }
+
+/// Serializes operations and drains admitted waiters before disposing the semaphore.
+type internal AsyncResourceGate(stopped: System.Threading.CancellationToken) =
+    let gate = new System.Threading.SemaphoreSlim(1, 1)
+    let sync = obj ()
+
+    let drained =
+        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let mutable active = 0
+    let mutable closing = false
+
+    let close =
+        lazy
+            (task {
+                lock sync (fun () ->
+                    closing <- true
+
+                    if active = 0 then
+                        drained.SetResult())
+
+                do! drained.Task
+                gate.Dispose()
+            }
+            :> Task)
+
+    member _.Run(cancellation, action: System.Threading.CancellationToken -> Task<'T>) =
+        task {
+            lock sync (fun () ->
+                if closing then
+                    raise (OperationCanceledException stopped)
+
+                active <- active + 1)
+
+            try
+                use linked =
+                    System.Threading.CancellationTokenSource.CreateLinkedTokenSource(cancellation, stopped)
+
+                do! gate.WaitAsync linked.Token
+
+                try
+                    linked.Token.ThrowIfCancellationRequested()
+                    return! action linked.Token
+                finally
+                    gate.Release() |> ignore
+            finally
+                lock sync (fun () ->
+                    active <- active - 1
+
+                    if closing && active = 0 then
+                        drained.SetResult())
+        }
+
+    member _.Close() = close.Value

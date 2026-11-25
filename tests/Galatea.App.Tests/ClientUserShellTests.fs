@@ -248,7 +248,12 @@ let tests =
 
               let view = accepted.conversations["main"]
               Expect.isFalse (view.items.ContainsKey "input:record") "raw input row is removed"
-              Expect.equal view.displayOrder [ "shell:local" ] "the existing shell row keeps its display slot"
+
+              Expect.equal
+                  (List.ofSeq view.displayOrder)
+                  [ "shell:local" ]
+                  "the existing shell row keeps its display slot"
+
               Expect.equal view.items["shell:local"].text shell.text "local output stays readable"
 
               Expect.equal

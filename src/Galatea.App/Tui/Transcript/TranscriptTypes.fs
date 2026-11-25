@@ -232,7 +232,12 @@ type internal TranscriptLine =
       lineStart: int
       lineEnd: int }
 
-type internal TranscriptPrepared = Lazy<TranscriptLine array>
+type internal PreparedTranscriptLines =
+    { prefixEnd: int
+      finalized: TranscriptLine array list
+      tail: TranscriptLine array }
+
+type internal TranscriptPrepared = Lazy<PreparedTranscriptLines>
 
 type TranscriptRow
     internal
@@ -299,6 +304,11 @@ type TranscriptRow
         cells
         |> Array.tryFind (fun cell -> cell.sourceStart >= 0)
         |> Option.map _.sourceStart
+
+    member internal _.FirstVisibleCell(left) =
+        lowerBound (fun index -> columns[index] < left)
+
+    member internal _.CellColumn(index) = columns[index]
 
     member _.VisibleCells(left, width) =
         seq {

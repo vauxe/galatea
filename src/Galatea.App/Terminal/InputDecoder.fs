@@ -3,6 +3,7 @@ namespace Galatea.Terminal
 open System
 open System.Collections.Generic
 open System.Globalization
+open System.Runtime.InteropServices
 open System.Text
 
 type MouseButton =
@@ -362,7 +363,7 @@ type InputDecoder() =
         | _ -> None
 
     let decodeText (bytes: List<byte>) start count =
-        Encoding.UTF8.GetString(bytes.GetRange(start, count).ToArray())
+        Encoding.UTF8.GetString(CollectionsMarshal.AsSpan(bytes).Slice(start, count))
 
     /// The length of a complete UTF-8 sequence starting with this lead byte.
     let sequenceLength (lead: byte) =
@@ -407,8 +408,12 @@ type InputDecoder() =
                 index <- index + 1
 
                 if finished then
-                    let text = Encoding.UTF8.GetString(paste.ToArray())
+                    let text = decodeText paste 0 paste.Count
                     paste.Clear()
+
+                    if paste.Capacity > 65_536 then
+                        paste.Capacity <- 0
+
                     held.Clear()
                     pasting <- false
 

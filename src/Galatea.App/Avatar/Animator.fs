@@ -1,6 +1,7 @@
 namespace Galatea.Avatar
 
 open System
+open System.Collections.Generic
 open System.Numerics
 
 /// Borrowed until the owning evaluator runs again. Upload before the next evaluation.
@@ -110,21 +111,26 @@ module Animator =
             let visited = Array.zeroCreate<byte> model.Bones.Length
             let indices = ResizeArray<int>()
 
-            let rec visit i =
-                if i < 0 || i >= model.Bones.Length || visited[i] = 1uy then
-                    invalidArg "model" "Invalid bone hierarchy."
+            let pending = Stack<int>()
 
-                if visited[i] = 0uy then
-                    visited[i] <- 1uy
+            for i = 0 to model.Bones.Length - 1 do
+                let mutable bone = i
 
-                    if model.Bones[i].Parent <> -1 then
-                        visit model.Bones[i].Parent
+                while bone <> -1 do
+                    if bone < 0 || bone >= model.Bones.Length || visited[bone] = 1uy then
+                        invalidArg "model" "Invalid bone hierarchy."
 
-                    visited[i] <- 2uy
-                    indices.Add i
+                    if visited[bone] = 2uy then
+                        bone <- -1
+                    else
+                        pending.Push bone
+                        visited[bone] <- 1uy
+                        bone <- model.Bones[bone].Parent
 
-            for i in 0 .. model.Bones.Length - 1 do
-                visit i
+                while pending.Count > 0 do
+                    let parentFirst = pending.Pop()
+                    visited[parentFirst] <- 2uy
+                    indices.Add parentFirst
 
             indices.ToArray()
 

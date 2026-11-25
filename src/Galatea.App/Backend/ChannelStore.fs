@@ -446,6 +446,22 @@ type internal ChannelStore private (connection: SqliteConnection) =
                       rawPrompt = reader.GetBoolean 1 })
             |> List.tryHead)
 
+    member _.Profiles(sessions: string list) =
+        match sessions with
+        | [] -> Map.empty
+        | _ ->
+            transaction false (fun tx ->
+                query
+                    tx
+                    "SELECT session_id, profile, raw_prompt FROM session_profiles
+                     WHERE session_id IN (SELECT value FROM json_each(@sessions));"
+                    [ parameter "@sessions" (System.Text.Json.JsonSerializer.Serialize sessions) ]
+                    (fun reader ->
+                        reader.GetString 0,
+                        { name = if reader.IsDBNull 1 then None else Some(reader.GetString 1)
+                          rawPrompt = reader.GetBoolean 2 })
+                |> Map.ofList)
+
     member _.BindProfile(session, binding: SessionProfile) =
         transaction true (fun tx ->
             execute

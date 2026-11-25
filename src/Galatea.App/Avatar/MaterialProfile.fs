@@ -66,11 +66,15 @@ module MaterialProfile =
 
         [| center.X; center.Y; center.Z; radius |]
 
+    let private scalar name (value: JsonElement) =
+        StrictJson.trySingle value
+        |> Option.defaultWith (fun () -> invalidArg "materialProfile" ("Expected a number for " + name + "."))
+
     let private srgbTriple fieldName (element: JsonElement) =
         if element.ValueKind <> JsonValueKind.Array || element.GetArrayLength() <> 3 then
             invalidArg "materialProfile" (fieldName + " requires three sRGB components.")
 
-        let values = element.EnumerateArray() |> Seq.map _.GetSingle() |> Seq.toArray
+        let values = element.EnumerateArray() |> Seq.map (scalar fieldName) |> Seq.toArray
 
         if values |> Array.exists (fun x -> not (Single.IsFinite x) || x < 0.f || x > 1.f) then
             invalidArg "materialProfile" (fieldName + " components must be between zero and one.")
@@ -126,7 +130,15 @@ module MaterialProfile =
 
         fields [ "model"; "modelSha256"; "lighting"; "materials" ] settings
 
-        let fingerprint = settings.GetProperty("modelSha256") |> text "modelSha256"
+        let required name (element: JsonElement) =
+            if element.ValueKind <> JsonValueKind.Object then
+                invalidArg "materialProfile" "Profile entries must be objects."
+
+            match element.TryGetProperty(name: string) with
+            | true, value -> value
+            | false, _ -> invalidArg "materialProfile" ("Missing material profile field: " + name)
+
+        let fingerprint = required "modelSha256" settings |> text "modelSha256"
 
         if fingerprint.Length <> 64 || not (fingerprint |> Seq.forall Uri.IsHexDigit) then
             invalidArg "materialProfile" "modelSha256 requires a SHA-256 hexadecimal digest."
@@ -134,7 +146,7 @@ module MaterialProfile =
         if model.SourceSha256 <> Some(fingerprint.ToUpperInvariant()) then
             invalidArg "materialProfile" "The material profile targets different PMX bytes."
 
-        let applies = text "model" (settings.GetProperty "model") = model.Name
+        let applies = text "model" (required "model" settings) = model.Name
 
         if not applies then
             invalidArg "materialProfile" "The studio material profile names a different model."
@@ -142,8 +154,7 @@ module MaterialProfile =
         let volume = shadowVolume model
         let radius = volume[3]
 
-        let number (element: JsonElement) (name: string) = element.GetProperty(name).GetSingle()
-        let light = settings.GetProperty("lighting")
+        let light = required "lighting" settings
 
         fields
             [ "direction"
@@ -160,21 +171,21 @@ module MaterialProfile =
             light
 
         let direction =
-            light.GetProperty("direction").EnumerateArray()
-            |> Seq.map _.GetSingle()
-            |> Seq.toArray
+            let value = required "direction" light
 
-        if direction.Length <> 3 then
-            invalidArg "materialProfile" "Lighting direction requires three components."
+            if value.ValueKind <> JsonValueKind.Array || value.GetArrayLength() <> 3 then
+                invalidArg "materialProfile" "Lighting direction requires three components."
+
+            value.EnumerateArray() |> Seq.map (scalar "direction") |> Seq.toArray
 
         let lighting =
             [| yield! direction
                for name in [ "key"; "fill"; "rim"; "shadow"; "exposure" ] do
-                   yield number light name
+                   yield required name light |> scalar name
                yield! volume
                for name in [ "reflection"; "sourceRadius" ] do
                    match light.TryGetProperty name with
-                   | true, value -> yield value.GetSingle()
+                   | true, value -> yield scalar name value
                    | _ -> yield 0.f
                yield 0.f
                yield 0.f |]
@@ -205,7 +216,7 @@ module MaterialProfile =
         let postNumber name minimum maximum fallback =
             match light.TryGetProperty(name: string) with
             | true, value ->
-                let v = value.GetSingle()
+                let v = scalar name value
 
                 if not (Single.IsFinite v) || v < minimum || v > maximum then
                     invalidArg "materialProfile" ("Invalid studio post-processing range for " + name + ".")
@@ -221,7 +232,7 @@ module MaterialProfile =
 
         let entries = ResizeArray<MaterialSettings>()
 
-        let materials = settings.GetProperty("materials")
+        let materials = required "materials" settings
 
         let indexed = Dictionary<int, JsonElement>()
 
@@ -262,7 +273,10 @@ module MaterialProfile =
                   "toon" ]
                 entry
 
-            let index = entry.GetProperty("index").GetInt32()
+            let index =
+                required "index" entry
+                |> StrictJson.tryInt32
+                |> Option.defaultWith (fun () -> invalidArg "materialProfile" "Material index requires an integer.")
 
             if
                 index < 0
@@ -271,7 +285,7 @@ module MaterialProfile =
             then
                 invalidArg "materialProfile" "Material indices must be unique and within the model."
 
-            if text "name" (entry.GetProperty "name") <> model.Materials[index].Name then
+            if text "name" (required "name" entry) <> model.Materials[index].Name then
                 invalidArg "materialProfile" "The indexed material name does not match the model."
 
         if indexed.Count <> model.Materials.Length then
@@ -281,7 +295,7 @@ module MaterialProfile =
             let entry = indexed[i]
 
             let role =
-                match text "role" (entry.GetProperty "role") with
+                match text "role" (required "role" entry) with
                 | "generic" -> Role.Generic
                 | "face" -> Role.Face
                 | "skin" -> Role.Skin
@@ -304,7 +318,7 @@ module MaterialProfile =
 
             let optional name fallback =
                 match entry.TryGetProperty(name: string) with
-                | true, value -> value.GetSingle()
+                | true, value -> scalar name value
                 | _ -> fallback
 
             let boundedOptional name minimum maximum fallback =
@@ -389,11 +403,11 @@ module MaterialProfile =
                 match entry.TryGetProperty "toon" with
                 | true, band ->
                     fields [ "shadeColor"; "shift"; "softness"; "weight" ] band
-                    let color = srgbTriple "Toon shadeColor" (band.GetProperty "shadeColor")
+                    let color = srgbTriple "Toon shadeColor" (required "shadeColor" band)
 
                     let parameter name fallback =
                         match band.TryGetProperty(name: string) with
-                        | true, value -> value.GetSingle()
+                        | true, value -> scalar name value
                         | _ -> fallback
 
                     let values =
@@ -473,7 +487,7 @@ module MaterialProfile =
                     | JsonValueKind.True -> 0.28f
                     | JsonValueKind.False -> 0.f
                     | JsonValueKind.Number ->
-                        let v = value.GetSingle()
+                        let v = scalar "seeThrough" value
 
                         if not (Single.IsFinite v) || v < 0.f || v > 1.f then
                             invalidArg "materialProfile" "Invalid range for material field: seeThrough"
@@ -1153,7 +1167,7 @@ module MaterialProfile =
           Post = [| 0.42f; 0.20f; 0.52f; 0.f |]
           Materials = materials }
 
-    let load (model: Model) (materialProfile: string option) : Settings =
+    let private readProfile (model: Model) (materialProfile: string option) : Settings =
         let budget = Model.textureBudget model
 
         match materialProfile with
@@ -1179,3 +1193,14 @@ module MaterialProfile =
                           [| 0.32f; 0.055f; 0.f; 0.f |] ]
                   Post = [| 0.32f; 0.14f; 0.35f; 0.f |]
                   Materials = [||] }
+
+
+    let tryLoad model materialProfile =
+        try
+            Ok(readProfile model materialProfile)
+        with :? ArgumentException as failure ->
+            Error failure.Message
+
+    let load model materialProfile =
+        tryLoad model materialProfile
+        |> Result.defaultWith (invalidArg "materialProfile")

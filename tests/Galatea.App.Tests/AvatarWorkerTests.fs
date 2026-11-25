@@ -122,6 +122,12 @@ let private fake mode marker (received: AvatarOptions) =
             if mode = "shutdown-error" then
                 raise (IOException "Fixture cleanup failed.") }
 
+let private renderOnce (renderer: WorkerRenderer) =
+    task {
+        use! _frame = renderer.Render(request, CancellationToken.None)
+        return ()
+    }
+
 let tryRun arguments =
     task {
         match arguments with
@@ -131,8 +137,7 @@ let tryRun arguments =
         | [| "--avatar-test-parent"; marker |] ->
             use renderer = new WorkerRenderer(options, launch = launch "startup" marker)
 
-            Task.Run(fun () -> use _frame = renderer.Render(request, CancellationToken.None) in ())
-            |> WorkerProcess.observe
+            renderOnce renderer |> WorkerProcess.observe
 
             do! waitFor "worker started" (fun () -> File.Exists marker)
             Console.WriteLine "ready"
@@ -304,7 +309,8 @@ let tests =
                         payload.CopyTo(body, cellBytes + 4)
 
                         Expect.throwsT<InvalidDataException>
-                            (fun () -> use _frame = WorkerProtocol.decodeFrameWithKind kind 1 1 body in ())
+                            (fun () ->
+                                use _frame = WorkerProtocol.decodeFrameWithKind kind 1 1 (ReadOnlyMemory body) in ())
                             "the malformed payload is rejected during decoding"
 
                     rejects WorkerProtocol.graphicsFrame "bm90IGEgcG5n"B
@@ -328,7 +334,7 @@ let tests =
 
                                 (fun () ->
                                     task {
-                                        let! _ = WorkerProtocol.read stream 80 CancellationToken.None
+                                        let! _ = WorkerProtocol.read stream 80 CancellationToken.None (fun _ _ -> ())
                                         return ()
                                     })
 
@@ -352,7 +358,7 @@ let tests =
                                         )
 
                                     Expect.isFalse (File.Exists marker) "construction starts no child"
-                                    use frame = renderer.Render(request, CancellationToken.None)
+                                    use! frame = renderer.Render(request, CancellationToken.None)
                                     let! pid = workerPid marker
                                     Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
                                     Expect.equal renderer.Description "Process fixture" "child metadata"
@@ -396,8 +402,7 @@ let tests =
                                     deadlines = deadlines
                                 )
 
-                            let running =
-                                Task.Run(fun () -> use _frame = renderer.Render(request, CancellationToken.None) in ())
+                            let running = Task.Run(Func<Task>(fun () -> renderOnce renderer))
 
                             try
                                 do! started.Task.WaitAsync(TimeSpan.FromSeconds 3.)
@@ -431,10 +436,10 @@ let tests =
 
                                         let elapsed = Stopwatch.StartNew()
 
-                                        Expect.throwsT<TimeoutException>
-                                            (fun () ->
-                                                use _frame = renderer.Render(request, CancellationToken.None) in ())
-                                            mode
+                                        do!
+                                            Galatea.TestSupport.throwsTask<TimeoutException>
+                                                (fun () -> renderOnce renderer)
+                                                mode
 
                                         let! pid = workerPid marker
                                         (renderer :> IDisposable).Dispose()
@@ -453,7 +458,7 @@ let tests =
                                         let marker = Path.Combine(root, "worker")
                                         use renderer = new WorkerRenderer(options, launch = launch mode marker)
                                         use cancellation = new CancellationTokenSource()
-                                        let running = Task.Run(fun () -> renderer.Render(request, cancellation.Token))
+                                        let running = renderer.Render(request, cancellation.Token)
 
                                         do!
                                             waitFor mode (fun () ->
@@ -493,7 +498,7 @@ let tests =
                                             deadlines = deadlines
                                         )
 
-                                    use _frame = renderer.Render(request, CancellationToken.None)
+                                    use! _frame = renderer.Render(request, CancellationToken.None)
                                     let! pid = workerPid marker
                                     let elapsed = Stopwatch.StartNew()
                                     (renderer :> IDisposable).Dispose()
@@ -517,7 +522,7 @@ let tests =
                                             deadlines = deadlines
                                         )
 
-                                    use _frame = renderer.Render(request, CancellationToken.None)
+                                    use! _frame = renderer.Render(request, CancellationToken.None)
                                     let! pid = workerPid marker
 
                                     Expect.throwsT<IOException>
@@ -544,10 +549,7 @@ let tests =
                                                 deadlines = deadlines
                                             )
 
-                                        Expect.throws
-                                            (fun () ->
-                                                use _frame = renderer.Render(request, CancellationToken.None) in ())
-                                            mode
+                                        do! Galatea.TestSupport.throwsTask<exn> (fun () -> renderOnce renderer) mode
 
                                         let! pid = workerPid marker
                                         (renderer :> IDisposable).Dispose()

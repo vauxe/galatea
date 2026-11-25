@@ -104,6 +104,19 @@ let tests =
                     let plain = ToolPresentation.readable "ordinary command output"
                     contains "Tool text" plain "plain output is not diagnosed as broken JSON"
                     contains "ordinary command output" plain "plain output is preserved"
+                testCase "readable keeps exact literal output and formats JSON scalars"
+                <| fun _ ->
+                    for raw in
+                        [ "  stdout\n`payload`"
+                          "diff --git a/a b/a\n+one"
+                          "no change"
+                          "  中文\r\n"
+                          "" ] do
+                        Expect.equal (ToolPresentation.readable raw) ("Tool text:\n" + ToolPresentation.literal raw) raw
+
+                    Expect.equal (ToolPresentation.readable "  true\n") (ToolPresentation.literal "true") "JSON boolean"
+                    Expect.equal (ToolPresentation.readable """{"exit_code":0}""") "Exit code: 0" "JSON object"
+
                 testCase "readable text keeps Unicode and backslashes"
                 <| fun _ ->
                     let shown = ToolPresentation.readable """{"path":"中文\\file.txt","max_bytes":100}"""

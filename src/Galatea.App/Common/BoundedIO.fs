@@ -173,55 +173,80 @@ type internal BoundedLineReader(stream: Stream, maximumBytes: int, ?drainOversiz
         if maximumBytes < 1 then
             invalidArg "maximumBytes" "Expected a positive line limit."
 
+    let decode (bytes: byte array) start count terminated =
+        try
+            let count =
+                if terminated && count > 0 && bytes[start + count - 1] = 13uy then
+                    count - 1
+                else
+                    count
+
+            Some(Ok(Utf8.decodeSpan (ReadOnlySpan(bytes, start, count))))
+        with :? DecoderFallbackException ->
+            Some(Error "Input line is not valid UTF-8.")
+
+    let overflow = Some(Error "Input line exceeds its byte limit.")
+
+    let refill cancellation =
+        task {
+            let! count = stream.ReadAsync(buffer.AsMemory(), cancellation)
+            offset <- 0
+            available <- count
+        }
+
     member _.Read(cancellation: CancellationToken) =
         task {
-            use line = new MemoryStream()
-            let mutable finished = false
-            let mutable eof = false
-            let mutable overflow = false
+            if offset = available then
+                do! refill cancellation
 
-            while not finished do
-                if offset = available then
-                    let! count = stream.ReadAsync(buffer.AsMemory(), cancellation)
-                    offset <- 0
-                    available <- count
-
-                    if count = 0 then
-                        eof <- true
-                        finished <- true
-
-                if not finished then
-                    let newline = buffer.AsSpan(offset, available - offset).IndexOf(10uy)
-                    let count = if newline < 0 then available - offset else newline
-                    let retained = min count (maximumBytes - int line.Length)
-
-                    if retained > 0 then
-                        line.Write(buffer, offset, retained)
-
-                    overflow <- overflow || retained < count
-                    offset <- offset + count
-
-                    if newline >= 0 then
-                        offset <- offset + 1
-                        finished <- true
-                    elif overflow && not drainOversizedLine then
-                        finished <- true
-
-            if eof && line.Length = 0L && not overflow then
+            if available = 0 then
                 return None
-            elif overflow then
-                return Some(Error "Input line exceeds its byte limit.")
             else
-                try
-                    let decoded = Utf8.decodeSpan (ReadOnlySpan(line.GetBuffer(), 0, int line.Length))
+                let newline = buffer.AsSpan(offset, available - offset).IndexOf(10uy)
 
-                    let text =
-                        if not eof && decoded.EndsWith('\r') then
-                            decoded[.. decoded.Length - 2]
+                if newline >= 0 then
+                    let start = offset
+                    offset <- offset + newline + 1
+
+                    return
+                        if newline > maximumBytes then
+                            overflow
                         else
-                            decoded
+                            decode buffer start newline true
+                else
+                    use line = new MemoryStream()
+                    let mutable finished = false
+                    let mutable terminated = false
+                    let mutable exceeded = false
+                    let mutable newline = -1
 
-                    return Some(Ok text)
-                with :? DecoderFallbackException ->
-                    return Some(Error "Input line is not valid UTF-8.")
+                    while not finished do
+                        let count = if newline < 0 then available - offset else newline
+                        let retained = min count (maximumBytes - int line.Length)
+
+                        if retained > 0 then
+                            line.Write(buffer, offset, retained)
+
+                        exceeded <- exceeded || retained < count
+                        offset <- offset + count
+
+                        if newline >= 0 then
+                            offset <- offset + 1
+                            terminated <- true
+                            finished <- true
+                        elif exceeded && not drainOversizedLine then
+                            finished <- true
+                        else
+                            do! refill cancellation
+
+                            if available = 0 then
+                                finished <- true
+                            else
+                                newline <- buffer.AsSpan(0, available).IndexOf(10uy)
+
+                    return
+                        if exceeded then
+                            overflow
+                        else
+                            decode (line.GetBuffer()) 0 (int line.Length) terminated
         }

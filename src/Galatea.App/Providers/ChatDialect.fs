@@ -114,7 +114,7 @@ module internal ChatDialect =
                             "parameters", JsonNode.Parse tool.schema ] ]
                 :> JsonNode)
 
-        (node
+        node
             [ "model", text model.model
               "messages", array ((instructions :> JsonNode) :: List.rev rendered.messages)
               "max_tokens", number model.configuration.maxOutputTokens
@@ -124,8 +124,7 @@ module internal ChatDialect =
                   "tools", array tools
               match model.effort with
               | Some effort -> "reasoning_effort", text effort
-              | None -> () ])
-            .ToJsonString()
+              | None -> () ]
 
     /// `prompt_tokens` counts all input tokens, including cached ones.
     let usage root =

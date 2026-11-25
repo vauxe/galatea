@@ -28,8 +28,8 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The store initializes new databases with SQLite `user_version` 1 and refuses incompatible versions without modifying them.
 
 ```sql
-sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write)
-messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at)   -- UNIQUE(session_id, client_id)
+sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write, first_user_id)
+messages(seq, id, session_id, parent_id, client_id, client_digest, origin_id, queued, kind, has_error, body, created_at, first_user_id, last_background_id, background_task_id)   -- UNIQUE(session_id, client_id)
 messages_fts(body_text)  -- FTS5 trigram index, rowid = messages.seq
 tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output, started_at, finished_at)
 ```
@@ -41,8 +41,8 @@ Key storage operations and invariants:
 - **Traversal**: `Path` walks from `head` back to the latest `Summary`. `ActiveBranch` continues through summaries to the root. `Log` returns every message in arrival sequence order.
 - **Queries**:
   - `Observe` reads a Session, its log, and its tasks in one snapshot.
-  - `ObserveSummaries` returns metadata ordered by indexed activity time (falling back to creation time for empty Sessions), including indexed unfinished tasks and a preview from the first user input on the current branch or queue. Handshakes and status queries request open Sessions only; listings can include closed Sessions.
-  - `ObserveActive` reads metadata plus the active path from the latest `Summary` onward (including queued input) to compute exact context estimates.
+  - `ObserveSummaries` returns metadata ordered by indexed activity time (falling back to creation time for empty Sessions), including unfinished tasks read together and a preview from the first user input on the current branch or queue. The Session stores the attached preview pointer. Each attached message carries its branch pointer so a rewind can restore the preview directly. Handshakes and status queries request open Sessions only; listings can include closed Sessions.
+  - `ObserveActive` reads metadata plus the active path from the latest `Summary` onward (including queued input) for context estimates. Live publication uses a prepared or last-known instruction length until the host builds a model request. An uncached Session uses its own instructions for this estimate.
   - `HasUnfinishedTasks`, `DirectChildren`, and `Descendants` use dedicated indexes.
 - **Indexing and classification**: Each insert indexes visible body text from `Transcript.formatBody` in the same transaction. Attaching a queued message makes its index row searchable, and subtree deletion removes its index rows atomically. Message `kind` classification lets queries pick previews and summaries without decoding full transcripts.
 - **Branching and linkage**: Rewind accepts an attached message belonging to the target Session, or an empty head. It updates `last_activity_at` to the new head (or creation time). Fork copies the kept path into a new Session. Child inputs record their initiating turn in `origin_id` (preserved across compaction), and tasks record their issuing assistant turn in `turn_id` plus a `done` flag.
@@ -208,7 +208,7 @@ The task enters `WaitingForAnswer`, and the Session parks once the other calls f
 
 ## Events
 
-`HostConfig.publish` receives live `Event` values: `MessageAppended`, `Delta` (streamed text or visible reasoning), `TaskChanged`, `PermissionRequested`, `Retry`, and `SessionChanged`. Events report committed facts and live progress; storage remains the source of truth.
+`HostConfig.publish` receives live `Event` values: `MessageAppended`, `Delta` (streamed text or visible reasoning with the model request’s branch anchor), `TaskChanged`, `PermissionRequested`, `Retry`, and `SessionChanged`. Events report committed facts and live progress; storage remains the source of truth.
 
 ## Host configuration
 

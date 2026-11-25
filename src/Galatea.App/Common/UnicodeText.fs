@@ -5,42 +5,45 @@ open System.Text
 module UnicodeText =
 
     let prefixUtf8Bytes maximum (text: string) =
-        let result = StringBuilder()
-        let mutable remaining = max 0L maximum
-        let mutable runes = text.EnumerateRunes()
-        let mutable collecting = true
+        if int64 text.Length * 3L <= maximum then
+            text
+        else
+            let mutable remaining = max 0L maximum
+            let mutable offset = 0
+            let mutable runes = text.EnumerateRunes()
+            let mutable collecting = true
 
-        while collecting && runes.MoveNext() do
-            let rune = runes.Current
-            let bytes = int64 rune.Utf8SequenceLength
+            while collecting && runes.MoveNext() do
+                let rune = runes.Current
+                let bytes = int64 rune.Utf8SequenceLength
 
-            if bytes > remaining then
-                collecting <- false
+                if bytes > remaining then
+                    collecting <- false
+                else
+                    offset <- offset + rune.Utf16SequenceLength
+                    remaining <- remaining - bytes
+
+            if offset = text.Length then
+                text
             else
-                result.Append(rune.ToString()) |> ignore
-                remaining <- remaining - bytes
-
-        result.ToString()
+                text.Substring(0, offset)
 
     let scalarCount (text: string) =
-        let mutable offset = 0
         let mutable count = 0
+        let mutable runes = text.EnumerateRunes()
 
-        while offset < text.Length do
-            let scalar = Rune.GetRuneAt(text, offset)
-            offset <- offset + scalar.Utf16SequenceLength
+        while runes.MoveNext() do
             count <- count + 1
 
         count
 
     let prefixScalars count (text: string) =
-        let target = max 0 count
         let mutable offset = 0
         let mutable seen = 0
+        let mutable runes = text.EnumerateRunes()
 
-        while offset < text.Length && seen < target do
-            let scalar = Rune.GetRuneAt(text, offset)
-            offset <- offset + scalar.Utf16SequenceLength
+        while seen < count && runes.MoveNext() do
+            offset <- offset + runes.Current.Utf16SequenceLength
             seen <- seen + 1
 
         text.Substring(0, offset)

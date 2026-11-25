@@ -2,6 +2,8 @@ namespace Galatea.Agent
 
 open System
 open System.Collections.Generic
+open System.IO
+open System.Text
 open System.Threading
 open System.Threading.Tasks
 
@@ -10,6 +12,32 @@ type internal TaskDelivery =
     | Inline
     | Background
     | Suspended
+
+type private TaskOutput(path: string) =
+    let gate = obj ()
+    let mutable disposed = false
+
+    let writer =
+        lazy
+            (Directory.CreateDirectory(Path.GetDirectoryName path |> nonNull) |> ignore
+
+             let file =
+                 new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)
+
+             new StreamWriter(file, UTF8Encoding(false), AutoFlush = true))
+
+    member _.Write(text: string) =
+        lock gate (fun () ->
+            ObjectDisposedException.ThrowIf(disposed, "TaskOutput")
+            writer.Value.Write text)
+
+    interface IDisposable with
+        member _.Dispose() =
+            lock gate (fun () ->
+                disposed <- true
+
+                if writer.IsValueCreated then
+                    writer.Value.Dispose())
 
 type internal HostTaskRunner(store: Store, config: HostConfig, gate, shutdown: CancellationToken) =
     let slots = new SemaphoreSlim(config.maxTasks)
@@ -28,7 +56,9 @@ type internal HostTaskRunner(store: Store, config: HostConfig, gate, shutdown: C
     member _.IsActive(id) =
         lock gate (fun () -> tokens.ContainsKey id)
 
-    member _.Start(record: TaskRecord, canRun, run: CancellationToken -> Task<Outcome>, finished, report) =
+    member _.Start
+        (record: TaskRecord, canRun, run: (string -> unit) -> CancellationToken -> Task<Outcome>, finished, report)
+        =
         let cancellation = CancellationTokenSource.CreateLinkedTokenSource shutdown
 
         let completion =
@@ -62,13 +92,20 @@ type internal HostTaskRunner(store: Store, config: HostConfig, gate, shutdown: C
 
                                 if started then
                                     publishTask record.id
-                                    let! result = run cancellation.Token
+                                    let (FileRef output) = record.output
+                                    let directory = store.SessionDirectory record.session
+
+                                    let! result =
+                                        task {
+                                            use writer = new TaskOutput(Path.Combine(directory, output))
+                                            return! run writer.Write cancellation.Token
+                                        }
 
                                     if record.name = SessionHistory.spec.name then
                                         return result
                                     else
                                         let outcome, files = Loop.saveLarge config.inlineChars record.id result
-                                        HostTools.writeSaved (store.SessionDirectory record.session) files
+                                        HostTools.writeSaved directory files
                                         return outcome
                                 else
                                     return Outcome.Cancelled

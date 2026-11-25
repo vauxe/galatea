@@ -43,7 +43,107 @@ let tests =
         "client reader state"
         [ testList
               "unit"
-              [ testCase "conversation metadata preserves unchanged reader projections"
+              [ testCase "popping and closing panels evicts their readers while preserving covered readers"
+                <| fun () ->
+                    let initial = ClientState.create "/project" "main"
+                    let parent = ReaderKey.Panel("main", PanelKind.Help, Some ReaderSlot.Help)
+                    let child = ReaderKey.Panel("main", PanelKind.Notice, Some ReaderSlot.Body)
+                    let conversation = ReaderKey.Conversation "main"
+
+                    let opened =
+                        initial
+                        |> ClientPanels.openPanel PanelState.Help
+                        |> ClientPanels.openPanel PanelState.Notice
+
+                    let cached =
+                        { opened with
+                            interaction =
+                                { opened.interaction with
+                                    readers =
+                                        Map.ofList
+                                            [ parent, TranscriptState()
+                                              child, TranscriptState()
+                                              conversation, TranscriptState() ] } }
+
+                    let popped = ClientPanels.pop cached
+                    Expect.isFalse (popped.interaction.readers.ContainsKey child) "closed overlay reader is released"
+                    Expect.isTrue (popped.interaction.readers.ContainsKey parent) "covered panel still owns its reader"
+                    let closed = ClientPanels.showConversation popped
+
+                    Expect.sequenceEqual
+                        (Map.keys closed.interaction.readers)
+                        [ conversation ]
+                        "the conversation reader survives"
+
+                testCase "visiting another Session and returning preserves covered panel reading state"
+                <| fun () ->
+                    let opened =
+                        ClientState.create "/project" "main"
+                        |> ClientPanels.openPanel PanelState.Help
+                        |> ClientPanels.openPanel PanelState.Notice
+
+                    let help = ReaderKey.Panel("main", PanelKind.Help, Some ReaderSlot.Help)
+                    let notice = ReaderKey.Panel("main", PanelKind.Notice, Some ReaderSlot.Body)
+                    let visited = ReaderKey.Panel("other", PanelKind.Help, Some ReaderSlot.Help)
+                    let conversation = ReaderKey.Conversation "other"
+
+                    let entry =
+                        { id = "body"
+                          kind = TranscriptKind.Notice
+                          summary = TranscriptSummary.plain "Notice"
+                          text = "alpha\nbeta\ngamma\ndelta"
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = true }
+
+                    let reader =
+                        TranscriptState()
+                            .SetEntries([ entry ])
+                            .Layout(20, 1)
+                            .Scroll(-1)
+                            .BeginSelection({ entryId = entry.id; offset = 0 })
+                            .ExtendSelection({ entryId = entry.id; offset = 5 })
+
+                    let cached =
+                        { opened with
+                            interaction =
+                                { opened.interaction with
+                                    readers =
+                                        Map.ofList
+                                            [ help, TranscriptState(); notice, reader; conversation, TranscriptState() ] } }
+
+                    let away, _ =
+                        ClientActions.actVisitSession "other" (SessionDestination.Panel PanelKind.Help) cached
+
+                    Expect.equal
+                        (away.panel |> Option.map _.owner)
+                        (Some "other")
+                        "destination opened in the other Session"
+
+                    Expect.equal
+                        away.interaction.readers[notice].Selection
+                        reader.Selection
+                        "covered selection survived"
+
+                    Expect.isTrue
+                        (away.interaction.readers.ContainsKey conversation)
+                        "target conversation reader survived"
+
+                    let away =
+                        { away with
+                            interaction =
+                                { away.interaction with
+                                    readers = away.interaction.readers.Add(visited, TranscriptState()) } }
+
+                    let returned, _ = ClientState.closePanel away
+                    Expect.equal (returned.panel |> Option.map _.owner) (Some "main") "returned to the original Session"
+                    let restored = returned.interaction.readers[notice]
+                    Expect.equal restored.Top reader.Top "restored scroll position"
+                    Expect.equal restored.SelectedText "alpha" "restored selection"
+                    Expect.isTrue (returned.interaction.readers.ContainsKey help) "the deeper covered reader survived"
+                    Expect.isFalse (returned.interaction.readers.ContainsKey visited) "the closed reader was evicted"
+
+                testCase "conversation metadata preserves unchanged reader projections"
                 <| fun () ->
                     let populated =
                         withItem (toolItem "reply" ItemKind.Assistant 1L ItemState.Complete "retained text")
@@ -269,7 +369,7 @@ let tests =
                         { initial.conversations["welcome"] with
                             session = Some "welcome"
                             items = Map.ofList [ message.id, message ]
-                            displayOrder = [ message.id ] }
+                            displayOrder = System.Collections.Immutable.ImmutableList.Create message.id }
 
                     let initial =
                         { initial with

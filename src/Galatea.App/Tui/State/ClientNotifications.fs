@@ -63,7 +63,7 @@ module internal ClientNotifications =
 
                     { view with
                         items = local
-                        displayOrder = view.displayOrder |> List.filter local.ContainsKey
+                        displayOrder = view.displayOrder.RemoveAll(fun id -> not (local.ContainsKey id))
                         cursor = None
                         historyLoaded = false
                         historyThrough = None
@@ -797,25 +797,40 @@ module internal ClientNotifications =
                 ConversationItems.mergeHistory items view)
             state
 
-    /// Rederives a Session's display items after a live record changed. Rows that appear now follow the rows
-    /// already shown, in arrival order; existing rows keep their place.
-    let private presentRecords session (state: ClientSnapshot) =
-        match state.records.TryFind session with
-        | Some records ->
-            let target = keyFor session state
+    /// A live update can settle older call rows. Other rows only change when their own record changes
+    /// or becomes visible again after the timeline has been reconciled.
+    let private presentRecords session updatedMessage previous (state: ClientSnapshot) =
+        let records = state.records[session]
+        let target = keyFor session state
+        let abandoned = SessionRecords.abandoned records
 
-            SessionRecords.items records
-            |> List.fold
-                (fun current entry ->
-                    let unchanged =
-                        current.conversations.TryFind target
-                        |> Option.bind (fun view -> view.items.TryFind entry.id)
-                        |> Option.exists (fun shown -> shown = mergeItem (Some shown) entry)
+        let restored =
+            match previous with
+            | Some prior when not (obj.ReferenceEquals(prior.timeline, records.timeline)) ->
+                Set.difference (SessionRecords.abandoned prior) abandoned
+            | _ -> Set.empty
 
-                    if unchanged then current else add target entry current)
+        let includeRecord (message: MessageSnapshot) =
+            updatedMessage = Some message.id || restored.Contains message.id
+
+        let next =
+            change
+                target
+                (fun view ->
+                    (view, SessionRecords.itemsMatching includeRecord records)
+                    ||> List.fold (fun current entry ->
+                        let entry = sharedShell current entry
+                        let existing = current.items.TryFind entry.id
+                        let merged = mergeItem existing entry
+
+                        match existing with
+                        | Some shown when obj.ReferenceEquals(shown, merged) || shown = merged -> current
+                        | _ -> ConversationItems.put merged current))
                 state
-            |> hideAbandoned target (SessionRecords.abandoned records)
-        | None -> state
+
+        match previous with
+        | Some prior when obj.ReferenceEquals(prior.timeline, records.timeline) -> next
+        | _ -> hideAbandoned target abandoned next
 
     let private receivedHistory id (reply: HistoryReply) (state: ClientSnapshot) =
         match state.pending.TryFind id with
@@ -1158,7 +1173,9 @@ module internal ClientNotifications =
             | MessageContent.Input _
             | MessageContent.Result _ -> next
 
-        let next = presentRecords message.session next
+        let next =
+            presentRecords message.session (Some message.id) (state.records.TryFind message.session) next
+
         let target = keyFor message.session next
 
         // The selected conversation reads its history once, so later synchronization knows where it stands.
@@ -1174,7 +1191,7 @@ module internal ClientNotifications =
 
     let private receivedTask (task: TaskSnapshot) (state: ClientSnapshot) =
         let next = updateRecords task.session (SessionRecords.addTasks [ task ]) state
-        presentRecords task.session next, []
+        presentRecords task.session None (state.records.TryFind task.session) next, []
 
     let private receivedStepDelta session (after: string option) reasoning text (state: ClientSnapshot) =
         let records = defaultArg (state.records.TryFind session) SessionRecords.empty

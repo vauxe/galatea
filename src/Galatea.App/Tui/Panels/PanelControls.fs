@@ -370,7 +370,7 @@ module internal PanelControls =
         let contextId = panel.inspection.itemId
         let slotOpt = Some slot
         let displayKey = PanelControlKey.display panel.name slotOpt
-        let key = ReaderKey.Panel(state.selected, panel.name, slotOpt)
+        let key = ReaderKey.Panel(panel.owner, panel.name, slotOpt)
 
         let entry =
             { id = JsonSerializer.Serialize((contextId, title))

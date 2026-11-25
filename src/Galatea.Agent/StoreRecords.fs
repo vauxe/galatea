@@ -149,12 +149,15 @@ module internal MessageSearch =
 
     let sql (filter: MessageSearchFilter) =
         let candidate = phrase filter.query
+        let literal = candidate.IsNone && filter.query <> ""
 
         let conditions =
             [ "m.queued = 0"
               "m.session_id IN (SELECT value FROM json_each(@sessions))"
               if candidate.IsSome then
                   "messages_fts MATCH @ftsQuery"
+              elif literal then
+                  "contains_ordinal_ignore_case(messages_fts.body_text, @literal)"
               if filter.kinds.IsSome then
                   "m.kind IN (SELECT value FROM json_each(@kinds))"
               if filter.errorsOnly then
@@ -168,11 +171,19 @@ module internal MessageSearch =
         let source, sequence =
             if candidate.IsSome then
                 "messages_fts CROSS JOIN messages m ON m.seq = messages_fts.rowid", "messages_fts.rowid"
+            elif literal then
+                "messages m NOT INDEXED CROSS JOIN messages_fts ON messages_fts.rowid = m.seq", "m.seq"
             else
                 "messages m NOT INDEXED", "m.seq"
 
-        candidate,
+        (if literal then
+             Some("@literal", filter.query)
+         else
+             candidate |> Option.map (fun query -> "@ftsQuery", query)),
         $"SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body FROM %s{source} WHERE %s{conditions} ORDER BY %s{sequence} DESC;"
+
+module internal StorePath =
+    let resultCallId = "$." + nameof MessageBody.Result + "[0]"
 
 module internal Json =
     let options =

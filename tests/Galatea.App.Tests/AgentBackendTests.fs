@@ -341,6 +341,23 @@ let private projectionTests =
                       allPages view query |> List.map _.id = expected)
               )
 
+          testCase "saved attachment preview keeps a UTF-16 pair whole"
+          <| fun () ->
+              let prefix = String('a', 1_999)
+              let text = prefix + "😀" + String('b', 30_000)
+
+              let content =
+                  { name = "large.txt"
+                    media = "text/plain"
+                    bytes = Text.Encoding.UTF8.GetBytes text }
+
+              match BackendContent.part (FileRef "large.txt") (AttachmentPlan.Text(content, text)) with
+              | Part.Saved(_, preview) ->
+                  Expect.equal preview ("Attachment large.txt (saved in full):\n" + prefix) "ends before the pair"
+                  let strict = Text.UTF8Encoding(false, true)
+                  Expect.equal (strict.GetString(strict.GetBytes preview)) preview "valid UTF-16 encodes strictly"
+              | other -> failtestf "Expected saved attachment, got %A" other
+
           testCase "record text slices reassemble the full text on character boundaries"
           <| fun () ->
               let arbitrary =
@@ -399,7 +416,7 @@ let private projectionTests =
               let summary = items |> List.find (fun item -> item.kind = ItemKind.Summary)
               Expect.equal summary.recordPosition (Some 4L) "the seam position is retained as a number"
 
-              match BackendProjection.fieldText view (RecordId.create "m3") RecordField.Text with
+              match BackendProjection.fieldText (Some(view.chain[3], None)) None RecordField.Text with
               | Ok(FieldText.Inline text) ->
                   Expect.equal summary.text text "the preview and full read use the same source coordinates"
               | other -> failtestf "Expected inline summary text, got %A" other
@@ -484,15 +501,15 @@ let private projectionTests =
                   Expect.isFalse outcome.complete "the outcome preview was cut"
               | bodies -> failtestf "Expected an assistant and its result, got %A" bodies
 
-              let record = RecordId.create "m0"
+              let stored = Some(view.chain[0], None)
 
               Expect.equal
-                  (BackendProjection.fieldText view record RecordField.Reasoning)
+                  (BackendProjection.fieldText stored None RecordField.Reasoning)
                   (Ok(FieldText.Inline "thought"))
                   "reasoning is a distinct retained field"
 
               Expect.equal
-                  (BackendProjection.fieldText view record RecordField.Text)
+                  (BackendProjection.fieldText stored None RecordField.Text)
                   (Ok(FieldText.Inline "answer"))
                   "ordinary text has its own field"
 
@@ -569,14 +586,21 @@ let private projectionTests =
                   Presentation.event
                       context
                       (fun _ -> None)
-                      (Event.Delta(session.id, false, "he"))
-                      observed
+                      (Event.Delta(session.id, Some(MessageId "m0"), false, "he"))
+                      None
                       Presentation.empty
 
-              Expect.isFalse (Presentation.observes (Event.Delta(session.id, false, "x")) state) "the step is open"
+              Expect.isFalse
+                  (Presentation.observes (Event.Delta(session.id, None, false, "x")))
+                  "deltas read no store state"
 
               let second, state =
-                  Presentation.event context (fun _ -> None) (Event.Delta(session.id, false, "llo")) None state
+                  Presentation.event
+                      context
+                      (fun _ -> None)
+                      (Event.Delta(session.id, Some(MessageId "m0"), false, "llo"))
+                      None
+                      state
 
               let afters notifications =
                   notifications
@@ -856,7 +880,74 @@ let private withBackend (model: FakeModel) body =
 let private e2eTests =
     testList
         "agent backend/e2e"
-        [ testCaseTask "TUI management requests round trip through the host"
+        [ testCaseTask "saved record text reads a UTF-8 window and advances over a wide scalar"
+          <| fun () ->
+              let model = FakeModel()
+              model.Reply("ok", [])
+
+              withBackend model (fun client workdir ->
+                  task {
+                      let path = Path.Combine(workdir, "large.txt")
+                      let prefix = String('a', 1_048_576)
+                      let utf8 = Text.Encoding.UTF8
+                      let text = prefix + "é😀界end"
+                      File.WriteAllText(path, text)
+
+                      let request =
+                          match message "send" "saved" workdir "read this" with
+                          | Request.Message input -> Request.Message { input with attachments = [ path ] }
+                          | _ -> failtest "Expected a message request."
+
+                      let! accepted = client.Ask request
+                      let sid, input, _ = acceptedOf accepted
+
+                      let read offset maximumBytes =
+                          client.Ask(
+                              Request.ReadHistory(
+                                  "page-" + string<int64> offset,
+                                  { session = sid
+                                    view =
+                                      HistoryReadView.RecordText(
+                                          RecordId.create input,
+                                          RecordField.Part 1,
+                                          { offset = offset
+                                            maximumBytes = maximumBytes }
+                                      ) }
+                              )
+                          )
+
+                      let at = int64 prefix.Length
+                      let! first = read at 3
+
+                      match first with
+                      | Notification.History(_, HistoryReply.RecordText slice) ->
+                          Expect.equal slice.text "é" "page ends before the four-byte scalar"
+                          Expect.equal slice.range_end (at + 2L) "UTF-8 byte offset"
+                          Expect.equal slice.total_bytes (int64 (utf8.GetByteCount text)) "total is the file size"
+                          Expect.isFalse slice.complete "more data is available"
+                      | other -> failtestf "Expected saved text slice, got %A" other
+
+                      let! second = read (at + 2L) 1
+
+                      match second with
+                      | Notification.History(_, HistoryReply.RecordText slice) ->
+                          Expect.equal slice.text "😀" "return one whole scalar to advance a short window"
+                          Expect.equal slice.range_end (at + 6L) "four bytes were consumed"
+                      | other -> failtestf "Expected saved text slice, got %A" other
+
+                      let! broken = read (at + 3L) 16
+                      Expect.stringContains (problemOf broken) "character boundary" "offset inside scalar is invalid"
+
+                      let! last = read (at + 6L) 16
+
+                      match last with
+                      | Notification.History(_, HistoryReply.RecordText slice) ->
+                          Expect.equal slice.text "界end" "last page"
+                          Expect.isTrue slice.complete "last page reaches EOF"
+                      | other -> failtestf "Expected saved text slice, got %A" other
+                  })
+
+          testCaseTask "TUI management requests round trip through the host"
           <| fun () ->
               let model = FakeModel()
               model.Reply("hello back", [])
@@ -2846,6 +2937,9 @@ let private summaryTests =
                   addTask ask "ask_user" askArguments TaskState.WaitingForAnswer
                   addTask running "probe" "file" TaskState.Running
 
+                  for changed in [ permission; ask; running ] do
+                      service.PublishSession changed.id
+
                   service.Host.Close closed.id
 
                   let rows = service.Snapshots()
@@ -3554,6 +3648,163 @@ let private hostStatusTests =
                               })
                   }) ]
 
+let private asyncDeletionTests =
+    testList
+        "asynchronous session deletion/integration"
+        [ testCaseTask "force deletion removes channel membership while waiting and after a stopping timeout"
+          <| fun () ->
+              Fixtures.withDirectory "async-delete" (fun directory ->
+                  task {
+                      let config = Config.parse "{}" |> Result.defaultWith failtest
+                      use store = Store.Open(Config.storeDirectory directory)
+                      use transport = InProcessTransport.create (fun _ _ _ -> Task.FromResult(Ok()))
+                      let model = FakeModel()
+
+                      let release =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let cancelling =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let entered =
+                          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let slow =
+                          { tool "probe" ToolKind.Read (fun _ -> Target.Path(Path.Combine(directory, "probe.txt"))) with
+                              run =
+                                  fun _ _ cancellation ->
+                                      task {
+                                          use _registration =
+                                              cancellation.Register(fun () -> cancelling.TrySetResult() |> ignore)
+
+                                          entered.SetResult()
+                                          do! release.Task
+                                          return Outcome.Cancelled
+                                      } }
+
+                      let services: Services =
+                          { model = fun _ -> model.Adapter
+                            tools = [ slow ]
+                            childTools = []
+                            writableChildTools = []
+                            stop = HookRunner.stop config.hooks
+                            onSessionCleared = ignore
+                            notices = []
+                            close = fun () -> Task.CompletedTask }
+
+                      use service =
+                          new AgentService(
+                              directory,
+                              ClientSettings.State(directory, config),
+                              store,
+                              transport,
+                              services,
+                              ignore
+                          )
+
+                      let create () =
+                          service.Host.CreateSession
+                              { settings with
+                                  directory = directory
+                                  tools = set [ "probe" ] }
+                          |> Result.defaultWith failtest
+
+                      let deleting, unrelated = create (), create ()
+                      let target = BackendProjection.sessionText deleting.id
+
+                      let request id request =
+                          AgentRequests.handle service (Request.Channel(id, request)) CancellationToken.None
+
+                      let! created =
+                          request
+                              "create"
+                              (ChannelRequest.Create(
+                                  ChannelKind.Group,
+                                  "Work",
+                                  2,
+                                  [ ChannelMemberSpec.Human "user"
+                                    ChannelMemberSpec.Session(target, Some "worker") ],
+                                  None
+                              ))
+
+                      let channel =
+                          match created with
+                          | Ok(Notification.Channel(_, ChannelReply.Created snapshot)) ->
+                              Expect.exists snapshot.members (fun member_ -> member_.actor_id = target) "worker joined"
+                              snapshot.channel_id
+                          | other -> failtestf "Expected created channel, got %A" other
+
+                      let checkMembership id =
+                          task {
+                              match! request id (ChannelRequest.Get channel) with
+                              | Ok(Notification.Channel(_, ChannelReply.Found snapshot)) ->
+                                  Expect.isFalse
+                                      (snapshot.members |> List.exists (fun member_ -> member_.actor_id = target))
+                                      "closed worker is absent from the channel"
+                              | other -> failtestf "Expected channel, got %A" other
+                          }
+
+                      model.Reply(
+                          "running",
+                          [ { id = "probe"
+                              name = "probe"
+                              arguments = "{}" } ]
+                      )
+
+                      service.Host.Send(deleting.id, [ Part.Text "start" ])
+                      |> Result.defaultWith failtest
+                      |> ignore
+
+                      let! _ = entered.Task.WaitAsync within
+
+                      let stopping = service.DeleteSession(target, true)
+
+                      try
+                          do! cancelling.Task.WaitAsync within
+                          Expect.isFalse stopping.IsCompleted "deletion awaits the cancelled work"
+
+                          Expect.isTrue
+                              (store.Session(deleting.id).Value.closed)
+                              "the subtree is closed before waiting"
+
+                          do! checkMembership "during"
+
+                          Expect.isError
+                              (service.Host.SendContext(deleting.id, [ Part.Text "blocked" ]))
+                              "the closed Session rejects sends"
+
+                          let! admitted =
+                              Task
+                                  .Run(fun () ->
+                                      service.ChangeSession(fun () ->
+                                          service.Host.SendContext(unrelated.id, [ Part.Text "unrelated input" ])))
+                                  .WaitAsync(TimeSpan.FromSeconds 2.)
+
+                          Expect.isOk admitted "another Session can take the shared lock and accept input"
+                          let! duplicate = service.DeleteSession(target, true)
+
+                          Expect.equal
+                              duplicate
+                              (Error DeleteSessionError.Stopping)
+                              "overlapping deletion cannot remove a reused ID"
+
+                          let! timedOut = stopping.WaitAsync within
+
+                          Expect.equal
+                              timedOut
+                              (Error DeleteSessionError.Stopping)
+                              "blocked work outlives the idle wait"
+
+                          Expect.isSome (store.Session deleting.id) "the closed row remains available for retry"
+                          do! checkMembership "after"
+                      finally
+                          release.TrySetResult() |> ignore
+
+                      let! removed = service.DeleteSession(target, true)
+                      Expect.equal removed (Ok(deleting.id, 1)) "work is joined before the record is removed"
+                      Expect.isSome (store.Session unrelated.id) "the unrelated Session remains"
+                  }) ]
+
 let private subscriptionTests =
     testList
         "session subscriptions/integration"
@@ -3814,5 +4065,6 @@ let tests =
           instructionTests
           e2eTests
           delegationTests
+          asyncDeletionTests
           subscriptionTests
           hostStatusTests ]

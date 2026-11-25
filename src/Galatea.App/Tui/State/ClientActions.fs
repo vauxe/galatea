@@ -353,6 +353,7 @@ module internal ClientActions =
                 interaction =
                     { selected.interaction with
                         focusReturns = covered.interaction.focusReturns } }
+            |> ClientPanels.restoreReaders covered
 
         let arrived, nextEffects =
             match destination with

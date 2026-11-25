@@ -324,6 +324,24 @@ module SecondaryMotion =
                               MaxAngle = maxAngle }
 
             let colliders = ResizeArray<Collider>()
+            let excludedGroups = Array.zeroCreate<uint16> model.Bones.Length
+
+            for child in model.RigidBodies do
+                if
+                    (child.Mode = 1uy || child.Mode = 2uy)
+                    && child.Bone >= 0
+                    && child.Bone < model.Bones.Length
+                then
+                    let groups = ~~~child.CollisionMask
+
+                    boneOrAncestorMatches
+                        model.Bones
+                        (fun bone ->
+                            let known = excludedGroups[bone]
+                            excludedGroups[bone] <- known ||| groups
+                            known &&& groups = groups)
+                        model.Bones[child.Bone].Parent
+                    |> ignore
 
             for rb in model.RigidBodies do
                 // Exclude group-specific planar Bullet guard walls and internal hair-root anchor bodies masked out by their own child chains.
@@ -332,13 +350,7 @@ module SecondaryMotion =
                     && rb.Bone >= 0
                     && rb.Bone < model.Bones.Length
                     && rb.Group < 16uy
-                    && model.RigidBodies
-                       |> Array.exists (fun childRb ->
-                           (childRb.Mode = 1uy || childRb.Mode = 2uy)
-                           && childRb.Bone >= 0
-                           && childRb.Bone < model.Bones.Length
-                           && isAncestor model.Bones rb.Bone childRb.Bone
-                           && (childRb.CollisionMask &&& (1us <<< int rb.Group)) = 0us)
+                    && (excludedGroups[rb.Bone] &&& (1us <<< int rb.Group)) <> 0us
 
                 let isNonSimulatedCollider =
                     rb.Mode = 0uy
@@ -407,7 +419,7 @@ module SecondaryMotion =
                   Colliders = selectedColliders
                   ExplicitJson = false }
 
-    let load (model: Model) path =
+    let private readProfile (model: Model) path =
         if path = "authored" then
             fromModel model
         else
@@ -424,10 +436,15 @@ module SecondaryMotion =
                     if not (List.contains p.Name allowed) then
                         invalidArg "motion" ("Unknown motion field: " + p.Name)
 
+            let required name (element: JsonElement) =
+                match element.TryGetProperty(name: string) with
+                | true, value -> value
+                | false, _ -> invalidArg "motion" ("Missing motion field: " + name)
+
             fields [ "modelSha256"; "springs"; "colliders" ] root
 
             let digest =
-                root.GetProperty("modelSha256") |> StrictJson.text |> Option.defaultValue ""
+                required "modelSha256" root |> StrictJson.text |> Option.defaultValue ""
 
             if
                 digest.Length <> 64
@@ -437,32 +454,37 @@ module SecondaryMotion =
                 invalidArg "motion" "The motion profile targets different PMX bytes."
 
             let binding (e: JsonElement) =
-                let i = e.GetProperty("bone").GetInt32()
+                let i =
+                    required "bone" e
+                    |> StrictJson.tryInt32
+                    |> Option.defaultWith (fun () -> invalidArg "motion" "Motion bone requires an integer.")
 
                 if
                     i < 0
                     || i >= model.Bones.Length
-                    || StrictJson.text (e.GetProperty "name") <> Some model.Bones[i].Name
+                    || StrictJson.text (required "name" e) <> Some model.Bones[i].Name
                 then
                     invalidArg "motion" "The indexed motion bone does not match the model."
 
                 i
 
-            let vector name (e: JsonElement) =
-                let a =
-                    e.GetProperty(name: string).EnumerateArray()
-                    |> Seq.map _.GetSingle()
-                    |> Seq.toArray
+            let scalar name value =
+                StrictJson.trySingle value
+                |> Option.defaultWith (fun () -> invalidArg "motion" ("Expected a number for " + name + "."))
 
-                if a.Length <> 3 then
+            let vector name (e: JsonElement) =
+                let value = required name e
+
+                if value.ValueKind <> JsonValueKind.Array || value.GetArrayLength() <> 3 then
                     invalidArg "motion" "Motion vectors require three components."
 
-                Vector3(a[0], a[1], a[2])
+                let parts = value.EnumerateArray() |> Seq.map (scalar name) |> Seq.toArray
+                Vector3(parts[0], parts[1], parts[2])
 
-            let number name (e: JsonElement) = e.GetProperty(name: string).GetSingle()
+            let number name (e: JsonElement) = required name e |> scalar name
 
             let array name maximum =
-                let a = root.GetProperty(name: string)
+                let a = required name root
 
                 if a.ValueKind <> JsonValueKind.Array || a.GetArrayLength() > maximum then
                     invalidArg "motion" "Invalid motion array or entry limit."
@@ -506,6 +528,15 @@ module SecondaryMotion =
                 { Springs = springs
                   Colliders = colliders
                   ExplicitJson = true }
+
+    let tryLoad model path =
+        try
+            Ok(readProfile model path)
+        with :? ArgumentException as failure ->
+            Error failure.Message
+
+    let load model path =
+        tryLoad model path |> Result.defaultWith (invalidArg "motion")
 
     let private direction fallback (v: Vector3) =
         if v.LengthSquared() > 1e-12f then
