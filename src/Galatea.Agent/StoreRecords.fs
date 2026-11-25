@@ -5,16 +5,11 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Serialization
 
-[<RequireQualifiedAccess>]
-type TaskOrigin =
-    | IssuedBy of MessageId
-    | Unrecorded
-
 /// A task record. `output` names the file its output streams to, relative to the Session directory.
 type TaskRecord =
     { id: TaskId
       session: SessionId
-      origin: TaskOrigin
+      turn: MessageId
       callId: string
       name: string
       arguments: string
@@ -22,11 +17,6 @@ type TaskRecord =
       output: FileRef
       startedAt: DateTimeOffset option
       finishedAt: DateTimeOffset option }
-
-    member this.turn =
-        match this.origin with
-        | TaskOrigin.IssuedBy turn -> Some turn
-        | TaskOrigin.Unrecorded -> None
 
 /// What recovery does for one Session.
 type RecoveryPlan =

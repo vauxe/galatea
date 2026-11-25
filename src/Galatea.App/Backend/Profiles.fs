@@ -253,8 +253,7 @@ module internal Profiles =
                                 Share = FileShare.None
                             )
 
-                        if not (OperatingSystem.IsWindows()) then
-                            options.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+                        options.UnixCreateMode <- UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
                         use output = new FileStream(temporary, options)
 

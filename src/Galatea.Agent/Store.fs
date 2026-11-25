@@ -123,17 +123,14 @@ type Store
     let readTask (reader: SqliteDataReader) : TaskRecord =
         { id = TaskId(reader.GetString 0)
           session = SessionId(reader.GetString 1)
+          turn = MessageId(reader.GetString 9)
           callId = reader.GetString 2
           name = reader.GetString 3
           arguments = reader.GetString 4
           state = Json.read<TaskState> (reader.GetString 5)
           output = FileRef(reader.GetString 6)
           startedAt = integer reader 7 |> Option.map ofUnix
-          finishedAt = integer reader 8 |> Option.map ofUnix
-          origin =
-            match text reader 9 with
-            | Some turn -> TaskOrigin.IssuedBy(MessageId turn)
-            | None -> TaskOrigin.Unrecorded }
+          finishedAt = integer reader 8 |> Option.map ofUnix }
 
     let taskColumns =
         "id, session_id, call_id, name, arguments, state, output, started_at, finished_at, turn_id"
@@ -559,7 +556,7 @@ type Store
         let body = MessageBody.Input(Source.Agent parent, [ Part.Text prompt ])
         queueMessage transaction child 1L None (Some origin) body now
 
-    let createTask transaction session origin (call: ToolCall) state =
+    let createTask transaction session (MessageId turnId as turn) (call: ToolCall) state =
         let id = newId ()
         let output = FileRef(Path.Combine("tasks", id + ".out"))
         let (SessionId sessionText) = session
@@ -571,10 +568,7 @@ type Store
             "INSERT INTO tasks(id, session_id, turn_id, call_id, name, arguments, state, done, output) VALUES (@id, @session, @turn, @call, @name, @arguments, @state, @done, @output);"
             [ "@id", box id
               "@session", box sessionText
-              "@turn",
-              (match origin with
-               | TaskOrigin.IssuedBy(MessageId turn) -> box turn
-               | TaskOrigin.Unrecorded -> box DBNull.Value)
+              "@turn", box turnId
               "@call", box call.id
               "@name", box call.name
               "@arguments", box call.arguments
@@ -592,7 +586,7 @@ type Store
 
         { id = TaskId id
           session = session
-          origin = origin
+          turn = turn
           callId = call.id
           name = call.name
           arguments = call.arguments
@@ -636,7 +630,7 @@ type Store
             writeConnection.Open()
 
             let checkVersion found =
-                if found <> 0L && found <> 5L && found <> schemaVersion then
+                if found <> 0L && found <> schemaVersion then
                     raise (
                         InvalidDataException
                             $"Store schema version %d{found} does not match this build (%d{schemaVersion}). No data was changed."
@@ -659,20 +653,11 @@ type Store
                 let found = version.ExecuteScalar() :?> int64
                 checkVersion found
 
-                use create = writeConnection.CreateCommand()
-                create.Transaction <- transaction
-
-                create.CommandText <-
-                    if found = 0L then
-                        schema + $"PRAGMA user_version = %d{schemaVersion};"
-                    elif found = 5L then
-                        $"ALTER TABLE sessions ADD COLUMN %s{workspaceWriteColumn};"
-                        + removeUnusedIndexes
-                        + $"PRAGMA user_version = %d{schemaVersion};"
-                    else
-                        removeUnusedIndexes
-
-                create.ExecuteNonQuery() |> ignore
+                if found = 0L then
+                    use create = writeConnection.CreateCommand()
+                    create.Transaction <- transaction
+                    create.CommandText <- schema + $"PRAGMA user_version = %d{schemaVersion};"
+                    create.ExecuteNonQuery() |> ignore
 
                 transaction.Commit()
 
@@ -1131,9 +1116,9 @@ type Store
                 let kept =
                     query
                         transaction
-                        (branch + " SELECT id, seq FROM branch;")
+                        (branch + " SELECT id FROM branch;")
                         (branchParameters session head true false)
-                        (fun reader -> MessageId(reader.GetString 0), reader.GetInt64 1)
+                        (fun reader -> MessageId(reader.GetString 0))
 
                 let detached =
                     query
@@ -1197,10 +1182,7 @@ type Store
             | None -> [])
 
     member internal _.CreateTask(session, call, state, turn: MessageId) =
-        write (fun transaction -> createTask transaction session (TaskOrigin.IssuedBy turn) call state)
-
-    member internal _.CreateTask(session, call, state) =
-        write (fun transaction -> createTask transaction session TaskOrigin.Unrecorded call state)
+        write (fun transaction -> createTask transaction session turn call state)
 
     /// Moves a task to a new state, stamping start and finish times. Returns the previous state.
     member internal _.SetTaskState(id, state, now) =

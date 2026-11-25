@@ -176,7 +176,7 @@ When a non-coordinator turn with active public reply scope ends without a publis
 
 A human can request a response from an unmuted Session with `trigger`. Each human post or trigger starts a relay with the channel's budget. The budget ranges from 1 to 128. It defaults to 6 for DMs and peer groups and 24 for coordinated groups. A newly queued agent-to-agent wake spends one step, including wakes from posts sent across channels in the same turn. Replies that arrive while a wake for the same member, channel, and relay is queued coalesce without spending another step. Busy members retain their pending wakes. Reading a later message can cover an earlier pending wake. An explicit `trigger` still requests a response. A channel gets one system notice per relay when its budget first prevents an automatic wake there.
 
-The host stores channels in `channels.sqlite` schema v2. Closing or deleting a Session removes its room memberships and clears any coordinator assignments for those memberships. Removing either member of a DM revokes its pending wakes and active public reply scope. Archiving a channel stops new posts and wakes. Deleting a channel removes its timeline and memberships while preserving the Sessions and their histories.
+The host stores channels in `channels.sqlite` schema v1. Closing or deleting a Session removes its room memberships and clears any coordinator assignments for those memberships. Removing either member of a DM revokes its pending wakes and active public reply scope. Archiving a channel stops new posts and wakes. Deleting a channel removes its timeline and memberships while preserving the Sessions and their histories.
 
 ## Notifications
 
@@ -249,7 +249,7 @@ Stored messages have `id`, `session`, `parent`, `sequence`, and a tagged `body`:
 
 Input and assistant `content` carry up to 32 `parts`, `part_count`, and `complete` (when `false`, read full text via `record_text`). Parts are tagged objects: `text` (`text`), `image` (`reference`, `media_type`), or `saved` (`reference`, `preview`), with `byte_length` on file references when available.
 
-A `task` carries `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pending`, `waiting`, `running`, or `done` with `outcome` containing `kind`, `text`, `complete`), optional `started_at_ms`, and `summary`. `summary` has `action` (the raw tool name) plus optional `subject` and `outcome` derived by the host for generic display. Prompt `question.id` is `<assistantMessageId>/<callId>` (or fallback `task/<taskId>`).
+A `task` carries `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pending`, `waiting`, `running`, or `done` with `outcome` containing `kind`, `text`, `complete`), optional `started_at_ms`, and `summary`. `summary` has `action` (the raw tool name) plus optional `subject` and `outcome` derived by the host for generic display. Prompt `question.id` is `<assistantMessageId>/<callId>`.
 
 ## History
 

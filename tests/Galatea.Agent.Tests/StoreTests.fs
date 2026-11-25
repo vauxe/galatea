@@ -72,6 +72,10 @@ let private assistant calls =
 
 let private bodies (path: Message list) = path |> List.map _.body
 
+let private issueTask (store: Store) session toolCall state =
+    let turn = store.Append(session, assistant [ toolCall ], now).message.id
+    store.CreateTask(session, toolCall, state, turn)
+
 let private created (store: Store) (settings, parent, title, now, id) =
     match store.CreateSession(settings, parent, title, now, ?id = id) with
     | Ok session -> session
@@ -257,38 +261,94 @@ let private storageRegressions =
               store.AddSpend(root.id, usage)
               Expect.equal (spent root.id) (Some(Usage.add usage usage)) "the root is charged once for its own usage")
 
-      testCase "opening a version 6 store removes unused indexes while preserving rows"
+      testCase "a fresh Session store has the schema v1 columns and indexes"
       <| fun () ->
           withDirectory (fun directory ->
-              let session =
-                  use store = Store.Open directory
-                  let session = created store (settings, None, None, now, None)
-                  store.Append(session.id, user "keep", now) |> ignore
-                  session
+              use store = Store.Open directory
 
               let db = Path.Combine(directory, "agent.sqlite")
               use connection = new SqliteConnection($"Data Source=%s{db};Pooling=False")
               connection.Open()
               use command = connection.CreateCommand()
 
-              command.CommandText <-
-                  """CREATE INDEX sessions_root ON sessions(root_id);
-                     CREATE INDEX messages_kind_seq ON messages(kind, seq DESC) WHERE queued = 0;
-                     CREATE INDEX messages_created_at ON messages(created_at DESC) WHERE queued = 0;
-                     CREATE INDEX messages_errors ON messages(session_id, seq DESC) WHERE queued = 0 AND has_error = 1;"""
-
-              command.ExecuteNonQuery() |> ignore
-
-              use reopened = Store.Open directory
-
-              command.CommandText <-
-                  """SELECT count(*) FROM sqlite_schema
-                     WHERE name IN ('sessions_root', 'messages_kind_seq', 'messages_created_at', 'messages_errors');"""
-
-              Expect.equal (command.ExecuteScalar() :?> int64) 0L "unused indexes were removed in place"
               command.CommandText <- "PRAGMA user_version;"
-              Expect.equal (command.ExecuteScalar() :?> int64) 6L "revision remains compatible"
-              Expect.equal (bodies (reopened.Path session.id)) [ user "keep" ] "stored messages are unchanged") ]
+              Expect.equal (command.ExecuteScalar() :?> int64) 1L "a fresh database has schema v1"
+
+              let names sql =
+                  command.CommandText <- sql
+                  use reader = command.ExecuteReader()
+
+                  [ while reader.Read() do
+                        reader.GetString 0 ]
+
+              Expect.equal
+                  (names "SELECT name FROM pragma_table_info('sessions') ORDER BY cid;")
+                  [ "id"
+                    "parent_id"
+                    "root_id"
+                    "title"
+                    "selector"
+                    "head_id"
+                    "settings"
+                    "spent"
+                    "budget"
+                    "closed"
+                    "created_at"
+                    "needs_recovery"
+                    "last_activity_at"
+                    "workspace_write" ]
+                  "Session columns"
+
+              Expect.equal
+                  (names "SELECT name FROM pragma_table_info('messages') ORDER BY cid;")
+                  [ "seq"
+                    "id"
+                    "session_id"
+                    "parent_id"
+                    "client_id"
+                    "client_digest"
+                    "origin_id"
+                    "queued"
+                    "kind"
+                    "has_error"
+                    "body"
+                    "created_at" ]
+                  "message columns"
+
+              Expect.equal
+                  (names "SELECT name FROM pragma_table_info('tasks') ORDER BY cid;")
+                  [ "id"
+                    "session_id"
+                    "turn_id"
+                    "call_id"
+                    "name"
+                    "arguments"
+                    "state"
+                    "done"
+                    "output"
+                    "started_at"
+                    "finished_at" ]
+                  "task columns"
+
+              command.CommandText <- """SELECT "notnull" FROM pragma_table_info('tasks') WHERE name = 'turn_id';"""
+              Expect.equal (command.ExecuteScalar() :?> int64) 1L "a task requires an issuing turn"
+
+              Expect.equal
+                  (names "SELECT name FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL ORDER BY name;")
+                  [ "messages_session"
+                    "messages_session_queued"
+                    "messages_session_time"
+                    "sessions_activity"
+                    "sessions_parent"
+                    "sessions_recovery"
+                    "tasks_session"
+                    "tasks_unfinished" ]
+                  "explicit indexes"
+
+              Expect.equal
+                  (names "SELECT name FROM pragma_table_info('messages_fts') ORDER BY cid;")
+                  [ "body_text" ]
+                  "full-text index columns") ]
 
 let tests =
     testList
@@ -329,8 +389,14 @@ let tests =
 
                                 let writer =
                                     Task.Run(fun () ->
-                                        let next = store.Append(session.id, user "next", now.AddSeconds 1.).message
-                                        let pending = store.CreateTask(session.id, call "next", TaskState.Pending)
+                                        let next =
+                                            store
+                                                .Append(session.id, assistant [ call "next" ], now.AddSeconds 1.)
+                                                .message
+
+                                        let pending =
+                                            store.CreateTask(session.id, call "next", TaskState.Pending, next.id)
+
                                         next, pending)
 
                                 let! next, pending = writer.WaitAsync timeout
@@ -372,15 +438,21 @@ let tests =
                         let child = created store (settings, Some root.id, None, now, None)
                         let closed = created store (settings, Some root.id, None, now, None)
 
+                        let closedTurn =
+                            store.Append(closed.id, assistant [ call "closed" ], now).message.id
+
                         store.CloseSessions [ closed.id ]
-                        store.CreateTask(closed.id, call "closed", TaskState.Pending) |> ignore
+
+                        store.CreateTask(closed.id, call "closed", TaskState.Pending, closedTurn)
+                        |> ignore
+
                         let doneState = TaskState.Done(Outcome.Returned [])
-                        store.CreateTask(root.id, call "done", doneState) |> ignore
+                        issueTask store root.id (call "done") doneState |> ignore
 
                         Expect.isFalse (store.HasUnfinishedTasks()) "closed and done tasks are ignored"
                         Expect.isFalse (host.Busy()) "the host ignores those tasks"
 
-                        let task = store.CreateTask(child.id, call "child", TaskState.Pending)
+                        let task = issueTask store child.id (call "child") TaskState.Pending
 
                         for state in
                             [ TaskState.Pending
@@ -548,7 +620,12 @@ let tests =
                             use writer = Store.Open directory
                             use reader = Store.Open directory
                             let session = created writer (settings, None, None, now, None)
-                            let record = writer.CreateTask(session.id, call "pending", TaskState.Pending)
+                            let issued = writer.Append(session.id, assistant [ call "pending" ], now)
+
+                            let record =
+                                writer.CreateTask(session.id, call "pending", TaskState.Pending, issued.message.id)
+
+                            let current = writer.Session session.id |> Option.get
 
                             let queued =
                                 writer.Queue(session.id, user "first", now) |> Result.defaultWith failtest
@@ -557,7 +634,7 @@ let tests =
 
                             Expect.equal
                                 (reader.Observe session.id)
-                                (Some(session, [ queued ], [ record ]))
+                                (Some(current, [ issued; queued ], [ record ]))
                                 "the first input is visible before it attaches"
 
                             let start =
@@ -598,7 +675,7 @@ let tests =
 
                             let! _ = Task.WhenAll [| writing; reading |]
                             let log = observe ()
-                            Expect.hasLength log 64 "the final snapshot includes every input"
+                            Expect.hasLength log 65 "the final snapshot includes the issuing turn and every input"
                             Expect.isFalse (List.exists _.queued log) "all inputs are attached"
                         finally
                             cleanDirectory directory
@@ -609,13 +686,14 @@ let tests =
                     withDirectory (fun directory ->
                         use store = Store.Open directory
                         let root = created store (settings, None, Some "committed", now, None)
-                        let message = store.Append(root.id, user "attached", now)
+                        let message = store.Append(root.id, assistant [ call "pending" ], now)
                         let client = { id = "receipt"; digest = "digest" }
 
                         let queued =
                             store.Queue(root.id, user "queued", now, client) |> Result.defaultWith failtest
 
-                        let record = store.CreateTask(root.id, call "pending", TaskState.Pending)
+                        let record =
+                            store.CreateTask(root.id, call "pending", TaskState.Pending, message.message.id)
 
                         let database = Path.Combine(directory, "agent.sqlite")
                         use writer = new SqliteConnection($"Data Source=%s{database};Pooling=False")
@@ -658,10 +736,12 @@ let tests =
                         let session = created store (settings, None, None, now, None)
                         store.Append(session.id, user "go", now) |> ignore
 
-                        store.Append(session.id, assistant [ call "bg"; call "running"; call "waiting" ], now)
-                        |> ignore
+                        let issued =
+                            store
+                                .Append(session.id, assistant [ call "bg"; call "running"; call "waiting" ], now)
+                                .message.id
 
-                        let background = store.CreateTask(session.id, call "bg", TaskState.Running)
+                        let background = store.CreateTask(session.id, call "bg", TaskState.Running, issued)
                         store.SetTaskState(background.id, TaskState.Running, now) |> ignore
 
                         store.Append(
@@ -671,9 +751,15 @@ let tests =
                         )
                         |> ignore
 
-                        let running = store.CreateTask(session.id, call "running", TaskState.Running)
+                        let running =
+                            store.CreateTask(session.id, call "running", TaskState.Running, issued)
 
-                        store.CreateTask(session.id, call "waiting", TaskState.WaitingForPermission settings.directory)
+                        store.CreateTask(
+                            session.id,
+                            call "waiting",
+                            TaskState.WaitingForPermission settings.directory,
+                            issued
+                        )
                         |> ignore
 
                         Recovery.recover store [ session ] now
@@ -723,9 +809,14 @@ let tests =
                         let result =
                             Outcome.Returned [ Part.Text "done"; Part.Saved(FileRef "results/file", "preview") ]
 
-                        let background = store.CreateTask(session.id, call "bg", TaskState.Done result)
-                        let queued = store.CreateTask(session.id, call "queued", TaskState.Done result)
-                        store.Append(session.id, assistant [ call "bg"; call "queued" ], now) |> ignore
+                        let issued =
+                            store.Append(session.id, assistant [ call "bg"; call "queued" ], now).message.id
+
+                        let background =
+                            store.CreateTask(session.id, call "bg", TaskState.Done result, issued)
+
+                        let queued =
+                            store.CreateTask(session.id, call "queued", TaskState.Done result, issued)
 
                         for task in [ background; queued ] do
                             store.Append(
@@ -745,8 +836,7 @@ let tests =
                         store.Append(session.id, MessageBody.Summary "past background handles", now)
                         |> ignore
 
-                        store.Append(session.id, assistant [ call "latest" ], now) |> ignore
-                        let inlineTask = store.CreateTask(session.id, call "latest", TaskState.Running)
+                        let inlineTask = issueTask store session.id (call "latest") TaskState.Running
                         store.SetTaskState(inlineTask.id, TaskState.Done result, now) |> ignore
 
                         Recovery.recover store [ session ] now
@@ -818,8 +908,6 @@ let tests =
                         store.CreateTask(session.id, reused, TaskState.Done previous, turn = first)
                         |> ignore
 
-                        store.CreateTask(session.id, reused, TaskState.Done previous) |> ignore
-
                         store.Append(session.id, MessageBody.Result(reused.id, TaskReply.Finished previous), now)
                         |> ignore
 
@@ -848,8 +936,7 @@ let tests =
                     withDirectory (fun directory ->
                         use store = Store.Open directory
                         let session = created store (settings, None, None, now, None)
-                        let running = store.CreateTask(session.id, call "running", TaskState.Running)
-                        store.Append(session.id, assistant [ call "running" ], now) |> ignore
+                        let running = issueTask store session.id (call "running") TaskState.Running
                         let before = store.Path session.id
 
                         use db =
@@ -987,7 +1074,7 @@ let tests =
                         let keep = created store (settings, None, None, now, None)
                         Expect.equal child.root root.id "child shares the root"
                         store.Append(child.id, user "child", now) |> ignore
-                        store.CreateTask(child.id, call "c", TaskState.Pending) |> ignore
+                        issueTask store child.id (call "c") TaskState.Pending |> ignore
                         let files = store.SessionDirectory child.id
                         Directory.CreateDirectory files |> ignore
 
@@ -1019,13 +1106,13 @@ let tests =
                         store.TryMarkClean(clean.id, unusedPlan)
                         Expect.isEmpty (candidates ()) "a plain assistant turn is clean"
 
-                        let pending = store.CreateTask(unfinished.id, call "pending", TaskState.Pending)
+                        let pending = issueTask store unfinished.id (call "pending") TaskState.Pending
                         store.TryMarkClean(unfinished.id, unusedPlan)
                         let issued = store.Append(unpaired.id, assistant [ call "call" ], now).message
                         let finished = Outcome.Returned [ Part.Text "complete" ]
 
                         let task =
-                            store.CreateTask(unreported.id, call "background", TaskState.Done finished)
+                            issueTask store unreported.id (call "background") (TaskState.Done finished)
 
                         store.Append(
                             unreported.id,
@@ -1102,7 +1189,7 @@ let tests =
                         Expect.equal (row root.id).lastActivityAt now "creation stamps empty Sessions"
                         let first = append root 1. (user "original preview")
                         Expect.isTrue (store.HasObservedMessages root.id) "user input counts as observed"
-                        let answer = append root 2. (assistant [])
+                        let answer = append root 2. (assistant [ call "wait"; call "done" ])
                         Expect.isTrue (store.HasObservedMessages root.id) "assistant messages count"
 
                         let latest =
@@ -1134,9 +1221,11 @@ let tests =
                         |> Result.defaultWith failtest
                         |> ignore
 
-                        let pending = store.CreateTask(root.id, call "wait", TaskState.WaitingForAnswer)
+                        let pending =
+                            store.CreateTask(root.id, call "wait", TaskState.WaitingForAnswer, answer.id)
+
                         let doneState = TaskState.Done Outcome.Cancelled
-                        store.CreateTask(root.id, call "done", doneState) |> ignore
+                        store.CreateTask(root.id, call "done", doneState, answer.id) |> ignore
                         Expect.equal (row root.id).unfinishedTasks [ pending ] "only unfinished tasks"
 
                         Expect.equal
@@ -1285,7 +1374,7 @@ let tests =
                         Expect.equal (command.ExecuteScalar() :?> int64) 0L "subtree deletion removed the index rows"
                         Expect.isEmpty (search filter) "deleted messages no longer match")
 
-                testCase "schema 6 stores selectors in SQLite across opens"
+                testCase "selectors persist in SQLite across opens"
                 <| fun () ->
                     withDirectory (fun directory ->
                         let session =
@@ -1298,12 +1387,6 @@ let tests =
                             |> Result.defaultWith failtest
 
                         use store = Store.Open directory
-                        let database = Path.Combine(directory, "agent.sqlite")
-                        use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
-                        connection.Open()
-                        use version = connection.CreateCommand()
-                        version.CommandText <- "PRAGMA user_version;"
-                        Expect.equal (version.ExecuteScalar() :?> int64) 6L "a fresh database has schema 6"
 
                         Expect.equal
                             (store.Session session.id |> Option.bind _.selector)
@@ -1314,10 +1397,10 @@ let tests =
                             (File.Exists(Path.Combine(store.SessionDirectory session.id, "selector")))
                             "no selector sidecar")
 
-                testCase "schema 5 children stay read-only and an explicit workspace survives reopening"
+                testCase "default and explicit child workspace authority persist across opens"
                 <| fun () ->
                     withDirectory (fun directory ->
-                        let parent, legacy =
+                        let parent, readOnly =
                             use store = Store.Open directory
 
                             let parent =
@@ -1329,20 +1412,15 @@ let tests =
 
                             parent, child
 
-                        do
-                            let database = Path.Combine(directory, "agent.sqlite")
-                            use connection = new SqliteConnection($"Data Source=%s{database};Pooling=False")
-                            connection.Open()
-                            use command = connection.CreateCommand()
-
-                            command.CommandText <-
-                                "ALTER TABLE sessions DROP COLUMN workspace_write; PRAGMA user_version = 5;"
-
-                            command.ExecuteNonQuery() |> ignore
-
                         let writable =
                             use store = Store.Open directory
-                            Expect.equal (store.Session legacy.id) (Some legacy) "existing child remains read-only"
+                            Expect.isFalse readOnly.workspaceWrite "workspace authority defaults to read-only"
+
+                            Expect.equal
+                                (store.Session readOnly.id)
+                                (Some readOnly)
+                                "read-only mode survives reopening"
+
                             let origin = store.Append(parent.id, MessageBody.Notice "spawn", now).message.id
 
                             store.CreateAgentSession(
@@ -1371,7 +1449,14 @@ let tests =
 
                             connection.Open()
                             use command = connection.CreateCommand()
-                            command.CommandText <- "PRAGMA user_version = 3; CREATE TABLE preserved(value TEXT);"
+
+                            command.CommandText <-
+                                """
+                                PRAGMA user_version = 3;
+                                CREATE TABLE preserved(value TEXT);
+                                INSERT INTO preserved VALUES ('keep');
+                                """
+
                             command.ExecuteNonQuery() |> ignore
 
                         let before = File.ReadAllBytes database
@@ -1382,7 +1467,7 @@ let tests =
                         with :? InvalidDataException as error ->
                             Expect.stringContains
                                 error.Message
-                                "version 3 does not match this build (6)"
+                                "version 3 does not match this build (1)"
                                 "version refusal"
 
                         Expect.equal

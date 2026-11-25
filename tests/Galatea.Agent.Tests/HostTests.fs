@@ -1026,7 +1026,12 @@ let private historyTests =
               )
               |> ignore
 
-              f.store.CreateTask(child.id, call "waiting" "ask_user" "{}", TaskState.WaitingForAnswer)
+              let question = call "waiting" "ask_user" "{}"
+
+              let issued =
+                  f.store.Append(child.id, MessageBody.Assistant(turn "waiting" [ question ]), at.AddSeconds 3.)
+
+              f.store.CreateTask(child.id, question, TaskState.WaitingForAnswer, issued.message.id)
               |> ignore
 
               f.host.Close closed.id
@@ -1128,15 +1133,28 @@ let private historyTests =
               f.store.Append(target.id, MessageBody.Notice "Before the summary", at) |> ignore
               f.store.Append(target.id, MessageBody.Summary "Continuation", at) |> ignore
 
-              let make id arguments state =
-                  f.store.CreateTask(target.id, call id id arguments, state)
+              let priorCall = call "prior" "prior" ""
+              let failedCall = call "failed" "failed" ("first\n" + String('z', 200))
+              let runningCall = call "running" "running" "working"
+              let waitingCall = call "waiting" "waiting" "prompt"
+              let lostCall = call "lost" "lost" ""
+              let deniedCall = call "denied" "denied" ""
 
-              let prior = make "prior" "" TaskState.Pending
-              let failed = make "failed" ("first\n" + String('z', 200)) TaskState.Pending
-              let running = make "running" "working" TaskState.Pending
-              let waiting = make "waiting" "prompt" TaskState.WaitingForAnswer
-              let unknown = make "lost" "" (TaskState.Done(Outcome.Unknown "interrupted"))
-              let denied = make "denied" "" (TaskState.Done(Outcome.Denied "blocked"))
+              let calls =
+                  [ priorCall; failedCall; runningCall; waitingCall; lostCall; deniedCall ]
+
+              let issued =
+                  f.store.Append(target.id, MessageBody.Assistant(turn "working" calls), at)
+
+              let make toolCall state =
+                  f.store.CreateTask(target.id, toolCall, state, issued.message.id)
+
+              let prior = make priorCall TaskState.Pending
+              let failed = make failedCall TaskState.Pending
+              let running = make runningCall TaskState.Pending
+              let waiting = make waitingCall TaskState.WaitingForAnswer
+              let unknown = make lostCall (TaskState.Done(Outcome.Unknown "interrupted"))
+              let denied = make deniedCall (TaskState.Done(Outcome.Denied "blocked"))
               f.store.SetTaskState(prior.id, TaskState.Done Outcome.Cancelled, at) |> ignore
               f.store.SetTaskState(running.id, TaskState.Running, at) |> ignore
               f.store.SetTaskState(failed.id, TaskState.Running, at) |> ignore
@@ -1180,7 +1198,7 @@ let private historyTests =
 
               Expect.stringContains
                   inspected
-                  $"estimated_context=%d{estimate}/200000 stored_messages=2 compaction_summaries=1"
+                  $"estimated_context=%d{estimate}/200000 stored_messages=3 compaction_summaries=1"
                   "active context estimate and complete log counts"
 
               Expect.stringContains
@@ -1889,7 +1907,7 @@ let private inlineDeadlineTest =
                 let record: TaskRecord =
                     { id = TaskId "inline"
                       session = SessionId "session"
-                      origin = TaskOrigin.Unrecorded
+                      turn = MessageId "issuing-turn"
                       callId = "call"
                       name = "probe"
                       arguments = "{}"
@@ -3432,11 +3450,22 @@ let tests =
                         let prompts =
                             [ for session in [ root; grandchild ] do
                                   let question = call "q" "ask_user" """{"question":"Ready?"}"""
-                                  let waiting = f.store.CreateTask(session.id, question, TaskState.WaitingForAnswer)
                                   let now = DateTimeOffset.UtcNow
 
-                                  f.store.Append(session.id, MessageBody.Assistant(turn "waiting" [ question ]), now)
-                                  |> ignore
+                                  let issued =
+                                      f.store.Append(
+                                          session.id,
+                                          MessageBody.Assistant(turn "waiting" [ question ]),
+                                          now
+                                      )
+
+                                  let waiting =
+                                      f.store.CreateTask(
+                                          session.id,
+                                          question,
+                                          TaskState.WaitingForAnswer,
+                                          issued.message.id
+                                      )
 
                                   f.store.Append(
                                       session.id,
@@ -3511,11 +3540,21 @@ let tests =
                             |> Result.defaultWith failtest
 
                         let waiting (owner: Session) =
+                            let toolCall = call "waiting" "run" "blocked"
+
+                            let issued =
+                                f.store.Append(
+                                    owner.id,
+                                    MessageBody.Assistant(turn "waiting" [ toolCall ]),
+                                    DateTimeOffset.UtcNow
+                                )
+
                             f.store
                                 .CreateTask(
                                     owner.id,
-                                    call "waiting" "run" "blocked",
-                                    TaskState.WaitingForPermission owner.settings.directory
+                                    toolCall,
+                                    TaskState.WaitingForPermission owner.settings.directory,
+                                    issued.message.id
                                 )
                                 .id
 
@@ -4645,18 +4684,30 @@ let tests =
                                 let queued = call "queued" "shell" "{}"
                                 let now = DateTimeOffset.UtcNow
 
-                                store.Append(first.id, MessageBody.Assistant(turn "go" [ running; permission ]), now)
-                                |> ignore
+                                let firstTurn =
+                                    store.Append(
+                                        first.id,
+                                        MessageBody.Assistant(turn "go" [ running; permission ]),
+                                        now
+                                    )
 
-                                store.Append(second.id, MessageBody.Assistant(turn "go" [ queued ]), now)
-                                |> ignore
+                                let secondTurn =
+                                    store.Append(second.id, MessageBody.Assistant(turn "go" [ queued ]), now)
 
-                                let started = store.CreateTask(first.id, running, TaskState.Running)
+                                let started =
+                                    store.CreateTask(first.id, running, TaskState.Running, firstTurn.message.id)
 
                                 let waiting =
-                                    store.CreateTask(first.id, permission, TaskState.WaitingForPermission directory)
+                                    store.CreateTask(
+                                        first.id,
+                                        permission,
+                                        TaskState.WaitingForPermission directory,
+                                        firstTurn.message.id
+                                    )
 
-                                let pending = store.CreateTask(second.id, queued, TaskState.Pending)
+                                let pending =
+                                    store.CreateTask(second.id, queued, TaskState.Pending, secondTurn.message.id)
+
                                 started, waiting, pending, [ first.id; second.id ]
 
                             let fake = FakeModel()

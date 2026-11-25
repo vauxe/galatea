@@ -263,7 +263,7 @@ For a remote server without a browser:
 
 ## Store and backup
 
-The store uses SQLite WAL schema version 6 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
+The Session and channel stores use SQLite WAL schema version 1 (see [Agent core](agent.md#store) and [Store compatibility](../AGENTS.md#store-compatibility)). Backup and restore stage the Session database, channel database when present, and Session files together. The destination becomes visible once the whole copy succeeds. Restore checks for a valid source path and rejects overlapping destinations before claiming the target.
 
 - **Backup**: Stop all hosts and run `galatea backup <destination>`. Uses the SQLite backup API to copy the Session database and, when present, the channel database. Includes committed data still in each WAL. Copies all Session directories into an empty or absent destination. Workspace files, config, credentials, Skills, profile templates, `AGENTS.md`, and memory stay in the source directory.
 - **Restore**: Run `galatea restore <source>` into a data directory with no store. Installs credential-free default `config.json` if absent (leaving an existing `config.json` untouched). Configure providers before resuming; startup recovery settles interrupted work as `Cancelled` or `Unknown`.

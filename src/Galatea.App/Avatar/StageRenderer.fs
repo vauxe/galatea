@@ -30,14 +30,6 @@ module StageRenderer =
             ?bounds: Vector3 array
         ) =
         do
-            match Environment.GetEnvironmentVariable("GALATEA_RENDERER") with
-            | null
-            | "gpu" -> ()
-            | _ ->
-                invalidArg
-                    "GALATEA_RENDERER"
-                    "CPU fallback and renderer modes were removed. Unset GALATEA_RENDERER; a hardware GPU is required."
-
             let backend =
                 Environment.GetEnvironmentVariable("GALATEA_GPU_BACKEND")
                 |> Option.ofObj

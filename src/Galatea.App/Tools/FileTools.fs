@@ -335,7 +335,7 @@ module FileTools =
                 stream.Write bytes
                 stream.Flush(flushToDisk = true)
 
-            if not (OperatingSystem.IsWindows()) && File.Exists path then
+            if File.Exists path then
                 File.SetUnixFileMode(temporary, File.GetUnixFileMode path)
 
             File.Move(temporary, path, overwrite = true)

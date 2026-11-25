@@ -21,7 +21,7 @@ module internal Recovery =
             | TaskState.WaitingForAnswer -> Outcome.Cancelled
             | TaskState.Done result -> result
 
-        let before, latest =
+        let latest =
             match
                 path
                 |> List.tryFindIndexBack (fun message ->
@@ -29,8 +29,8 @@ module internal Recovery =
                     | MessageBody.Assistant _ -> true
                     | _ -> false)
             with
-            | Some index -> List.splitAt index path
-            | None -> path, []
+            | Some index -> List.skip index path
+            | None -> []
 
         let turnId, latestCalls =
             match latest with
@@ -38,23 +38,17 @@ module internal Recovery =
                 body = MessageBody.Assistant turn } :: _ -> Some id, turn.calls
             | _ -> None, []
 
-        let pairedCalls messages =
-            messages
+        let paired =
+            latest
             |> List.choose (fun message ->
                 match message.body with
                 | MessageBody.Result(id, _) -> Some id
                 | _ -> None)
             |> Set.ofList
 
-        let paired = pairedCalls latest
-        let earlierCalls = pairedCalls before
-
         let issuedTasks =
             tasks
-            |> List.filter (fun task ->
-                match task.origin with
-                | TaskOrigin.IssuedBy turn -> Some turn = turnId
-                | TaskOrigin.Unrecorded -> not (earlierCalls.Contains task.callId))
+            |> List.filter (fun task -> Some task.turn = turnId)
             |> List.map (fun task -> (task.callId, task.name, task.arguments), task)
             |> Map.ofList
 

@@ -25,7 +25,7 @@ Session display state is derived on demand (`Loop.sessionState`) and never store
 
 `Store` opens two unpooled SQLite connections to `<data>/agent/agent.sqlite` in WAL mode: one read-only and one read/write. Both use a 10-second busy timeout and serialize their own transactions. Reads run in deferred transactions against a committed snapshot while writes proceed. Writes use immediate transactions with `synchronous = FULL` and foreign keys enabled.
 
-Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The schema is SQLite `user_version` 6. Startup upgrades version 5 in a transaction and keeps existing children read-only. Opening either version removes unused indexes while preserving the version 6 row format. It refuses other incompatible versions without modifying them.
+Opening the store takes a shared lock on `store.lock`. Backup and restore require an exclusive lock. The store initializes new databases with SQLite `user_version` 1 and refuses incompatible versions without modifying them.
 
 ```sql
 sessions(id, parent_id, root_id, title, selector, head_id, settings, spent, budget, closed, created_at, needs_recovery, last_activity_at, workspace_write)
@@ -45,7 +45,7 @@ Key storage operations and invariants:
   - `ObserveActive` reads metadata plus the active path from the latest `Summary` onward (including queued input) to compute exact context estimates.
   - `HasUnfinishedTasks`, `DirectChildren`, and `Descendants` use dedicated indexes.
 - **Indexing and classification**: Each insert indexes visible body text from `Transcript.formatBody` in the same transaction. Attaching a queued message makes its index row searchable, and subtree deletion removes its index rows atomically. Message `kind` classification lets queries pick previews and summaries without decoding full transcripts.
-- **Branching and linkage**: Rewind accepts an attached message belonging to the target Session, or an empty head. It updates `last_activity_at` to the new head (or creation time). Fork copies the kept path into a new Session. Child inputs record their initiating turn in `origin_id` (preserved across compaction), and tasks record their issuing assistant turn in `turn_id` plus a `done` flag. Older task rows can have an unrecorded origin.
+- **Branching and linkage**: Rewind accepts an attached message belonging to the target Session, or an empty head. It updates `last_activity_at` to the new head (or creation time). Fork copies the kept path into a new Session. Child inputs record their initiating turn in `origin_id` (preserved across compaction), and tasks record their issuing assistant turn in `turn_id` plus a `done` flag.
 - **Session files and deletion**: Files live under `<data>/agent/sessions/<id>/` in `tasks/<task>.out`, `results/`, and `files/`. Deletion commits descendant rows before ancestor rows in one transaction. The host then removes directories outside its scheduling lock. The affected Session IDs remain reserved until directory cleanup finishes.
 
 ## Host startup and recovery

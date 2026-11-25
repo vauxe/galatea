@@ -57,7 +57,7 @@ module internal CallArguments =
             None
 
 module internal BackendProjection =
-    /// The text a compaction boundary starts with; the terminal client recognizes summaries by it.
+    /// Display text that introduces a compaction summary.
     let compactionPrefix = "Conversation summary through position "
 
     let approveAnswer = QuestionSnapshot.approveAnswer
@@ -111,13 +111,6 @@ module internal BackendProjection =
             log
             |> List.filter (fun stored -> not stored.queued && not (onChain.Contains stored.message.id))
             |> List.fold (fun latest stored -> max latest stored.sequence) 0L }
-
-    /// The streaming turn of a model request that follows `head`. Assistant turns and summaries
-    /// keep this identity in history, so their streamed text and their stored record share one item.
-    let turnAfter (session: SessionId) (head: MessageId option) =
-        match head with
-        | Some(MessageId id) -> id
-        | None -> "start-" + sessionText session
 
     /// A tool call's client identity: its assistant message and provider call ID.
     let callKey (assistant: MessageId) (callId: string) = messageText assistant + "/" + callId
@@ -273,10 +266,7 @@ module internal BackendProjection =
           summary = summary context task.name task.arguments outcome }
 
     /// The identity a permission prompt names: the call's key, as the client derives it from records.
-    let questionId (task: TaskRecord) =
-        task.turn
-        |> Option.map (fun turn -> callKey turn task.callId)
-        |> Option.defaultValue ("task/" + taskText task.id)
+    let questionId (task: TaskRecord) = callKey task.turn task.callId
 
     let question context (task: TaskRecord) : QuestionSnapshot option =
         match task.state with

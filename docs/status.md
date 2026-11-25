@@ -5,8 +5,8 @@ Design and behavior contracts live in [ARCHITECTURE.md](../ARCHITECTURE.md) and 
 
 ## Compatibility
 
-- The SQLite store uses `user_version` 6 and upgrades v5 stores with the current Session provider profile. The earlier unpublished provider profile is incompatible. Use a fresh `GALATEA_HOME` for incompatible development stores. The old inline provider configuration requires conversion to a named `providers` entry.
-- The channel store uses `channels.sqlite` schema v2. Use a fresh development directory for v1 channel stores.
+- Both `agent.sqlite` and `channels.sqlite` use SQLite `user_version` 1 as the clean pre-release baseline. Older development stores require a fresh `GALATEA_HOME`.
+- The old inline provider configuration requires conversion to a named `providers` entry.
 - The unpublished client protocol carries no version number. The host and terminal client ship together and decode JSON strictly on both sides.
 
 ## Agent core

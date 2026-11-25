@@ -8,20 +8,17 @@ open System.Text.Json
 open System.Text.Json.Serialization
 
 /// A protocol value that is written as its `key` text.
-/// `parse` decides which texts are valid: open sets keep unknown text, closed sets reject it.
 type IWireValue<'T> =
     abstract key: string
     static abstract parse: string -> Result<'T, string>
 
 type internal WireValueJson<'T when 'T :> IWireValue<'T>>() =
     inherit JsonConverter<'T>()
-    override _.HandleNull = true
 
     override _.Read(reader: byref<Utf8JsonReader>, _, _) =
         let text =
             match reader.TokenType with
-            | JsonTokenType.Null -> ""
-            | JsonTokenType.String -> reader.GetString() |> Option.ofObj |> Option.defaultValue ""
+            | JsonTokenType.String -> reader.GetString() |> nonNull
             | _ -> raise (JsonException "Expected a text value.")
 
         match 'T.parse text with
@@ -30,7 +27,7 @@ type internal WireValueJson<'T when 'T :> IWireValue<'T>>() =
 
     override _.Write(writer, value, _) = writer.WriteStringValue value.key
 
-/// The one JSON converter for protocol values. A null value is read as empty text.
+/// The JSON converter for protocol values.
 /// Attach it with `JsonConverter(typeof<WireValueConverter>)` to a type that implements `IWireValue`.
 type WireValueConverter() =
     inherit JsonConverterFactory()

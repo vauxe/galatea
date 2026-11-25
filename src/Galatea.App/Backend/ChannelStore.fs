@@ -461,10 +461,6 @@ type internal ChannelStore private (connection: SqliteConnection) =
 
         initialization.Open()
 
-        use pragmas = initialization.CreateCommand()
-        pragmas.CommandText <- "PRAGMA journal_mode = WAL;"
-        pragmas.ExecuteNonQuery() |> ignore
-
         use transaction = initialization.BeginTransaction(deferred = false)
         use command = initialization.CreateCommand()
         command.Transaction <- transaction
@@ -514,14 +510,18 @@ type internal ChannelStore private (connection: SqliteConnection) =
                     profile TEXT,
                     raw_prompt INTEGER NOT NULL CHECK(raw_prompt IN (0, 1))
                 ) STRICT;
-                PRAGMA user_version = 2;
+                PRAGMA user_version = 1;
                 """
 
             command.ExecuteNonQuery() |> ignore
-        | 2L -> ()
+        | 1L -> ()
         | version -> raise (InvalidDataException("Unsupported channel store schema version " + string<int64> version))
 
         transaction.Commit()
+
+        use pragmas = initialization.CreateCommand()
+        pragmas.CommandText <- "PRAGMA journal_mode = WAL;"
+        pragmas.ExecuteNonQuery() |> ignore
 
         let connection =
             ChannelDatabase.connect SqliteOpenMode.ReadWrite (ChannelDatabase.path directory)

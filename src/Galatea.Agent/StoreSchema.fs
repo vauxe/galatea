@@ -1,13 +1,10 @@
 namespace Galatea.Agent
 
 module internal StoreSchema =
-    let schemaVersion = 6L
-
-    let workspaceWriteColumn =
-        "workspace_write INTEGER NOT NULL DEFAULT 0 CHECK (workspace_write IN (0, 1) AND (workspace_write = 0 OR parent_id IS NOT NULL))"
+    let schemaVersion = 1L
 
     let schema =
-        $"""
+        """
         CREATE TABLE sessions (
             id TEXT PRIMARY KEY NOT NULL,
             parent_id TEXT REFERENCES sessions(id),
@@ -22,7 +19,8 @@ module internal StoreSchema =
             created_at INTEGER NOT NULL,
             needs_recovery INTEGER NOT NULL DEFAULT 0,
             last_activity_at INTEGER NOT NULL,
-            %s{workspaceWriteColumn}
+            workspace_write INTEGER NOT NULL DEFAULT 0
+                CHECK (workspace_write IN (0, 1) AND (workspace_write = 0 OR parent_id IS NOT NULL))
         ) STRICT;
         CREATE INDEX sessions_parent ON sessions(parent_id) WHERE parent_id IS NOT NULL;
         CREATE INDEX sessions_recovery ON sessions(id) WHERE needs_recovery = 1;
@@ -49,7 +47,7 @@ module internal StoreSchema =
         CREATE TABLE tasks (
             id TEXT PRIMARY KEY NOT NULL,
             session_id TEXT NOT NULL REFERENCES sessions(id),
-            turn_id TEXT REFERENCES messages(id),
+            turn_id TEXT NOT NULL REFERENCES messages(id),
             call_id TEXT NOT NULL,
             name TEXT NOT NULL,
             arguments TEXT NOT NULL,
@@ -61,12 +59,4 @@ module internal StoreSchema =
         ) STRICT;
         CREATE INDEX tasks_session ON tasks(session_id);
         CREATE INDEX tasks_unfinished ON tasks(session_id) WHERE done = 0;
-        """
-
-    let removeUnusedIndexes =
-        """
-        DROP INDEX IF EXISTS sessions_root;
-        DROP INDEX IF EXISTS messages_kind_seq;
-        DROP INDEX IF EXISTS messages_created_at;
-        DROP INDEX IF EXISTS messages_errors;
         """

@@ -66,10 +66,10 @@ let private message id parent body : Message =
       at = DateTimeOffset.UnixEpoch
       body = body }
 
-let private task id callId state : TaskRecord =
+let private task turn id callId state : TaskRecord =
     { id = TaskId id
       session = session
-      origin = TaskOrigin.Unrecorded
+      turn = turn
       callId = callId
       name = "run"
       arguments = ""
@@ -201,18 +201,22 @@ let tests =
                                       name = "run"
                                       arguments = "" })
 
-                            let tasks =
-                                specs |> List.mapi (fun i (state, _, _) -> task $"t%d{i}" $"c%d{i}" state)
-
                             let assistant =
-                                MessageBody.Assistant
-                                    { model = "m"
-                                      parts = []
-                                      calls = calls
-                                      reasoning = None
-                                      native = None
-                                      usage = Usage.zero
-                                      stop = StopReason.ToolUse }
+                                message
+                                    "a"
+                                    None
+                                    (MessageBody.Assistant
+                                        { model = "m"
+                                          parts = []
+                                          calls = calls
+                                          reasoning = None
+                                          native = None
+                                          usage = Usage.zero
+                                          stop = StopReason.ToolUse })
+
+                            let tasks =
+                                specs
+                                |> List.mapi (fun i (state, _, _) -> task assistant.id $"t%d{i}" $"c%d{i}" state)
 
                             let results =
                                 specs
@@ -237,7 +241,7 @@ let tests =
                                         (Some "a")
                                         (MessageBody.Input(Source.Task(TaskId $"t%d{i}"), [])))
 
-                            let plan = Recovery.plan tasks (message "a" None assistant :: (results @ reports))
+                            let plan = Recovery.plan tasks (assistant :: (results @ reports))
 
                             let unfinished =
                                 tasks

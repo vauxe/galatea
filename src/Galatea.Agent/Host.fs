@@ -285,10 +285,8 @@ type Host(store: Store, config: HostConfig) as this =
 
     let report (task: TaskRecord) outcome =
         lock gate (fun () ->
-            match task.origin with
-            | TaskOrigin.IssuedBy origin when onBranch task.session origin ->
-                deliver task.session (MessageBody.Input(Source.Task task.id, Loop.describeOutcome task outcome))
-            | _ -> ())
+            if onBranch task.session task.turn then
+                deliver task.session (MessageBody.Input(Source.Task task.id, Loop.describeOutcome task outcome)))
 
     let prepareStopTask (task: TaskRecord) notify =
         match task.state, taskRunner.TryGet task.id with
@@ -1060,11 +1058,7 @@ type Host(store: Store, config: HostConfig) as this =
                     else
                         match tasks |> List.tryFind (fun (task, _) -> task.state = TaskState.Approved) with
                         | Some(task, path) ->
-                            match task.origin with
-                            | TaskOrigin.IssuedBy origin ->
-                                launch current task origin TaskDelivery.Suspended path ignore |> ignore
-                            | TaskOrigin.Unrecorded -> invalidOp "A suspended task must have an issuing turn."
-
+                            launch current task task.turn TaskDelivery.Suspended path ignore |> ignore
                             false, []
                         | None when tasks |> List.exists (fst >> _.state >> TaskState.isWaiting) -> false, []
                         | None ->
@@ -1434,16 +1428,15 @@ type Host(store: Store, config: HostConfig) as this =
                     |> Result.bind (fun current ->
                         if allow && current.settings.directory <> directory then
                             Error "The working directory changed after this permission prompt opened."
+                        elif allow && not (onBranch task.session task.turn) then
+                            Error "The calling turn is no longer active."
                         elif allow then
-                            match task.origin with
-                            | TaskOrigin.IssuedBy origin when onBranch task.session origin ->
-                                (match beforeApprove with
-                                 | Some persist -> persist ()
-                                 | None -> Ok())
-                                |> Result.map (fun () ->
-                                    store.SetTaskState(id, TaskState.Approved, now ()) |> ignore
-                                    task)
-                            | _ -> Error "The calling turn is no longer active."
+                            (match beforeApprove with
+                             | Some persist -> persist ()
+                             | None -> Ok())
+                            |> Result.map (fun () ->
+                                store.SetTaskState(id, TaskState.Approved, now ()) |> ignore
+                                task)
                         else
                             store.SetTaskState(id, TaskState.Done outcome, now ()) |> ignore
                             Ok task)
@@ -1594,10 +1587,7 @@ type Host(store: Store, config: HostConfig) as this =
                 else
                     store.RewindInputs(id, head)
                     |> Result.map (fun (branch, detached) ->
-                        let kept = branch |> List.map fst |> Set.ofList
-
-                        let cutoff =
-                            branch |> List.fold (fun cutoff (_, sequence) -> max cutoff sequence) 0L
+                        let kept = Set.ofList branch
 
                         let abandonedChildren =
                             store.DirectChildren id
@@ -1608,7 +1598,9 @@ type Host(store: Store, config: HostConfig) as this =
                                     | MessageBody.Input(Source.Agent parent, _) when parent = id ->
                                         match origin with
                                         | Some turn -> not (kept.Contains turn)
-                                        | None -> stored.sequence > cutoff
+                                        | None ->
+                                            invalidOp
+                                                "An input from a parent Session must have an initiating turn."
                                     | _ -> false))
 
                         let closed =
@@ -1625,7 +1617,7 @@ type Host(store: Store, config: HostConfig) as this =
 
                         let stops =
                             store.UnfinishedTasks id
-                            |> List.filter (fun task -> not (task.turn |> Option.exists kept.Contains))
+                            |> List.filter (fun task -> not (kept.Contains task.turn))
                             |> List.map (fun task -> prepareStopTask task false)
 
                         closed, stops)))

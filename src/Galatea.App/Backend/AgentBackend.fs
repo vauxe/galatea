@@ -194,23 +194,16 @@ module internal AgentRequests =
             optional stringValue setup.provider
             optional stringValue setup.instructions
 
-            if
-                setup.profile.IsSome
-                || setup.raw_prompt.IsSome
-                || setup.tools.IsSome
-                || setup.permission_mode.IsSome
-            then
-                number -1
-                optional stringValue setup.profile
-                optional flag setup.raw_prompt
+            optional stringValue setup.profile
+            optional flag setup.raw_prompt
 
-                optional
-                    (fun tools ->
-                        number (List.length tools)
-                        List.iter stringValue tools)
-                    setup.tools
+            optional
+                (fun tools ->
+                    number (List.length tools)
+                    List.iter stringValue tools)
+                setup.tools
 
-                optional (fun (mode: SessionPermissionMode) -> stringValue mode.key) setup.permission_mode
+            optional (fun (mode: SessionPermissionMode) -> stringValue mode.key) setup.permission_mode
         | MessageTarget.Session id ->
             number 1
             stringValue id

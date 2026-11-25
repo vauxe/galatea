@@ -1076,13 +1076,22 @@ let private coordinatorTests =
 let private channelStoreTests =
     testList
         "channel store/integration"
-        [ testCase "schema v2 persists coordinator changes, enforces TTL and clears a removed Session"
+        [ testCase "schema v1 persists coordinator changes, enforces TTL and clears a removed Session"
           <| fun () ->
-              withDirectorySync "channel-store-v2-" (fun root ->
+              withDirectorySync "channel-store-v1-" (fun root ->
                   let member_ = ChannelRouting.memberOf ChannelActorKind.Session "session" "Coord"
 
                   let group =
                       use store = ChannelStore.Open root
+
+                      use connection =
+                          ChannelDatabase.connect SqliteOpenMode.ReadOnly (ChannelDatabase.path root)
+
+                      connection.Open()
+                      use command = connection.CreateCommand()
+                      command.CommandText <- "PRAGMA user_version;"
+                      Expect.equal (command.ExecuteScalar() :?> int64) 1L "a fresh channel store has schema v1"
+
                       let group = store.Create(ChannelKind.Group, "Board", 128, [ member_ ], Some "Coord")
 
                       for ttl in [ 0; 129 ] do
@@ -1110,6 +1119,35 @@ let private channelStoreTests =
                   Expect.equal (store.RemoveSession("session", true)) [ group ] "the membership was removed"
                   Expect.isNone (read ()).coordinator "member deletion clears a case-insensitive coordinator match"
                   Expect.isEmpty (read ()).members "the member was removed in the same operation")
+
+          testCase "a version 2 channel store is refused without changing its database"
+          <| fun () ->
+              withDirectorySync "channel-store-refusal-" (fun root ->
+                  let database = ChannelDatabase.path root
+
+                  do
+                      use connection = ChannelDatabase.connect SqliteOpenMode.ReadWriteCreate database
+                      connection.Open()
+                      use command = connection.CreateCommand()
+
+                      command.CommandText <-
+                          """
+                          PRAGMA user_version = 2;
+                          CREATE TABLE preserved(value TEXT);
+                          INSERT INTO preserved VALUES ('keep');
+                          """
+
+                      command.ExecuteNonQuery() |> ignore
+
+                  let before = File.ReadAllBytes database
+
+                  Expect.throwsT<InvalidDataException>
+                      (fun () ->
+                          use _store = ChannelStore.Open root
+                          ())
+                      "unsupported channel schema is refused"
+
+                  Expect.equal (File.ReadAllBytes database) before "the database and its journal mode are unchanged")
 
           testCase "history lookup isolates the channel, orders and deduplicates sequence requests"
           <| fun () ->
