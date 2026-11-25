@@ -94,6 +94,7 @@
     <Compile Include="Tui/Transcript/CodeHighlight.fs" />
     <Compile Include="Tui/Transcript/ConversationLinks.fs" />
     <Compile Include="Tui/Transcript/TranscriptTypes.fs" />
+    <Compile Include="Tui/Transcript/TranscriptMath.fs" />
     <Compile Include="Tui/Transcript/TranscriptMarkdown.fs" />
     <Compile Include="Tui/Transcript/TranscriptSummaryLayout.fs" />
     <Compile Include="Tui/Transcript/TranscriptLayout.fs" />

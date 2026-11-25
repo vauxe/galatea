@@ -40,8 +40,16 @@ module ConversationView =
         | Hunk -> Some palette.Hunk
         | Meta -> Some palette.Muted
 
+    let private alertColor (palette: TerminalPalette) =
+        function
+        | AlertKind.Note -> palette.Accent
+        | AlertKind.Tip -> palette.Added
+        | AlertKind.Important -> palette.SecondaryAccent
+        | AlertKind.Warning -> palette.Attention
+        | AlertKind.Caution -> palette.Error
+
     /// How a cell is drawn from its row style and its own emphasis and token.
-    let private cellStyle (palette: TerminalPalette) promoteStrong (row: Style) (cell: TranscriptCell) =
+    let private cellStyle (palette: TerminalPalette) promoteStrong muted (row: Style) (cell: TranscriptCell) =
         let has flag = cell.emphasis.HasFlag flag
 
         let attributes =
@@ -68,7 +76,20 @@ module ConversationView =
                      TextAttributes.None)
 
         let foreground =
-            if has InlineStyle.Link then
+            if has InlineStyle.Math then
+                if
+                    not muted
+                    && row.Foreground = palette.Foreground
+                    && palette.TypeName <> Color.Default
+                then
+                    palette.TypeName
+                else
+                    row.Foreground
+            elif not muted && has InlineStyle.TaskUnchecked then
+                palette.Muted
+            elif not muted && has InlineStyle.TaskChecked then
+                palette.Added
+            elif has InlineStyle.Link then
                 palette.Link
             else
                 tokenColor palette cell.token
@@ -232,6 +253,7 @@ module ConversationView =
                 match row.style with
                 | Heading
                 | Subheading
+                | AlertHeader _
                 | TableHeader -> TextAttributes.Bold
                 | CodeHeader -> TextAttributes.Italic
                 | DetailHeader when not secondary -> TextAttributes.Bold
@@ -257,7 +279,9 @@ module ConversationView =
                     | Subheading when row.kind <> TranscriptKind.Reasoning && palette.Function <> Color.Default ->
                         palette.Function
                     | Subheading -> palette.Foreground
+                    | AlertHeader kind when row.kind <> Reasoning && row.kind <> Compacted -> alertColor palette kind
                     | TableHeader -> palette.Accent
+                    | Rule
                     | TableDivider -> palette.Hairline
                     | CodeHeader -> palette.Muted
                     | DetailHeader when row.kind = TranscriptKind.Compacted -> palette.Muted
@@ -265,6 +289,7 @@ module ConversationView =
                     | DetailHeader when not secondary && policy.needsAttention -> palette.Attention
                     | DetailHeader when not secondary && policy.active -> palette.Accent
                     | _ when row.kind = TranscriptKind.Reasoning || row.kind = TranscriptKind.Compacted -> palette.Muted
+                    | Math when palette.TypeName <> Color.Default -> palette.TypeName
                     | Omission
                     | Quote -> palette.Muted
                     | _ -> palette.Foreground
@@ -323,52 +348,66 @@ module ConversationView =
 
                     let isSelected = not ranges.IsEmpty && selected ranges row cell
 
-                    let promoteStrong = not failed && not policy.needsAttention && row.kind <> Reasoning
+                    let promoteStrong =
+                        not failed
+                        && not policy.needsAttention
+                        && row.kind <> Reasoning
+                        && (match row.style with
+                            | AlertBody _ -> false
+                            | _ -> true)
 
                     let drawn =
-                        let normal = cellStyle palette promoteStrong rowStyle cell
+                        let muted = isRewindGhosted || row.kind = Reasoning || row.kind = Compacted
+                        let normal = cellStyle palette promoteStrong muted rowStyle cell
 
                         let normal =
-                            if
+                            match row.style with
+                            | AlertHeader kind
+                            | AlertBody kind when
+                                cell.sourceStart < 0
+                                && (cell.text = "▎" || (index >= 2 && row.cells[index - 2].text = "▎"))
+                                ->
+                                { normal with
+                                    Foreground = if muted then palette.Muted else alertColor palette kind }
+                            | _ when
                                 row.kind = Reasoning
                                 && cell.token = Plain
                                 && cell.link = ""
                                 && cell.sourceStart >= 0
-                            then
+                                ->
                                 { normal with
                                     Foreground = palette.Muted }
-                            elif row.kind = Message && row.style = DetailHeader && cell.sourceStart < 0 then
+                            | DetailHeader when row.kind = Message && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground = palette.SecondaryAccent }
-                            elif row.kind = Compacted && row.style = DetailHeader && cell.sourceStart < 0 then
+                            | DetailHeader when row.kind = Compacted && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground =
                                         if cell.text = "✦" || cell.text = "*" then
                                             palette.Accent
                                         else
                                             palette.Hairline }
-                            elif row.kind = UserMessage && cell.sourceStart < 0 then
+                            | _ when row.kind = UserMessage && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground =
                                         if isRewindGhosted then
                                             palette.Muted
                                         else
                                             palette.SecondaryAccent }
-                            elif row.style = Quote && cell.sourceStart < 0 && x < 6 then
+                            | Quote when cell.sourceStart < 0 && x < 6 ->
                                 { normal with
                                     Foreground = palette.Accent }
-                            elif secondary && row.style = DetailHeader && cell.sourceStart < 0 && x < 3 then
+                            | DetailHeader when secondary && cell.sourceStart < 0 && x < 3 ->
                                 { normal with
                                     Foreground =
                                         if failed then palette.Error
                                         elif policy.needsAttention then palette.Attention
                                         elif policy.active then palette.Accent
                                         else palette.Hairline }
-                            elif secondary && cell.sourceStart < 0 then
+                            | _ when secondary && cell.sourceStart < 0 ->
                                 { normal with
                                     Foreground = palette.Hairline }
-                            else
-                                normal
+                            | _ -> normal
 
                         if
                             match statusRange with

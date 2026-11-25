@@ -4,7 +4,6 @@ open System
 open System.Collections.Generic
 open System.Globalization
 open Galatea.Terminal
-open Markdig
 open Markdig.Syntax
 
 type private SelectedSpan =
@@ -100,6 +99,7 @@ module private TranscriptSnapshot =
         | true, struct (first, count) ->
             let mutable found = None
             let mutable header = None
+            let mutable tableGap = None
             let mutable index = first
 
             while index < first + count && found.IsNone do
@@ -116,17 +116,45 @@ module private TranscriptSnapshot =
                             cell.sourceStart <= source.offset && source.offset <= cell.sourceEnd))
                     ->
                     found <- Some index
-                | TranscriptPosition.Text source when
-                    row.sourceStart >= 0
-                    && row.sourceStart <= source.offset
-                    && row.sourceEnd >= source.offset
-                    ->
-                    found <- Some index
+                | TranscriptPosition.Text source when row.sourceStart >= 0 ->
+                    let offset = source.offset
+                    let contains = row.sourceStart <= offset && offset <= row.sourceEnd
+
+                    match row.TableSubRow with
+                    | None when contains ->
+                        let continuesAtOffset =
+                            offset = row.sourceEnd
+                            && row.sourceStart < offset
+                            && not row.hardBreakAfter
+                            && index + 1 < first + count
+                            && snapshot.rows[index + 1].sourceStart <= offset
+                            && offset <= snapshot.rows[index + 1].sourceEnd
+
+                        if not continuesAtOffset then
+                            found <- Some index
+                    | Some _ when
+                        (row.sourceStart = offset && row.sourceEnd = offset)
+                        || (row.cells
+                            |> Array.exists (fun cell ->
+                                cell.sourceStart >= 0 && cell.sourceStart <= offset && offset <= cell.sourceEnd))
+                        ->
+                        found <- Some index
+                    | Some _ when contains ->
+                        let span = row.sourceEnd - row.sourceStart
+
+                        if
+                            tableGap
+                            |> Option.forall (fun gap ->
+                                let enclosing = snapshot.rows[gap]
+                                span < enclosing.sourceEnd - enclosing.sourceStart)
+                        then
+                            tableGap <- Some index
+                    | _ -> ()
                 | _ -> ()
 
                 index <- index + 1
 
-            found |> Option.orElse header
+            found |> Option.orElse tableGap |> Option.orElse header
 
     let private latestTop rows height = max 0 (Array.length rows - height)
 
@@ -1036,6 +1064,26 @@ module private TranscriptSnapshot =
                         then
                             candidate <- row.AdjacentSource(offset, direction)
 
+                            match candidate, row.TableSubRow with
+                            | Some first, Some part ->
+                                let mutable nearest = first
+                                let mutable sibling = index + step
+
+                                let belongs (part: TableSubRow) (row: TranscriptRow) =
+                                    row.TableSubRow
+                                    |> Option.exists (fun sibling -> sibling.physicalEnd = part.physicalEnd)
+
+                                while sibling >= 0 && sibling < content.Count && belongs part content[sibling] do
+                                    match content[sibling].AdjacentSource(offset, direction) with
+                                    | Some next when (if direction > 0 then next < nearest else next > nearest) ->
+                                        nearest <- next
+                                    | _ -> ()
+
+                                    sibling <- sibling + step
+
+                                candidate <- Some nearest
+                            | _ -> ()
+
                     index <- index + step
 
                 match candidate with
@@ -1061,21 +1109,36 @@ module private TranscriptSnapshot =
     let moveCursor delta extend snapshot =
         let snapshot = relayout snapshot
 
-        if snapshot.rows.Length = 0 then
+        let rows = snapshot.rows
+        let step = sign delta
+
+        if rows.Length = 0 || step = 0 then
             snapshot
         else
-            let current =
-                snapshot.cursor
-                |> Option.defaultValue (rowPosition snapshot.rows[min snapshot.top (snapshot.rows.Length - 1)])
+            let viewportRow = min snapshot.top (rows.Length - 1)
+            let current = snapshot.cursor |> Option.defaultValue (rowPosition rows[viewportRow])
+            let row = findRow snapshot current |> Option.defaultValue viewportRow
+            let mutable next = min (rows.Length - 1) (max 0 (row + delta))
+            let mutable destination = None
 
-            let row = findRow snapshot current |> Option.defaultValue 0
-            let next = min (snapshot.rows.Length - 1) (max 0 (row + delta))
-            let position = rowPosition snapshot.rows[next]
+            while next >= 0 && next < rows.Length && destination.IsNone do
+                let candidate = rows[next]
 
-            snapshot
-            |> moveSelection extend current position
-            |> keepCursorInHorizontalView
-            |> scrollRowIntoView next
+                if next <> row && (candidate.sourceStart >= 0 || candidate.FirstSource.IsSome) then
+                    let position = rowPosition candidate
+
+                    if findRow snapshot position = Some next then
+                        destination <- Some(position, next)
+
+                next <- next + step
+
+            match destination with
+            | Some(position, target) ->
+                snapshot
+                |> moveSelection extend current position
+                |> keepCursorInHorizontalView
+                |> scrollRowIntoView target
+            | None -> snapshot
 
     let selectedText snapshot =
         selectedSpans snapshot
@@ -1083,20 +1146,64 @@ module private TranscriptSnapshot =
             if span.region = TranscriptRegion.Summary then
                 span.displayCopy |> Option.defaultValue ""
             else
-                entryRows snapshot entry.id
-                |> Seq.filter (fun row ->
-                    row.sourceStart >= 0
-                    && row.sourceEnd >= span.start
-                    && row.sourceStart <= span.finish)
-                |> Seq.map (fun row ->
-                    let content = row.CopyText(span.start, span.finish)
+                let rows = entryRows snapshot entry.id
+                let result = System.Text.StringBuilder()
+                let mutable index = 0
 
-                    content
-                    + (if row.hardBreakAfter && row.sourceEnd < span.finish then
-                           "\n"
-                       else
-                           ""))
-                |> String.concat "")
+                let appendBreak hardBreak finish =
+                    if hardBreak && span.start <= finish && finish < span.finish then
+                        result.Append('\n') |> ignore
+
+                while index < rows.Count do
+                    let row = rows[index]
+                    index <- index + 1
+
+                    match row.TableSubRow with
+                    | Some part ->
+                        // Visual sub-rows interleave columns. Copy the cells and their breaks in source order.
+                        let copies = ResizeArray<int * string>()
+
+                        let collect (row: TranscriptRow) (part: TableSubRow) =
+                            for cell in row.cells do
+                                if
+                                    cell.copyText <> ""
+                                    && cell.sourceStart < span.finish
+                                    && cell.sourceEnd > span.start
+                                then
+                                    copies.Add(cell.sourceStart, cell.copyText)
+
+                            for start, finish in part.breaks do
+                                if span.start <= start && finish <= span.finish then
+                                    copies.Add(start, "\n")
+
+                        collect row part
+                        let mutable hardBreak = row.hardBreakAfter
+                        let mutable samePhysicalRow = true
+
+                        while index < rows.Count && samePhysicalRow do
+                            let continuation = rows[index]
+
+                            match continuation.TableSubRow with
+                            | Some next when next.physicalEnd = part.physicalEnd ->
+                                collect continuation next
+                                hardBreak <- continuation.hardBreakAfter
+                                index <- index + 1
+                            | _ -> samePhysicalRow <- false
+
+                        for _, copy in copies |> Seq.sortBy fst do
+                            result.Append(copy) |> ignore
+
+                        appendBreak hardBreak part.physicalEnd
+                    | None when
+                        row.sourceStart >= 0
+                        && row.sourceEnd >= span.start
+                        && row.sourceStart <= span.finish
+                        ->
+                        result.Append(row.CopyText(span.start, span.finish)) |> ignore
+                        appendBreak row.hardBreakAfter row.sourceEnd
+                    | None -> ()
+
+                result.ToString())
         |> List.filter ((<>) "")
         |> String.concat "\n\n"
 
@@ -1192,8 +1299,9 @@ type TranscriptState private (snapshot: TranscriptSnapshot, pendingEntries: Lazy
         match current.cursor with
         | Some(TranscriptPosition.Text position) ->
             TranscriptSnapshot.findEntry current position.entryId
+            |> Option.filter (fun entry -> entry.kind <> UserMessage && entry.kind <> Shell)
             |> Option.bind (fun entry ->
-                let parsed = Markdown.Parse(entry.text, TranscriptMarkdown.pipeline)
+                let parsed = TranscriptMarkdown.parse entry.text
 
                 let rec find (block: Block) =
                     match block with

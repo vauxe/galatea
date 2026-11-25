@@ -1139,7 +1139,7 @@ let tests =
                     let mutable view =
                         state 30 10 [ entry "a" "**bold** [site](https://example.org) $x^2$" ]
 
-                    Expect.equal view.Rows[0].text "bold site $x^2$" "rendered prose keeps literal formula"
+                    Expect.equal view.Rows[0].text "bold site x²" "completed inline math renders as Unicode"
 
                     let unfinished =
                         state
@@ -1544,6 +1544,649 @@ let tests =
                         view.SelectedText
                         "Name\tValue\nA\tlonger"
                         "visual padding and borders do not enter copy"
+                testCase "thematic rules resize and stay out of selections"
+                <| fun () ->
+                    let source = "---\n***\n___"
+
+                    let reply =
+                        { entry "rules" source with
+                            kind = AssistantMessage }
+
+                    let view = state 100 8 [ reply ]
+
+                    for width, measure in [ 100, 74; 12, 10; 1, 1 ] do
+                        let resized = view.Layout(width, 8)
+                        Expect.equal resized.Rows.Length 3 "each thematic break gets a row"
+
+                        for row in resized.Rows do
+                            Expect.equal row.style Rule "thematic break"
+                            Expect.equal (row.text.TrimStart()) (String.replicate measure "─") "prose measure"
+
+                            Expect.equal
+                                (row.sourceStart, row.sourceEnd, row.hardBreakAfter)
+                                (-1, -1, false)
+                                "presentation"
+
+                            Expect.isTrue (row.cells |> Array.forall (fun cell -> cell.copyText = "")) "no copied cells"
+
+                        Expect.isNone (resized.HitTest(0, 0)) "no selectable source"
+
+                    let selected = select view (position "rules" 0) (position "rules" source.Length)
+                    Expect.equal selected.SelectedText "" "rules contribute no copied lines"
+
+                    let message = state 100 8 [ entry "rules" source ]
+                    Expect.equal message.Rows[0].DisplayWidth 100 "ordinary messages use the full available measure"
+
+                    for kind in [ UserMessage; Shell ] do
+                        let literal = state 100 8 [ { reply with kind = kind } ]
+                        let selected = select literal (position "rules" 0) (position "rules" source.Length)
+                        Expect.equal selected.SelectedText source "literal entry"
+                        Expect.isTrue (literal.Rows |> Array.forall (fun row -> row.style = Prose)) "Markdown bypass"
+
+                        let fence = "```math\nx^2\n```"
+                        let literalFence = state 100 8 [ { reply with kind = kind; text = fence } ]
+                        let atBody = literalFence.SetCursor(TranscriptPosition.Text(position "rules" 8))
+                        Expect.isNone atBody.CodeBlockAtCursor "code-copy detection also bypasses literal entries"
+                testCase "task markers display one checkbox with the original source span"
+                <| fun () ->
+                    let source = "- [ ] first\n- [x] second\n- [X] third"
+                    let view = state 80 8 [ entry "tasks" source ]
+
+                    Expect.equal
+                        (view.Rows |> Array.map _.text)
+                        [| "- ☐ first"; "- ☑ second"; "- ☑ third" |]
+                        "checkboxes"
+
+                    for row, (glyph, marker, style) in
+                        Seq.zip
+                            view.Rows
+                            [ "☐", "[ ]", InlineStyle.TaskUnchecked
+                              "☑", "[x]", InlineStyle.TaskChecked
+                              "☑", "[X]", InlineStyle.TaskChecked ] do
+                        let cell = row.cells[2]
+                        let start = source.IndexOf(marker, System.StringComparison.Ordinal)
+                        Expect.equal (cell.text, cell.emphasis, cell.width) (glyph, style, 1) marker
+                        Expect.equal (cell.copyText, cell.sourceStart, cell.sourceEnd) (marker, start, start + 3) marker
+
+                    let selected = select view (position "tasks" 0) (position "tasks" source.Length)
+                    Expect.equal selected.SelectedText source "copy uses the exact original checkbox markers"
+                testCase "direct GFM alerts have typed headers, wrapped rails, and source-based copy"
+                <| fun () ->
+                    for kind, marker, label in
+                        [ AlertKind.Note, "[!nOtE]", "◈ Note"
+                          AlertKind.Tip, "[!TIP]", "✦ Tip"
+                          AlertKind.Important, "[!IMPORTANT]", "◆ Important"
+                          AlertKind.Warning, "[!WARNING]", "▲ Warning"
+                          AlertKind.Caution, "[!CAUTION]", "! Caution" ] do
+                        let source = "  >  " + marker + " \t\n  > ordinary body words"
+                        let full = state 80 8 [ entry "alert" source ]
+                        let header, body = full.Rows[0], full.Rows[1]
+                        Expect.equal (header.style, header.text) (AlertHeader kind, "▎ " + label) marker
+                        Expect.equal (body.style, body.text) (AlertBody kind, "▎ ordinary body words") marker
+
+                        let markerCells = header.cells |> Array.skip 2
+                        Expect.equal (Galatea.Terminal.TextWidth.measure markerCells[0].text) 1 marker
+                        Expect.equal markerCells[0].copyText marker "the first glyph carries the entire marker"
+                        Expect.isTrue (markerCells[1..] |> Array.forall (fun cell -> cell.copyText = "")) marker
+
+                        Expect.isTrue
+                            (markerCells
+                             |> Array.forall (fun cell -> cell.sourceStart = 5 && cell.sourceEnd = 5 + marker.Length))
+                            "all header glyphs point to the marker"
+
+                        let narrow = full.Layout(8, 12)
+
+                        Expect.isTrue
+                            (narrow.Rows |> Array.forall (fun row -> row.text.StartsWith("▎ ")))
+                            "wrapped rails"
+
+                        let selected = select narrow (position "alert" 0) (position "alert" source.Length)
+
+                        Expect.equal
+                            selected.SelectedText
+                            (marker + "\nordinary body words")
+                            "quote markers stay out of copy"
+
+                    for source in [ "> [!NOTE] inline text"; "> > [!NOTE]"; "> [!UNKNOWN]"; "> [!NOTE] [!TIP]" ] do
+                        let row = (state 80 4 [ entry "quote" source ]).Rows[0]
+                        Expect.equal row.style Quote source
+                        Expect.stringContains row.text "[!" "the marker stays literal"
+
+                    for source, firstStyle in [ "> [!NOTE]\n> ---\n> body", Heading; ">     [!NOTE]\n> body", Code ] do
+                        let rows = (state 80 4 [ entry "quote" source ]).Rows
+                        Expect.equal (rows |> Array.map _.style) [| firstStyle; Quote |] source
+                testCase "table break tags stack cells at measured columns and preserve continuation hits"
+                <| fun () ->
+                    let source =
+                        "| **H** <br> $x_2$ | R |\n| --- | --- |\n| `<br>` | one<br/>**界界**<BR\t />z |\n| <b>Y</b> | two |"
+
+                    let view = state 80 10 [ entry "table" source ]
+                    let rows = view.Rows
+
+                    Expect.equal
+                        (rows |> Array.map _.style)
+                        [| TableHeader; TableHeader; TableDivider; Table; Table; Table; Table |]
+                        "each sub-row inherits table style"
+
+                    Expect.equal
+                        (rows |> Array.map _.text)
+                        [| "H        │ R   "
+                           "x₂       │     "
+                           "─────────┼─────"
+                           "<br>     │ one "
+                           "         │ 界界"
+                           "         │ z   "
+                           "<b>Y</b> │ two " |]
+                        "the widest rendered part determines a shared column measure"
+
+                    let right = rows[0].text.IndexOf('│') + 2
+                    let hit = view.HitTest(right, 4)
+                    let offset = source.IndexOf("界界", System.StringComparison.Ordinal)
+
+                    Expect.equal
+                        hit
+                        (Some(TranscriptPosition.Text(position "table" offset)))
+                        "continuation cell starts at exact source"
+
+                    let drag =
+                        view.BeginSelectionAt(hit.Value).ExtendSelectionAt(view.HitTestAfter(right + 2, 4).Value)
+
+                    Expect.equal drag.SelectedText "界界" "drag across wide glyphs selects just the continuation"
+
+                    let math =
+                        rows[1].cells
+                        |> Array.filter (fun cell -> cell.emphasis.HasFlag InlineStyle.Math)
+
+                    Expect.equal (math |> Array.map _.text) [| "x"; "₂" |] "math appears inside a split header"
+
+                    Expect.isTrue
+                        (rows[4].cells
+                         |> Array.exists (fun cell -> cell.emphasis.HasFlag InlineStyle.Strong))
+                        "continuation keeps Markdown"
+
+                    let firstSeparator = rows[0].cells |> Array.find (fun cell -> cell.text = "│")
+                    let nextSeparator = rows[1].cells |> Array.find (fun cell -> cell.text = "│")
+                    Expect.equal firstSeparator.copyText "\t" "one source separator per physical row"
+
+                    Expect.equal
+                        (nextSeparator.sourceStart, nextSeparator.sourceEnd, nextSeparator.copyText)
+                        (-1, -1, "")
+                        "continuation separator is decoration"
+
+                    let selected = select view (position "table" 0) (position "table" source.Length)
+
+                    Expect.equal
+                        selected.SelectedText
+                        "H\n$x_2$\tR\n<br>\tone\n界界\nz\n<b>Y</b>\ttwo"
+                        "tabs separate source columns and line breaks stay inside cells"
+
+                    let prose =
+                        (state 80 4 [ entry "html" "<details>text</details><br><img src='x'>" ]).Rows[0]
+
+                    Expect.equal
+                        prose.text
+                        "<details>text</details><br><img src='x'>"
+                        "HTML stays literal outside tables"
+                testCase "table navigation and copy follow interleaved source columns"
+                <| fun () ->
+                    let source = "| A | B |\n| --- | --- |\n| C<br><br>D | E<br>F |"
+                    let view = state 80 10 [ entry "table" source ]
+                    let start = position "table" (source.IndexOf('C'))
+                    let finish = position "table" (source.IndexOf('D'))
+
+                    let next = view.SetCursor(TranscriptPosition.Text start).MoveHorizontal(1, false)
+
+                    Expect.equal
+                        next.Cursor
+                        (Some(TranscriptPosition.Text finish))
+                        "right reaches the next part of the same cell"
+
+                    let previous = next.MoveHorizontal(-1, false)
+                    Expect.equal previous.Cursor (Some(TranscriptPosition.Text start)) "left reaches the previous part"
+
+                    let selected = select view start (position "table" source.Length)
+
+                    Expect.equal
+                        selected.SelectedText
+                        "C\n\nD\tE\nF"
+                        "whole row copies both columns and the empty sub-line once"
+                testCase "vertical navigation skips rules and table dividers and reaches every split table row"
+                <| fun () ->
+                    let verify id (view: TranscriptState) (offsets: int list) =
+                        for delta, offsets in [ 1, offsets; -1, List.rev offsets ] do
+                            let at offset =
+                                TranscriptPosition.Text(position id offset)
+
+                            let mutable reader = view.SetCursor(at offsets.Head)
+
+                            for offset in offsets.Tail do
+                                reader <- reader.MoveCursor(delta, false)
+                                Expect.equal reader.Cursor (Some(at offset)) $"row at {offset}, moving {delta}"
+
+                    let rule = "Before\n\n---\n\nAfter"
+                    verify "rule" (state 80 8 [ entry "rule" rule ]) [ 0; 7; 12; 13 ]
+
+                    let table = "| A | B |\n| --- | --- |\n| C<br><br>D | E |\n| X | Y |"
+                    let view = state 80 10 [ entry "table" table ]
+                    let d = table.IndexOf('D')
+                    let x = table.IndexOf('X')
+                    verify "table" view [ table.IndexOf('A'); table.IndexOf('C'); d - "<br>".Length; d; x ]
+
+                    let fromCellEnd = view.SetCursor(TranscriptPosition.Text(position "table" (d + 1)))
+
+                    Expect.equal
+                        (fromCellEnd.MoveCursor(1, false)).Cursor
+                        (Some(TranscriptPosition.Text(position "table" x)))
+                        "down from the end of D starts below D"
+
+                    Expect.equal
+                        (fromCellEnd.MoveCursor(-1, false)).Cursor
+                        (Some(TranscriptPosition.Text(position "table" (d - "<br>".Length))))
+                        "up from the end of D reaches the empty cell"
+                testCase "vertical navigation passes wrapped replacements in both directions"
+                <| fun () ->
+                    for width, source in
+                        [ 20, "Here is $a_1 + a_2 + a_3 + a_4 + a_5$\nAfter"
+                          8, "> [!IMPORTANT]\nAfter\n\nTail" ] do
+                        let id = "wrapped"
+                        let view = (state width 1 [ entry id source ]).MoveToStart()
+                        let first = view.Cursor
+                        let afterOffset = source.IndexOf("After", System.StringComparison.Ordinal)
+                        let afterCursor = Some(TranscriptPosition.Text(position id afterOffset))
+                        let down = view.MoveCursor(1, false)
+                        Expect.equal down.Cursor afterCursor source
+                        let up = down.MoveCursor(-1, false)
+                        Expect.equal up.Cursor first source
+                        Expect.equal (up.MoveCursor(1, false)).Cursor afterCursor "down can be repeated"
+
+                    let source = "Here is $a_1 + a_2 + a_3 + a_4 + a_5$ done\nAfter"
+                    let view = (state 20 1 [ entry "math" source ]).MoveToStart()
+
+                    let after =
+                        TranscriptPosition.Text(
+                            position "math" (source.IndexOf("After", System.StringComparison.Ordinal))
+                        )
+
+                    let walk delta start =
+                        [ 1 .. view.Rows.Length ]
+                        |> List.fold (fun (reader: TranscriptState) _ -> reader.MoveCursor(delta, false)) start
+
+                    let last = walk 1 view
+                    Expect.equal last.Cursor (Some after) "trailing prose after wrapped math stays navigable"
+                    Expect.equal (walk -1 last).Cursor view.Cursor "up returns to the start"
+
+                    let prose = (state 5 1 [ entry "prose" "firstsecond" ]).MoveToStart()
+                    let second = prose.MoveCursor(1, false)
+
+                    Expect.equal
+                        second.Cursor
+                        (Some(TranscriptPosition.Text(position "prose" 5)))
+                        "ordinary wraps keep their boundary"
+
+                    Expect.equal (second.MoveCursor(-1, false)).Cursor prose.Cursor "ordinary wraps remain reversible"
+                testCase "all supported math delimiters render Unicode with raw source copy"
+                <| fun () ->
+                    let inlineSource = """$a_1$ and $b_2$ and \(\alpha\)"""
+                    let inlineView = state 80 8 [ entry "inline" inlineSource ]
+
+                    Expect.equal
+                        inlineView.Rows[0].text
+                        "a₁ and b₂ and α"
+                        "math remains separate from intervening prose"
+
+                    Expect.isTrue
+                        (inlineView.Rows[0].cells
+                         |> Array.forall (fun cell -> not (cell.emphasis.HasFlag InlineStyle.Emphasis)))
+                        "Markdown underscores cannot italicize intervening prose"
+
+                    let a, subscript = inlineView.Rows[0].cells[0], inlineView.Rows[0].cells[1]
+
+                    Expect.equal
+                        (a.sourceStart, subscript.sourceStart, a.sourceEnd, subscript.sourceEnd)
+                        (0, 0, 5, 5)
+                        "inline cell span"
+
+                    Expect.equal (a.copyText, subscript.copyText) ("$a_1$", "") "one raw copy per span"
+
+                    let selected =
+                        select inlineView (position "inline" 0) (position "inline" inlineSource.Length)
+
+                    Expect.equal selected.SelectedText inlineSource "the exact inline delimiters survive copy"
+
+                    for source, display, copy in
+                        [ "$$ E = mc^2 $$", "E = mc²", " E = mc^2 "
+                          "\\[ a_2 \\]", "a₂", " a_2 "
+                          "$$\n\\frac{1}{2}\n$$", "1/2", "\\frac{1}{2}\n"
+                          "\\[\n\\sqrt[3]{x}\n\\]", "³√(x)", "\\sqrt[3]{x}\n"
+                          "  ``` MaTh  \n  \\mathbb{R}\n  ```", "ℝ", "  \\mathbb{R}\n" ] do
+                        let view = state 80 8 [ entry "block" source ]
+                        let row = view.Rows |> Array.exactlyOne
+
+                        Expect.equal
+                            (row.style, row.text, row.horizontal)
+                            (TranscriptStyle.Math, "  " + display, true)
+                            source
+
+                        let selected = select view (position "block" 0) (position "block" source.Length)
+                        Expect.equal selected.SelectedText copy source
+
+                        let body = row.cells[2..]
+
+                        Expect.isTrue
+                            (body
+                             |> Array.forall (fun cell ->
+                                 cell.sourceStart = row.sourceStart && cell.sourceEnd = row.sourceEnd))
+                            "whole raw body range"
+
+                        Expect.isTrue
+                            (body[1..] |> Array.forall (fun cell -> cell.copyText = ""))
+                            "no repeated raw body"
+
+                        Expect.equal ((view.Layout(2, 8)).Rows[0].text) display "indentation yields to narrow widths"
+
+                    let isolated =
+                        state 80 8 [ entry "block" "$$\n**x** [link](/path) _a\n```\n$$\nafter" ]
+
+                    Expect.equal
+                        (isolated.Rows |> Array.map _.text)
+                        [| "  **x** [link](/path) ₐ"; "  ```"; "after" |]
+                        "block math owns its literal body and then resumes Markdown"
+
+                    let carriageReturns = state 80 8 [ entry "block" "before\r$$ x^2 $$\rafter" ]
+
+                    Expect.equal
+                        (carriageReturns.Rows |> Array.map _.text)
+                        [| "before"; "  x²"; "after" |]
+                        "physical lines agree with Markdig on carriage returns"
+                testCase "math guards keep currency, escapes, code, and link destinations literal"
+                <| fun () ->
+                    for source in
+                        [ "$10 to $20"
+                          "$10-$20"
+                          "cost is $5 and $10"
+                          "$HOME"
+                          "$HOME and $PATH"
+                          "\\$5"
+                          "`$x$`"
+                          "$ x$"
+                          "$x $"
+                          "$x$2"
+                          "\\\\(x\\)"
+                          "\\(\\)"
+                          "$x\nx$"
+                          "    $x$"
+                          "    $$ x $$"
+                          "```latex\n$x$\n```"
+                          "```math extra\n$x$\n```"
+                          "~~~math\n$x$\n~~~"
+                          "> ```text\n> $x$"
+                          "`code\n$$\nmore`"
+                          "`code\n\\[ x \\]\nmore`"
+                          "[name](\n$$\n)"
+                          "[link](https://example.org/$q$) <https://example.org/$q$> https://example.org/$q$"
+                          "[link](\\(alpha\\))" ] do
+                        let view = state 100 8 [ entry "guard" source ]
+
+                        Expect.isTrue
+                            (view.Rows
+                             |> Array.forall (fun row ->
+                                 row.style <> TranscriptStyle.Math
+                                 && (row.cells
+                                     |> Array.forall (fun cell -> not (cell.emphasis.HasFlag InlineStyle.Math)))))
+                            source
+
+                    let ordinary = (state 80 8 [ entry "code" "```latex\n$x$\n```" ]).Rows
+                    Expect.equal (ordinary |> Array.map _.style) [| CodeHeader; Code |] "latex is ordinary code"
+
+                    let escaped = (state 80 8 [ entry "escaped" """\\$x$ + \$y$""" ]).Rows[0]
+                    Expect.equal escaped.text "\\x + $y$" "even and odd backslash runs"
+                testCase "paired dollar delimiters leave currency and shell variables intact"
+                <| fun () ->
+                    for source, display, formulas in
+                        [ "cost $5 ($x$)", "cost $5 (x)", [| "$x$" |]
+                          "$HOME ($x$)", "$HOME (x)", [| "$x$" |]
+                          "$10-$20 ($x$)", "$10-$20 (x)", [| "$x$" |]
+                          "价格$10和$x$", "价格$10和x", [| "$x$" |]
+                          "$HOME/$USER", "$HOME/$USER", [||]
+                          "$HOME:$PATH", "$HOME:$PATH", [||]
+                          "$a$+$b$", "a+b", [| "$a$"; "$b$" |]
+                          "($a$) and ($b$)", "(a) and (b)", [| "$a$"; "$b$" |]
+                          "令$x$和$y$", "令x和y", [| "$x$"; "$y$" |]
+                          "公式$x^2$的结果", "公式x²的结果", [| "$x^2$" |] ] do
+                        let row = (state 80 8 [ entry "math" source ]).Rows |> Array.exactlyOne
+                        Expect.equal row.text display source
+
+                        let actual =
+                            row.cells
+                            |> Array.filter (fun cell -> cell.emphasis.HasFlag InlineStyle.Math && cell.copyText <> "")
+                            |> Array.map _.copyText
+
+                        Expect.equal actual formulas source
+                testCase "link metadata stays outside math and table break scanning"
+                <| fun () ->
+                    for link, definition in
+                        [ """[link](/url "$x^2$ <br>")""", ""
+                          "[link][label $x^2$ <br>]", "\n\n[label $x^2$ <br>]: /url" ] do
+                        let source = "| A | B |\n| --- | --- |\n| " + link + " $z$ | E |" + definition
+
+                        let table =
+                            (state 80 8 [ entry "metadata" source ]).Rows
+                            |> Array.filter (fun row -> row.style = Table)
+                            |> Array.exactlyOne
+
+                        Expect.equal table.text "link z │ E" source
+                        Expect.equal (table.cells |> Array.find (fun cell -> cell.text = "l")).link "/url" source
+
+                    let referenceImage = "![alt][ref$1$]\n\n[ref$1$]: https://example.org"
+                    let image = (state 80 8 [ entry "metadata" referenceImage ]).Rows[0]
+                    Expect.equal image.text "![alt][ref$1$]" "reference image metadata stays literal"
+
+                    Expect.isFalse
+                        (image.cells |> Array.exists (fun cell -> cell.emphasis.HasFlag InlineStyle.Math))
+                        "reference image metadata has no math styling"
+
+                    for titleLine in [ "$$"; "\\[ x" ] do
+                        for link in [ "[link]"; "![image]"; "[]" ] do
+                            let source = link + "(/url \"title\n" + titleLine + "\nend\")\n\n**After**"
+                            let rows = (state 80 8 [ entry "metadata" source ]).Rows
+
+                            Expect.isTrue (rows |> Array.forall (fun row -> row.style = Prose)) source
+
+                            let after = Array.last rows
+                            Expect.equal after.text "After" source
+                            Expect.isTrue (after.cells[0].emphasis.HasFlag InlineStyle.Strong) source
+                testCase "display math handles trailing prose and inline closing lines while streaming"
+                <| fun () ->
+                    let rows (view: TranscriptState) =
+                        view.Rows
+                        |> Array.map (fun row ->
+                            row.style, row.sourceStart, row.sourceEnd, row.hardBreakAfter, row.horizontal, row.cells)
+
+                    let stream text =
+                        { entry "display" text with
+                            complete = false }
+
+                    for source, displays, next in
+                        [ "$$ x^2 $$ is positive.\n\n**Next**", [||], "Next"
+                          "$$ x^2 $$ is positive.\n\n$$\ny^2\n$$\n\n**After**", [| "y²" |], "After"
+                          "\\[ x^2 \\] is positive.\n\n**Next**", [||], "Next"
+                          "$$ x^2\n+ y^2 $$\n\n**Next**", [| "x²"; "+ y²" |], "Next"
+                          "\\[ x^2\n  + y^2 \\]  \n\n**Next**", [| "x²"; "+ y²" |], "Next"
+                          "$$ x $$ + y $$\n\n**Next**", [||], "Next"
+                          "$$ x \\$$ + y $$\n\n**Next**", [| "x $$ + y" |], "Next" ] do
+                        let prefix = "Prelude\n\n"
+                        let complete = prefix + source
+                        let final = state 80 12 [ entry "display" complete ]
+
+                        let formulaRows =
+                            final.Rows |> Array.filter (fun row -> row.style = TranscriptStyle.Math)
+
+                        Expect.equal (formulaRows |> Array.map (fun row -> row.text.TrimStart())) displays source
+
+                        if displays.Length = 2 then
+                            let start = complete.IndexOf('+') - (if source.StartsWith("\\[") then 2 else 0)
+                            let row = formulaRows[1]
+                            Expect.equal (row.sourceStart, row.sourceEnd) (start, complete.IndexOf("y^2") + 4) source
+
+                            Expect.equal
+                                (row.CopyText(row.sourceStart, row.sourceEnd))
+                                (complete.Substring(start, row.sourceEnd - start))
+                                source
+
+                        let following = Array.last final.Rows
+                        Expect.equal following.text next source
+                        Expect.isTrue (following.cells[0].emphasis.HasFlag InlineStyle.Strong) source
+
+                        let mutable incremental = state 27 20 [ stream prefix ]
+
+                        for length = prefix.Length + 1 to complete.Length do
+                            let current = stream (complete.Substring(0, length))
+                            incremental <- incremental.SetEntries [ current ]
+                            Expect.equal (rows incremental) (rows (state 27 20 [ current ])) current.text
+
+                        let completed = incremental.SetEntries [ entry "display" complete ]
+                        Expect.equal (rows completed) (rows (final.Layout(27, 20))) source
+                testCase "empty same-line display delimiters stay ordinary text"
+                <| fun () ->
+                    for source, display in [ "\\[\\]", "[]"; "$$$$", "$$$$"; "\\[  \\]", "[  ]" ] do
+                        let row = (state 80 4 [ entry "empty" source ]).Rows |> Array.exactlyOne
+                        Expect.equal (row.style, row.text) (Prose, display) source
+                testCase "the math converter handles structural macros and bounded malformed input"
+                <| fun () ->
+                    for source, expected in
+                        [ """\frac{a+b}{\sqrt{x_i}}""", "(a+b)/(√xᵢ)"
+                          """\dfrac{\alpha}{\beta} + \tfrac{1}{2}""", "α/β + 1/2"
+                          """\sqrt[3]{x+y} + \sqrt[q]{x}""", "³√(x+y) + root(q, x)"
+                          """x^{2n}_i + y^{a+b}_{qz} + z_q""", "x²ⁿᵢ + yᵃ⁺ᵇ_(qz) + z_q"
+                          """\mathbb{R}\times\mathbb{N}\subseteq\mathbb{Z}\cup\mathbb{Q}\to\mathbb{C}""", "ℝ×ℕ⊆ℤ∪ℚ→ℂ"
+                          """\Gamma+\varepsilon+\varphi+\vartheta+\varrho+\varsigma+\varpi""", "Γ+ε+φ+ϑ+ϱ+ς+ϖ"
+                          """\left.\sin(x)\,\mathrm{d}x\right|\quad\text{a  b}\!\unknownCmd""",
+                          "sin(x) dx| a  b\\unknownCmd"
+                          """\forall x \exists y: x \leq y \land x \neq \infty""", "∀ x ∃ y: x ≤ y ∧ x ≠ ∞"
+                          """\operatorname{rank}\langle x \rangle\pmod{m}""", "rank⟨ x ⟩(mod m)"
+                          """x^\iota + x^\epsilon + x^\phi + x_\phi""", "xᶥ + xᵋ + xᵠ + xᵩ"
+                          """x^\varepsilon + x^\varphi + x_\varphi""", "xᵋ + xᵠ + xᵩ"
+                          """x \bmod m + \pmod""", "x mod m + mod"
+                          """\unknownCmd{a_{b}}\frac{""", "\\unknownCmd{a_{b}}\\frac{" ] do
+                        Expect.equal (TranscriptMath.render source) expected source
+
+                    let unclosedPmod =
+                        (state 80 4 [ entry "math" """$\pmod{m$""" ]).Rows |> Array.exactlyOne
+
+                    Expect.equal unclosedPmod.text """\pmod{m""" "unclosed pmod retains its argument"
+
+                    let escapedEmoji = """$\😀{\frac{1}{2}}$"""
+
+                    let escapedRow =
+                        (state 80 4 [ entry "emoji" escapedEmoji ]).Rows |> Array.exactlyOne
+
+                    Expect.equal escapedRow.text """\😀{\frac{1}{2}}""" "unknown commands retain whole graphemes"
+
+                    Expect.equal
+                        (escapedRow.CopyText(0, escapedEmoji.Length))
+                        escapedEmoji
+                        "raw math includes the emoji"
+
+                    let deep = String.replicate 20000 "{" + "x" + String.replicate 20000 "}"
+
+                    Expect.stringContains
+                        (TranscriptMath.render deep)
+                        (String.replicate 10000 "{")
+                        "deep groups fall back literally"
+
+                    let broken = String.replicate 20000 "\\frac{"
+
+                    Expect.equal
+                        (TranscriptMath.render broken)
+                        broken
+                        "unclosed nested arguments retain the full source"
+
+                    let zero = "$\u200B$ and $\\!$"
+                    let view = state 80 4 [ entry "zero" zero ]
+
+                    let cells =
+                        view.Rows[0].cells
+                        |> Array.filter (fun cell -> cell.emphasis.HasFlag InlineStyle.Math)
+
+                    Expect.equal
+                        (cells |> Array.map _.text)
+                        [| " "; " " |]
+                        "zero-width results get a visible-width cell"
+
+                    for cell in view.Rows[0].cells do
+                        Expect.equal
+                            cell.width
+                            (max 1 (Galatea.Terminal.TextWidth.measure cell.text))
+                            "CellBuffer width invariant"
+                testCase "streaming all five Markdown features matches fresh rows and leaves unfinished math mutable"
+                <| fun () ->
+                    let before =
+                        "Start\n\n---\n\n- [ ] task\n- [X] done\n\n> [!TIP]\n> body $a_1$ and $b_2$\n\n"
+                        + "| **Name**<br> $x_2$ | Value |\n| --- | --- |\n| `<br>` | A<BR/>B |"
+                        + "\n\nClosed \\([0,1]\\).\n\n\\[\n\\sqrt[3]{x}\n\\]\n\n"
+
+                    let stream text =
+                        { entry "stream" text with
+                            kind = AssistantMessage
+                            complete = false }
+
+                    let snapshot (view: TranscriptState) =
+                        view.Rows
+                        |> Array.map (fun row ->
+                            row.style, row.sourceStart, row.sourceEnd, row.hardBreakAfter, row.horizontal, row.cells)
+
+                    let allLines (prepared: PreparedTranscriptLines) =
+                        List.rev (prepared.tail :: prepared.finalized) |> Array.concat
+
+                    for opener, closer in [ "$$", "$$"; "\\[", "\\]"; "```math", "```" ] do
+                        let unfinished = before + opener + "\n\\frac{a}{b}\n\n**still raw**"
+                        let source = unfinished + "\n" + closer + "\n\nTail\n\nNext\n"
+                        let openEntry = stream unfinished
+                        let openPrepared = TranscriptMarkdown.prepareEntry None openEntry
+
+                        Expect.equal
+                            openPrepared.prefixEnd
+                            before.Length
+                            "safe task, alert, table, and math blocks can be cached"
+
+                        let openRows = (state 27 40 [ openEntry ]).Rows
+
+                        Expect.equal
+                            (openRows[openRows.Length - 1].text.TrimStart())
+                            "**still raw**"
+                            "unfinished math is readable"
+
+                        for chunk in [ 1; 7 ] do
+                            let mutable view = state 27 40 [ stream "" ]
+                            let mutable cached = None
+                            let mutable length = 0
+
+                            while length < source.Length do
+                                length <- min source.Length (length + chunk)
+                                let text = source.Substring(0, length)
+                                let current = stream text
+                                let prepared = TranscriptMarkdown.prepareEntry cached current
+                                let fresh = TranscriptMarkdown.prepareEntry None current
+                                Expect.equal (allLines prepared) (allLines fresh) ("prepared rows for " + text)
+
+                                if length >= before.Length && length <= unfinished.Length then
+                                    Expect.isTrue (prepared.prefixEnd <= before.Length) "open math cannot be finalized"
+
+                                cached <- Some(current, prepared)
+                                view <- view.SetEntries [ current ]
+
+                                Expect.equal
+                                    (snapshot view)
+                                    (snapshot (state 27 40 [ current ]))
+                                    ("laid-out rows for " + text)
+
+                            let final = { stream source with complete = true }
+                            view <- view.SetEntries [ final ]
+
+                            Expect.equal
+                                (snapshot view)
+                                (snapshot (state 27 40 [ final ]))
+                                "completion keeps the fresh layout"
                 testCase "table AST keeps escaped and code pipes inside their cells"
                 <| fun _ ->
                     let source = "| **A** | B |\n| --- | --- |\n| x\\|y | `a|b` |"

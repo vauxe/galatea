@@ -216,7 +216,219 @@ let tests =
 
                             cached <- Some(entry, next)
 
-                        Expect.isTrue reused "completed Markdown chunks are retained" ]
+                        Expect.isTrue reused "completed Markdown chunks are retained"
+                testCase "Markdown decorations and formulas draw with semantic terminal palette roles"
+                <| fun () ->
+                    let palette = TerminalTheme.createForBackground None
+
+                    let item id kind text =
+                        { id = id
+                          kind = kind
+                          summary = TranscriptSummary.plain ""
+                          text = text
+                          state = ItemState.Complete
+                          complete = true
+                          expanded = true }
+
+                    let alerts =
+                        [ AlertKind.Note, "NOTE", palette.Accent
+                          AlertKind.Tip, "TIP", palette.Added
+                          AlertKind.Important, "IMPORTANT", palette.SecondaryAccent
+                          AlertKind.Warning, "WARNING", palette.Attention
+                          AlertKind.Caution, "CAUTION", palette.Error ]
+
+                    let assistant =
+                        item "assistant" AssistantMessage "---\n\n- [ ] open\n- [x] done\n\nInline $x_2$\n\n$$ y_3 $$"
+
+                    let reasoning =
+                        item "reasoning" Reasoning "Inline $x_2$\n\n$$ y_3 $$\n\n> [!WARNING]\n> Body [link](/url)"
+
+                    let tool = item "tool" Tool "> [!TIP]\n> Body"
+                    let math = item "empty-math-line" AssistantMessage "$$\nx^2\n\ny^2\n$$"
+                    let emptyOffset = "$$\nx^2\n".Length
+
+                    let entries =
+                        (alerts
+                         |> List.map (fun (_, marker, _) ->
+                             item marker AssistantMessage ("> [!" + marker + "]\n> Body")))
+                        @ [ assistant; reasoning; tool; math ]
+
+                    let bounds =
+                        { X = 0
+                          Y = 0
+                          Width = 80
+                          Height = 40 }
+
+                    let reader =
+                        TranscriptState()
+                            .SetEntries(entries)
+                            .Layout(bounds.Width, bounds.Height)
+                            .SetCursor(
+                                TranscriptPosition.Text
+                                    { entryId = math.id
+                                      offset = emptyOffset }
+                            )
+
+                    let renderBuffer palette rewind =
+                        let element =
+                            ConversationView.elementWithChrome
+                                "markdown"
+                                palette
+                                reader
+                                (fun () -> reader)
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                ignore
+                                None
+                                None
+                                (ChoreographyState.Idle, 0)
+                                rewind
+
+                        let buffer = CellBuffer(bounds.Width, bounds.Height)
+
+                        match element.Node with
+                        | Canvas spec -> spec.Draw(Painter(buffer, bounds, bounds))
+                        | _ -> failtest "Expected a conversation canvas"
+
+                        buffer
+
+                    let render palette rewind =
+                        let buffer = renderBuffer palette rewind
+
+                        fun id style matches ->
+                            reader.VisibleRows
+                            |> Array.indexed
+                            |> Array.pick (fun (y, row) ->
+                                if row.entryId = id && row.style = style then
+                                    row.VisibleCells(0, bounds.Width)
+                                    |> Seq.tryPick (fun (x, cell) -> if matches cell then Some buffer[x, y] else None)
+                                else
+                                    None)
+
+                    let displayed = render palette None
+                    let glyph text (cell: TranscriptCell) = cell.text = text
+                    let source (cell: TranscriptCell) = cell.sourceStart >= 0
+
+                    for kind, marker, color in alerts do
+                        let header = displayed marker (AlertHeader kind) source
+                        let body = displayed marker (AlertBody kind) source
+                        let headerRail = displayed marker (AlertHeader kind) (glyph "▎")
+                        let bodyRail = displayed marker (AlertBody kind) (glyph "▎")
+                        Expect.equal header.Style.Foreground color marker
+                        Expect.isTrue (header.Style.Attributes.HasFlag TextAttributes.Bold) marker
+                        Expect.equal (headerRail.Style.Foreground, bodyRail.Style.Foreground) (color, color) marker
+                        Expect.equal body.Style.Foreground palette.Foreground marker
+
+                    let foreground id style matches =
+                        (displayed id style matches).Style.Foreground
+
+                    Expect.equal (foreground "assistant" Rule (glyph "─")) palette.Hairline "rule"
+                    Expect.equal (foreground "assistant" Prose (glyph "☐")) palette.Muted "unchecked"
+                    Expect.equal (foreground "assistant" Prose (glyph "☑")) palette.Added "checked"
+                    Expect.equal (foreground "assistant" Prose (glyph "₂")) palette.TypeName "inline math"
+                    Expect.equal (foreground "assistant" TranscriptStyle.Math (glyph "₃")) palette.TypeName "block math"
+                    Expect.equal (foreground "reasoning" Prose (glyph "₂")) palette.Muted "reasoning inline math"
+
+                    Expect.equal
+                        (foreground "reasoning" TranscriptStyle.Math (glyph "₃"))
+                        palette.Muted
+                        "reasoning block math"
+
+                    Expect.equal
+                        (foreground "reasoning" (AlertBody AlertKind.Warning) source)
+                        palette.Muted
+                        "reasoning alert body"
+
+                    Expect.equal
+                        (foreground "reasoning" (AlertHeader AlertKind.Warning) source)
+                        palette.Muted
+                        "reasoning alert header"
+
+                    Expect.equal
+                        (foreground "reasoning" (AlertBody AlertKind.Warning) (fun cell -> cell.link = "/url"))
+                        palette.Link
+                        "reasoning alert links retain their link color"
+
+                    let buffer = renderBuffer palette None
+
+                    for id, style, spine, railColor in
+                        [ "reasoning", AlertHeader AlertKind.Warning, "│ ⋮ ", palette.Muted
+                          "reasoning", AlertBody AlertKind.Warning, "│ ⋮ ", palette.Muted
+                          "tool", AlertHeader AlertKind.Tip, "  └ ", palette.Added
+                          "tool", AlertBody AlertKind.Tip, "    ", palette.Added ] do
+                        let y =
+                            reader.VisibleRows
+                            |> Array.findIndex (fun row -> row.entryId = id && row.style = style)
+
+                        let prefix =
+                            [| for x = 0 to 5 do
+                                   buffer[x, y] |]
+
+                        Expect.equal (prefix |> Array.map _.Text |> String.concat "") (spine + "▎ ") id
+
+                        Expect.equal
+                            (prefix |> Array.map (fun cell -> cell.Style.Foreground))
+                            (Array.append (Array.replicate 4 palette.Hairline) (Array.replicate 2 railColor))
+                            id
+
+                    let emptyY =
+                        reader.VisibleRows
+                        |> Array.findIndex (fun row ->
+                            row.entryId = math.id
+                            && row.style = TranscriptStyle.Math
+                            && row.sourceStart = emptyOffset)
+
+                    let cursors =
+                        [ for x = 0 to bounds.Width - 1 do
+                              if buffer[x, emptyY].Style.Attributes.HasFlag TextAttributes.Reverse then
+                                  yield x ]
+
+                    Expect.equal cursors [ reader.VisibleRows[emptyY].DisplayWidth ] "an empty formula has one cursor"
+
+                    let ghosted = render palette (Some("NOTE", Set.ofList [ "assistant"; "WARNING" ]))
+
+                    Expect.equal
+                        (ghosted "assistant" Prose (glyph "₂")).Style.Foreground
+                        palette.Muted
+                        "ghosted inline math"
+
+                    Expect.equal
+                        (ghosted "assistant" TranscriptStyle.Math (glyph "₃")).Style.Foreground
+                        palette.Muted
+                        "ghosted block math"
+
+                    Expect.equal
+                        (ghosted "WARNING" (AlertBody AlertKind.Warning) source).Style.Foreground
+                        palette.Muted
+                        "ghosted alert body"
+
+                    let ghostedRail = ghosted "WARNING" (AlertHeader AlertKind.Warning) (glyph "▎")
+                    Expect.equal ghostedRail.Style.Foreground palette.Muted "ghosted alert rail"
+
+                    Expect.isTrue
+                        (ghostedRail.Style.Attributes.HasFlag TextAttributes.Dim)
+                        "ghosted rail remains dimmed"
+
+                    let fallback =
+                        render
+                            { palette with
+                                TypeName = Color.Default }
+                            None
+
+                    Expect.equal
+                        (fallback "assistant" Prose (glyph "₂")).Style.Foreground
+                        palette.Foreground
+                        "inline fallback"
+
+                    Expect.equal
+                        (fallback "assistant" TranscriptStyle.Math (glyph "₃")).Style.Foreground
+                        palette.Foreground
+                        "block fallback" ]
           testList
               "integration"
               [ testCaseTask "arranged conversation draws the committed Markdown layout with an activity tip"

@@ -63,7 +63,7 @@ Events commit strictly in order on the `UiApp` loop:
 
 `TerminalClientView` composes four layers: the optional full-terminal avatar backdrop, the top-aligned conversation transcript (or zero-state Braille oscilloscope), docked gates (`Question`, `Rewind`, `Rename`, `Close`, `Leave`) or bottom-sheet drawers replacing the composer, and the centered `Ui.scrimModal` overlay for `Ctrl+P`.
 
-- **Markdown and selections**: Markdig parses Markdown with source ranges at a 74-column prose measure with full-width code/diff/table blocks, syntax highlighting, rolling 4-line active `Reasoning`/`Tool` windows collapsing to 1-line summaries on completion, and expandable compacted seams excluded from copies. Source-based selections and scroll anchors survive appends and resizes independently of layout caches.
+- **Markdown and selections**: Markdig parses Markdown with source ranges at a 74-column prose measure. The transcript renders horizontal rules, task lists, GFM alerts, full-width highlighted code and diffs, and full-width tables with multi-line `<br>` cells. LaTeX formulas display as Unicode and copy as raw LaTeX. Active `Reasoning` and `Tool` windows show four lines and collapse to one-line summaries on completion. Expandable compacted seams stay out of copies. Source-based selections and scroll anchors survive appends and resizes independently of layout caches.
 - **Avatar scrims**: Occupied UI surfaces pass frosted scrim bounds to `CellBuffer.DimRect` (Chars/Braille) or to the graphics worker (Kitty/Sixel) so empty landing areas stay full brightness while overlaid text stays readable.
 
 ## Terminal runtime (`Galatea.Terminal`)

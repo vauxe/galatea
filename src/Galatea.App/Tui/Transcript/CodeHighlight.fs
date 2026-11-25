@@ -12,6 +12,9 @@ type InlineStyle =
     | Strike = 4
     | Code = 8
     | Link = 16
+    | Math = 32
+    | TaskUnchecked = 64
+    | TaskChecked = 128
 
 /// The lexical role of a character in a code block or diff.
 type TokenKind =

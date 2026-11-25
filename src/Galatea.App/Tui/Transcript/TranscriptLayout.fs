@@ -161,19 +161,48 @@ module internal TranscriptLayout =
                   horizontal = horizontal
                   style = style
                   lineStart = start
-                  lineEnd = finish } =
+                  lineEnd = finish
+                  tableSubRow = tableSubRow } =
                 line
 
-            if horizontal then
-                rendered.Add((row entry cells hardBreak true style start finish).WithPrefix indent)
-            else
-                let vocalMeasure =
-                    if entry.kind = AssistantMessage || entry.kind = UserMessage then
-                        min width 74
-                    else
-                        width
+            let vocalMeasure =
+                if entry.kind = AssistantMessage || entry.kind = UserMessage then
+                    min width 74
+                else
+                    width
 
-                let quotePrefix = style = Quote && vocalMeasure >= 6
+            if style = Rule then
+                let cells = decoration (String.replicate (max 1 vocalMeasure) "─")
+                rendered.Add((row entry cells false false Rule -1 -1).WithPrefix indent)
+            elif horizontal then
+                let item =
+                    TranscriptRow(
+                        entry.id,
+                        entry.kind,
+                        cells,
+                        hardBreak,
+                        true,
+                        style,
+                        start,
+                        finish,
+                        ?tableSubRow = tableSubRow
+                    )
+
+                let item =
+                    if style = TranscriptStyle.Math && width >= 3 then
+                        item.WithPrefix(decoration "  ")
+                    else
+                        item
+
+                rendered.Add(item.WithPrefix indent)
+            else
+                let quotePrefix =
+                    vocalMeasure >= 6
+                    && (match style with
+                        | Quote
+                        | AlertHeader _
+                        | AlertBody _ -> true
+                        | _ -> false)
 
                 let lineWidth =
                     if quotePrefix then

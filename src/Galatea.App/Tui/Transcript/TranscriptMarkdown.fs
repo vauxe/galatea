@@ -5,12 +5,174 @@ open System.Collections.Generic
 open System.Globalization
 open Galatea.Terminal
 open Markdig
+open Markdig.Extensions.TaskLists
+open Markdig.Parsers
 open Markdig.Syntax
 open Markdig.Syntax.Inlines
 
 module internal TranscriptMarkdown =
-    let pipeline =
-        MarkdownPipelineBuilder().UsePipeTables().UseEmphasisExtras().UseAutoLinks().UsePreciseSourceLocation().Build()
+    let private inlineOwnerKey = obj ()
+
+    let private unescapedCloser (line: string) (closer: string) =
+        let mutable index = line.IndexOf(closer, 2, StringComparison.Ordinal)
+
+        while index >= 0 && TranscriptMath.isEscaped line index do
+            index <- line.IndexOf(closer, index + 1, StringComparison.Ordinal)
+
+        index
+
+    type private MathBlock(parser, closer: string) =
+        inherit LeafBlock(parser)
+        member _.Closer = closer
+        member val Closed = false with get, set
+        member val Body = ResizeArray<struct (int * int)>()
+
+    type private MathBlockParser() as this =
+        inherit BlockParser()
+
+        do this.OpeningCharacters <- [| '$'; '\\' |]
+
+        override _.TryOpen(processor) =
+            let line = processor.Line.ToString().TrimEnd()
+
+            if processor.IsCodeIndent then
+                BlockState.None
+            else
+                let closer =
+                    if
+                        line.StartsWith("$$", StringComparison.Ordinal)
+                        && not (line.StartsWith("$$$", StringComparison.Ordinal))
+                    then
+                        "$$"
+                    elif line.StartsWith("\\[", StringComparison.Ordinal) then
+                        "\\]"
+                    else
+                        ""
+
+                if closer = "" then
+                    BlockState.None
+                elif
+                    match processor.CurrentBlock, processor.Context with
+                    | (:? ParagraphBlock as paragraph), NonNull context ->
+                        match context.Properties.TryGetValue inlineOwnerKey with
+                        | true, (:? Lazy<int array> as owners) -> owners.Value[processor.Start] >= paragraph.Span.Start
+                        | _ -> false
+                    | _ -> false
+                then
+                    BlockState.None
+                else
+                    let start = processor.Start
+                    let ending = unescapedCloser line closer
+
+                    if
+                        ending >= 0
+                        && (ending = 2
+                            || ending <> line.Length - closer.Length
+                            || String.IsNullOrWhiteSpace(line.Substring(2, ending - 2)))
+                    then
+                        BlockState.None
+                    else
+                        let block =
+                            MathBlock(
+                                this,
+                                closer,
+                                Column = processor.Column,
+                                Span = SourceSpan(start, processor.Line.End)
+                            )
+
+                        processor.NewBlocks.Push block
+
+                        if ending >= 0 then
+                            block.Closed <- true
+                            block.Body.Add(struct (start + 2, start + ending))
+                            BlockState.BreakDiscard
+                        else
+                            if line.Length > 2 then
+                                block.Body.Add(struct (start + 2, processor.Line.End + 1))
+
+                            BlockState.ContinueDiscard
+
+        override _.TryContinue(processor, block) =
+            let math = block :?> MathBlock
+            math.UpdateSpanEnd processor.Line.End
+
+            let line = processor.Line.ToString().TrimEnd()
+            let start = processor.StartBeforeIndent
+            let ending = line.Length - math.Closer.Length
+
+            if
+                line.EndsWith(math.Closer, StringComparison.Ordinal)
+                && not (TranscriptMath.isEscaped line ending)
+            then
+                if line.TrimStart() <> math.Closer then
+                    math.Body.Add(struct (start, processor.Line.Start + ending))
+
+                math.Closed <- true
+                BlockState.BreakDiscard
+            else
+                math.Body.Add(struct (start, max start (processor.Line.End + 1)))
+                BlockState.ContinueDiscard
+
+    let private pipelineBuilder () =
+        MarkdownPipelineBuilder()
+            .UsePipeTables()
+            .UseTaskLists()
+            .UseEmphasisExtras()
+            .UseAutoLinks()
+            .UsePreciseSourceLocation()
+
+    let private inlinePipeline = pipelineBuilder().Build()
+
+    let private pipeline =
+        let builder = pipelineBuilder ()
+        builder.BlockParsers.Insert(0, MathBlockParser())
+        builder.Build()
+
+    let private linkTail (link: LinkInline) =
+        match link.LastChild with
+        | NonNull last when not link.IsAutoLink -> Some(SourceSpan(last.Span.End + 1, link.Span.End))
+        | _ -> None
+
+    let private markLinkDestination mark (link: LinkInline) =
+        let markSpan (span: SourceSpan) =
+            if span.Start >= 0 && span.End >= span.Start then
+                mark span
+
+        if not (String.IsNullOrEmpty link.Url) then
+            markSpan link.UrlSpan
+
+        if not (String.IsNullOrEmpty link.Title) then
+            markSpan link.TitleSpan
+
+    let private inlineOwners (source: string) =
+        let owners = Array.create source.Length -1
+
+        let mark owner (span: SourceSpan) =
+            for index = max 0 span.Start to min (source.Length - 1) span.End do
+                owners[index] <- max owners[index] owner
+
+        let baseline = Markdown.Parse(source, inlinePipeline)
+
+        for item in baseline.Descendants<Inline>() do
+            match item with
+            | :? CodeInline
+            | :? AutolinkInline -> mark item.Span.Start item.Span
+            | :? LinkInline as link ->
+                let markOwned = mark item.Span.Start
+                linkTail link |> Option.iter markOwned
+                markLinkDestination markOwned link
+            | _ -> ()
+
+        owners
+
+    let parse (source: string) =
+        let context = MarkdownParserContext()
+
+        // A block opener can interrupt a paragraph unless a preceding inline owns it.
+        if source.Contains('`') || source.Contains('[') || source.Contains('<') then
+            context.Properties[inlineOwnerKey] <- lazy (inlineOwners source)
+
+        Markdown.Parse(source, pipeline, context)
 
     /// The grapheme boundary at or before an offset.
     let snap (text: string) offset =
@@ -26,14 +188,17 @@ module internal TranscriptMarkdown =
 
         boundary
 
-    // An unfinished fenced block can keep only its opener in Span. Its
-    // retained physical lines are the authoritative extent of a top-level code
-    // body. Container code needs its own prefix mapping; keep that parser path.
+    let private fencedEnd (fence: FencedCodeBlock) =
+        if fence.Lines.Count = 0 then
+            fence.Span.End
+        else
+            let last = fence.Lines.Lines[fence.Lines.Count - 1]
+            max fence.Span.End (max last.Position last.Slice.End)
+
+    // Container code has its own prefix mapping.
     let private blockEnd (block: Block) =
         match block with
-        | :? FencedCodeBlock as fence when fence.Lines.Count > 0 && (fence.Parent :? MarkdownDocument) ->
-            let last = fence.Lines.Lines[fence.Lines.Count - 1]
-            max block.Span.End (max last.Position last.Slice.End)
+        | :? FencedCodeBlock as fence when (fence.Parent :? MarkdownDocument) -> fencedEnd fence
         | _ -> block.Span.End
 
     let private ascii = Array.init 128 (char >> string<char>)
@@ -89,21 +254,76 @@ module internal TranscriptMarkdown =
             else
                 cell)
 
+    let private replacement display copy start finish style =
+        clusters (if display = "" then " " else display) start
+        |> Array.mapi (fun index cell ->
+            { cell with
+                copyText = if index = 0 then copy else ""
+                sourceStart = start
+                sourceEnd = finish
+                emphasis = style })
+
+    let private markBrackets (source: string) (localBrackets: HashSet<int>) start finish =
+        for index = max 0 start to min source.Length finish - 1 do
+            if source[index] = '[' then
+                localBrackets.Add index |> ignore
+
+    let private breakTagEnd (source: string) start finish =
+        if
+            start + 3 < finish
+            && source[start] = '<'
+            && (source[start + 1] = 'b' || source[start + 1] = 'B')
+            && (source[start + 2] = 'r' || source[start + 2] = 'R')
+        then
+            let mutable index = start + 3
+
+            while index < finish
+                  && (source[index] = ' ' || (source[index] >= '\t' && source[index] <= '\r')) do
+                index <- index + 1
+
+            if index < finish && source[index] = '/' then
+                index <- index + 1
+
+            if index < finish && source[index] = '>' then
+                index + 1
+            else
+                start
+        else
+            start
+
     type private InlineMap =
         { hidden: bool array
           styles: InlineStyle array
           links: string array
-          localBrackets: HashSet<int> }
+          localBrackets: HashSet<int>
+          replacements: Dictionary<int, TranscriptCell array>
+          tableBreaks: Dictionary<int, int> }
 
     let private inlineMap (source: string) (parsed: MarkdownDocument) =
         let hidden = Array.create source.Length false
         let styles = Array.create source.Length InlineStyle.None
         let links = Array.create source.Length ""
         let localBrackets = HashSet<int>()
+        let replacements = Dictionary<int, TranscriptCell array>()
+        let tableBreaks = Dictionary<int, int>()
+        let excluded = Array.create source.Length false
+        let math = Array.create source.Length false
 
-        let mark start finish =
+        let fill (target: bool array) start finish =
             for index = max 0 start to min source.Length finish - 1 do
-                hidden[index] <- true
+                target[index] <- true
+
+        let mark = fill hidden
+        let exclude = fill excluded
+
+        let overlapsMath start finish =
+            let mutable index = max 0 start
+            let finish = min source.Length finish
+
+            while index < finish && not math[index] do
+                index <- index + 1
+
+            index < finish
 
         let apply start finish style =
             for index = max 0 start to min source.Length finish - 1 do
@@ -119,9 +339,10 @@ module internal TranscriptMarkdown =
             || (value >= '[' && value <= '`')
             || (value >= '{' && value <= '~')
 
-        // Markdig's source spans include syntax delimiters. Its full-document
-        // tree resolves reference links and markup spanning physical lines.
         let pending = System.Collections.Generic.Stack<Inline>()
+        let blocks = System.Collections.Generic.Stack<Block>()
+        let nodes = ResizeArray<Inline>()
+        let tableCells = ResizeArray<SourceSpan>()
 
         let pushChildren (container: ContainerInline) =
             let mutable child = container.LastChild
@@ -130,20 +351,110 @@ module internal TranscriptMarkdown =
                 pending.Push(nonNull child)
                 child <- (nonNull child).PreviousSibling
 
+        let pushBlocks (container: ContainerBlock) =
+            for index = container.Count - 1 downto 0 do
+                blocks.Push container[index]
+
+        let excludeBlock (block: Block) =
+            exclude block.Span.Start (blockEnd block + 1)
+
+        pushBlocks parsed
+
+        while blocks.Count > 0 do
+            match blocks.Pop() with
+            | :? MathBlock as block -> excludeBlock block
+            | :? FencedCodeBlock as fence -> exclude fence.Span.Start (fencedEnd fence + 1)
+            | :? CodeBlock as block -> excludeBlock block
+            | :? HtmlBlock as block -> excludeBlock block
+            | :? LinkReferenceDefinitionGroup as block ->
+                for child in block do
+                    excludeBlock child
+            | :? Extensions.Tables.TableCell as cell ->
+                if
+                    cell.Span.Start >= 0
+                    && cell.Span.Start <= cell.Span.End
+                    && cell.Span.End < source.Length
+                then
+                    tableCells.Add cell.Span
+
+                pushBlocks cell
+            | :? ContainerBlock as container -> pushBlocks container
+            | :? LeafBlock as leaf ->
+                leaf.Inline |> Option.ofObj |> Option.iter pushChildren
+
+                while pending.Count > 0 do
+                    let item = pending.Pop()
+                    nodes.Add item
+
+                    match item with
+                    | :? CodeInline
+                    | :? AutolinkInline -> exclude item.Span.Start (item.Span.End + 1)
+                    | :? HtmlInline when breakTagEnd source item.Span.Start (item.Span.End + 1) <= item.Span.Start ->
+                        exclude item.Span.Start (item.Span.End + 1)
+                    | :? LinkInline as link ->
+                        let excludeSpan (span: SourceSpan) = exclude span.Start (span.End + 1)
+
+                        match linkTail link with
+                        | Some span -> excludeSpan span
+                        | None -> markLinkDestination excludeSpan link
+
+                        if not link.IsImage then
+                            pushChildren link
+                    | :? ContainerInline as container -> pushChildren container
+                    | _ -> ()
+            | _ -> ()
+
+        for cell in tableCells do
+            let finish = cell.End + 1
+            exclude (cell.Start - 1) cell.Start
+            exclude finish (finish + 1)
+            let mutable index = cell.Start
+
+            while index < finish do
+                let next =
+                    if
+                        source[index] = '<'
+                        && not excluded[index]
+                        && not (TranscriptMath.isEscaped source index)
+                    then
+                        breakTagEnd source index finish
+                    else
+                        index
+
+                if next > index then
+                    tableBreaks[index] <- next
+                    exclude index next
+
+                index <- max (index + 1) next
+
+        for span in TranscriptMath.inlineSpans source excluded do
+            let raw = source.Substring(span.start, span.finish - span.start)
+            let body = source.Substring(span.bodyStart, span.bodyEnd - span.bodyStart)
+
+            replacements[span.start] <-
+                replacement (TranscriptMath.render body) raw span.start span.finish InlineStyle.Math
+
+            fill math span.start span.finish
+            markBrackets source localBrackets span.start span.finish
+
+        // Markdig's source spans include delimiters and resolve references across blocks.
         let walk (item: Inline) =
             match item with
             | :? EmphasisInline as emphasis ->
                 let count = emphasis.DelimiterCount
-                mark emphasis.Span.Start (emphasis.Span.Start + count)
-                mark (emphasis.Span.End - count + 1) (emphasis.Span.End + 1)
+                let opening = emphasis.Span.Start
+                let closing = emphasis.Span.End - count + 1
 
-                let style =
-                    if emphasis.DelimiterChar = '~' then InlineStyle.Strike
-                    elif count >= 2 then InlineStyle.Strong
-                    else InlineStyle.Emphasis
+                if not (overlapsMath opening (opening + count) || overlapsMath closing (closing + count)) then
+                    mark opening (opening + count)
+                    mark closing (closing + count)
 
-                apply (emphasis.Span.Start + count) (emphasis.Span.End - count + 1) style
-                pushChildren emphasis
+                    let style =
+                        if emphasis.DelimiterChar = '~' then InlineStyle.Strike
+                        elif count >= 2 then InlineStyle.Strong
+                        else InlineStyle.Emphasis
+
+                    apply (opening + count) closing style
             | :? CodeInline as code ->
                 let mutable count = 0
 
@@ -161,9 +472,7 @@ module internal TranscriptMarkdown =
                     mark (code.Span.End - count + 1) (code.Span.End + 1)
                     apply (code.Span.Start + count) (code.Span.End - count + 1) InlineStyle.Code
 
-                    for index = start to finish do
-                        if source[index] = '[' then
-                            localBrackets.Add index |> ignore
+                    markBrackets source localBrackets start (finish + 1)
             | :? LinkInline as link when not link.IsImage ->
                 let children = [ for child in link -> child ]
 
@@ -185,12 +494,29 @@ module internal TranscriptMarkdown =
                     then
                         localBrackets.Add opening |> ignore
 
-                    mark link.Span.Start first.Span.Start
-                    mark (last.Span.End + 1) (link.Span.End + 1)
-                    apply first.Span.Start (last.Span.End + 1) InlineStyle.Link
-                    linkText first.Span.Start (last.Span.End + 1) (link.Url |> Option.ofObj |> Option.defaultValue "")
-                    pushChildren link
+                    if
+                        not (
+                            overlapsMath opening first.Span.Start
+                            || overlapsMath closing (link.Span.End + 1)
+                        )
+                    then
+                        mark opening first.Span.Start
+                        mark closing (link.Span.End + 1)
+                        apply first.Span.Start closing InlineStyle.Link
+                        linkText first.Span.Start closing (link.Url |> Option.ofObj |> Option.defaultValue "")
                 | [] -> ()
+            | :? TaskList as task ->
+                let start = task.Span.Start
+                let finish = task.Span.End + 1
+
+                let glyph, style =
+                    if task.Checked then
+                        "☑", InlineStyle.TaskChecked
+                    else
+                        "☐", InlineStyle.TaskUnchecked
+
+                replacements[start] <- replacement glyph (source.Substring(start, finish - start)) start finish style
+                localBrackets.Add start |> ignore
             | :? LiteralInline as literal ->
                 // Consume an escape pair together so a run of backslashes
                 // retains one visible backslash for each pair.
@@ -198,7 +524,12 @@ module internal TranscriptMarkdown =
                 let finish = min source.Length (literal.Span.End + 1)
 
                 while index < finish do
-                    if index + 1 < source.Length && source[index] = '\\' && escapable source[index + 1] then
+                    if
+                        index + 1 < source.Length
+                        && not math[index]
+                        && source[index] = '\\'
+                        && escapable source[index + 1]
+                    then
                         mark index (index + 1)
 
                         if source[index + 1] = '[' then
@@ -207,31 +538,17 @@ module internal TranscriptMarkdown =
                         index <- index + 2
                     else
                         index <- index + 1
-            | :? ContainerInline as container -> pushChildren container
             | _ -> ()
 
-        let blocks = System.Collections.Generic.Stack<Block>()
-
-        let pushBlocks (container: ContainerBlock) =
-            for index = container.Count - 1 downto 0 do
-                blocks.Push container[index]
-
-        pushBlocks parsed
-
-        while blocks.Count > 0 do
-            match blocks.Pop() with
-            | :? LeafBlock as leaf ->
-                leaf.Inline |> Option.ofObj |> Option.iter pushChildren
-
-                while pending.Count > 0 do
-                    walk (pending.Pop())
-            | :? ContainerBlock as container -> pushBlocks container
-            | _ -> ()
+        for item in nodes do
+            walk item
 
         { hidden = hidden
           styles = styles
           links = links
-          localBrackets = localBrackets }
+          localBrackets = localBrackets
+          replacements = replacements
+          tableBreaks = tableBreaks }
 
     let private lineCells (line: string) baseOffset (markup: InlineMap) =
         let result = ResizeArray<TranscriptCell>()
@@ -240,9 +557,20 @@ module internal TranscriptMarkdown =
         while index < line.Length do
             let absolute = baseOffset + index
 
-            if markup.hidden[absolute] then
-                index <- index + 1
-            else
+            match markup.replacements.TryGetValue absolute with
+            | true, cells ->
+                let style = markup.styles[absolute]
+                let link = markup.links[absolute]
+
+                for cell in cells do
+                    result.Add
+                        { cell with
+                            emphasis = cell.emphasis ||| style
+                            link = link }
+
+                index <- cells[0].sourceEnd - baseOffset
+            | _ when markup.hidden[absolute] -> index <- index + 1
+            | _ ->
                 let element = elementAt line index
 
                 let measured = TextWidth.measure element
@@ -278,7 +606,10 @@ module internal TranscriptMarkdown =
         let mutable start = 0
 
         for i = 0 to source.Length - 1 do
-            if source[i] = '\n' then
+            if
+                source[i] = '\n'
+                || (source[i] = '\r' && (i + 1 = source.Length || source[i + 1] <> '\n'))
+            then
                 lines.Add(source.Substring(start, i - start), start, true)
                 start <- i + 1
 
@@ -327,63 +658,88 @@ module internal TranscriptMarkdown =
                              token = Plain
                              link = "" } |]
 
-    let private tableCells (source: string) (parts: (string * int) list) (widths: int array) (markup: InlineMap) =
-        let parts = parts |> List.toArray
+    type private TablePart =
+        { cells: TranscriptCell array
+          width: int
+          start: int
+          finish: int
+          followingBreak: (int * int) option }
 
-        [| for column = 0 to parts.Length - 1 do
-               let value, position = parts[column]
-               let cells = lineCells value position markup
-               yield! cells
+    type private PhysicalTableRow =
+        { columns: TablePart array array
+          separators: int array }
 
-               let width = cells |> Array.sumBy _.width
-               let target = if column < widths.Length then widths[column] else width
+    let private splitTableCell (value: string, position) (markup: InlineMap) =
+        let parts = ResizeArray<TablePart>()
 
-               for _ = 1 to max 0 (target - width) do
+        let emit start finish followingBreak =
+            let mutable first = start
+            let mutable last = finish
+
+            while first < last && Char.IsWhiteSpace value[first] do
+                first <- first + 1
+
+            while last > first && Char.IsWhiteSpace value[last - 1] do
+                last <- last - 1
+
+            let cells =
+                lineCells (value.Substring(first, last - first)) (position + first) markup
+
+            parts.Add
+                { cells = cells
+                  width = cells |> Array.sumBy _.width
+                  start = position + first
+                  finish = position + last
+                  followingBreak = followingBreak }
+
+        let mutable start = 0
+        let mutable index = 0
+
+        while index < value.Length do
+            match markup.tableBreaks.TryGetValue(position + index) with
+            | true, ending ->
+                emit start index (Some(position + index, ending))
+                index <- ending - position
+                start <- index
+            | _ -> index <- index + 1
+
+        emit start value.Length None
+        parts.ToArray()
+
+    let private tableCells (row: PhysicalTableRow) (widths: int array) subRow =
+        let space =
+            { text = " "
+              copyText = ""
+              width = 1
+              sourceStart = -1
+              sourceEnd = -1
+              emphasis = InlineStyle.None
+              token = Plain
+              link = "" }
+
+        [| for column = 0 to row.columns.Length - 1 do
+               let parts = row.columns[column]
+
+               let width = if subRow < parts.Length then parts[subRow].width else 0
+
+               if subRow < parts.Length then
+                   yield! parts[subRow].cells
+
+               for _ = 1 to widths[column] - width do
+                   yield space
+
+               if column < row.separators.Length then
+                   let separator = if subRow = 0 then row.separators[column] else -1
+                   yield space
+
                    yield
-                       { text = " "
-                         copyText = ""
-                         width = 1
-                         sourceStart = -1
-                         sourceEnd = -1
-                         emphasis = InlineStyle.None
-                         token = Plain
-                         link = "" }
+                       { space with
+                           text = "│"
+                           copyText = if subRow = 0 then "\t" else ""
+                           sourceStart = separator
+                           sourceEnd = if separator < 0 then -1 else separator + 1 }
 
-               if column + 1 < parts.Length then
-                   let nextPosition = snd parts[column + 1]
-
-                   let separator =
-                       source.IndexOf('|', position + value.Length, max 0 (nextPosition - position - value.Length))
-
-                   yield
-                       { text = " "
-                         copyText = ""
-                         width = 1
-                         sourceStart = -1
-                         sourceEnd = -1
-                         emphasis = InlineStyle.None
-                         token = Plain
-                         link = "" }
-
-                   yield
-                       { text = "│"
-                         copyText = "\t"
-                         width = 1
-                         sourceStart = separator
-                         sourceEnd = if separator < 0 then -1 else separator + 1
-                         emphasis = InlineStyle.None
-                         token = Plain
-                         link = "" }
-
-                   yield
-                       { text = " "
-                         copyText = ""
-                         width = 1
-                         sourceStart = -1
-                         sourceEnd = -1
-                         emphasis = InlineStyle.None
-                         token = Plain
-                         link = "" } |]
+                   yield space |]
 
     let private tableRows
         (source: string)
@@ -467,25 +823,57 @@ module internal TranscriptMarkdown =
                                             yield raw.Trim(), cell.Span.Start + leading
                                     | _ -> () ]
 
-                          yield rowIndex, parts
+                          let parts = List.toArray parts
+
+                          let separators =
+                              Array.init (max 0 (parts.Length - 1)) (fun column ->
+                                  let value, position = parts[column]
+                                  let finish = position + value.Length
+                                  let next = snd parts[column + 1]
+                                  source.IndexOf('|', finish, max 0 (next - finish)))
+
+                          yield
+                              rowIndex,
+                              { columns = parts |> Array.map (fun part -> splitTableCell part markup)
+                                separators = separators }
                   | _ -> () ]
 
-        let widths =
-            rows
-            |> List.collect (fun (_, parts) ->
-                parts
-                |> List.mapi (fun column (value, position) ->
-                    column, lineCells value position markup |> Array.sumBy _.width))
-            |> List.groupBy fst
-            |> List.sortBy fst
-            |> List.map (fun (_, values) -> values |> List.map snd |> List.max)
-            |> List.toArray
+        let columns =
+            rows |> List.fold (fun count (_, row) -> max count row.columns.Length) 0
+
+        let widths = Array.create columns 1
+
+        for _, row in rows do
+            for column = 0 to row.columns.Length - 1 do
+                for part in row.columns[column] do
+                    widths[column] <- max widths[column] part.width
 
         rows, widths
 
+    let private alertMarker (line: string) offset =
+        let first = line.Length - line.TrimStart().Length
+
+        if first < line.Length && line[first] = '>' then
+            let content = line.Substring(first + 1)
+            let marker = content.Trim()
+            let start = offset + first + 1 + content.Length - content.TrimStart().Length
+
+            let presentation =
+                match marker.ToUpperInvariant() with
+                | "[!NOTE]" -> Some(AlertKind.Note, "◈ Note")
+                | "[!TIP]" -> Some(AlertKind.Tip, "✦ Tip")
+                | "[!IMPORTANT]" -> Some(AlertKind.Important, "◆ Important")
+                | "[!WARNING]" -> Some(AlertKind.Warning, "▲ Warning")
+                | "[!CAUTION]" -> Some(AlertKind.Caution, "! Caution")
+                | _ -> None
+
+            presentation |> Option.map (fun (kind, display) -> kind, display, marker, start)
+        else
+            None
+
     let private classifyLines baseOffset (source: string) =
 
-        let parsed = Markdown.Parse(source, pipeline)
+        let parsed = parse source
         let markup = inlineMap source parsed
         let lines = splitLines source |> List.toArray
         let styles = Array.create lines.Length Prose
@@ -493,9 +881,12 @@ module internal TranscriptMarkdown =
         let skipped = Array.create lines.Length false
         let tokens: TokenKind array option array = Array.create lines.Length None
         let codeHeaders = Dictionary<int, string>()
-        let tables = Dictionary<int, (string * int) list * int array>()
+        let mathBodies = Dictionary<int, struct (int * int)>()
+        let alertHeaders = Dictionary<int, TranscriptCell array>()
+        let tables = Dictionary<int, PhysicalTableRow * int array>()
         let tableDividers = Dictionary<int, int array>()
         let offsets = lines |> Array.map (fun (_, offset, _) -> offset)
+        let mutable unsettledMath = lines.Length
 
         let lineAt position =
             let mutable low = 0
@@ -520,6 +911,17 @@ module internal TranscriptMarkdown =
             for position = max 0 start to min source.Length finish - 1 do
                 markup.hidden[position] <- true
 
+        let setCodeRange first last =
+            for index = first to last do
+                styles[index] <- Code
+                code[index] <- true
+
+        let setMathBody start finish =
+            let index = lineAt start
+            skipped[index] <- false
+            styles[index] <- TranscriptStyle.Math
+            mathBodies[index] <- struct (start, finish)
+
         let pending = System.Collections.Generic.Stack<Block>()
 
         let push (container: ContainerBlock) =
@@ -528,39 +930,74 @@ module internal TranscriptMarkdown =
 
         let classify (block: Block) =
             match block with
+            | :? MathBlock as math ->
+                let first, last = lineRange math
+                setCodeRange first last
+
+                if math.Closed then
+                    for index = first to last do
+                        skipped[index] <- true
+
+                    markBrackets source markup.localBrackets math.Span.Start (math.Span.End + 1)
+
+                    for struct (start, finish) in math.Body do
+                        setMathBody start finish
+                elif last >= lines.Length - 2 then
+                    unsettledMath <- min unsettledMath first
             | :? FencedCodeBlock as fence ->
                 let first, last = lineRange fence
+                let line, offset, _ = lines[first]
+                let infoStart = fence.Span.Start - offset + fence.OpeningFencedCharCount
 
-                for index = first to last do
-                    styles[index] <- Code
-                    code[index] <- true
+                let isMath =
+                    fence.FencedChar = '`'
+                    && line.Substring(infoStart).Trim().Equals("math", StringComparison.OrdinalIgnoreCase)
 
-                // Markdig distinguishes an actual closer from a different
-                // marker in the body. Keep an unfinished opener readable.
-                if fence.ClosingFencedCharCount > 0 then
-                    skipped[first] <- false
-                    styles[first] <- CodeHeader
-                    code[first] <- true
-                    codeHeaders[first] <- fence.Info |> Option.ofObj |> Option.defaultValue ""
-                    skipped[last] <- true
+                if isMath then
+                    let last = lineAt (fencedEnd fence)
 
-                let language = fence.Info |> Option.ofObj |> Option.bind CodeHighlight.language
-                let mutable highlight = CodeHighlight.Normal
+                    setCodeRange first last
 
-                for index = first + 1 to (if fence.ClosingFencedCharCount > 0 then last - 1 else last) do
-                    match language with
-                    | Some lexer ->
-                        let line, _, _ = lines[index]
-                        let kinds, next = CodeHighlight.line lexer highlight line
-                        tokens[index] <- Some kinds
-                        highlight <- next
-                    | None -> ()
+                    if fence.ClosingFencedCharCount > 0 then
+                        skipped[first] <- true
+                        skipped[last] <- true
+
+                        for index = 0 to fence.Lines.Count - 1 do
+                            let body = fence.Lines.Lines[index]
+
+                            if fence.Parent :? MarkdownDocument then
+                                let line, start, _ = lines[lineAt body.Position]
+                                setMathBody start (start + line.TrimEnd('\r').Length)
+                            else
+                                let start = body.Slice.Start
+                                setMathBody start (max start (body.Slice.End + 1))
+                    elif last >= lines.Length - 2 then
+                        unsettledMath <- min unsettledMath first
+                else
+                    setCodeRange first last
+
+                    // An unfinished fence keeps its opener readable.
+                    if fence.ClosingFencedCharCount > 0 then
+                        skipped[first] <- false
+                        styles[first] <- CodeHeader
+                        codeHeaders[first] <- fence.Info |> Option.ofObj |> Option.defaultValue ""
+                        skipped[last] <- true
+
+                    let language = fence.Info |> Option.ofObj |> Option.bind CodeHighlight.language
+                    let mutable highlight = CodeHighlight.Normal
+
+                    for index = first + 1 to (if fence.ClosingFencedCharCount > 0 then last - 1 else last) do
+                        match language with
+                        | Some lexer ->
+                            let line, _, _ = lines[index]
+                            let kinds, next = CodeHighlight.line lexer highlight line
+                            tokens[index] <- Some kinds
+                            highlight <- next
+                        | None -> ()
             | :? CodeBlock ->
                 let first, last = lineRange block
-
-                for index = first to last do
-                    styles[index] <- Code
-                    code[index] <- true
+                setCodeRange first last
+            | :? ThematicBreakBlock -> styles[lineAt block.Span.Start] <- Rule
             | :? HeadingBlock as heading ->
                 let first, last = lineRange heading
                 let headingStyle = if heading.Level <= 2 then Heading else Subheading
@@ -585,9 +1022,25 @@ module internal TranscriptMarkdown =
                 | None -> ()
             | :? QuoteBlock as quote ->
                 let first, last = lineRange quote
+                let firstLine, firstOffset, _ = lines[first]
+
+                let alert =
+                    if quote.Count > 0 then
+                        match quote[0] with
+                        | :? ParagraphBlock as paragraph when lineAt paragraph.Span.Start = first ->
+                            alertMarker firstLine firstOffset
+                        | _ -> None
+                    else
+                        None
+
+                let bodyStyle =
+                    alert
+                    |> Option.map (fun (kind, _, _, _) -> AlertBody kind)
+                    |> Option.defaultValue Quote
 
                 for index = first to last do
-                    styles[index] <- Quote
+                    styles[index] <- bodyStyle
+
                     let line, offset, _ = lines[index]
                     let mutable position = 0
 
@@ -596,6 +1049,13 @@ module internal TranscriptMarkdown =
 
                     if line.Substring(0, position).Contains('>') then
                         hide offset (offset + position)
+
+                match alert with
+                | Some(kind, display, marker, start) ->
+                    styles[first] <- AlertHeader kind
+                    alertHeaders[first] <- replacement display marker start (start + marker.Length) InlineStyle.None
+                    markup.localBrackets.Add start |> ignore
+                | None -> ()
 
                 push quote
             | :? Extensions.Tables.Table as table ->
@@ -654,6 +1114,7 @@ module internal TranscriptMarkdown =
                 index > 0
                 && index < lines.Length - 1
                 && index > through
+                && index <= unsettledMath
                 && offsets[index] <= localThrough
             then
                 let previous, _, _ = lines[index - 1]
@@ -664,24 +1125,13 @@ module internal TranscriptMarkdown =
 
             through <- max through (lineAt (blockEnd block))
 
-        let render index (line, offset, hardBreak) =
-            if skipped[index] then
-                None
-            else
-                let cells =
-                    match styles[index] with
-                    | CodeHeader -> codeHeaderCells codeHeaders[index]
-                    | TableHeader
-                    | Table ->
-                        let parts, widths = tables[index]
-                        tableCells source parts widths markup
-                    | TableDivider -> tableDividerCells tableDividers[index]
-                    | Code ->
-                        match tokens[index] with
-                        | Some kinds -> codeCells line offset kinds
-                        | None -> clusters line offset
-                    | _ -> lineCells line offset markup
+        let prefix = ResizeArray<TranscriptLine>()
+        let tail = ResizeArray<TranscriptLine>()
 
+        let render index (line: string, offset, hardBreak) =
+            let style = styles[index]
+
+            let emit (cells: TranscriptCell array) start finish hardBreak tableSubRow =
                 if baseOffset > 0 then
                     for index = 0 to cells.Length - 1 do
                         let cell = cells[index]
@@ -692,31 +1142,79 @@ module internal TranscriptMarkdown =
                                     sourceStart = cell.sourceStart + baseOffset
                                     sourceEnd = cell.sourceEnd + baseOffset }
 
-                let isPresentation = styles[index] = CodeHeader || styles[index] = TableDivider
+                let isPresentation = style = CodeHeader || style = TableDivider || style = Rule
 
-                Some
+                let line =
                     { cells = cells
                       breakAfter = not isPresentation && hardBreak
-                      horizontal =
-                        code[index]
-                        || styles[index] = Table
-                        || styles[index] = TableHeader
-                        || styles[index] = TableDivider
-                      style = styles[index]
-                      lineStart = if isPresentation then -1 else baseOffset + offset
-                      lineEnd =
-                        if isPresentation then
-                            -1
+                      horizontal = code[index] || style = Table || style = TableHeader || style = TableDivider
+                      style = style
+                      lineStart = if isPresentation then -1 else baseOffset + start
+                      lineEnd = if isPresentation then -1 else baseOffset + finish
+                      tableSubRow = tableSubRow }
+
+                (if index < prefixLines then prefix else tail).Add line
+
+            let emitPhysical cells =
+                emit cells offset (offset + line.Length) hardBreak None
+
+            if not skipped[index] then
+                match style with
+                | Rule -> emitPhysical [||]
+                | AlertHeader _ -> emitPhysical alertHeaders[index]
+                | CodeHeader -> emitPhysical (codeHeaderCells codeHeaders[index])
+                | Math ->
+                    let struct (start, finish) = mathBodies[index]
+
+                    let cells =
+                        if start < finish then
+                            let raw = source.Substring(start, finish - start)
+                            replacement (TranscriptMath.render (raw.Trim())) raw start finish InlineStyle.None
                         else
-                            baseOffset + offset + line.Length }
+                            [||]
 
-        let prefix = ResizeArray<TranscriptLine>()
-        let tail = ResizeArray<TranscriptLine>()
+                    emit cells start finish hardBreak None
+                | TableHeader
+                | Table ->
+                    let row, widths = tables[index]
+                    let height = row.columns |> Array.fold (fun count parts -> max count parts.Length) 1
 
-        for index = 0 to lines.Length - 1 do
-            match render index lines[index] with
-            | Some line -> (if index < prefixLines then prefix else tail).Add line
-            | None -> ()
+                    for subRow = 0 to height - 1 do
+                        let cells = tableCells row widths subRow
+
+                        if height = 1 then
+                            emitPhysical cells
+                        else
+                            let parts = row.columns |> Array.choose (Array.tryItem subRow)
+
+                            let start =
+                                parts
+                                |> Array.fold (fun start part -> min start part.start) (offset + line.Length)
+
+                            let finish = parts |> Array.fold (fun finish part -> max finish part.finish) offset
+
+                            let breaks =
+                                parts
+                                |> Array.choose _.followingBreak
+                                |> Array.map (fun (start, finish) -> baseOffset + start, baseOffset + finish)
+                                |> Array.toList
+
+                            emit
+                                cells
+                                start
+                                finish
+                                (hardBreak && subRow = height - 1)
+                                (Some
+                                    { physicalEnd = baseOffset + offset + line.Length
+                                      breaks = breaks })
+                | TableDivider -> emitPhysical (tableDividerCells tableDividers[index])
+                | Code ->
+                    match tokens[index] with
+                    | Some kinds -> emitPhysical (codeCells line offset kinds)
+                    | None -> emitPhysical (clusters line offset)
+                | _ -> emitPhysical (lineCells line offset markup)
+
+        lines |> Array.iteri render
 
         offsets[prefixLines], prefix.ToArray(), tail.ToArray()
 
@@ -736,7 +1234,8 @@ module internal TranscriptMarkdown =
                       horizontal = false
                       style = Prose
                       lineStart = start
-                      lineEnd = start + line.Length })
+                      lineEnd = start + line.Length
+                      tableSubRow = None })
 
             { prefixEnd = 0
               finalized = []

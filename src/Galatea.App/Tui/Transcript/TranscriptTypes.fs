@@ -211,18 +211,34 @@ type TranscriptCell =
         link: string
     }
 
+[<RequireQualifiedAccess>]
+type AlertKind =
+    | Note
+    | Tip
+    | Important
+    | Warning
+    | Caution
+
 type TranscriptStyle =
     | Prose
     | Heading
     | Subheading
     | Quote
+    | Rule
+    | AlertHeader of AlertKind
+    | AlertBody of AlertKind
     | CodeHeader
     | Code
+    | Math
     | TableHeader
     | TableDivider
     | Table
     | DetailHeader
     | Omission
+
+type internal TableSubRow =
+    { physicalEnd: int
+      breaks: (int * int) list }
 
 type internal TranscriptLine =
     { cells: TranscriptCell array
@@ -230,7 +246,8 @@ type internal TranscriptLine =
       horizontal: bool
       style: TranscriptStyle
       lineStart: int
-      lineEnd: int }
+      lineEnd: int
+      tableSubRow: TableSubRow option }
 
 type internal PreparedTranscriptLines =
     { prefixEnd: int
@@ -249,7 +266,8 @@ type TranscriptRow
         horizontal: bool,
         style: TranscriptStyle,
         sourceStart: int,
-        sourceEnd: int
+        sourceEnd: int,
+        ?tableSubRow: TableSubRow
     ) =
     let columns = Array.zeroCreate (cells.Length + 1)
 
@@ -276,6 +294,7 @@ type TranscriptRow
     member _.style = style
     member _.sourceStart = sourceStart
     member _.sourceEnd = sourceEnd
+    member internal _.TableSubRow = tableSubRow
     member _.DisplayWidth = columns[cells.Length]
     member _.IsEmpty = cells.Length = 0
 
@@ -294,7 +313,8 @@ type TranscriptRow
                 horizontal,
                 style,
                 sourceStart,
-                sourceEnd
+                sourceEnd,
+                ?tableSubRow = tableSubRow
             )
 
     member _.FirstToken =
