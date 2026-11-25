@@ -53,6 +53,7 @@ Bindings are fixed (standard terminal aliases like `Ctrl+I`/`Tab` and `Ctrl+M`/`
 | `Up`, `Down` | Navigate command lists, panel rows, or prompt history from an empty composer |
 | `Left`, `Right` | Switch `Status · Config` tabs on the tab bar, open focused Session on `Right`, cycle Config options, move across action buttons, or move cursor in editors |
 | `Alt+Left`, `Alt+Right` (`Alt+[`, `Alt+]`) | Switch `Status · Config` tabs from any Inspector control; go Back/Forward in the path picker |
+| `Alt+Left` (panels closed) | Return from a member's private Session to its channel |
 | `Ctrl+Left`, `Ctrl+Right` | Move by word in an editor |
 | `Shift+Arrows` | Extend selection in an editor or reader |
 | `Home`, `End` / `Ctrl+Home`, `Ctrl+End` | Move to line boundary / draft boundary |
@@ -96,7 +97,9 @@ Run `/channels` to open the channel browser. Select a group or DM to open its ti
 
 Choose **New group** or **New DM**, set the title, and add members. The relay budget accepts 1–128. Leave it blank for 6 in a peer group or DM and 24 in a coordinated group. A DM requires two members. A member can be a human handle, an open root Session, or a new Session from a profile. Choose the working directory in the folder picker and optionally override the profile's provider, model, and reasoning effort. In **Manage**, edit the title, relay budget, and archive state, then choose **Save**. In a group, use **Set coordinator** or **Clear coordinator** on an eligible Session or profile member in the creation form, or on a Session member in **Manage**. Clearing the assignment returns the group to Peer mode. Use the member controls to add, remove, mute, or trigger members. Clear or reassign the coordinator before muting or removing that member. Deleting a channel requires confirmation and preserves its members' private Sessions.
 
-The browser and channel header show the group mode. The member rack and strip mark the coordinator with `[coord]`. The timeline shows committed messages and live worker or peer text. The coordinator replies to you in its private Session and uses the channel for backstage work. On wide terminals the member rack sits beside the timeline. On narrow terminals the member strip sits above it. Activate a Session member to see its private chat, tool context, and subagents. Use **Back to #channel**, `/back`, or `Alt+Left` with the panels closed to return to the same scroll position. New messages continue arriving while you view a member's Session.
+The browser and channel header show the group mode. The member rack and strip mark the coordinator with `[coord]`. The timeline shows committed messages and live worker or peer text. The coordinator replies to you in its private Session and uses the channel for backstage work. On wide terminals the member rack sits beside the timeline. On narrow terminals the member strip sits above it.
+
+Activate a Session member to see its private chat, tool context, and subagents. Press `Alt+Left` with the panels closed to return from the private Session to the same channel scroll position. **Back to #channel** and `/back` also return you there. New messages continue arriving while you view the private Session. Inside panels, `Alt+[` and `Alt+]` serve as aliases for switching `Status · Config` tabs and navigating path-picker history.
 
 Type `@` to complete a member handle or a workspace path. Groups also offer `@all`. Press **Enter** to post up to 16 KiB of UTF-8 text. If the channel has multiple humans, activate **As @handle** to cycle the sender. Archived channels and DMs missing a member block posting. The composer keeps unsent text. A refused or unconfirmed post goes back into an empty draft or appears in Alerts if newer text already occupies the draft.
 

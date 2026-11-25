@@ -48,7 +48,7 @@ The host retries only unstarted `RateLimit` and `Unavailable` errors. OpenAI req
 
 A **dialect** is a provider's wire format. All built-in dialects use HTTP SSE streaming, and the core never branches on provider names.
 
-| `model.kind` | dialect | credential | typical use |
+| `providers.<name>.kind` | dialect | credential | typical use |
 |---|---|---|---|
 | `anthropic` | Anthropic Messages | API key | Anthropic models and Messages-compatible endpoints |
 | `openai` | OpenAI Responses | API key | OpenAI models and Responses-compatible endpoints |

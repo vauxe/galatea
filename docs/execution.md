@@ -17,6 +17,8 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `agent` | `Agent` | none | Spawns a child Session in the background. See [Delegation](agent.md#delegation). |
 | `agent_send`, `task_stop` | `Agent`, `Harness` | 10 s | Sends follow-up input to a child or stops a task. See [Delegation](agent.md#delegation). |
 | `session_history` | `Harness` | 10 s | Read-only inspection and search across stored Sessions. See [Session history](agent.md#session-history). |
+| `channel_send` | `Harness` | 3 s | Posts a message to a channel or DM. See [Channel messages](#channel-messages). |
+| `channel_read` | `Harness` | 3 s | Reads channel history. See [Channel messages](#channel-messages). |
 | `ask_user` | `Harness` | none | Opens a user prompt with `question` and up to 6 `options`. See [Questions](agent.md#questions). |
 
 The final tool batch of a model turn uses the inline waits above; earlier batches wait for inline adapters to finish before starting the next batch. An already admitted call that outlives its inline wait continues in the background, streaming output to `tasks/<task>.out` in the Session directory where `read` can inspect it live.
@@ -79,8 +81,8 @@ Each hook receives one UTF-8 JSON object on stdin followed by EOF:
 
 - Common fields: `event`, `session_id`, `workdir`.
 - Tool hooks (`pre_tool_use`, `post_tool_use`): add `tool_name` and `tool_input`.
-- `PostToolUse`: also adds `outcome` (`kind` and parts/text).
-- `Stop`: adds `assistant_text`.
+- `post_tool_use` also adds `outcome` with a `kind` and any associated `parts` or `text`.
+- `stop` adds `assistant_text`.
 
 Galatea captures up to 64 KiB of combined output per hook:
 

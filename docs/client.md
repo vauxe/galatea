@@ -89,11 +89,13 @@ The host commits before sending `accepted`. Reusing `id` with the same payload r
 |---|---|---|
 | `cancel` | `session` | Interrupt the active model step; background tasks continue. |
 | `close` | `session` | Close the Session and descendants, stop their work, and refuse new input. |
-| `compact` | `session` | Request a full compaction summary (refused while a step is running). |
+| `compact` | `session` | Request a full compaction summary. The host refuses it while a step is running or a turn is suspended. |
 | `rewind` | `session`, `before_input` | Move `head` before the named user input message ID; later turns leave the active path. |
 | `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). |
 | `budget` | `session`, `tokens` | Set token budget (`0` clears it). |
-| `bind` | `session`, optional `provider`, `model`, `reasoning_effort` (`null` clears), `workdir`, `tools`, `permission_mode` | Update Session settings for the next step or permission check. |
+| `bind` | `session`, optional `provider`, `model`, `reasoning_effort` (`null` clears), `workdir`, `tools`, `permission_mode` | Update Session settings for the next step or permission check. The host refuses `workdir` changes while a turn is suspended. |
+
+An open permission prompt or `ask_user` question keeps the turn suspended. Both restrictions apply until the waiting turn finishes.
 
 ```json
 {"kind":"control","id":"rewind-1","control":"rewind","session":"main","before_input":"0123456789abcdef0123456789abcdef"}
@@ -107,7 +109,7 @@ Use the `input_draft` history view to fetch a rewound user input's text for rest
 A Session in `waiting` state exposes the oldest open prompt in `question` (`id`, `kind`, `text`, and `options`). Clients use `kind` to distinguish the two cases.
 
 - A **`prompt`** from `ask_user` carries the model's `text` and `options`. Any nonempty answer settles the question.
-- An **`approval`** shows the tool name, reviewed working directory, and arguments, with the text capped at 32,768 UTF-8 bytes. It offers `Deny`, `Approve once`, and `Always allow` when rule generation applies. The host refuses changes to `workdir` via `bind` while a permission prompt is open.
+- An **`approval`** shows the tool name, reviewed working directory, and arguments, with the text capped at 32,768 UTF-8 bytes. It offers `Deny`, `Approve once`, and `Always allow` when rule generation applies.
 
 `answer` takes `session_id`, `question_id`, and `text`. For permission prompts, `Approve once` or `yes` approves once, `Always allow` atomically saves suggested rules to `config.json` before approving (both require the working directory to match the reviewed directory), and `Deny` or `no` denies. Invalid replies are refused without closing the prompt.
 
@@ -162,13 +164,15 @@ A snapshot includes `channel_id`, `kind`, `title`, `ttl_budget`, `archived`, cre
 
 Messages carry `channel_id`, a strictly increasing `seq`, `id`, `sender_kind` (`human`, `session`, or `system`), `sender_id`, optional `session_id`, `handle`, `content`, recognized `mentions`, and `created_at`. Sequence numbers can have gaps. Page forward with `next_after`. A page holds at most 16 results. Content is limited to 16 KiB and groups to 16 members. A `post` without `handle` uses the sole human member.
 
-A connection can follow one channel independently of its Session subscription. After `subscribed` arrives, the connection receives channel messages, provisional assistant text deltas, and snapshot updates for that channel. On reconnect or selection changes, query channel history after the latest held sequence to repair gaps. Deltas carry provisional assistant text from the active channel turn. Subsequent private continuations, including background tool and child reports, stay in the Session. Channel snapshots update independently of the conversation history.
+A connection can follow one channel independently of its Session subscription. After `subscribed` arrives, the connection receives live notifications for that channel. The host sends `channel_message`, `channel_delta`, `channel_updated`, and `channel_deleted` only to connections currently subscribed to that channel. On reconnect or selection changes, query channel history after the latest held sequence to repair gaps. Deltas carry provisional assistant text from the active channel turn. Subsequent private continuations, including background tool and child reports, stay in the Session. Channel snapshots update independently of the conversation history.
 
 A group with no coordinator uses Peer mode. A group with a coordinator uses Single-Coordinator mode. Set `coordinator` to the handle of an open, unmuted root Session member. Handles match case-insensitively. Omit the field in an update to keep the assignment, or send `null` to clear it. Reassign or clear the coordinator before muting or removing that member.
 
 A post is visible to room members. A DM wakes its other unmuted Session member. In a peer group, a post wakes explicitly mentioned unmuted Sessions, and a human can use `@all` to wake all of them. In a coordinated group, a human post with no eligible mention wakes the coordinator. A human can address workers directly or use `@all`. The coordinator can wake specific workers with mentions or all other eligible members with `@all`. An unmentioned coordinator post wakes nobody. A worker post wakes only the coordinator, even when it mentions other members.
 
-The coordinator's normal assistant stream and final reply stay in its private Session. It posts to the backstage channel through [channel tools](execution.md#channel-messages). Workers publish their replies to the channel. If a worker finishes without a public reply, the channel records a system notice and uses the same relay to wake the coordinator.
+The coordinator's normal assistant stream and final reply stay in its private Session. It posts to the backstage channel through [channel tools](execution.md#channel-messages). Other Session members publish their replies to the channel.
+
+When a non-coordinator turn with active public reply scope ends without a publishable reply, the channel posts the system notice `"@<handle> ended its turn without a reply."` This applies to peer groups, coordinated groups, and DMs. When the group has an eligible coordinator, the notice wakes it through the same relay.
 
 A human can request a response from an unmuted Session with `trigger`. Each human post or trigger starts a relay with the channel's budget. The budget ranges from 1 to 128. It defaults to 6 for DMs and peer groups and 24 for coordinated groups. A newly queued agent-to-agent wake spends one step, including wakes from posts sent across channels in the same turn. Replies that arrive while a wake for the same member, channel, and relay is queued coalesce without spending another step. Busy members retain their pending wakes. Reading a later message can cover an earlier pending wake. An explicit `trigger` still requests a response. A channel gets one system notice per relay when its budget first prevents an automatic wake there.
 
@@ -185,7 +189,7 @@ The host stores channels in `channels.sqlite` schema v2. Closing or deleting a S
 | `task` | Task state change in `task`. |
 | `delta` | Provisional `text` for the step following message `after`; `reasoning` flags visible reasoning. |
 | `accepted` | Committed input, control, or answer: `id` (request ID), `session`, `input` (message ID for `message`, `"control-" + id` for `control`, or `question_id` for `answer`), and `sequence`. |
-| `problem` | Refusal, error, or host diagnostic with `code`, `text`, and optional request `id`. |
+| `problem` | Refusal, error, or host diagnostic. The nested `problem` object contains `code`, `text`, and optional `id` (request ID) and `session` fields. |
 | `quitting` | Host shutdown started (carries requester's `id`; cleanup may still be finishing). |
 | `subscribed` | Reply to `subscribe`: `id` and optional canonical `session_id`. |
 | `host_status` | Reply to `host_status`: `id` and `status`. |
@@ -193,7 +197,7 @@ The host stores channels in `channels.sqlite` schema v2. Closing or deleting a S
 | `sessions`, `history`, `settings`, `capabilities` | Query replies with `id` and typed `items`. |
 | `profile`, `channel` | Correlated replies with `id` and typed `items`. |
 | `channel_updated` | Updated channel `snapshot`. |
-| `channel_deleted` | Removed `channel_id`. |
+| `channel_deleted` | Removed `channel_id`. The host sends it only to connections subscribed to that channel. |
 | `channel_message` | Committed channel `message` with top-level `channel_id`, optional `session_id`, and `handle`. |
 | `channel_delta` | Provisional assistant `text` with `channel_id`, `session_id`, and `handle`. |
 | `renamed` | Reply to `rename`: `id` and `session`. |
@@ -249,11 +253,11 @@ A `task` carries `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pend
 
 ## History
 
-`history` requires `session_id` and a `view`, returning a tagged `items` object (`page`, `slice`, or `draft`) without starting model work:
+`history` requires `session_id` and a `view`. It returns a tagged `items` object without starting model work. Each `kind` determines the payload field.
 
-- **`conversation`**: Returns messages along the active path (oldest first) plus their referenced tasks. Supports an exclusive `after` store position for gap repair, a backward `cursor` anchored to the first page's history position (invalidated if a rewind modifies the path after that position), and text search (which keeps the issuing turn of any matching result).
-- **`record_text`**: Reads UTF-8 byte ranges of one field on a message (`record` = message ID) or tool call (`record` = `<messageId>/<callId>`). `field` defaults to `text`, or accepts `reasoning`, `arguments`, or `part:<index>` (also covering saved text parts). Slices align to UTF-8 character boundaries, where `text` byte length equals `range_end - range_start` and `complete` is true when `range_end` reaches `total_bytes`.
-- **`input_draft`**: Returns a stored user input's text (used to restore a rewound prompt into the composer).
+- `conversation` carries a `page` with messages along the active path (oldest first) and their referenced tasks. The request supports an exclusive `after` store position for gap repair and a backward `cursor` anchored to the first page's history position. A rewind that modifies the path after that position invalidates the cursor. Text search keeps the issuing turn of any matching result.
+- `record_text` carries a `slice` of a UTF-8 byte range from one field on a message (`record` is the message ID) or tool call (`record` is `<messageId>/<callId>`). `field` defaults to `text` and also accepts `reasoning`, `arguments`, or `part:<index>` for inline or saved text parts. Slices align to UTF-8 character boundaries. The byte length of `text` equals `range_end - range_start`. `complete` is true when `range_end` reaches `total_bytes`.
+- `input_draft` carries a `draft` with stored user input text. Use it to restore a rewound prompt into the composer.
 
 The protocol has no file-browsing endpoints; local clients complete `@path` directly against the working directory.
 

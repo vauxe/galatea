@@ -43,17 +43,18 @@ the optional workspace MEMORY.md, subject to file permissions.
 ## shell
 
 Use shell for searches, builds, and other commands. The shell runs offline by
-default. Set network: true only when the command needs network access. Shell
-calls with background: true return immediately. In the final batch shell waits
-up to three seconds. Long-running calls return a task handle and an output file.
+default. Set `network: true` only when needed and offered by the `shell` schema.
+Shell calls with `background: true` return immediately. In the final batch shell
+waits up to three seconds. Long-running calls return a task handle and an output file.
 
 ## agent
 
-Call agent without workdir for read-only exploration or review. For parallel
-edits, use git clone --shared to create an independent copy inside the workspace,
-then pass that directory as workdir to agent for offline local writes. When the
-child finishes, inspect its diff, run acceptance checks, merge its changes, and
-clean up the copy yourself. Child agents run in the background.
+Call `agent` without `workdir` for read-only exploration or review. For parallel
+edits, a root or writable child Session can use `git clone --shared` to create an
+independent copy inside the workspace. Pass it as `workdir` for offline writes
+if the `agent` schema permits.
+When the child finishes, inspect its diff, run acceptance checks, merge its
+changes, and clean up the copy yourself. Child agents run in the background.
 
 ## agent_send
 

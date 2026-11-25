@@ -250,7 +250,9 @@ galatea auth models
 
 `auth login` opens a browser when available (or prints manual instructions over SSH), listens on `127.0.0.1` for up to 5 minutes, and verifies the signed OIDC identity token against OpenAI's JWKS before saving. Then add a named provider with `"kind": "chatgpt"`, point `model.provider` at that name, set `model.model`, and open a new Session. See [Providers](providers.md#chatgpt-oauth-and-credentials) for verification details.
 
-Other auth actions: `auth status` (account, plan consent, and expiry state), `auth consent` (request plan permission), and `auth logout` (revokes the session and clears local tokens, reporting unconfirmed remote revocation). Pass an absolute registration path to manage another account (default `chatgpt/default.json`, configured via `model.auth_file`). Codex credential files are rejected.
+Other auth actions include `auth status` for account, plan consent, and expiry state, and `auth consent` to request plan permission. `auth logout` revokes the session and clears local tokens. It reports unconfirmed remote revocation.
+
+Pass an absolute registration path to manage another account. Without a path, the command uses `providers.<name>.auth_file` for the provider selected by `model.provider`, or falls back to `chatgpt/default.json`. The command rejects Codex credential files.
 
 For a remote server without a browser:
 
