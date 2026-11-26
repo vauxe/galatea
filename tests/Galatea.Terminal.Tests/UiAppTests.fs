@@ -222,7 +222,8 @@ type private BlockingFrameDevice
         writing: ManualResetEventSlim,
         release: ManualResetEventSlim,
         ?failFrame: bool,
-        ?frameMarker: string
+        ?frameMarker: string,
+        ?partialOutput: string
     ) =
     let threads = Collections.Concurrent.ConcurrentDictionary<int, byte>()
     let mutable active = 0
@@ -257,7 +258,9 @@ type private BlockingFrameDevice
                     release.Wait(cancellation)
 
                     if defaultArg failFrame false then
-                        (inner :> ITerminalDevice).Write("\u001b[?2026h\u001b[2J", cancellation)
+                        (inner :> ITerminalDevice)
+                            .Write(defaultArg partialOutput "\u001b[?2026h\u001b[2J", cancellation)
+
                         raise (IO.IOException "partial frame failed")
 
                 (inner :> ITerminalDevice).Write(text, cancellation)
@@ -290,6 +293,19 @@ type private CountingInputDevice(inner: TestTerminalDevice, onRead: int -> unit)
 
         [<CLIEvent>]
         member _.Resized = (inner :> ITerminalDevice).Resized
+
+let private withClipboardApp (app: UiApp) exercise =
+    task {
+        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+        let running = app.RunAsync lifetime.Token
+
+        do!
+            withAsyncCleanup (fun () -> exercise lifetime.Token) (fun () ->
+                task {
+                    app.Stop()
+                    do! running.WaitAsync(TimeSpan.FromSeconds 2.)
+                })
+    }
 
 let tests =
     testList
@@ -1647,6 +1663,231 @@ let tests =
 
                         Expect.equal device.WriterThreads 1 "startup, frames, queries and cleanup share one writer"
                         Expect.isFalse device.StoppedDuringWrite "writer returns before device shutdown"
+                    }
+
+                testCaseTask "clipboard admission, withdrawal and consecutive writes behind a blocked frame"
+                <| fun () ->
+                    task {
+                        let inner = TestTerminalDevice(24, 4)
+                        use writing = new ManualResetEventSlim(false)
+                        use release = new ManualResetEventSlim(false)
+                        let device = BlockingFrameDevice(inner, writing, release)
+                        let app = UiApp(device, (fun () -> Ui.text "BLOCK"), environment = (fun _ -> None))
+                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let running = app.RunAsync lifetime.Token
+
+                        let exercise () =
+                            task {
+                                do! waitUntil "blocked frame" (fun () -> writing.IsSet)
+                                let write = app.ClipboardWriter
+                                use cancel = new CancellationTokenSource()
+                                let withdrawn = write "withdrawn" cancel.Token
+                                let! busy = write "extra" lifetime.Token
+                                Expect.isError busy "pending slot cannot be overwritten"
+                                cancel.Cancel()
+                                let! cancelled = withdrawn
+                                Expect.isError cancelled "caller cancellation withdraws the request"
+                                let first = write "first" lifetime.Token
+                                Expect.isFalse first.IsCompleted "frame holds the single writer"
+                                release.Set()
+                                let! delivered = first.WaitAsync(lifetime.Token)
+                                Expect.equal delivered (Ok()) "first control written"
+                                let! next = (write "第二\n行" lifetime.Token).WaitAsync(TimeSpan.FromSeconds 1.5)
+                                Expect.equal next (Ok()) "no notification cooldown"
+
+                                Expect.equal
+                                    (inner.Read _.Clipboard)
+                                    [ "first"; "第二\n行" ]
+                                    "only admitted content reaches the emulator"
+
+                                Expect.isFalse device.Overlapped "frames and controls serialize"
+                            }
+
+                        let cleanup () =
+                            task {
+                                app.Stop()
+                                do! running.WaitAsync(TimeSpan.FromSeconds 2.)
+                            }
+
+                        do! withAsyncCleanup exercise cleanup
+                    }
+
+                testCaseTask "caller cancellation during a clipboard write waits for the device receipt"
+                <| fun () ->
+                    task {
+                        let inner = TestTerminalDevice(24, 4)
+                        use writing = new ManualResetEventSlim()
+                        use release = new ManualResetEventSlim()
+
+                        let device =
+                            BlockingFrameDevice(inner, writing, release, frameMarker = "\u001b]52;c;")
+
+                        let app = UiApp(device, (fun () -> Ui.text "ready"), environment = (fun _ -> None))
+
+                        do!
+                            withClipboardApp app (fun token ->
+                                task {
+                                    do! waitScreen inner "ready"
+                                    let write = app.ClipboardWriter
+                                    use caller = new CancellationTokenSource()
+                                    let pending = write "in flight" caller.Token
+                                    do! waitUntil "clipboard device write" (fun () -> writing.IsSet)
+                                    caller.Cancel()
+                                    let! busy = write "another" token
+
+                                    Expect.equal
+                                        busy
+                                        (Error "Terminal clipboard is busy.")
+                                        "writing still owns the slot"
+
+                                    Expect.isFalse
+                                        pending.IsCompleted
+                                        "caller cancellation cannot acknowledge the device write"
+
+                                    release.Set()
+                                    let! result = pending.WaitAsync(token)
+                                    Expect.equal result (Ok()) "receipt follows device success"
+
+                                    Expect.equal
+                                        (inner.Read _.Clipboard)
+                                        [ "in flight" ]
+                                        "device completes the original copy"
+                                })
+                    }
+
+                testCaseTask "clipboard receipts end with their terminal occupancy on suspend and stop"
+                <| fun () ->
+                    task {
+                        for suspend in [ true; false ] do
+                            for inFlight in [ true; false ] do
+                                let inner = TestTerminalDevice(24, 4)
+                                use writing = new ManualResetEventSlim(false)
+                                use release = new ManualResetEventSlim(false)
+                                let marker = if inFlight then "\u001b]52;c;" else "BLOCK"
+                                let device = BlockingFrameDevice(inner, writing, release, frameMarker = marker)
+                                let app = UiApp(device, (fun () -> Ui.text "BLOCK"), environment = (fun _ -> None))
+                                use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                                let running = app.RunAsync lifetime.Token
+
+                                let exercise () =
+                                    task {
+                                        do! waitUntil "running" (fun () -> app.Running)
+                                        let write = app.ClipboardWriter
+                                        let pending = write "old" lifetime.Token
+                                        do! waitUntil "writer held" (fun () -> writing.IsSet)
+                                        let! busy = write "overwrite" lifetime.Token
+                                        Expect.isError busy "active slot remains reserved"
+                                        Expect.isFalse pending.IsCompleted "unwritten bytes have no success receipt"
+
+                                        let editor =
+                                            TaskCompletionSource<unit>(
+                                                TaskCreationOptions.RunContinuationsAsynchronously
+                                            )
+
+                                        let resume =
+                                            TaskCompletionSource<unit>(
+                                                TaskCreationOptions.RunContinuationsAsynchronously
+                                            )
+
+                                        if suspend then
+                                            app.Post(fun () ->
+                                                app.Suspend(fun token ->
+                                                    task {
+                                                        editor.SetResult()
+                                                        do! resume.Task.WaitAsync(token)
+                                                        return ignore
+                                                    }))
+                                        else
+                                            app.Stop()
+
+                                        let! ended = pending.WaitAsync(lifetime.Token)
+                                        Expect.isError ended "ownership loss settles receipt"
+
+                                        if suspend then
+                                            do! editor.Task.WaitAsync(lifetime.Token)
+                                            Expect.isTrue device.Stopped "device released before editor starts"
+                                            let! unavailable = app.ClipboardWriter "suspended" lifetime.Token
+                                            Expect.isError unavailable "no admission during editor"
+                                            release.Set()
+                                            resume.SetResult()
+                                            do! waitUntil "new occupancy" (fun () -> app.Running)
+
+                                        let! late = write "delayed worker" lifetime.Token
+                                        Expect.isError late "old worker cannot use the resumed terminal"
+
+                                        if suspend then
+                                            let! current = app.ClipboardWriter "new" lifetime.Token
+                                            Expect.equal current (Ok()) "new occupancy accepts copy"
+
+                                        Expect.equal
+                                            (inner.Read _.Clipboard)
+                                            (if suspend then [ "new" ] else [])
+                                            "no late output"
+
+                                        Expect.isFalse device.StoppedDuringWrite "handoff joins active transport"
+                                    }
+
+                                let cleanup () =
+                                    task {
+                                        app.Stop()
+                                        do! running.WaitAsync(TimeSpan.FromSeconds 2.)
+                                    }
+
+                                do! withAsyncCleanup exercise cleanup
+                    }
+
+                testCaseTask "partial clipboard write is terminated before a full repaint"
+                <| fun () ->
+                    task {
+                        let inner = TestTerminalDevice(24, 4)
+                        use writing = new ManualResetEventSlim(false)
+                        use release = new ManualResetEventSlim(true)
+                        let partial = "\u001b]52;c;Yn"
+
+                        let device =
+                            BlockingFrameDevice(
+                                inner,
+                                writing,
+                                release,
+                                failFrame = true,
+                                frameMarker = "YnJva2Vu",
+                                partialOutput = partial
+                            )
+
+                        let app =
+                            UiApp(device, (fun () -> Ui.text "visible"), environment = (fun _ -> None))
+
+                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 8.)
+                        let running = app.RunAsync lifetime.Token
+
+                        let exercise () =
+                            task {
+                                do! waitScreen inner "visible"
+                                let! failure = app.ClipboardWriter "broken" lifetime.Token
+                                Expect.isError failure "partial device failure completes the receipt"
+
+                                do!
+                                    waitUntil "full repaint after terminator" (fun () ->
+                                        let output = inner.Output
+
+                                        let start =
+                                            output.IndexOf(partial + "\u0018\u001b\\", StringComparison.Ordinal)
+
+                                        start >= 0
+                                        && output.IndexOf("visible", start, StringComparison.Ordinal) > start)
+
+                                let! next = app.ClipboardWriter "recovered" lifetime.Token
+                                Expect.equal next (Ok()) "loop remains responsive"
+                                Expect.equal (inner.Read _.Clipboard) [ "recovered" ] "next copy is complete"
+                            }
+
+                        let cleanup () =
+                            task {
+                                app.Stop()
+                                do! running.WaitAsync(TimeSpan.FromSeconds 2.)
+                            }
+
+                        do! withAsyncCleanup exercise cleanup
                     }
 
                 testCaseTask "stop cancels an active frame and permits a clean restart"

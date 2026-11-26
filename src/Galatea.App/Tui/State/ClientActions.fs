@@ -747,7 +747,7 @@ module internal ClientActions =
             let editor = composerEditor state
             let extension = if shellMode state then ".sh" else ".md"
 
-            ClientEditors.set key editor state,
+            ClientEditors.set key editor { state with pendingCopy = None },
             [ ClientEffect.OpenExternalEditor(key, editor.Version, editor.Text, extension) ]
 
     let externalEditFinished key version (result: Result<string, string>) (state: ClientSnapshot) =

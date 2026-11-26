@@ -76,6 +76,59 @@ let tests =
                         | _ -> failtest "Unexpected input"
                     }
 
+                testCase "OSC 52 preserves UTF-8, multiplexing boundaries and byte limits"
+                <| fun () ->
+                    let encode variables text =
+                        TerminalCapabilities.clipboardControl (Map.ofList variables).TryFind text
+
+                    let text = "原文\n" + String('x', 129)
+                    let payload = Convert.ToBase64String(Text.Encoding.UTF8.GetBytes text)
+                    let raw = "\u001b]52;c;" + payload + "\u0007"
+
+                    for term in [ "xterm-256color"; "screen-256color"; "tmux-256color" ] do
+                        Expect.equal
+                            (encode [ "TERM", term; "STY", " "; "TMUX", " " ] text)
+                            (Ok raw)
+                            "TERM alone adds no wrapper"
+
+                    Expect.equal
+                        (encode [ "STY", "screen"; "TMUX", "socket" ] text)
+                        (Ok(raw + "\u001bPtmux;\u001b" + raw + "\u001b\\"))
+                        "tmux sends both forms"
+
+                    let chunks = [ payload[..75]; payload[76..151]; payload[152..] ]
+
+                    Expect.equal
+                        (encode [ "STY", "screen" ] text)
+                        (Ok(
+                            "\u001bP\u001b]52;c;"
+                            + String.concat "\u001b\\\u001bP" chunks
+                            + "\u0007\u001b\\"
+                        ))
+                        "screen splits the Base64 body"
+
+                    Expect.equal
+                        (encode [ "STY", "screen" ] "")
+                        (Ok "\u001bP\u001b]52;c;\u0007\u001b\\")
+                        "empty content has one envelope"
+
+                    let screen = VirtualTerminal(8, 2)
+                    screen.Apply raw
+                    Expect.equal screen.Clipboard [ text ] "decoded Unicode and line breaks round trip"
+                    let largest = String('中', 24998)
+                    Expect.equal (encode [] largest |> Result.map String.length) (Ok 100000) "maximum raw message fits"
+
+                    match encode [] (largest + "x") with
+                    | Error reason ->
+                        Expect.stringContains reason "74995" "actual UTF-8 size"
+                        Expect.stringContains reason "74994" "byte limit"
+                    | Ok _ -> failtest "oversize copy was accepted"
+
+                    Expect.isError (encode [] "a\000b") "NUL rejected"
+
+                    for name, value in [ "TERM", "DuMb"; "TERM", "LINUX"; "TERM_PROGRAM", "apple_Terminal" ] do
+                        Expect.isError (encode [ name, value ] "text") "known unsupported terminal"
+
                 testCaseTask "input byte budget gives a large paste exclusive admission"
                 <| fun () ->
                     task {
@@ -310,6 +363,49 @@ let tests =
                         finally
                             release.Set()
                             presentation.JoinPending()
+                    }
+
+                testCaseTask "clipboard transport faults settle during join and failed recovery propagates"
+                <| fun () ->
+                    task {
+                        for join in [ true; false ] do
+                            let presentation = TerminalPresentation<string>()
+                            use writer = new TerminalWriter(fun _ -> raise (IO.IOException "transport failed"))
+                            use ready = new SemaphoreSlim(0)
+                            let notify () = ready.Release() |> ignore
+
+                            let receipt =
+                                TaskCompletionSource<Result<unit, string>>(
+                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                )
+
+                            presentation.SubmitClipboard(
+                                writer,
+                                "control",
+                                CancellationToken.None,
+                                receipt.SetResult,
+                                notify,
+                                ignore
+                            )
+
+                            do! finish (ready.WaitAsync())
+
+                            if join then
+                                presentation.JoinPending()
+                            else
+                                presentation.Poll() |> ignore
+                                do! finish (ready.WaitAsync())
+
+                                Expect.throwsT<IO.IOException>
+                                    (fun () -> presentation.Poll() |> ignore)
+                                    "failed CAN/ST uses the terminal fault path"
+
+                            let! result = receipt.Task.WaitAsync(TimeSpan.FromSeconds 2.)
+
+                            Expect.equal
+                                result
+                                (Error "transport failed")
+                                "join and poll both acknowledge the device error"
                     }
 
                 testCaseTask "failed presentation keeps its previous layout and diff baseline"

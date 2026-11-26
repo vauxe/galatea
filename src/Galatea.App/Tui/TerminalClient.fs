@@ -14,7 +14,7 @@ module TerminalClient =
         (createAvatar: Galatea.Avatar.AvatarOptions -> (unit -> unit) -> AvatarView)
         (device: ITerminalDevice)
         (attach: UiApp -> unit)
-        (copyText: string -> CancellationToken -> Task<Result<unit, string>>)
+        (copyText: UiApp -> string -> CancellationToken -> Task<Result<ClipboardDelivery, string>>)
         runExternalEditor
         readClipboardImage
         preferencesPath
@@ -73,7 +73,8 @@ module TerminalClient =
         connection
         cancellation
         =
-        let copy text _ = Task.FromResult(copyText text)
+        let copy _ text _ =
+            Task.FromResult(copyText text |> Result.map (fun () -> ClipboardDelivery.Native))
 
         runClient
             createAvatar
@@ -107,7 +108,8 @@ module TerminalClient =
         connection
         cancellation
         =
-        let copy text _ = Task.FromResult(copyText text)
+        let copy _ text _ =
+            Task.FromResult(copyText text |> Result.map (fun () -> ClipboardDelivery.Native))
 
         runClient
             AvatarView.create
@@ -137,7 +139,8 @@ module TerminalClient =
                         AvatarView.create
                         device
                         ignore
-                        ClientClipboard.copyText
+                        (fun ui ->
+                            ClientClipboard.copyText (TerminalCapabilities.environment device None) ui.ClipboardWriter)
                         None
                         None
                         (Some preferencesPath)

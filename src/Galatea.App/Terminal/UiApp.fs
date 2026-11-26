@@ -16,7 +16,7 @@ type private PresentedLayout =
 [<RequireQualifiedAccess>]
 type private UiRunPhase =
     | Starting
-    | Running
+    | Running of occupancy: obj
     | Suspended
     | Stopping
 
@@ -131,6 +131,7 @@ type UiApp
         lock lifecycleGate (fun () ->
             match currentRun with
             | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
+                run.Inbox.CloseClipboard()
                 run.Phase <- UiRunPhase.Stopping
                 // The token changes synchronously; callbacks execute outside this lock.
                 run.CancellationCompletion <- run.Cancellation.CancelAsync()
@@ -139,7 +140,7 @@ type UiApp
     let activateRun run =
         lock lifecycleGate (fun () ->
             run.Cancellation.Token.ThrowIfCancellationRequested()
-            run.Phase <- UiRunPhase.Running)
+            run.Phase <- UiRunPhase.Running(obj ()))
 
     let releaseRun run =
         task {
@@ -723,6 +724,25 @@ type UiApp
     member _.FocusChanged
         with set (callback: bool -> unit) = focusChanged <- callback
 
+    /// Capture the current terminal occupancy before dispatching clipboard work to a worker.
+    member internal _.ClipboardWriter =
+        let occupancy = lock lifecycleGate (fun () -> currentRun |> Option.map _.Phase)
+
+        fun text (cancellation: CancellationToken) ->
+            match occupancy with
+            | Some(UiRunPhase.Running _ as phase) ->
+                if cancellation.IsCancellationRequested then
+                    Task.FromResult(Error "Terminal copy cancelled.")
+                else
+                    match TerminalCapabilities.clipboardControl environment text with
+                    | Error reason -> Task.FromResult(Error reason)
+                    | Ok control ->
+                        lock lifecycleGate (fun () ->
+                            match currentRun with
+                            | Some run when run.Phase = phase -> run.Inbox.WriteClipboardAsync(control, cancellation)
+                            | _ -> Task.FromResult(Error "Terminal is not available for copying."))
+            | _ -> Task.FromResult(Error "Terminal is not available for copying.")
+
     member this.NotifyAttention(message: string, forceBell: bool) =
         lock lifecycleGate (fun () ->
             match currentRun with
@@ -859,14 +879,18 @@ type UiApp
 
     /// True while the event loop owns the live terminal.
     member _.Running =
-        lock lifecycleGate (fun () -> currentRun |> Option.exists (fun run -> run.Phase = UiRunPhase.Running))
+        lock lifecycleGate (fun () ->
+            match currentRun with
+            | Some { Phase = UiRunPhase.Running _ } -> true
+            | _ -> false)
 
     /// Called on the loop. Runs external work after terminal cleanup and returns its result to the loop.
     member internal _.Suspend(work: CancellationToken -> Task<unit -> unit>) =
         lock lifecycleGate (fun () ->
             match currentRun with
-            | Some run when run.Phase = UiRunPhase.Running ->
+            | Some({ Phase = UiRunPhase.Running _ } as run) ->
                 run.Suspension <- Some work
+                run.Inbox.CloseClipboard()
                 run.Phase <- UiRunPhase.Suspended
             | _ -> ())
 
@@ -1161,6 +1185,19 @@ type UiApp
                             queryCellPixels <- false
                             enableColorUpdates <- false
                             presentation.SubmitControl(writer, control, stop.Token, outputReady)
+
+                        if presentation.IsIdle then
+                            match inbox.TakeClipboard() with
+                            | Some(control, settle) ->
+                                presentation.SubmitClipboard(
+                                    writer,
+                                    control,
+                                    stop.Token,
+                                    settle,
+                                    outputReady,
+                                    fun () -> dirty <- true
+                                )
+                            | None -> ()
 
                         if presentation.IsIdle && attentionDelay () = TimeSpan.Zero then
                             match inbox.TakeAttention() with

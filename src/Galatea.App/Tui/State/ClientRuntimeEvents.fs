@@ -44,7 +44,7 @@ module internal ClientRuntimeEvents =
         | Some pending when pending.operation = operation && pending.target = target ->
             let feedback =
                 match result with
-                | Ok() -> ClientFeedback.resolve (localOwner target ClientOperation.Copy) state.feedback
+                | Ok _ -> ClientFeedback.resolve (localOwner target ClientOperation.Copy) state.feedback
                 | Error text ->
                     ClientFeedback.report
                         (localOwner target ClientOperation.Copy)
@@ -59,13 +59,18 @@ module internal ClientRuntimeEvents =
                         { state.interaction with
                             clipboardPending = None }
                     feedback =
-                        if Result.isOk result && target = state.active.target then
-                            ClientFeedback.progress "Copied." feedback
-                        else
-                            feedback }
+                        match result with
+                        | Ok delivery when target = state.active.target ->
+                            let message =
+                                match delivery with
+                                | ClipboardDelivery.Native -> "Copied."
+                                | ClipboardDelivery.Terminal -> "Copy request sent to terminal."
+
+                            ClientFeedback.progress message feedback
+                        | _ -> feedback }
 
             match result, pending.selection with
-            | Ok(), Some(key, snapshot) -> onSelectionCopied key snapshot next
+            | Ok _, Some(key, snapshot) -> onSelectionCopied key snapshot next
             | _ -> next, []
         | _ -> state, []
 

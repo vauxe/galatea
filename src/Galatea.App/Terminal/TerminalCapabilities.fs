@@ -69,6 +69,46 @@ module TerminalCapabilities =
         || term.StartsWith("screen", StringComparison.Ordinal)
         || term.StartsWith("tmux", StringComparison.Ordinal)
 
+    let internal clipboardControl environment (text: string) =
+        let value key =
+            environment key |> Option.defaultValue ""
+
+        let term = value "TERM"
+        let program = value "TERM_PROGRAM"
+        let limit = 74_994
+        let bytes = Encoding.UTF8.GetByteCount text
+
+        if
+            term.Equals("linux", StringComparison.OrdinalIgnoreCase)
+            || term.Equals("dumb", StringComparison.OrdinalIgnoreCase)
+        then
+            Error $"TERM=%s{term} does not support OSC 52 clipboard writes."
+        elif program.Equals("Apple_Terminal", StringComparison.OrdinalIgnoreCase) then
+            Error "Apple Terminal does not support OSC 52 clipboard writes."
+        elif text.Contains('\000') then
+            Error "Text containing NUL cannot be copied reliably."
+        elif bytes > limit then
+            Error $"OSC 52 copy requires %d{bytes} UTF-8 bytes. The limit is %d{limit} bytes."
+        else
+            let payload = Convert.ToBase64String(Encoding.UTF8.GetBytes text)
+            let prefix = "\u001b]52;c;"
+            let raw = prefix + payload + "\u0007"
+
+            if not (String.IsNullOrWhiteSpace(value "TMUX")) then
+                Ok(raw + "\u001bPtmux;" + raw.Replace("\u001b", "\u001b\u001b") + "\u001b\\")
+            elif not (String.IsNullOrWhiteSpace(value "STY")) then
+                let output = StringBuilder("\u001bP" + prefix)
+
+                for offset in 0..76 .. payload.Length - 1 do
+                    if offset > 0 then
+                        output.Append("\u001b\\\u001bP") |> ignore
+
+                    output.Append(payload, offset, min 76 (payload.Length - offset)) |> ignore
+
+                Ok(output.Append("\u0007\u001b\\").ToString())
+            else
+                Ok raw
+
     let notificationProtocol environment (name: string) =
         let value key =
             environment key |> Option.defaultValue ""

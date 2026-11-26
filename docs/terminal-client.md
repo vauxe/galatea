@@ -8,9 +8,9 @@ The terminal client attaches to the shared background host. Use `/exit` to leave
 
 ## Scope
 
-The baseline workflow is compose, send, inspect progress and retained outputs, control work, and recover from errors—fully reachable by keyboard, with selectable conversation text and native clipboard support.
+The baseline workflow is compose, send, inspect progress and retained outputs, control work, and recover from errors—fully reachable by keyboard, with selectable conversation text and text clipboard support.
 
-Path completion (`@path`) and retained-output inspection are baseline. The client intentionally has no file browser or diff viewer; use the agent's tools or your own editor instead. Arbitrary selection in every panel, folded paste, timing-based paste detection, custom themes, and OSC 52 are optional.
+Path completion (`@path`) and retained-output inspection are baseline. The client intentionally has no file browser or diff viewer; use the agent's tools or your own editor instead. Arbitrary selection in every panel, folded paste, timing-based paste detection, and custom themes are optional.
 
 Use `galatea -c` to open the most recently active open root Session in the current working directory or `galatea -r <selector>` to open a specific Session. See [Commands](configuration.md#commands) for launch options and one-shot execution.
 
@@ -77,6 +77,10 @@ Additional input details:
 ### External editor
 
 Press `Ctrl+G` with the composer focused, or choose `/editor` from the command palette. Close any open panel first. Galatea restores the terminal to normal mode while the editor runs, so `Ctrl+C` goes to the editor. The client resumes with pending updates. A successful save normalizes CRLF and CR line endings to LF and updates the draft as one undoable edit if the same draft revision is still current. A nonzero exit, invalid UTF-8, or text above the message byte limit leaves the draft in place and shows feedback. See [External editor and clipboard helpers](configuration.md#external-editor-and-clipboard-helpers).
+
+### Copy text
+
+Over SSH or Mosh, `/copy`, selections, code-block buttons, item menus, and Alerts draft copies send text back to the originating terminal through OSC 52. The footer shows **Copy request sent to terminal.** after the client writes the request. The receiving terminal decides whether to update its clipboard. A successful local clipboard helper shows **Copied.** An explicit selection copy clears the matching selection on success and preserves it on failure. See [External editor and clipboard helpers](configuration.md#external-editor-and-clipboard-helpers) for routing, size limits, and tmux setup.
 
 ### Image attachments
 

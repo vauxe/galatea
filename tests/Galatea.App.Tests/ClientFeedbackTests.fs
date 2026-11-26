@@ -190,7 +190,10 @@ let tests =
                         (stale.feedback.conditions.ContainsKey(FeedbackOwner.Local("A", ClientOperation.Copy)))
                         "retry clears prior copy failure"
 
-                    let succeeded = stale |> update (ClientEvent.ClipboardFinished("two", "A", Ok()))
+                    let succeeded =
+                        stale
+                        |> update (ClientEvent.ClipboardFinished("two", "A", Ok ClipboardDelivery.Native))
+
                     Expect.isNone succeeded.interaction.clipboardPending "matching completion retires operation"
 
                     Expect.isFalse

@@ -17,7 +17,18 @@ type internal ImageClipboard =
     | MacOS
     | Wsl
 
-/// Read or write through the platform clipboard helper.
+[<RequireQualifiedAccess>]
+type ClipboardDelivery =
+    | Native
+    | Terminal
+
+[<RequireQualifiedAccess>]
+type internal ClipboardHelperAttempt =
+    | Copied
+    | Missing of string
+    | Failed of string
+
+/// Read images and route text copies for the current terminal client.
 module ClientClipboard =
     let private powerShellArguments =
         [ "-NoProfile"
@@ -28,10 +39,10 @@ module ClientClipboard =
     let private isSet (variable: string) =
         not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable variable))
 
-    let private clipboardCandidates () =
+    let private clipboardCandidates isMacOS isSet =
         let isWsl = [ "WSL_DISTRO_NAME"; "WSL_INTEROP" ] |> List.exists isSet
 
-        if OperatingSystem.IsMacOS() then
+        if isMacOS then
             [ "pbcopy", [] ]
         else
             [ if isSet "WAYLAND_DISPLAY" then
@@ -124,30 +135,59 @@ module ClientClipboard =
     let private tryHelper text cancellation (executable: string, arguments) =
         task {
             try
-                let! result = runHelper (startInfo executable arguments) text cancellation
-                return Result.mapError (fun reason -> executable + ": " + reason) result
+                match! runHelper (startInfo executable arguments) text cancellation with
+                | Ok() -> return ClipboardHelperAttempt.Copied
+                | Error reason -> return ClipboardHelperAttempt.Failed(executable + ": " + reason)
+            with
+            | :? Win32Exception as failure when failure.NativeErrorCode = 2 ->
+                return ClipboardHelperAttempt.Missing(executable + ": " + failure.Message)
             // boundary: A helper can fail to start or drain its redirected output.
-            with failure ->
-                return Error(executable + ": " + failure.Message)
+            | failure -> return ClipboardHelperAttempt.Failed(executable + ": " + failure.Message)
         }
 
-    let copyText (text: string) (cancellation: CancellationToken) =
-        let rec attempt failures candidates =
+    let internal copyTextWith
+        environment
+        isMacOS
+        helper
+        writeTerminal
+        (text: string)
+        (cancellation: CancellationToken)
+        =
+        let isSet name =
+            environment name |> Option.exists (String.IsNullOrWhiteSpace >> not)
+
+        let remote =
+            [ "SSH_TTY"; "SSH_CONNECTION"; "SSH_CLIENT"; "MOSH_IP" ] |> List.exists isSet
+
+        let writeViaTerminal () =
+            task {
+                let! result = writeTerminal text cancellation
+                return Result.map (fun () -> ClipboardDelivery.Terminal) result
+            }
+
+        let rec attempt failures allMissing candidates =
             task {
                 cancellation.ThrowIfCancellationRequested()
 
                 match candidates with
+                | [] when allMissing -> return! writeViaTerminal ()
                 | [] -> return Error("System clipboard is unavailable: " + String.concat "; " (List.rev failures))
                 | candidate :: rest ->
-                    match! tryHelper text cancellation candidate with
-                    | Ok() -> return Ok()
-                    | Error failure -> return! attempt (failure :: failures) rest
+                    match! helper text cancellation candidate with
+                    | ClipboardHelperAttempt.Copied -> return Ok ClipboardDelivery.Native
+                    | ClipboardHelperAttempt.Missing failure -> return! attempt (failure :: failures) allMissing rest
+                    | ClipboardHelperAttempt.Failed failure -> return! attempt (failure :: failures) false rest
             }
 
-        match checkCopyText text, clipboardCandidates () with
-        | Error problem, _ -> Task.FromResult(Error problem)
-        | Ok(), [] -> Task.FromResult(Error "No graphical clipboard session is available.")
-        | Ok(), candidates -> attempt [] candidates
+        match (if remote then [] else clipboardCandidates isMacOS isSet) with
+        | [] -> writeViaTerminal ()
+        | candidates ->
+            match checkCopyText text with
+            | Error problem -> Task.FromResult(Error problem)
+            | Ok() -> attempt [] true candidates
+
+    let internal copyText environment writeTerminal =
+        copyTextWith environment (OperatingSystem.IsMacOS()) tryHelper writeTerminal
 
     let internal maximumImageBytes = 20 * 1024 * 1024
     let private imageLimit = "Clipboard image exceeds 20 MiB."

@@ -5,6 +5,7 @@ open System.Diagnostics
 open System.IO
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Avatar
 open Galatea.Terminal
@@ -27,11 +28,19 @@ let private temporary action =
         Directory.Delete(root, true)
 
 let private copyText text =
-    ClientClipboard.copyText text CancellationToken.None
+    let local name =
+        match name with
+        | "DISPLAY"
+        | "WAYLAND_DISPLAY"
+        | "WSL_DISTRO_NAME"
+        | "WSL_INTEROP" -> Environment.GetEnvironmentVariable name |> Option.ofObj
+        | _ -> None
 
-let tests =
+    ClientClipboard.copyText local (fun _ _ -> failtest "Expected a local clipboard helper") text CancellationToken.None
+
+let private integration =
     testList
-        "client preferences/integration"
+        "integration"
         [ testCase "fixed key bindings are distinct within each scope and avoid function keys"
           <| fun () ->
               for scope, actions in ClientKeys.actions |> List.groupBy _.scope do
@@ -360,12 +369,6 @@ let tests =
                           palette.Muted
                           palette.Foreground
                           (sprintf "%s at %A distinguishes muted from primary text" label depth)
-          testCaseTask "clipboard refuses bytes that native text tools cannot preserve"
-          <| fun () ->
-              task {
-                  let! result = copyText "part\000part"
-                  Expect.isError result "NUL copy is explicit failure"
-              }
           // PATH and display variables also affect other tests that launch child processes.
           testSequenced
           <| (testCaseTask "clipboard launcher may leave output pipes with its background owner"
@@ -404,7 +407,7 @@ let tests =
                                           Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", null)
                                           Environment.SetEnvironmentVariable("WSL_INTEROP", null)
                                           let! copied = (copyText "**中文 🧪**").WaitAsync(TimeSpan.FromSeconds 5.)
-                                          copied |> ok
+                                          Expect.equal copied (Ok ClipboardDelivery.Native) "native helper completed"
 
                                           Expect.equal
                                               (File.ReadAllText(helper + ".text"))
@@ -471,7 +474,7 @@ let tests =
 
                                           let text = "复制行 🧪\r\n第二行\n"
                                           let! copied = copyText text
-                                          copied |> ok
+                                          Expect.equal copied (Ok ClipboardDelivery.Native) "native helper completed"
 
                                           Expect.equal
                                               (File.ReadAllText(helper + ".text"))
@@ -515,4 +518,142 @@ let tests =
                                           Environment.SetEnvironmentVariable("WSL_DISTRO_NAME", priorWslDistro)
                                           Environment.SetEnvironmentVariable("WSL_INTEROP", priorWslInterop)
                                   })
+                  })
+          testSequenced
+          <| (testCaseTask "missing local clipboard executables fall back to OSC 52"
+              <| fun () ->
+                  task {
+                      if OperatingSystem.IsLinux() then
+                          do!
+                              Fixtures.withDirectory "galatea-clipboard-empty-" (fun root ->
+                                  task {
+                                      let priorPath = Environment.GetEnvironmentVariable "PATH"
+                                      let mutable sent = None
+
+                                      let local name =
+                                          match name with
+                                          | "WAYLAND_DISPLAY" -> Some "wayland-0"
+                                          | "DISPLAY" -> Some ":0"
+                                          | _ -> None
+
+                                      let terminal text _ =
+                                          sent <- Some text
+                                          Task.FromResult(Ok())
+
+                                      try
+                                          Environment.SetEnvironmentVariable("PATH", root)
+
+                                          let! result =
+                                              ClientClipboard.copyText local terminal "fallback" CancellationToken.None
+
+                                          Expect.equal
+                                              result
+                                              (Ok ClipboardDelivery.Terminal)
+                                              "missing helpers fall back to terminal copy"
+
+                                          Expect.equal sent (Some "fallback") "terminal receives original text"
+                                      finally
+                                          Environment.SetEnvironmentVariable("PATH", priorPath)
+                                  })
                   }) ]
+
+let private clipboardRoutes =
+    testCaseTask "text clipboard selects one delivery route from the client environment"
+    <| fun () ->
+        task {
+            let desktop =
+                [ "WAYLAND_DISPLAY", "wayland-0"
+                  "DISPLAY", ":0"
+                  "WSL_DISTRO_NAME", "Ubuntu"
+                  "WSL_INTEROP", "socket" ]
+
+            let routeWith outcome mac variables =
+                let calls = ResizeArray<string>()
+
+                let helper _ _ (name, _) =
+                    calls.Add name
+                    Task.FromResult(outcome name)
+
+                let terminal _ _ =
+                    calls.Add "terminal"
+                    Task.FromResult(Ok())
+
+                task {
+                    let! result =
+                        ClientClipboard.copyTextWith
+                            (Map.ofList variables).TryFind
+                            mac
+                            helper
+                            terminal
+                            "text"
+                            CancellationToken.None
+
+                    return result, List.ofSeq calls
+                }
+
+            let route =
+                routeWith (fun name -> ClipboardHelperAttempt.Failed(name + " exited with code 7"))
+
+            for marker in [ "SSH_TTY"; "SSH_CONNECTION"; "SSH_CLIENT"; "MOSH_IP" ] do
+                for mac in [ false; true ] do
+                    let! result = route mac ((marker, "remote") :: desktop)
+
+                    Expect.equal
+                        result
+                        (Ok ClipboardDelivery.Terminal, [ "terminal" ])
+                        "remote machines never launch helpers"
+
+            let! fallback = route false [ "DISPLAY", " "; "SSH_TTY", " " ]
+            Expect.equal fallback (Ok ClipboardDelivery.Terminal, [ "terminal" ]) "headless local session uses OSC 52"
+
+            let! missingFallback =
+                routeWith (fun name -> ClipboardHelperAttempt.Missing(name + ": not found")) false desktop
+
+            Expect.equal
+                missingFallback
+                (Ok ClipboardDelivery.Terminal, [ "wl-copy"; "xclip"; "powershell.exe"; "terminal" ])
+                "missing local executables fall back to OSC 52"
+
+            let! mixedFailure, mixedCalls =
+                routeWith
+                    (fun name ->
+                        if name = "wl-copy" then
+                            ClipboardHelperAttempt.Missing(name + ": not found")
+                        else
+                            ClipboardHelperAttempt.Failed(name + " exited with code 7"))
+                    false
+                    [ "WAYLAND_DISPLAY", "wayland-0"; "DISPLAY", ":0" ]
+
+            Expect.equal mixedCalls [ "wl-copy"; "xclip" ] "installed failure stops OSC 52 fallback"
+            Expect.isError mixedFailure "installed helper failure reaches the caller"
+
+            for mac, expected in [ true, [ "pbcopy" ]; false, [ "wl-copy"; "xclip"; "powershell.exe" ] ] do
+                let! result, calls = route mac (("SSH_CLIENT", "  ") :: desktop)
+                Expect.equal calls expected "local attempts retain helper order"
+                Expect.isError result "native failures reach the caller"
+        }
+
+let private nativeLimits =
+    testCaseTask "native text helpers enforce the UTF-8 byte limit and reject NUL"
+    <| fun () ->
+        task {
+            let local _ = None
+
+            let copy =
+                ClientClipboard.copyTextWith
+                    local
+                    true
+                    (fun _ _ _ -> Task.FromResult ClipboardHelperAttempt.Copied)
+                    (fun _ _ -> failtest "Unexpected OSC 52 fallback")
+
+            let maximum = String('中', 349525) + "x"
+            let! accepted = copy maximum CancellationToken.None
+            Expect.equal accepted (Ok ClipboardDelivery.Native) "native helper accepts 1 MiB"
+
+            for text in [ maximum + "x"; "part\000part" ] do
+                let! refused = copy text CancellationToken.None
+                Expect.isError refused "native helper rejects invalid input"
+        }
+
+let tests =
+    testList "client preferences" [ testList "unit" [ clipboardRoutes; nativeLimits ]; integration ]

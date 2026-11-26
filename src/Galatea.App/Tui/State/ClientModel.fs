@@ -1061,7 +1061,7 @@ type ClientEvent =
     | PathPickerRead of id: string * Result<PathPickerReadResult, string>
     | ClipboardBusy of target: string
     | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
-    | ClipboardFinished of operation: string * target: string * result: Result<unit, string>
+    | ClipboardFinished of operation: string * target: string * result: Result<ClipboardDelivery, string>
     | ExternalEditFinished of EditorKey * baseVersion: int64 * Result<string, string>
     | AttachmentRead of id: string * Result<PendingAttachment option, string>
     | ShellOutput of target: string * id: string * text: string

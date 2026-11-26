@@ -827,7 +827,7 @@ let tests =
 
                     let copied, followup =
                         (ClientTransition.update)
-                            (ClientEvent.ClipboardFinished("copy", "main", Ok()))
+                            (ClientEvent.ClipboardFinished("copy", "main", Ok ClipboardDelivery.Terminal))
                             (fst (
                                 ClientTransition.update
                                     (ClientEvent.ClipboardStarted(
@@ -907,7 +907,7 @@ let tests =
 
                     let afterLateCopy, followup =
                         (ClientTransition.update)
-                            (ClientEvent.ClipboardFinished("copy", "main", Ok()))
+                            (ClientEvent.ClipboardFinished("copy", "main", Ok ClipboardDelivery.Terminal))
                             (fst (
                                 ClientTransition.update
                                     (ClientEvent.ClipboardStarted(
@@ -1256,6 +1256,57 @@ let tests =
                     Expect.isFalse
                         (isMaterialized reconciled)
                         "hidden reader reconciliation does not project the 5000-item source"
+                testCase "opening the external editor retires a copy waiting for record text"
+                <| fun () ->
+                    let item =
+                        { toolItem "reply" ItemKind.Assistant 1L ItemState.Complete "preview" with
+                            availability = Some ContentAvailability.Chunked }
+
+                    let copying, effects =
+                        ClientTransition.update (ClientEvent.Act ClientAction.CopyLatest) (withItem item)
+
+                    let request =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(HistoryRequest(id, body)) when
+                                ClientJson.text "view" body = "record_text"
+                                ->
+                                Some id
+                            | _ -> None)
+
+                    Expect.isSome copying.pendingCopy "copy waits for the complete reply"
+
+                    let editing, effects =
+                        ClientTransition.update (ClientEvent.Act ClientAction.OpenExternalEditor) copying
+
+                    match effects with
+                    | [ ClientEffect.OpenExternalEditor _ ] -> ()
+                    | _ -> failtest "expected to open the external editor"
+
+                    Expect.isNone editing.pendingCopy "suspension abandons the delayed copy"
+
+                    let response =
+                        HistoryResponseFixtures.notification (
+                            request,
+                            HostJson.serializeToElement
+                                {| record = item.record.Value.value
+                                   field = "text"
+                                   range_start = 0L
+                                   range_end = 4L
+                                   total_bytes = 4L
+                                   complete = true
+                                   text = "full" |}
+                        )
+
+                    let loaded, effects =
+                        ClientTransition.update (ClientEvent.Received response) editing
+
+                    Expect.equal
+                        loaded.conversations["main"].items[item.id].text
+                        "full"
+                        "late response still loads the reply"
+
+                    Expect.isEmpty effects "the late response never writes the clipboard"
                 testCase "failed output copy retires its intent before a later text view"
                 <| fun _ ->
                     let item =

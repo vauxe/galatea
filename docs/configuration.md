@@ -117,6 +117,10 @@ Diagnostics write to stderr. A selected Session that is already running a turn o
 
 The terminal client resolves its external editor from the launch environment in order: `VISUAL`, `EDITOR`, then `vi`. A bare executable name runs directly, whereas a command with arguments runs through `/bin/sh` with the draft path as a positional argument. The editor inherits the live terminal and receives a private temporary UTF-8 file ending in `.md` (or `.sh` in Shell mode).
 
+Text copy reads the terminal client's environment. A nonblank `SSH_TTY`, `SSH_CONNECTION`, `SSH_CLIENT`, or `MOSH_IP` sends text exclusively through OSC 52 to the originating terminal. In a local session, Galatea uses `pbcopy` on macOS. Elsewhere it tries `wl-copy` for Wayland, `xclip` for X11, then `powershell.exe` for WSL when those environments are present. If a local session has no candidate or none of the candidate executables are installed, Galatea falls back to OSC 52. If any installed candidate fails, the footer reports the helper errors.
+
+Native helpers accept up to 1 MiB of UTF-8 text. OSC 52 accepts up to 74,994 UTF-8 bytes. Both routes reject NUL. Enable clipboard writes in the receiving terminal. Inside tmux, configure `set -s set-clipboard on` or `set -g allow-passthrough on`. Inside GNU screen, Galatea splits the clipboard request into passthrough packets.
+
 Image paste invokes `powershell.exe` on WSL2, `osascript` on macOS, `wl-paste` on Wayland, and `xclip` on X11 (falling back to `xclip` if `wl-paste` cannot start while `DISPLAY` is set). Reads time out after five seconds, and validated images are staged in an owner-only temporary directory. See [Image attachments](terminal-client.md#image-attachments) for the composer workflow.
 
 ### Background host

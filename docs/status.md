@@ -29,6 +29,7 @@ This page records compatibility baselines, known limits, and verification bounda
 - Session snapshots include the profile name but omit `raw_prompt` and original instructions, so the Settings drawer marks both as set at creation once a Session is live.
 - The HTTP transport and Web UI are not yet implemented, and `@path` completion assumes the client runs on the same machine as the host.
 - Local `!` shell output sharing is capped at 64 KiB below the capture limit; oversized output stays local with a refusal notice.
+- Cross-machine OSC 52 delivery over SSH and Mosh still needs verification with real receiving clipboards, both directly and through tmux and GNU screen. Automated checks can observe the bytes and client feedback.
 - Real-terminal acceptance (glyph width, font fallback, contrast, IME composition, screen readers, and real Wayland/X11/macOS/Windows clipboard interoperability) and end-to-end reflow/table latency remain unqualified.
 - A blocked terminal can prevent escape-based mode restoration on exit, terminals without color-scheme notifications keep startup colors until restart, and the non-Linux alternate-case branch in `ClientPathPickerTests` still needs a macOS run.
 

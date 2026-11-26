@@ -374,7 +374,9 @@ let private unitTests =
               let copying = advance (ClientEvent.ClipboardStarted("copy", "room", None)) opened
               Expect.equal copying.notice (Some "Copying...") "channel shows clipboard progress"
 
-              let copied = advance (ClientEvent.ClipboardFinished("copy", "room", Ok())) copying
+              let copied =
+                  advance (ClientEvent.ClipboardFinished("copy", "room", Ok ClipboardDelivery.Native)) copying
+
               Expect.equal copied.notice (Some "Copied.") "channel shows clipboard success"
 
               let failed =

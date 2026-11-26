@@ -91,6 +91,12 @@ Each `UiApp.RunAsync` atomically claims exclusive ownership of the terminal devi
 
 `TerminalWriter` serializes all startup, capability-query, frame, and cleanup bytes with at most one write in flight. While output is busy, input processing continues and marks state dirty for the next deadline. `TerminalPresentation` tracks the last successfully written baseline, repaint generation, and hit-test layout so partial writes never commit and stale deltas are rejected. `ITerminalDevice.Write` honors cancellation; cleanup closes incomplete escape sequences and restores modes within a 250 ms write budget, falling back to OS terminal restoration if blocked. Repeated glyphs can pre-validate segmentation via `PreparedGlyph`.
 
+The UI loop captures the current terminal occupancy before dispatching clipboard work. The worker reads the environment and encodes the control sequence outside the locks, then rechecks the occupancy and queues the request in the single-slot mailbox.
+
+When the writer is idle, the loop takes the request under the mailbox lock and submits it after releasing the lock. Caller cancellation withdraws a queued request until the loop takes it; an in-flight write waits for the device while the terminal stays owned. Copies have no cooldown. If a clipboard write fails, the writer sends CAN and ST before a full repaint; a failed recovery write triggers terminal cleanup.
+
+Opening an external editor discards any copy intent still waiting for record text. Suspension and shutdown close clipboard admission and settle outstanding receipts, cancelling and joining active output before releasing the device. Resume creates a fresh occupancy so delayed workers cannot write to the restored terminal.
+
 At startup, `TerminalCapabilities` enters raw mode and the alternate screen, enables mouse, bracketed paste, and focus reporting, and runs one bounded capability probe before the first frame:
 
 | capability | when reported | fallback |

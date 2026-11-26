@@ -41,6 +41,16 @@ let tests =
 
                   Expect.equal value 2 "both actions execute in order"
               }
+          testCaseTask "already cancelled clipboard request never signals the loop"
+          <| fun () ->
+              task {
+                  use mailbox = new UiMailbox()
+                  let! result = mailbox.WriteClipboardAsync("copy", CancellationToken(true))
+
+                  Expect.equal result (Error "Terminal copy cancelled.") "pre-cancelled receipt"
+                  Expect.equal (mailbox.TakeSignals()) UiSignal.None "no request was enqueued"
+                  Expect.isNone (mailbox.TakeClipboard()) "nothing can reach the terminal"
+              }
           testCaseTask "cancellation wakes a blocked producer without consuming another action slot"
           <| fun () ->
               task {

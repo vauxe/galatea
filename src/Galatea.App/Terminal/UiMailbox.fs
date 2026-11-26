@@ -12,6 +12,7 @@ type internal UiSignal =
     | Resize = 2
     | OutputReady = 4
     | Attention = 8
+    | Clipboard = 16
 
 type internal UiMessage =
     | Input of InputEvent list
@@ -28,6 +29,11 @@ type internal UiDelivery(message: UiMessage, release: unit -> unit) =
             if Interlocked.Exchange(&released, 1) = 0 then
                 release ()
 
+type private ClipboardRequest =
+    { Receipt: TaskCompletionSource<Result<unit, string>>
+      Cancellation: CancellationToken
+      mutable Pending: string option }
+
 /// Ordered work with bounded admission; control notifications never enter this queue.
 type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: int) =
     let batchLimit = defaultArg inputBatches 32
@@ -39,7 +45,16 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
     let mutable actions = 0
     let mutable signals = UiSignal.None
     let mutable closed = false
+    let mutable clipboard: ClipboardRequest option = None
     let mutable attention: string option = None
+
+    let settleClipboard request result =
+        if request.Receipt.TrySetResult result then
+            clipboard <- None
+
+    let closeClipboard () =
+        clipboard
+        |> Option.iter (fun request -> settleClipboard request (Error "Terminal ownership ended during copy."))
 
     let completion () =
         TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -196,6 +211,47 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                     signals <- signals ||| UiSignal.Attention
                     wake ())
 
+    member _.WriteClipboardAsync(control, cancellation: CancellationToken) =
+        lock gate (fun () ->
+            if cancellation.IsCancellationRequested then
+                Task.FromResult(Error "Terminal copy cancelled.")
+            elif closed then
+                Task.FromResult(Error "Terminal is closed.")
+            elif clipboard.IsSome then
+                Task.FromResult(Error "Terminal clipboard is busy.")
+            else
+                let request =
+                    { Receipt = TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+                      Cancellation = cancellation
+                      Pending = Some control }
+
+                clipboard <- Some request
+                signals <- signals ||| UiSignal.Clipboard
+                wake ()
+
+                task {
+                    use _registration =
+                        cancellation.Register(fun () ->
+                            lock gate (fun () ->
+                                if request.Pending.IsSome then
+                                    settleClipboard request (Error "Terminal copy cancelled.")))
+
+                    return! request.Receipt.Task
+                })
+
+    member _.TakeClipboard() =
+        lock gate (fun () ->
+            match clipboard with
+            | Some({ Pending = Some _ } as request) when request.Cancellation.IsCancellationRequested ->
+                settleClipboard request (Error "Terminal copy cancelled.")
+                None
+            | Some({ Pending = Some control } as request) ->
+                request.Pending <- None
+                Some(control, fun result -> lock gate (fun () -> settleClipboard request result))
+            | _ -> None)
+
+    member _.CloseClipboard() = lock gate closeClipboard
+
     member _.HasAttention = lock gate (fun () -> attention.IsSome)
 
     member _.TakeAttention() =
@@ -242,6 +298,7 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
         member _.Dispose() =
             lock gate (fun () ->
                 closed <- true
+                closeClipboard ()
 
                 queue.Writer.TryComplete() |> ignore
                 let mutable delivery = Unchecked.defaultof<UiDelivery>

@@ -23,7 +23,7 @@ type private ClientOwner(copy, ?preferencesPath, ?readPathPicker) =
     let owner =
         ClientRun(
             terminal.Device,
-            (fun text _ -> Task.FromResult(copy text)),
+            (fun _ text _ -> Task.FromResult(copy text |> Result.map (fun () -> ClipboardDelivery.Native))),
             preferencesPath,
             "/private/tmp",
             "source",

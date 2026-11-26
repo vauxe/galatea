@@ -33,6 +33,7 @@ type private PtyScreen() =
 
     member _.Resize(width, height) = terminal.Resize(width, height)
     member _.Contains(text: string) = terminal.Contains text
+    member _.Clipboard = terminal.Clipboard
     member _.Rows = terminal.Text.Split('\n')
 
     member _.Cursor =
@@ -892,7 +893,7 @@ let private run () =
                 Directory.Delete(data, true)
     }
 
-let private runKeyboardWorkflow () =
+let private runKeyboardWorkflow remoteClipboard () =
     task {
 
         let data = TestPaths.temporaryPath "galatea-pty-workflow-"
@@ -926,6 +927,13 @@ let private runKeyboardWorkflow () =
                   "WSL_INTEROP", ""
                   "WAYLAND_DISPLAY", "galatea-test"
                   "DISPLAY", ""
+                  "SSH_TTY", (if remoteClipboard then "/dev/pts/test" else "")
+                  "SSH_CONNECTION", ""
+                  "SSH_CLIENT", ""
+                  "MOSH_IP", ""
+                  "TERM_PROGRAM", ""
+                  "TMUX", ""
+                  "STY", ""
                   "GALATEA_TEST_CLIPBOARD", clipboard ]
 
         let mutable master = -1
@@ -1279,12 +1287,60 @@ let private runKeyboardWorkflow () =
 
             write "\u0010copy\r"
 
-            // The stored reply is exact, so copying needs no further read.
-            until
-                (fun () -> File.Exists clipboard && File.ReadAllText clipboard = "reply selection marker")
-                "fake clipboard captured complete reply"
+            if remoteClipboard then
+                let sent () =
+                    screen.Contains "Copy request sent to terminal."
 
-            Expect.equal (File.ReadAllText clipboard) "reply selection marker" "fake clipboard receives exact reply"
+                until (fun () -> screen.Clipboard = [ "reply selection marker" ] && sent ()) "OSC 52 reply and footer"
+
+                do!
+                    send (
+                        Notification.Session
+                            { snapshot with
+                                head = Some "m-reply-call"
+                                budget_limit = Some 1000L }
+                    )
+
+                until (fun () -> screen.Contains "Token budget: 1000.") "session update replaced the old copy notice"
+
+                let row =
+                    screen.Rows
+                    |> Array.findIndex (fun line -> line.Contains("reply selection marker", StringComparison.Ordinal))
+
+                let column =
+                    screen.Rows[row].IndexOf("reply selection marker", StringComparison.Ordinal)
+
+                let initial = screen.Cell(column + 1, row)
+
+                let mouse button offset action =
+                    write (sprintf "\u001b[<%d;%d;%d%c" button (column + offset + 1) (row + 1) action)
+
+                mouse 0 0 'M'
+                mouse 32 5 'M'
+                until (fun () -> screen.Cell(column + 1, row) <> initial) "drag highlights reply"
+                mouse 0 5 'm'
+
+                until
+                    (fun () -> screen.Clipboard = [ "reply selection marker"; "reply " ] && sent ())
+                    "drag release copies selected text"
+
+                mouse 2 1 'M'
+
+                until
+                    (fun () ->
+                        screen.Clipboard = [ "reply selection marker"; "reply "; "reply " ]
+                        && screen.Cell(column + 1, row) = initial
+                        && sent ())
+                    "explicit selection copy clears highlighting after delivery"
+
+                Expect.isFalse (File.Exists clipboard) "remote copy never invokes the available Wayland helper"
+            else
+                until
+                    (fun () -> File.Exists clipboard && File.ReadAllText clipboard = "reply selection marker")
+                    "native helper receives the complete reply"
+
+                until (fun () -> screen.Contains "Copied.") "native helper feedback"
+                Expect.isEmpty screen.Clipboard "native delivery emits no OSC 52"
 
             let child =
                 { snapshot with
@@ -1941,7 +1997,15 @@ let tests =
                         if not (OperatingSystem.IsLinux()) then
                             skiptest "Linux PTY required"
 
-                        do! runPty runKeyboardWorkflow
+                        do! runPty (runKeyboardWorkflow false)
+                    }
+                testCaseTask "SSH PTY copies the reply and selection through OSC 52"
+                <| fun () ->
+                    task {
+                        if not (OperatingSystem.IsLinux()) then
+                            skiptest "Linux PTY required"
+
+                        do! runPty (runKeyboardWorkflow true)
                     }
                 testCaseTask "the terminal receives a reply through a real host and local Responses SSE"
                 <| fun () ->

@@ -22,9 +22,14 @@ type internal PreparedTerminalFrame<'Layout> =
       StartedAt: int64
       ComposedAt: int64 }
 
+type private PresentationOutput<'Layout> =
+    | Frame of PreparedTerminalFrame<'Layout>
+    | Control
+    | Clipboard of settle: (Result<unit, string> -> unit) * recover: (unit -> unit)
+
 type private PresentationWrite<'Layout> =
     { Completion: Task<int64>
-      Frame: PreparedTerminalFrame<'Layout> option }
+      Output: PresentationOutput<'Layout> }
 
 /// UI-owned output state. Transport completion and displayed metadata stay paired.
 type internal TerminalPresentation<'Layout>() =
@@ -48,10 +53,14 @@ type internal TerminalPresentation<'Layout>() =
           WrittenAt = writtenAt
           OutputCharacters = frame.Text.Length }
 
-    let submit (writer: TerminalWriter) text frame cancellation notify =
+    let submit (writer: TerminalWriter) text output cancellation notify =
         requireIdle ()
         let pending = writer.WriteAsync(text, cancellation)
-        writing <- Some { Completion = pending; Frame = frame }
+
+        writing <-
+            Some
+                { Completion = pending
+                  Output = output }
 
         pending.ContinueWith(
             (fun (_: Task<int64>) -> notify ()),
@@ -60,6 +69,18 @@ type internal TerminalPresentation<'Layout>() =
             TaskScheduler.Default
         )
         |> ignore
+
+    let settleClipboard (completion: Task<int64>) settle =
+        let result =
+            try
+                completion.GetAwaiter().GetResult() |> ignore
+                Ok()
+            // boundary: A partial clipboard write fails its receipt and requires stream recovery.
+            with error ->
+                Error error.Message
+
+        settle result
+        result
 
     member _.IsIdle = writing.IsNone
     member _.Displayed = displayed |> Option.map (fun (_, _, layout) -> layout)
@@ -104,18 +125,35 @@ type internal TerminalPresentation<'Layout>() =
         if frame.Text = "" then
             Some(commit frame (Stopwatch.GetTimestamp()))
         else
-            submit writer frame.Text (Some frame) cancellation notify
+            submit writer frame.Text (Frame frame) cancellation notify
             None
 
     member _.SubmitControl(writer, text, cancellation, notify) =
-        submit writer text None cancellation notify
+        submit writer text Control cancellation notify
+
+    member this.SubmitClipboard(writer, text, cancellation, settle, notify, repaint) =
+        let recover () =
+            this.Reset()
+            submit writer "\u0018\u001b\\" Control cancellation notify
+            repaint ()
+
+        submit writer text (Clipboard(settle, recover)) cancellation notify
 
     member _.Poll() =
         match writing with
         | Some pending when pending.Completion.IsCompleted ->
             writing <- None
-            let writtenAt = pending.Completion.GetAwaiter().GetResult()
-            pending.Frame |> Option.map (fun frame -> commit frame writtenAt)
+
+            match pending.Output with
+            | Clipboard(settle, recover) ->
+                if settleClipboard pending.Completion settle |> Result.isError then
+                    recover ()
+
+                None
+            | Frame frame -> Some(commit frame (pending.Completion.GetAwaiter().GetResult()))
+            | Control ->
+                pending.Completion.GetAwaiter().GetResult() |> ignore
+                None
         | _ -> None
 
     /// The owner cancels transport first. A failed or abandoned frame never commits.
@@ -125,8 +163,11 @@ type internal TerminalPresentation<'Layout>() =
 
         pending
         |> Option.iter (fun operation ->
-            try
-                operation.Completion.GetAwaiter().GetResult() |> ignore
-            // boundary: A failed earlier write was already reported; shutdown only joins the pending write.
-            with _ ->
-                ())
+            match operation.Output with
+            | Clipboard(settle, _) -> settleClipboard operation.Completion settle |> ignore
+            | _ ->
+                try
+                    operation.Completion.GetAwaiter().GetResult() |> ignore
+                // boundary: Shutdown joins abandoned output before attempting terminal mode restoration.
+                with _ ->
+                    ())
