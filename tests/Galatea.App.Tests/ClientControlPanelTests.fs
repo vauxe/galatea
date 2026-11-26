@@ -1,10 +1,10 @@
 module Galatea.App.ClientControlPanelTests
 
 open System
-open System.Collections.Concurrent
 open System.IO
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.TestSupport
 open Galatea.Protocol
@@ -56,18 +56,33 @@ let private initial panelName =
             )
         panel = Some(ClientPanel.create created.selected ((PanelState.tryCreate panelName |> Option.get))) }
 
+let private postAndWaitForFrame (app: UiApp) (token: CancellationToken) update =
+    let committed =
+        TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    app.Post(fun () ->
+        update ()
+        // A frame already in flight can complete before the updated view is drawn.
+        app.BeforeFrame <-
+            fun () ->
+                app.BeforeFrame <- ignore
+
+                app.FrameCompleted <-
+                    fun _ ->
+                        app.FrameCompleted <- ignore
+                        committed.SetResult())
+
+    committed.Task.WaitAsync token
+
 let private inspectSized columns lines state verify =
     task {
-        let mutable current = state
-        let mutable invalidate = ignore
-        let effects = ConcurrentQueue<ClientEffect>()
+        let mutable published = state, []
+        let snapshot () = Volatile.Read(&published)
 
         let act action =
+            let current, effects = snapshot ()
             let next, emitted = ClientTransition.update (ClientEvent.Act action) current
-
-            current <- next
-            emitted |> List.iter effects.Enqueue
-            invalidate ()
+            Volatile.Write(&published, (next, effects @ emitted))
 
         let panels =
             { dispatch = act
@@ -79,26 +94,19 @@ let private inspectSized columns lines state verify =
         let app, running =
             startView
                 presentation
-                (fun () -> ClientPresentationFixture.renderPanels panels current columns lines)
+                (fun () -> ClientPresentationFixture.renderPanels panels (fst (snapshot ())) columns lines)
                 cancellation.Token
 
-        invalidate <- app.Invalidate
+        let update = postAndWaitForFrame app cancellation.Token
+
+        let replace next =
+            update (fun () -> Volatile.Write(&published, (next, snd (snapshot ()))))
+
+        let actOnLoop action = update (fun () -> act action)
 
         do!
-            (Galatea.TestSupport.withAsyncCleanup
-                (fun () ->
-                    task {
-                        return!
-                            verify
-                                presentation
-                                cancellation.Token
-                                act
-                                (fun next ->
-                                    current <- next
-                                    invalidate ())
-                                (fun () -> current, effects.ToArray() |> Array.toList)
-                    })
-                (fun () -> task { return! stopView app running }))
+            withAsyncCleanup (fun () -> verify presentation cancellation.Token actOnLoop replace snapshot) (fun () ->
+                stopView app running)
     }
 
 let private inspect state verify =
@@ -112,6 +120,7 @@ let private absent (presentation: TestPresentation) (token: CancellationToken) v
 
 let private click (presentation: TestPresentation) token key =
     task {
+        do! postAndWaitForFrame presentation.App.Value token ignore
         let! bounds = presentation.WaitForBounds(key, token)
         let x, y = bounds.X + 1, bounds.Y + 1
         return presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
@@ -311,7 +320,7 @@ let tests =
                                                 presentation.WaitForBounds("settings:button:tab:settings", token)
 
                                             let loadingY = Some loadingBounds.Y
-                                            replace settled
+                                            do! replace settled
                                             do! absent presentation token "Loading"
 
                                             return
@@ -333,12 +342,13 @@ let tests =
                                 [ "Profile", "Profile used to create this chat."
                                   "Raw prompt", "Raw prompt behavior is fixed at creation."
                                   "Instructions", "Session instructions are fixed at creation." ] do
-                                act (
-                                    ClientAction.UpdatePanel(
-                                        PanelOwner.Active,
-                                        PanelAction.SetFieldText(PanelField.SettingsFilter, description)
+                                do!
+                                    act (
+                                        ClientAction.UpdatePanel(
+                                            PanelOwner.Active,
+                                            PanelAction.SetFieldText(PanelField.SettingsFilter, description)
+                                        )
                                     )
-                                )
 
                                 do! shown presentation token label
                                 do! shown presentation token description
@@ -369,7 +379,7 @@ let tests =
 
                     inspect state (fun presentation token act _ snapshot ->
                         task {
-                            act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
+                            do! act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
 
                             let entry =
                                 PanelControlKey.entry
@@ -406,7 +416,7 @@ let tests =
 
                             Expect.isTrue saved "Enter on Save applies both lines"
                             Expect.equal (fst (snapshot ())).panel.Value.name PanelKind.Settings "returns to Config"
-                            act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
+                            do! act (ClientAction.Detail(DetailAction.Open SettingsDetail.Instructions))
                             do! presentation.TabToMetric(entry, token)
                             presentation.Push " discarded\u001b"
 
@@ -438,15 +448,16 @@ let tests =
 
                             let field = PanelField.Detail DetailFieldId.PermissionsMode
 
-                            replace (
-                                ClientPanelUpdate.update
-                                    PanelOwner.Active
-                                    (PanelAction.SetFieldText(field, "unexpected"))
-                                    start
-                                |> ClientPanels.update (fun panel ->
-                                    { panel with
-                                        notice = Some "Unexpected form value." })
-                            )
+                            do!
+                                replace (
+                                    ClientPanelUpdate.update
+                                        PanelOwner.Active
+                                        (PanelAction.SetFieldText(field, "unexpected"))
+                                        start
+                                    |> ClientPanels.update (fun panel ->
+                                        { panel with
+                                            notice = Some "Unexpected form value." })
+                                )
 
                             do! shown presentation token "Unexpected form value."
 
@@ -566,12 +577,12 @@ let tests =
                                     connected = false
                                     sessions = state.sessions.Add("child", { child with workspace_write = None }) }
 
-                            replace offline
+                            do! replace offline
                             do! shown presentation token "read-only"
                             do! shown presentation token "reviewer"
                             do! absent presentation token "14087"
 
-                            replace state
+                            do! replace state
 
                             do!
                                 presentation.TabToMetric(
@@ -593,13 +604,14 @@ let tests =
                             let outcome =
                                 HistoryResponseFixtures.outcome OutcomeKind.Returned "retained tool output"
 
-                            replace (
-                                receive
-                                    (Notification.Task
-                                        { toolTask with
-                                            state = TaskRunState.Done outcome })
-                                    opened
-                            )
+                            do!
+                                replace (
+                                    receive
+                                        (Notification.Task
+                                            { toolTask with
+                                                state = TaskRunState.Done outcome })
+                                        opened
+                                )
 
                             do! shown presentation token "retained tool output"
                             do! shown presentation token "probe · returned"
@@ -700,9 +712,9 @@ let tests =
                             do! shown presentation token "next-echo"
                             let edited = editor ()
 
-                            act (ClientAction.OpenPanel PanelKind.Help)
+                            do! act (ClientAction.OpenPanel PanelKind.Help)
                             do! presentation.WaitForNoBounds(key, token)
-                            act ClientAction.ClosePanel
+                            do! act ClientAction.ClosePanel
                             do! shown presentation token "next-echo"
 
                             let restored = editor ()
@@ -1177,7 +1189,7 @@ let tests =
                                             state
                                         |> fst
 
-                                    replace status
+                                    do! replace status
                                     do! shown presentation token "Child charged tokens"
                                     do! shown presentation token "Root charged tokens"
                                     let rows = StatusPanel.sections status |> List.collect snd |> Map.ofList
@@ -1316,7 +1328,7 @@ let tests =
                                             do! absent presentation token "Resolution evidence"
                                             do! absent presentation token "Mark failed"
 
-                                            replace
+                                            let settled =
                                                 { state with
                                                     records =
                                                         Map.ofList
@@ -1334,6 +1346,7 @@ let tests =
                                                                         )) ]
                                                                   SessionRecords.empty ] }
 
+                                            do! replace settled
                                             return! absent presentation token "Mark failed"
                                         }
                                 })

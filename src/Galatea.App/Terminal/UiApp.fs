@@ -1176,6 +1176,7 @@ type UiApp
                         if pendingText.IsSome || not pendingInput.IsEmpty then
                             let started = Stopwatch.GetTimestamp()
                             let mutable handled = 0
+                            let mutable inputChanged = false
 
                             while (pendingText.IsSome || not pendingInput.IsEmpty)
                                   && handled < 64
@@ -1183,9 +1184,16 @@ type UiApp
                                   && run.Suspension.IsNone
                                   && not run.Cancellation.IsCancellationRequested do
                                 if dispatch (nextInput ()) then
-                                    dirty <- true
+                                    inputChanged <- true
 
                                 handled <- handled + 1
+
+                            if inputChanged then
+                                dirty <- true
+
+                                // Reconcile the input owner's selection before a posted update can change it again.
+                                if run.Suspension.IsNone && not run.Cancellation.IsCancellationRequested then
+                                    prepare () |> ignore
 
                             afterUpdate ()
                         else

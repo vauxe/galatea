@@ -2880,6 +2880,72 @@ let tests =
                                     }))
                     }
 
+                testCaseTask "a posted row removal resets list focus before another frame can draw"
+                <| fun () ->
+                    task {
+                        let terminal = TestTerminalDevice(24, 3)
+                        use writing = new ManualResetEventSlim(false)
+                        use release = new ManualResetEventSlim(false)
+
+                        let device =
+                            BlockingFrameDevice(terminal, writing, release, frameMarker = "Project A")
+
+                        let focused =
+                            TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let activated =
+                            TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let mutable items = [ "Project A"; "Project B" ]
+                        let mutable selected = 0
+
+                        let view () =
+                            Ui.listBox
+                                { Items = items
+                                  ValueColumns = []
+                                  SectionHeaders = Set.empty
+                                  Dividers = Set.empty
+                                  ActivateOnClick = false
+                                  ActiveWhenUnfocused = false
+                                  ViewKey = None
+                                  Selected = selected
+                                  OnFocus =
+                                    fun index ->
+                                        selected <- index
+                                        focused.SetResult index
+                                  OnActivate = fun index -> activated.SetResult items[index] }
+                            |> Ui.key "list"
+
+                        let app = UiApp(device, view, frameInterval = TimeSpan.FromSeconds 1.)
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                        let running = app.RunAsync cancellation.Token
+
+                        do!
+                            withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let! blocked = TestWait.ForSignal(writing.WaitHandle, TimeSpan.FromSeconds 3.)
+                                        Expect.isTrue blocked "the initial frame holds the output writer"
+                                        terminal.Push "\u001b[B"
+                                        let! index = focused.Task.WaitAsync cancellation.Token
+                                        Expect.equal index 1 "Down selects Project B"
+
+                                        app.Post(fun () ->
+                                            items <- [ "Unavailable"; "Project A" ]
+                                            selected <- 0
+                                            terminal.Push "\r")
+
+                                        let! item = activated.Task.WaitAsync cancellation.Token
+                                        Expect.equal item "Unavailable" "Enter targets the placeholder at index zero"
+                                    })
+                                (fun () ->
+                                    task {
+                                        release.Set()
+                                        app.Stop()
+                                        do! awaitRun running
+                                    })
+                    }
+
                 testCase "list preparation reconciles owner selection before later reordering"
                 <| fun () ->
                     let spec =
