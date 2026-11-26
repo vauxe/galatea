@@ -364,13 +364,20 @@ module ClientNavigation =
                     setFocus true (origin result) result
                 | _ -> result
             | ClientEvent.Received(Galatea.Protocol.Notification.Profile(id, _)),
-              Some({ state = PanelState.Profiles [] } as previous),
-              Some({ state = PanelState.Profiles(_ :: _) } as panel) when
+              Some({ state = PanelState.Profiles _ } as previous),
+              Some({ state = PanelState.Profiles names } as panel) when
                 previous.scope = panel.scope
                 && previous.request = Some id
+                && panel.request.IsNone
                 && (origin before).key = Some(PanelControlKey.button PanelKind.Profiles PanelButton.Back)
                 ->
-                panelFocus (PanelControlKey.list PanelKind.Profiles PanelListSlot.Main) result
+                let target =
+                    if names.IsEmpty then
+                        PanelControlKey.button PanelKind.Profiles PanelButton.NewProfile
+                    else
+                        PanelControlKey.list PanelKind.Profiles PanelListSlot.Main
+
+                panelFocus target result
             | _ -> result
 
         let wasHidden = before.interaction.avatar |> Option.exists _.uiHidden

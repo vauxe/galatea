@@ -1489,7 +1489,7 @@ let tests =
                                 | Request.Profile(id, ProfileRequest.List) -> id
                                 | other -> failtestf "Expected profile list, got %A" other
 
-                            do! presentation.TabToMetric("profiles:button:back", cancellation)
+                            do! presentation.WaitForFocusedMetric("profiles:button:back", cancellation)
                             do! send writer (Notification.Profile(id, ProfileReply.Listed [ "reviewer" ])) cancellation
                             do! presentation.WaitForFocusedMetric("profiles:list", cancellation)
 
@@ -1497,6 +1497,30 @@ let tests =
                                 presentation.FocusedListItem
                                 (Some "reviewer")
                                 "the loaded profile is selected"
+                        })
+
+                testCaseTask "an empty Profiles reply moves focus from Back to New profile"
+                <| fun () ->
+                    withClient (fun presentation reader writer _ _ cancellation ->
+                        task {
+                            presentation.Push "/profiles\r"
+                            let! requested = nextUserRequest reader writer cancellation
+
+                            let id =
+                                match requested with
+                                | Request.Profile(id, ProfileRequest.List) -> id
+                                | other -> failtestf "Expected profile list, got %A" other
+
+                            do! presentation.WaitForFocusedMetric("profiles:button:back", cancellation)
+                            do! send writer (Notification.Profile(id, ProfileReply.Listed [])) cancellation
+                            do! presentation.WaitForFocusedMetric("profiles:button:detail:new", cancellation)
+                            presentation.Push "\r"
+
+                            do!
+                                presentation.WaitForFocusedMetric(
+                                    "profile-detail:entry:detail:profile:name",
+                                    cancellation
+                                )
                         })
 
                 testCaseTask "opening an empty MCP collection focuses Add"

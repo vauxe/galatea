@@ -134,12 +134,15 @@ module internal DetailPanels =
                 actions
 
     let profiles frame names =
-        [ yield
-              renderList
-                  frame
-                  [ for name in names do
-                        name, name, fun () -> action frame (DetailAction.OpenProfile name) ]
-          yield command frame PanelButton.NewProfile "New profile" DetailAction.NewProfile ]
+        if frame.panel.request.IsSome then
+            []
+        else
+            [ yield
+                  renderList
+                      frame
+                      [ for name in names do
+                            name, name, fun () -> action frame (DetailAction.OpenProfile name) ]
+              yield command frame PanelButton.NewProfile "New profile" DetailAction.NewProfile ]
 
     let profile frame detail =
         match detail with
