@@ -1485,25 +1485,34 @@ let private runKeyboardWorkflow remoteClipboard () =
             Expect.isFalse (screen.Contains "Launch mode") "Status omits internal launch mode"
             Expect.isFalse (screen.Contains "Copy full status") "Status omits redundant copy"
 
-            let contextReply () =
+            let contextReply audit =
                 task {
                     let! query =
                         expectRequest "context breakdown" (fun request ->
                             text "kind" request = "history" && text "view" request = "context")
 
-                    do! send (Notification.History(text "id" query, HistoryReply.Context QueryResponseFixtures.context))
+                    let breakdown =
+                        { QueryResponseFixtures.context with
+                            cache_audit = audit }
+
+                    do! send (Notification.History(text "id" query, HistoryReply.Context breakdown))
 
                     until
                         (fun () -> screen.Contains "◂Context▸" && screen.Contains "42%" && screen.Contains "25%")
                         "context tab displays input usage and cache hit rate"
+
+                    Expect.equal
+                        (screen.Contains "Latest cache hit")
+                        audit.IsSome
+                        "audit appears only with recorded usage"
                 }
 
             write "\u001b[C"
-            do! contextReply ()
+            do! contextReply None
             write "\u001b[1;3C"
             until (fun () -> screen.Contains "◂Config▸") "Alt+Right switches from Context to Config"
             write "\u001b[D"
-            do! contextReply ()
+            do! contextReply None
             write "\u001b[1;3D"
             until (fun () -> screen.Contains "◂Status▸") "Alt+Left switches from Context to Status"
 
@@ -1517,7 +1526,20 @@ let private runKeyboardWorkflow remoteClipboard () =
             until (fun () -> not (screen.Contains "◂Status▸")) "Status returns to the conversation"
 
             write "/context\r"
-            do! contextReply ()
+
+            do!
+                contextReply (
+                    Some
+                        { recorded_turns = 2
+                          comparable_pairs = 1
+                          latest_hit_rate = Some 0.75
+                          overall_hit_rate = Some 0.5
+                          total_usage = QueryResponseFixtures.context.spent
+                          estimated_prior_input_shortfall = 2048L
+                          notable_shortfalls = 1 }
+                )
+
+            Expect.isTrue (screen.Contains "Latest cache hit 75%") "latest turn hit fraction"
             clickTextButton 0 "Compact now"
 
             let! compact =
@@ -1552,6 +1574,49 @@ let private runKeyboardWorkflow remoteClipboard () =
 
             write "\u001b"
             until (fun () -> not (screen.Contains "◂Context▸")) "Context returns to the conversation"
+            write "/compact preserve file paths"
+            write "\u001b[13;2u"
+            write "/src/app.fs\r"
+            let! focused = expectRequest "focused compaction" (fun r -> text "control" r = "compact")
+            Expect.equal (text "focus" focused) "preserve file paths\n/src/app.fs" "slash argument remains intact"
+            do! send (Notification.Accepted(text "id" focused, text "session" focused, "compact", 0L))
+
+            write "/btw "
+            write "\u001b[200~  private question\nwith spaces?  \u001b[201~\r"
+            let! side = expectRequest "side question" (fun r -> text "kind" r = "btw")
+
+            Expect.equal
+                (text "question" side)
+                "private question\nwith spaces?"
+                "pasted question preserves slash intent"
+
+            until (fun () -> screen.Contains "Side question" && screen.Contains "Loading") "caller-local panel pending"
+            do! send (Notification.Btw(text "id" side, text "session_id" side, "private side answer"))
+            until (fun () -> screen.Contains "private side answer") "panel displays answer"
+            write "\u001b"
+
+            until
+                (fun () ->
+                    not (
+                        screen.Contains "Side question"
+                        || screen.Contains "private side answer"
+                        || screen.Contains "private question"
+                    ))
+                "Esc dismisses without transcript content"
+
+            write "\u001b[200~/btw pasted whole\u001b[201~\r"
+            let! pasted = expectRequest "whole-command paste" (fun r -> text "kind" r = "message")
+            Expect.equal (text "text" pasted) "/btw pasted whole" "whole-command paste stays literal"
+            do! send (Notification.Accepted(text "id" pasted, text "session_id" side, "pasted-input", 9L))
+
+            write "/btw literal words"
+            settle ()
+            write "\u001b"
+            settle ()
+            write "\r"
+            let! literal = expectRequest "literal slash input" (fun r -> text "kind" r = "message")
+            Expect.equal (text "text" literal) "/btw literal words" "Escape bypasses slash dispatch"
+            do! send (Notification.Accepted(text "id" literal, text "session_id" side, "literal-input", 10L))
             let commandFile = Path.Combine(data, "command.txt")
 
             write (

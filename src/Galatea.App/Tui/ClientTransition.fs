@@ -199,7 +199,13 @@ module ClientTransition =
                 | Some suggestion ->
                     let completed = "/" + suggestion.name
 
-                    if (ClientState.composerEditor state).Text = completed then
+                    let input = (ClientState.composerEditor state).Text
+
+                    if
+                        input = completed
+                        || (CommandCompletion.slashArgument input
+                            |> Option.exists (fun (_, arg) -> arg <> ""))
+                    then
                         acceptSlash suggestion
                     else
                         setComposer ((TextEditor completed).MoveDocumentEnd())
@@ -290,11 +296,17 @@ module ClientTransition =
                     else
                         state, []
 
-                let editor =
-                    (composerEditor next).Insert(text.Replace("\r\n", "\n").Replace("\r", "\n"))
+                let before = composerEditor next
+                let editor = before.Insert(text.Replace("\r\n", "\n").Replace("\r", "\n"))
+
+                let commandArgument =
+                    next.interaction.slashDismissed <> Some before.Text
+                    && (CommandCompletion.slashArgument before.Text
+                        |> Option.exists (fun (name, _) ->
+                            CommandCompletion.slashArgument editor.Text |> Option.exists (fst >> (=) name)))
 
                 let start =
-                    if editor.Text.StartsWith("/", StringComparison.Ordinal) then
+                    if editor.Text.StartsWith("/", StringComparison.Ordinal) && not commandArgument then
                         dismissSlash editor.Text next |> fst, effects
                     else
                         next, effects
@@ -496,7 +508,9 @@ module ClientTransition =
         | ClientEvent.Act(ClientAction.SetShellMode enabled) -> finish (actSetShellMode enabled)
         | ClientEvent.Act(ClientAction.SetShellSharing enabled) ->
             finish (fun state -> change state.selected (fun v -> { v with shareShell = enabled }) state, [])
-        | ClientEvent.Act ClientAction.CompactContext -> finish (actSessionControl ControlRequest.Compact)
+        | ClientEvent.Act(ClientAction.CompactContext focus) ->
+            finish (actSessionControl (fun id -> ControlRequest.Compact(id, focus)))
+        | ClientEvent.Act(ClientAction.AskSideQuestion question) -> finish (actSideQuestion question)
         | ClientEvent.Act ClientAction.CyclePermissionMode -> finish actCyclePermissionMode
         | ClientEvent.Act ClientAction.TogglePlanMode -> finish actTogglePlanMode
         | ClientEvent.Act ClientAction.StopAgent -> finish actStopAgent

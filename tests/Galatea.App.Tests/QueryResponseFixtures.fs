@@ -64,6 +64,7 @@ let context: ContextBreakdownSnapshot =
       summary_and_notices_tokens = 10L
       microcompacted_results = 0
       image_parts = 0
+      cache_audit = None
       spent =
         { input = 400L
           output = 50L

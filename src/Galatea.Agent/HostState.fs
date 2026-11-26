@@ -42,9 +42,9 @@ module internal HostState =
     let contextView id state =
         state.contextViews.TryFind id |> Option.defaultValue (ContextView.Full None)
 
-    let setMicrocompactCutoff id cutoff state =
+    let setMicrocompaction id plan state =
         { state with
-            contextViews = state.contextViews.Add(id, ContextView.Microcompacted cutoff) }
+            contextViews = state.contextViews.Add(id, ContextView.Microcompacted plan) }
 
     let recordReportedInput id message state =
         match contextView id state with

@@ -19,6 +19,35 @@ type ContextConsumer =
       label: string
       estimatedTokens: int64 }
 
+[<RequireQualifiedAccess>]
+type CacheComparison =
+    | FirstTurn
+    | Summary
+    | ModelChanged
+    | MissingInput
+    | Comparable of priorInputShortfall: int64
+
+type CacheTurn =
+    { messageId: MessageId
+      model: string
+      usage: Usage
+      hitRate: float option
+      comparison: CacheComparison }
+
+type CacheAuditSummary =
+    { recordedTurns: int
+      comparablePairs: int
+      latestHitRate: float option
+      overallHitRate: float option
+      totalUsage: Usage
+      estimatedShortfall: int64
+      notableShortfalls: int }
+
+[<RequireQualifiedAccess>]
+type internal CacheAuditEntry =
+    | Summary
+    | Assistant of MessageId * model: string * Usage
+
 type ContextBreakdown =
     { contextWindow: int64
       reservedOutput: int64
@@ -34,25 +63,108 @@ type ContextBreakdown =
       summaryAndNoticesTokens: int64
       microcompactedResults: int
       imageParts: int
+      cacheAudit: CacheAuditSummary
       spent: Usage
       topConsumers: ContextConsumer list }
+
+type internal Microcompaction =
+    { cutoff: MessageId
+      cleared: Set<MessageId> }
 
 [<RequireQualifiedAccess>]
 type internal ContextView =
     | Full of reportedInputAnchor: MessageId option
-    | Microcompacted of cutoff: MessageId
+    | Microcompacted of Microcompaction
 
-    member this.Cutoff =
+    member this.Compaction =
         match this with
         | Full _ -> None
-        | Microcompacted id -> Some id
+        | Microcompacted plan -> Some plan
+
+    member this.Cutoff = this.Compaction |> Option.map _.cutoff
 
     member this.ReportedInputAnchor =
         match this with
         | Full anchor -> anchor
         | Microcompacted _ -> None
 
+type RequestPreview =
+    { session: Session
+      request: ModelRequest
+      frozen: bool
+      cutoff: MessageId option
+      cleared: Set<MessageId>
+      summaryBoundary: MessageId option
+      queuedInputs: Message list
+      suspended: bool
+      contextWindow: int64
+      reservedOutput: int64
+      estimatedInput: int64
+      anchored: bool
+      cacheSummary: CacheAuditSummary
+      cacheTurns: CacheTurn list }
+
 module Context =
+    let notableShortfallThreshold = 1024L
+
+    let internal cacheAudit entries =
+        let fraction read input =
+            if input > 0L then Some(float read / float input) else None
+
+        let mutable previous = Error CacheComparison.FirstTurn
+        let mutable usage = Usage.zero
+        let mutable reportedInput = 0L
+        let mutable reportedRead = 0L
+        let mutable pairs = 0
+        let mutable notable = 0
+        let mutable shortfall = 0L
+
+        let turns =
+            [ for entry in entries do
+                  match entry with
+                  | CacheAuditEntry.Summary -> previous <- Error CacheComparison.Summary
+                  | CacheAuditEntry.Assistant(id, model, current) ->
+                      usage <- Usage.add usage current
+
+                      let comparison =
+                          if current.input <= 0L then
+                              previous <- Error CacheComparison.MissingInput
+                              CacheComparison.MissingInput
+                          else
+                              reportedInput <- reportedInput + current.input
+                              reportedRead <- reportedRead + current.cacheRead
+                              let prior = previous
+                              previous <- Ok(model, current.input)
+
+                              match prior with
+                              | Error reset -> reset
+                              | Ok(priorModel, _) when priorModel <> model -> CacheComparison.ModelChanged
+                              | Ok(_, input) ->
+                                  pairs <- pairs + 1
+                                  let gap = max 0L (min input current.input - current.cacheRead)
+
+                                  if gap > notableShortfallThreshold then
+                                      notable <- notable + 1
+                                      shortfall <- shortfall + gap
+
+                                  CacheComparison.Comparable gap
+
+                      yield
+                          { messageId = id
+                            model = model
+                            usage = current
+                            hitRate = fraction current.cacheRead current.input
+                            comparison = comparison } ]
+
+        { recordedTurns = turns.Length
+          comparablePairs = pairs
+          latestHitRate = turns |> List.tryLast |> Option.bind _.hitRate
+          overallHitRate = fraction reportedRead reportedInput
+          totalUsage = usage
+          estimatedShortfall = shortfall
+          notableShortfalls = notable },
+        turns
+
     let microcompactKeepRecent = 6
     let microcompactThresholdChars = 1_000
     let microcompactTargetPercent = 80L
@@ -105,26 +217,70 @@ module Context =
         | MessageBody.Result(_, TaskReply.Finished _) -> bodyChars body > int64 microcompactThresholdChars
         | _ -> false
 
-    let selectMicrocompactCutoff (path: Message list) =
-        if path.Length <= microcompactKeepRecent then
-            None
-        else
-            path
-            |> List.take (path.Length - microcompactKeepRecent)
-            |> List.tryFindBack (fun message -> isOversizedResult message.body)
-            |> Option.map _.id
+    // Only the issuing turn can identify its result. Later calls may reuse the same ID.
+    let private namedResults loadedSkill (path: Message list) =
+        let mutable calls = Map.empty
 
-    let applyMicrocompact (cutoff: MessageId option) (path: Message list) =
-        match
-            cutoff
-            |> Option.bind (fun id -> path |> List.tryFindIndex (fun (message: Message) -> message.id = id))
-        with
+        [ for message in path do
+              match message.body with
+              | MessageBody.Assistant turn ->
+                  calls <- turn.calls |> List.map (fun call -> call.id, call) |> Map.ofList
+                  yield message, None
+              | MessageBody.Result(id, TaskReply.Finished(Outcome.Returned _)) ->
+                  yield message, calls.TryFind id |> Option.bind loadedSkill
+              | _ -> yield message, None ]
+
+    let internal selectMicrocompaction loadedSkill (previous: Microcompaction option) (path: Message list) =
+        let eligible = List.truncate (max 0 (path.Length - microcompactKeepRecent)) path
+
+        let pinned =
+            previous
+            |> Option.bind (fun plan -> path |> List.tryFindIndex (fun message -> message.id = plan.cutoff))
+            |> Option.defaultValue -1
+
+        let mutable latestSkills = Map.empty
+        let mutable last = pinned
+
+        let mutable cleared =
+            previous |> Option.map _.cleared |> Option.defaultValue Set.empty
+
+        for index, (message, skill) in namedResults loadedSkill eligible |> List.indexed |> List.rev do
+            if index > pinned then
+                let newer =
+                    skill
+                    |> Option.bind (fun name ->
+                        match latestSkills |> Map.tryFind name with
+                        | Some newer -> Some newer
+                        | None ->
+                            latestSkills <- Map.add name index latestSkills
+                            None)
+
+                if isOversizedResult message.body then
+                    let required =
+                        if skill.IsNone || bodyChars message.body > 8_192L then
+                            Some index
+                        else
+                            newer
+
+                    for required in Option.toList required do
+                        last <- max last required
+                        cleared <- Set.add message.id cleared
+
+        if last > pinned then
+            Some
+                { cutoff = eligible[last].id
+                  cleared = cleared }
+        else
+            None
+
+    let internal applyMicrocompact (plan: Microcompaction option) (path: Message list) =
+        match plan with
         | None -> path
-        | Some last ->
+        | Some plan ->
             path
-            |> List.mapi (fun index message ->
+            |> List.map (fun message ->
                 match message.body with
-                | MessageBody.Result(callId, _) when index <= last && isOversizedResult message.body ->
+                | MessageBody.Result(callId, _) when Set.contains message.id plan.cleared ->
                     let (MessageId id) = message.id
 
                     let tombstone =
@@ -170,7 +326,10 @@ module Context =
     /// Per-message framing the provider adds around content.
     let private messageOverhead = 8L
 
-    let private charsToTokens chars = (chars + 3L) / 4L
+    let private charsPerToken = 4L
+
+    let private charsToTokens chars =
+        (chars + charsPerToken - 1L) / charsPerToken
 
     let private toolChars (tool: ToolSpec) =
         int64 tool.name.Length
@@ -200,15 +359,66 @@ module Context =
     let internal estimateInput anchor instructionLength tools messages =
         estimateWithAnchor anchor instructionLength tools messages |> fst
 
+    let internal summaryCapacity window reserved instructions tools (first: Message) trailing =
+        let empty =
+            { first with
+                body = MessageBody.Summary "" }
+
+        let baseline =
+            estimateInput None (String.length instructions) tools (empty :: trailing)
+
+        (window - reserved - baseline - 1L) * charsPerToken
+
     let estimate anchor (request: ModelRequest) =
         estimateInput anchor request.instructions.Length request.tools request.messages
 
-    let internal breakdown window reserved instructionLength tools mcpPrefix (view: ContextView) path spent =
-        let messages = applyMicrocompact view.Cutoff path
-
+    let internal preview
+        current
+        (request: ModelRequest)
+        (path: Message list)
+        (view: ContextView)
+        frozen
+        queued
+        suspended
+        window
+        reserved
+        branch
+        =
         let estimated, anchored =
-            estimateWithAnchor view.ReportedInputAnchor instructionLength tools messages
+            estimateWithAnchor view.ReportedInputAnchor request.instructions.Length request.tools request.messages
 
+        let cleared =
+            (Set.empty, path, request.messages)
+            |||> List.fold2 (fun ids original active ->
+                if obj.ReferenceEquals(original, active) then
+                    ids
+                else
+                    Set.add original.id ids)
+
+        let summary, turns = cacheAudit branch
+
+        { session = current
+          request = request
+          frozen = frozen
+          cutoff = view.Cutoff
+          cleared = cleared
+          summaryBoundary =
+            path
+            |> List.tryHead
+            |> Option.bind (fun m ->
+                match m.body with
+                | MessageBody.Summary _ -> Some m.id
+                | _ -> None)
+          queuedInputs = queued
+          suspended = suspended
+          contextWindow = window
+          reservedOutput = reserved
+          estimatedInput = estimated
+          anchored = anchored
+          cacheSummary = summary
+          cacheTurns = turns }
+
+    let internal breakdown mcpPrefix (preview: RequestPreview) =
         let mutable builtinChars = 0L
         let mutable mcpChars = Map.empty
         let mutable user = 0L
@@ -227,7 +437,7 @@ module Context =
                 |> List.sortByDescending _.estimatedTokens
                 |> List.truncate 5
 
-        for tool in tools do
+        for tool in preview.request.tools do
             let size = toolChars tool
 
             match mcpPrefix tool.name with
@@ -237,7 +447,7 @@ module Context =
         for KeyValue(prefix, size) in mcpChars do
             includeConsumer "mcp" prefix (charsToTokens size)
 
-        for message in messages do
+        for message in preview.request.messages do
             let tokens = messageTokens message
 
             let parts =
@@ -272,32 +482,22 @@ module Context =
                 | Part.Saved(FileRef file, _) -> includeConsumer "attachment" file (charsToTokens (partChars part))
                 | _ -> ()
 
-        let compacted =
-            List.fold2
-                (fun count original active ->
-                    if obj.ReferenceEquals(original, active) then
-                        count
-                    else
-                        count + 1)
-                0
-                path
-                messages
-
-        { contextWindow = window
-          reservedOutput = reserved
-          usableWindow = max 0L (window - reserved)
-          estimatedInput = estimated
-          anchoredToReported = anchored
-          systemInstructionsTokens = charsToTokens (int64 instructionLength)
+        { contextWindow = preview.contextWindow
+          reservedOutput = preview.reservedOutput
+          usableWindow = max 0L (preview.contextWindow - preview.reservedOutput)
+          estimatedInput = preview.estimatedInput
+          anchoredToReported = preview.anchored
+          systemInstructionsTokens = charsToTokens (int64 preview.request.instructions.Length)
           builtinToolsTokens = charsToTokens builtinChars
           mcpToolsTokens = mcpChars |> Map.values |> Seq.sum |> charsToTokens
           userTokens = user
           assistantTokens = assistant
           toolResultsTokens = results
           summaryAndNoticesTokens = other
-          microcompactedResults = compacted
+          microcompactedResults = preview.cleared.Count
           imageParts = images
-          spent = spent
+          cacheAudit = preview.cacheSummary
+          spent = preview.session.spent
           topConsumers = top }
 
     /// Compact when the request plus the reserved output would reach the context window.

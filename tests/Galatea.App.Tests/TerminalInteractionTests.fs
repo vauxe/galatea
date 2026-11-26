@@ -498,6 +498,7 @@ let private completionTests =
                     "context"
                     "editor"
                     "paste"
+                    "btw"
                     "compact"
                     "plan"
                     "rewind"

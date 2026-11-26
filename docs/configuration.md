@@ -43,6 +43,8 @@ Each ordinary model turn begins with an instruction prefix in this order:
 
 A `.git` directory or file (including worktrees) marks a Git root. Galatea searches up to 128 parent directories from the working directory; without a Git root, it checks only the working directory's `AGENTS.md`. Instruction files must be valid UTF-8, are capped at 64 KiB each, and are read without following symlinks. Unreadable or skipped files are noted in the prefix.
 
+The rendered workspace `AGENTS.md` section shares a total budget of 64 KiB of UTF-8 (including headers, separators, diagnostics, and pointer notes). Galatea prioritizes files from the working directory outward and emits the resulting entries from the nearest Git root down to the working directory. Valid files that exceed the remaining workspace budget downgrade to workdir-relative path pointers (suggesting `read` only when `read` is offered). `<GALATEA_HOME>/AGENTS.md`, Session `instructions`, and `MEMORY.md` stay outside this workspace budget.
+
 The host freezes the prefix per Session on its first request. It refreshes the prefix on a new Session, a change to the working directory or selected tools, full compaction, rewind, or cache eviction of an idle Session. The bundled contract takes precedence. User and Session instructions guide the model ahead of workspace files. [Permissions](agent.md#permissions) enforce tool authority independently of the prefix. See [Session creation](client.md#messages) for the instruction field.
 
 ### Profiles
@@ -86,6 +88,7 @@ Run `galatea --help` for CLI usage and `galatea auth --help` for ChatGPT auth co
 | `galatea -r <selector>` or `galatea --resume <selector>` | Opens the selected Session. |
 | `galatea list` | Prints each Session's selector, state, title, and working directory, starting the background host if needed. |
 | `galatea status [--watch] [--json]` | Prints live facts and the open Session tree from an already running host. |
+| `galatea debug request <session> [--json]` | Prints a host-redacted preview of the Session's next model request and an adjacent-turn prompt-cache audit from an already running host. Never starts a host or mutates Session state. |
 | `galatea delete <session> [--force]` | Deletes a Session and its descendants by ID or root selector (starting the host if needed). `--force` closes and stops an open or active subtree first. |
 | `galatea stop [session]` | With a Session, interrupts its current model step while keeping the Session open and background tasks running. Without a Session, stops the background host and all its work. Never starts a host. |
 | `galatea host` | Runs the shared host in the foreground (reporting readiness on stderr) until `Ctrl+C`, `SIGTERM`, `SIGHUP`, `galatea stop`, or `/stop-host`. |

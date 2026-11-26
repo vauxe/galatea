@@ -68,6 +68,7 @@ type PanelKind =
     | Call
     | Item
     | Diagnostics
+    | Btw
     | Help
     | Notice
     | Rename
@@ -96,6 +97,7 @@ type PanelKind =
         | PanelKind.Call -> "call"
         | PanelKind.Item -> "item"
         | PanelKind.Diagnostics -> "diagnostics"
+        | PanelKind.Btw -> "btw"
         | PanelKind.Help -> "help"
         | PanelKind.Notice -> "notice"
         | PanelKind.Rename -> "rename"

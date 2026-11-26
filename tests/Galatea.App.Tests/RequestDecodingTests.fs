@@ -84,8 +84,10 @@ let private requests: (string * Request) list =
       "message session", message (MessageTarget.Session "s") id
       "context-only message", message (MessageTarget.Session "s") (fun message -> { message with context_only = true })
       "control cancel", Request.Control("c", ControlRequest.Cancel "s")
+      "btw", Request.Btw("b", "s", "why this path?")
+      "focused compact", Request.Control("c", ControlRequest.Compact("s", Some "file names"))
       "control close", Request.Control("c", ControlRequest.Close "s")
-      "control compact", Request.Control("c", ControlRequest.Compact "s")
+      "control compact", Request.Control("c", ControlRequest.Compact("s", None))
       "control rewind", Request.Control("c", ControlRequest.Rewind("s", "i"))
       "control fork", Request.Control("c", ControlRequest.Fork("s", "sel", Some "i"))
       "control fork bare", Request.Control("c", ControlRequest.Fork("s", "sel", None))
@@ -184,7 +186,7 @@ let tests =
 
               refuses
                   (Some "h")
-                  "$.view must be one of: input_draft, context, record_text, conversation"
+                  "$.view must be one of: input_draft, context, request_preview, record_text, conversation"
                   """{"kind":"history","id":"h","view":"content_bytes","session_id":"s"}"""
 
               refuses
@@ -201,7 +203,7 @@ let tests =
 
               refuses
                   (Some "h")
-                  "$.view must be one of: input_draft, context, record_text, conversation"
+                  "$.view must be one of: input_draft, context, request_preview, record_text, conversation"
                   """{"kind":"history","id":"h","view":"rewind_preview","session_id":"s","before_input":"i"}"""
 
           testCase "an unknown member names its path and keeps the request id"
@@ -311,7 +313,7 @@ let tests =
 
               refuses
                   (Some "x")
-                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, profile, channel, subscribe, host_status, delete_session"
+                  "$.kind must be one of: answer, quit_agent, message, sessions, control, settings, history, rename, profile, channel, subscribe, host_status, delete_session, btw"
                   """{"kind":"nope","id":"x"}"""
 
               refuses
@@ -343,6 +345,37 @@ let tests =
                   (Some "h")
                   "$.page_size is outside its supported range."
                   """{"kind":"history","id":"h","view":"conversation","session_id":"s","page_size":33}"""
+
+          testCase "focus and side question accept exact UTF-8 bounds and refuse malformed payloads"
+          <| fun () ->
+              for limit, request in
+                  [ ClientLimits.maxFocusUtf8Bytes,
+                    fun text -> Request.Control("c", ControlRequest.Compact("s", Some text))
+                    ClientLimits.maxQuestionUtf8Bytes, fun text -> Request.Btw("b", "s", text) ] do
+                  let decode text =
+                      request text
+                      |> ClientProtocol.encode
+                      |> Protocol.decode ClientLimits.maxObjectUtf8Bytes
+
+                  let exact = String('é', limit / 2)
+                  Expect.isOk (decode exact) "inclusive bound"
+                  Expect.isError (decode (exact + "a")) "one byte over limit"
+                  Expect.isError (decode "  ") "blank argument"
+
+              let decodeSession identity =
+                  Request.Btw("b", identity, "why")
+                  |> ClientProtocol.encode
+                  |> Protocol.decode ClientLimits.maxObjectUtf8Bytes
+
+              let session = String('é', 128)
+              Expect.isOk (decodeSession session) "256-byte identity"
+              Expect.isError (decodeSession (session + "a")) "257-byte identity"
+              Expect.isError (decodeSession " ") "blank identity"
+
+              for line in
+                  [ """{"kind":"control","control":"compact","id":"c","session":"s","focus":null}"""
+                    """{"kind":"btw","id":"b","session_id":"s","question":"why","extra":true}""" ] do
+                  Expect.isError (Protocol.decode ClientLimits.maxObjectUtf8Bytes line) "strict request"
 
           testCase "Session instruction text is bounded and accepts strict UTF-8 only"
           <| fun () ->

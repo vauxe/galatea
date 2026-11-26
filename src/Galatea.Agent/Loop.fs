@@ -90,6 +90,21 @@ Keep exact file paths, identifiers, commands, and short code snippets where they
         | Some(MessageBody.Notice _)
         | None -> false
 
+    let completeToolHistory (messages: Message list) =
+        let rec walk pending remaining =
+            match remaining with
+            | [] -> Set.isEmpty pending
+            | message :: rest ->
+                match message.body with
+                | MessageBody.Assistant turn when Set.isEmpty pending ->
+                    let calls = turn.calls |> List.map _.id |> Set.ofList
+                    calls.Count = turn.calls.Length && walk calls rest
+                | MessageBody.Result(id, _) when Set.contains id pending -> walk (Set.remove id pending) rest
+                | MessageBody.Result _ -> false
+                | _ -> Set.isEmpty pending && walk Set.empty rest
+
+        walk Set.empty messages
+
     let budgetSpent (session: Session) =
         session.budget
         |> Option.exists (fun budget -> Usage.spent session.spent >= budget)

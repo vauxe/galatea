@@ -925,6 +925,14 @@ module internal ClientActions =
         | ActiveSurface.Channel _ -> ClientChannels.post (resolveLocal ClientOperation.ChannelPost state)
         | ActiveSurface.Session _ -> submitSessionComposer state
 
+    let actSideQuestion question (state: ClientSnapshot) =
+        match (conversation state).session with
+        | Some session ->
+            let id, next = requestId state
+            let opened = ClientPanels.openPanel (PanelState.Btw(question, None)) next
+            sendRequest RequestContext.Default (Request.Btw(id, session, question)) opened
+        | None -> state, []
+
     let actSessionControl create (state: ClientSnapshot) =
         if (conversation state).session.IsNone then
             { state with

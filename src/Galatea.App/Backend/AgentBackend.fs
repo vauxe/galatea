@@ -317,8 +317,8 @@ module internal AgentRequests =
             | ControlAction.Close ->
                 service.CloseSession session.id
                 return acknowledge session
-            | ControlAction.Compact ->
-                do! agent.Compact session.id
+            | ControlAction.Compact focus ->
+                do! service.Compact(session.id, focus)
                 return acknowledge session
             | ControlAction.Rewind before ->
                 let! view = service.Observe session.id
@@ -423,6 +423,10 @@ module internal AgentRequests =
             let! session = service.Resolve request.session
 
             match request.view with
+            | HistoryReadView.RequestPreview offset ->
+                return!
+                    service.RequestPreview(session.id, offset)
+                    |> Result.map HistoryReply.RequestPreview
             | HistoryReadView.Context ->
                 return!
                     service.ContextBreakdown session.id
@@ -506,7 +510,8 @@ module internal AgentRequests =
             | Request.HostStatus id ->
                 let! status = service.HostStatus cancellation
                 return Notification.HostStatus(id, status)
-            | Request.DeleteSession _ -> return invalidOp "Delete requests use the asynchronous handler."
+            | Request.Btw _
+            | Request.DeleteSession _ -> return invalidOp "This request uses the asynchronous handler."
             | Request.ReadHistory(id, request) ->
                 return!
                     history service request
@@ -553,8 +558,15 @@ module internal AgentRequests =
         }
 
     /// Storage and filesystem work stays off the client loop.
-    let handle service request (cancellation: CancellationToken) =
+    let handle (service: AgentService) request (cancellation: CancellationToken) =
         match request with
+        | Request.Btw(id, session, question) ->
+            let completion = service.SideQuestion(session, question, cancellation)
+
+            task {
+                let! answer = completion
+                return answer |> Result.map (fun text -> Notification.Btw(id, session, text))
+            }
         | Request.QuitAgent _ -> Task.FromResult(handleSync service request cancellation)
         | Request.DeleteSession(id, target, force) ->
             Task.Run<Result<Notification, string>>(

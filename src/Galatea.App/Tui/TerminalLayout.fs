@@ -42,6 +42,7 @@ module TerminalLayout =
         | PanelKind.Status
         | PanelKind.Context
         | PanelKind.Tools
+        | PanelKind.Btw
         | PanelKind.Help
         | PanelKind.Notice -> PanelSurface.BottomSheet
 

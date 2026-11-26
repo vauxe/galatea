@@ -185,6 +185,18 @@ module internal MessageSearch =
 module internal StorePath =
     let resultCallId = "$." + nameof MessageBody.Result + "[0]"
 
+    let assistantModel =
+        "$."
+        + nameof MessageBody.Assistant
+        + "[0]."
+        + nameof Unchecked.defaultof<AssistantTurn>.model
+
+    let assistantUsage =
+        "$."
+        + nameof MessageBody.Assistant
+        + "[0]."
+        + nameof Unchecked.defaultof<AssistantTurn>.usage
+
 module internal Json =
     let options =
         let options = JsonSerializerOptions()

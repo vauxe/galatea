@@ -794,6 +794,8 @@ type private FakeModel() =
                             StopReason.ToolUse }
             ))
 
+    member _.ReplyAsync(respond) = responders.Enqueue respond
+
     member _.Block() =
         responders.Enqueue(fun _ cancellation ->
             task {
@@ -1013,7 +1015,222 @@ let private withBackend (model: FakeModel) body =
 let private e2eTests =
     testList
         "agent backend/e2e"
-        [ testCaseTask "saved diff survives SQLite projection and pages through RecordText"
+        [ testCaseTask "two summaries and a fork retain the latest exchange and original named Skill loads"
+          <| fun () ->
+              let model = FakeModel()
+
+              Fixtures.withDirectory "summary-fork" (fun directory ->
+                  backend directory model (fun client workdir ->
+                      task {
+                          model.Reply("initial answer", [])
+                          let! _ = client.Subscribe(Some "main")
+                          let! created = client.Ask(message "first" "main" workdir "start")
+                          let session, _, sequence = acceptedOf created
+                          let! _ = client.Idle(session, sequence + 1L)
+                          use store = Store.Open(Config.storeDirectory directory)
+
+                          let append body =
+                              store.Append(SessionId session, body, at).message
+
+                          let load callId args parts =
+                              append (
+                                  turn
+                                      "loading"
+                                      [ { id = callId
+                                          name = "skill"
+                                          arguments = args } ]
+                              )
+                              |> ignore
+
+                              append (MessageBody.Result(callId, TaskReply.Finished(Outcome.Returned parts)))
+                              |> ignore
+
+                          let abandoned = append (user "abandoned branch")
+                          load "oversized" """{"name":"large"}""" [ Part.Text "abandoned Skill" ]
+                          let (MessageId beforeAbandoned) = abandoned.id
+
+                          let! rewound =
+                              client.Ask(Request.Control("abandon", ControlRequest.Rewind(session, beforeAbandoned)))
+
+                          acceptedOf rewound |> ignore
+
+                          load "archive" """{"name":"archive"}""" [ Part.Text "older distinct Skill" ]
+                          load "old" """{"name":"guide"}""" [ Part.Text "stale content" ]
+                          load "list" "{}" [ Part.Text "catalog contents" ]
+                          load "latest" """{"name":"guide"}""" [ Part.Text "original dynamic content" ]
+                          load "oversized" """{"name":"large"}""" [ Part.Text(String('x', 1_000_000)) ]
+                          let relative = "results/output.txt"
+                          let results = Path.Combine(store.SessionDirectory(SessionId session), "results")
+                          Directory.CreateDirectory results |> ignore
+                          File.WriteAllText(Path.Combine(results, "output.txt"), "original saved Skill")
+                          load "saved" """{"name":"saved"}""" [ Part.Saved(FileRef "results/output.txt", "preview") ]
+
+                          let image = "uploads/figure.png"
+                          let files = store.SessionDirectory(SessionId session)
+                          Directory.CreateDirectory(Path.Combine(files, "uploads")) |> ignore
+                          File.WriteAllBytes(Path.Combine(files, image), [| 0uy |])
+
+                          append (MessageBody.Input(Source.User, [ Part.Image(FileRef image, "image/png") ]))
+                          |> ignore
+
+                          append (MessageBody.Input(Source.User, [ Part.Saved(FileRef relative, "saved preview") ]))
+                          |> ignore
+
+                          for i in 1..129 do
+                              let id = $"tool-{i}"
+
+                              append (
+                                  turn
+                                      ""
+                                      [ { id = id
+                                          name = "probe"
+                                          arguments = "{}" } ]
+                              )
+                              |> ignore
+
+                              append (
+                                  MessageBody.Result(id, TaskReply.Finished(Outcome.Returned [ Part.Text "noise" ]))
+                              )
+                              |> ignore
+
+                          append (turn "verbatim answer" []) |> ignore
+
+                          let trailing =
+                              append (MessageBody.Input(Source.User, [ Part.Text "pending input" ]))
+
+                          let compact session id focus =
+                              task {
+                                  model.Reply("model summary", [])
+                                  let after = client.Received.Length
+
+                                  let! result =
+                                      client.Ask(Request.Control(id, ControlRequest.Compact(session, focus)))
+
+                                  acceptedOf result |> ignore
+
+                                  let! index, summary =
+                                      client.WaitFor(
+                                          (function
+                                          | Notification.Message { session = s
+                                                                   sequence = n
+                                                                   body = MessageContent.Summary text } when
+                                              s = session
+                                              ->
+                                              Some(n, text)
+                                          | _ -> None),
+                                          "new summary",
+                                          after = after
+                                      )
+
+                                  let! _ = client.Idle(session, index)
+                                  return summary
+                              }
+
+                          let checkSummary text =
+                              for retained in
+                                  [ "User: [Image image/png: uploads/figure.png]"
+                                    "User: [Saved text: results/output.txt] saved preview"
+                                    "Assistant: verbatim answer"
+                                    "original dynamic content"
+                                    "older distinct Skill"
+                                    "results/output.txt"
+                                    "large: Use session_history read"
+                                    "[tool_result oversized]"
+                                    "active_branch_only=true" ] do
+                                  Expect.stringContains text retained "retained content or durable pointer"
+
+                              for omitted in
+                                  [ "pending input"; "stale content"; "catalog contents"; "abandoned Skill" ] do
+                                  Expect.isFalse
+                                      (text.Contains(omitted, StringComparison.Ordinal))
+                                      "only latest named results and completed exchange"
+
+                          let! _ = client.Subscribe(Some session)
+                          let! first = compact session "c1" (Some "decisions")
+                          checkSummary first.text
+                          let! second = compact session "c2" None
+                          checkSummary second.text
+
+                          let matching activeOnly =
+                              store.ReadHistory(SessionId session, activeOnly, None).Value
+                              |> List.filter (
+                                  SessionHistory.tryMatchMessage "[tool_result oversized]" >> Option.isSome
+                              )
+                              |> List.filter (fun message ->
+                                  match message.body with
+                                  | MessageBody.Result _ -> true
+                                  | _ -> false)
+
+                          Expect.hasLength (matching false) 2 "the same call ID exists on the abandoned branch"
+                          let retained = matching true |> List.exactlyOne
+
+                          let exact =
+                              store.ReadHistory(SessionId session, false, Some(retained.id, 0)).Value
+                              |> List.exactlyOne
+
+                          Expect.equal
+                              exact.id
+                              retained.id
+                              "message_id distinguishes results even without branch filtering"
+
+                          Expect.stringContains
+                              (Transcript.formatBody retained.body)
+                              (String('x', 20))
+                              "active_branch_only resolves the retained Skill"
+
+                          let! forked =
+                              client.Ask(Request.Control("fork", ControlRequest.Fork(session, "branch", None)))
+
+                          let fork, _, _ = acceptedOf forked
+                          let forkPath = store.Path(SessionId fork)
+
+                          Expect.equal
+                              (List.map _.body forkPath)
+                              (List.map _.body (store.Path(SessionId session)))
+                              "fork keeps summary and pending input"
+
+                          let pointer = "[tool_result oversized]"
+
+                          let filter =
+                              { sessionFilter = fun s -> s.id = SessionId fork
+                                includeClosed = true
+                                rootsOnly = false
+                                kinds = Some [ MessageKind.Result ]
+                                errorsOnly = false
+                                since = None
+                                until = None
+                                query = pointer }
+
+                          let hits, _ =
+                              store.SearchMessages(filter, SessionHistory.tryMatchMessage pointer, 2)
+
+                          let _, hit, _ = List.exactlyOne hits
+
+                          Expect.stringStarts
+                              (Transcript.formatBody hit.body)
+                              pointer
+                              "history search resolves fork result"
+
+                          Expect.equal
+                              (File.ReadAllText(Path.Combine(store.SessionDirectory(SessionId fork), relative)))
+                              "original saved Skill"
+                              "saved pointer resolves inside fork"
+
+                          let (MessageId copied) = (List.last forkPath).id
+                          let! rewound = client.Ask(Request.Control("rewind", ControlRequest.Rewind(fork, copied)))
+                          acceptedOf rewound |> ignore
+                          checkSummary (Transcript.formatBody (store.Path(SessionId fork)).Head.body)
+                          let! _ = client.Subscribe(Some fork)
+                          let! forkSummary = compact fork "fork-compact" None
+                          checkSummary forkSummary.text
+
+                          Expect.equal
+                              (List.last (store.Path(SessionId session))).body
+                              trailing.body
+                              "source pending input survives"
+                      }))
+
+          testCaseTask "saved diff survives SQLite projection and pages through RecordText"
           <| fun () ->
               let model = FakeModel()
               let content = String.replicate 1_200 "😀 new line\n"
@@ -1808,7 +2025,7 @@ let private e2eTests =
                                   model.Reply("continuation summary", [])
 
                                   let! compacted =
-                                      client.Ask(Request.Control("compact", ControlRequest.Compact session))
+                                      client.Ask(Request.Control("compact", ControlRequest.Compact(session, None)))
 
                                   acceptedOf compacted |> ignore
 
@@ -2678,7 +2895,7 @@ let private e2eTests =
                       Expect.isSome opened.context.estimated_tokens "opening a Session estimates context"
                       Expect.equal opened.context idle.context "opened and live estimates use the same active context"
 
-                      let! compacted = client.Ask(Request.Control("compact", ControlRequest.Compact session))
+                      let! compacted = client.Ask(Request.Control("compact", ControlRequest.Compact(session, None)))
                       acceptedOf compacted |> ignore
 
                       let! sequence, summary =
@@ -3481,6 +3698,25 @@ let private configTests =
               Expect.isError (Config.parse """{"permissions":{"ask":["shell(npm"]}}""") "malformed rule" ]
 
 let private instructionTests =
+    let budget = 65_536
+    let byteCount (text: string) = Text.Encoding.UTF8.GetByteCount text
+    let file folder = Path.Combine(folder, "AGENTS.md")
+
+    let header folder =
+        $"Workspace instructions ({file folder}):\n"
+
+    let workspace working tools =
+        let prompt =
+            AgentInstructions.build (Path.Combine(working, "data")) working tools None None
+
+        let before = "Working directory: " + working + "\n\n"
+        let start = prompt.IndexOf(before, StringComparison.Ordinal) + before.Length
+
+        let finish =
+            prompt.IndexOf("\n\nProject memory file (", start, StringComparison.Ordinal)
+
+        prompt.Substring(start, finish - start)
+
     testList
         "workspace instructions/unit"
         [ testCase "loads worktree instructions from the nearest Git root in order"
@@ -3529,6 +3765,179 @@ let private instructionTests =
                   Expect.isFalse
                       (instructions.Contains "excluded-non-repository-parent")
                       "without a Git marker within 128 levels only the working directory applies")
+
+          testCase "workspace byte limit includes UTF-8 labels, contents, and the entry separator"
+          <| fun () ->
+              Fixtures.withDirectorySync "workspace-budget-" (fun root ->
+                  Directory.CreateDirectory(Path.Combine(root, ".git")) |> ignore
+                  let work = Directory.CreateDirectory(Path.Combine(root, "项目")).FullName
+                  let outer = String('o', 4096)
+                  let prefix = header root + outer + "\n\n" + header work
+                  let left = budget - byteCount prefix
+                  let inner = String.replicate (left / 4) "🌱" + String('i', left % 4)
+                  File.WriteAllText(file root, outer)
+                  File.WriteAllText(file work, inner)
+
+                  let exact = workspace work Set.empty
+                  Expect.equal exact (prefix + inner) "both entries fit in root-to-workdir order"
+                  Expect.equal (byteCount exact) budget "the rendered section fills exactly 64 KiB"
+
+                  File.AppendAllText(file work, "!")
+
+                  for tools in [ Set.singleton "read"; Set.empty ] do
+                      let section = workspace work tools
+                      let pointer = section.Split("\n\n", StringSplitOptions.None)[0]
+                      Expect.stringContains pointer (Path.GetRelativePath(work, file root)) "workdir-relative pointer"
+                      Expect.isFalse (pointer.Contains root) "the pointer uses no absolute path"
+                      Expect.equal (pointer.Contains "read") (Set.contains "read" tools) "only suggest an offered tool"
+                      Expect.isFalse (pointer.Contains outer) "outer contents are downgraded"
+
+                      Expect.equal
+                          section
+                          (pointer + "\n\n" + header work + inner + "!")
+                          "inner contents take priority"
+
+                      Expect.isLessThanOrEqual (byteCount section) budget "the pointer and separator fit")
+
+          testCase "all pointers are reserved before upgrading files in priority order"
+          <| fun () ->
+              Fixtures.withDirectorySync "workspace-reserve-" (fun root ->
+                  Directory.CreateDirectory(Path.Combine(root, ".git")) |> ignore
+                  let parent = Directory.CreateDirectory(Path.Combine(root, "parent")).FullName
+                  let work = Directory.CreateDirectory(Path.Combine(parent, "work")).FullName
+                  let middle = String('m', 1024)
+                  File.WriteAllText(file root, String('o', budget))
+                  File.WriteAllText(file parent, middle)
+                  File.WriteAllText(file work, String('i', budget - byteCount (header work)))
+
+                  let entries = (workspace work Set.empty).Split("\n\n", StringSplitOptions.None)
+                  Expect.hasLength entries 3 "each file remains represented"
+
+                  Expect.stringContains
+                      entries[0]
+                      (Path.GetRelativePath(work, file root))
+                      "the outer pointer is reserved"
+
+                  Expect.equal entries[1] (header parent + middle) "the next upgrade fits after skipping the inner one"
+                  Expect.stringContains entries[2] "(AGENTS.md) omitted" "the innermost file only fits in isolation")
+
+          testCase "workspace file diagnostics retain their reasons beside budgeted entries"
+          <| fun () ->
+              Fixtures.withDirectorySync "workspace-diagnostics-" (fun root ->
+                  Directory.CreateDirectory(Path.Combine(root, ".git")) |> ignore
+
+                  let child parent name =
+                      Directory.CreateDirectory(Path.Combine(parent, name)).FullName
+
+                  let missing = child root "missing"
+                  let linked = child missing "link"
+                  let invalid = child linked "invalid"
+                  let oversized = child invalid "oversized"
+                  let unreadable = child oversized "fifo"
+                  let work = child unreadable "work"
+                  File.WriteAllText(file root, String('o', budget))
+                  File.WriteAllText(file work, "local guidance")
+                  File.CreateSymbolicLink(file linked, file work) |> ignore
+                  File.WriteAllBytes(file invalid, [| 0xffuy |])
+                  File.WriteAllText(file oversized, String('x', budget + 1))
+                  use fifo = Diagnostics.Process.Start("mkfifo", [ file unreadable ])
+                  fifo.WaitForExit()
+                  Expect.equal fifo.ExitCode 0 "created a non-seekable file"
+
+                  let entries = (workspace work Set.empty).Split("\n\n", StringSplitOptions.None)
+                  Expect.hasLength entries 6 "the missing entry contributes no diagnostic or separator"
+
+                  Expect.stringContains
+                      entries[0]
+                      (Path.GetRelativePath(work, file root))
+                      "valid outer file has a pointer"
+
+                  Expect.stringContains
+                      entries[1]
+                      ($"({file linked}) was skipped: it must be a regular file without links.")
+                      "link"
+
+                  Expect.stringContains entries[2] ($"({file invalid}) could not be read:") "invalid UTF-8"
+
+                  Expect.stringContains
+                      entries[3]
+                      ($"({file oversized}) could not be read: Workspace instructions exceeds the configured limit of 65536 bytes")
+                      "single-file limit"
+
+                  Expect.stringContains
+                      entries[4]
+                      ($"({file unreadable}) could not be read: bounded file input must be seekable")
+                      "unreadable"
+
+                  Expect.equal entries[5] (header work + "local guidance") "valid inner file is inline")
+
+          testCase "too many workspace notes retain a contiguous inner suffix and one bounded omission notice"
+          <| fun () ->
+              Fixtures.withDirectorySync "workspace-deep-" (fun root ->
+                  let repo = Path.Combine(root, String('a', 240), String('b', 240))
+                  Directory.CreateDirectory(Path.Combine(repo, ".git")) |> ignore
+
+                  let folders =
+                      [ 1..120 ]
+                      |> List.scan (fun parent _ -> Directory.CreateDirectory(Path.Combine(parent, "d")).FullName) repo
+
+                  let work = List.last folders
+
+                  let expected =
+                      folders
+                      |> List.mapi (fun index folder ->
+                          if index % 6 = 0 then
+                              File.WriteAllText(file folder, String('x', budget))
+                              Path.GetRelativePath(work, file folder)
+                          else
+                              Directory.CreateDirectory(file folder) |> ignore
+                              file folder)
+
+                  let section = workspace work Set.empty
+                  Expect.isLessThanOrEqual (byteCount section) budget "notes and notice share the budget"
+                  let entries = section.Split("\n\n", StringSplitOptions.None)
+                  Expect.stringContains entries[0] "Outer workspace instructions omitted" "one outer omission notice"
+                  let retained = entries.Length - 1
+                  Expect.isGreaterThan retained 0 "inner notes fit"
+                  Expect.isLessThan retained expected.Length "outer notes overflow"
+
+                  List.iter2
+                      (fun entry path ->
+                          Expect.stringContains entry ("(" + path + ")") "each retained file is identified in order")
+                      (entries[1..] |> Array.toList)
+                      (expected |> List.skip (expected.Length - retained)))
+
+          testCase "user, session, memory and raw prompts are independent of the workspace budget"
+          <| fun () ->
+              Fixtures.withDirectorySync "workspace-budget-scope-" (fun root ->
+                  let work = Directory.CreateDirectory(Path.Combine(root, "work")).FullName
+                  Directory.CreateDirectory(Path.Combine(work, ".git")) |> ignore
+                  let inlineText = String('w', budget - byteCount (header work))
+                  let user = String('u', budget)
+                  let session = "会话\r\n" + String('s', budget)
+                  let memory = String('m', AgentInstructions.maximumMemoryBytes)
+                  let memoryPath = AgentInstructions.memoryPath root work
+                  Directory.CreateDirectory(Path.GetDirectoryName memoryPath |> nonNull) |> ignore
+                  File.WriteAllText(memoryPath, memory)
+                  File.WriteAllText(file root, user)
+                  File.WriteAllText(file work, inlineText)
+
+                  let prompt = AgentInstructions.build root work Set.empty None (Some session)
+                  Expect.stringContains prompt ($"User instructions ({file root}):\n{user}") "full user file"
+                  Expect.stringContains prompt ("Session instructions:\n" + session) "full additive session text"
+
+                  Expect.stringContains
+                      prompt
+                      (header work + inlineText)
+                      "the entire workspace allowance remains available"
+
+                  Expect.stringEnds prompt ($"Project memory ({memoryPath}):\n{memory}") "full memory"
+                  let raw = Some { name = None; rawPrompt = true }
+
+                  Expect.equal
+                      (AgentInstructions.build root work Set.empty raw (Some session))
+                      session
+                      "exact raw text")
 
           testCase "workspace memory paths use a bounded slug and canonical workspace identity"
           <| fun () ->
@@ -4061,6 +4470,293 @@ let private asyncDeletionTests =
                       Expect.isSome (store.Session unrelated.id) "the unrelated Session remains"
                   }) ]
 
+let private skillRetentionTests =
+    testList
+        "Skill compaction/unit"
+        [ testCase "only successful named loads are protected, independent of later names or reused IDs"
+          <| fun () ->
+              let result text =
+                  MessageBody.Result("call", TaskReply.Finished(Outcome.Returned [ Part.Text text ]))
+
+              let skill args =
+                  turn
+                      ""
+                      [ { id = "call"
+                          name = "skill"
+                          arguments = args } ]
+
+              let text = String('s', 2_000)
+              let newest = String('n', 2_000)
+              let named = skill """{"name":"guide"}"""
+              let listing = skill "{}"
+              let bodies = [ named; result text; listing; result text; named; result newest ]
+
+              let messages =
+                  linear (bodies @ List.replicate 6 (MessageBody.Notice "later"))
+                  |> _.chain
+                  |> List.map _.message
+
+              let plan = Context.selectMicrocompaction SkillTool.loadedName None messages
+              Expect.equal (plan |> Option.map _.cutoff) (Some messages[5].id) "cutoff covers the newest Skill"
+              let pin = Context.applyMicrocompact plan messages
+              let (MessageId olderId) = messages[1].id
+
+              Expect.stringContains
+                  (Transcript.formatBody pin[1].body)
+                  olderId
+                  "superseded result names its exact message ID"
+
+              Expect.notEqual pin[3] messages[3] "catalog listing drops"
+              Expect.equal pin[5] messages[5] "newest named instructions stay verbatim"
+
+              let failed =
+                  MessageBody.Result("call", TaskReply.Finished(Outcome.Failed "failed to load"))
+
+              let appended =
+                  linear (
+                      [ named; failed; named; result text; listing; result text ]
+                      @ List.replicate 6 (MessageBody.Notice "later")
+                  )
+                  |> _.chain
+                  |> List.map _.message
+                  |> List.map (fun m ->
+                      { m with
+                          id = MessageId(Guid.NewGuid().ToString("N")) })
+
+              let extended = messages @ appended
+              let advanced = Context.selectMicrocompaction SkillTool.loadedName plan extended
+
+              Expect.equal
+                  (advanced |> Option.map _.cutoff)
+                  (Some appended[5].id)
+                  "an eligible later result advances the cutoff"
+
+              let compacted = Context.applyMicrocompact advanced extended
+              Expect.equal (List.take messages.Length compacted) pin "advancing preserves the existing plan"
+              Expect.equal compacted[messages.Length + 3] appended[3] "the newest appended Skill is protected" ]
+
+let private sideQuestionTransportTests =
+    let factory (model: FakeModel) : ServiceFactory =
+        fun directory config token ->
+            task {
+                let! services = Fixtures.services directory config token
+
+                return
+                    services
+                    |> Result.map (fun value ->
+                        { value with
+                            model = fun _ -> model.Adapter })
+            }
+
+    let exercise (model: FakeModel) root (connection: IClientConnection) =
+        task {
+            let hold () =
+                let entered =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let cancelled =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let release =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                model.ReplyAsync(fun _ token ->
+                    task {
+                        try
+                            entered.SetResult()
+                            do! release.Task.WaitAsync token
+
+                            match turn "private answer" [] with
+                            | MessageBody.Assistant answer -> return Ok answer
+                            | _ -> return failtest "expected an assistant turn"
+                        finally
+                            if token.IsCancellationRequested then
+                                cancelled.TrySetResult() |> ignore
+                    })
+
+                entered.Task, cancelled.Task, release
+
+            let client = Client connection
+            use requestTimeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+            let send request =
+                client.Ask(request, cancellation = requestTimeout.Token)
+
+            let wait (signal: Task) description =
+                task {
+                    try
+                        do! signal.WaitAsync requestTimeout.Token
+                    with :? OperationCanceledException when requestTimeout.IsCancellationRequested ->
+                        failtestf "%s. Replies: %A" description (List.choose Response.requestId client.Received)
+                }
+
+            model.Reply("main answer", [])
+            let! _ = client.Subscribe(Some "main")
+
+            let! receipt = send (message "first" "main" root "main question")
+
+            let session, _, sequence = acceptedOf receipt
+            let! _ = client.Idle(session, sequence + 1L)
+
+            let entered, cancelled, _ = hold ()
+
+            let waiting = send (Request.Btw("stop-side", session, "slow question"))
+
+            do! wait entered "first side question reaches the provider"
+            let! status = send (Request.HostStatus "while-held")
+
+            match status with
+            | Notification.HostStatus _ -> ()
+            | other -> failtestf "expected status while the side question is held, got %A" other
+
+            let! stopped = send (Request.Control("stop", ControlRequest.Cancel session))
+
+            acceptedOf stopped |> ignore
+            do! wait cancelled "Stop cancels the provider"
+
+            match! waiting with
+            | Notification.Problem problem -> Expect.stringContains problem.text "cancelled" "correlated refusal"
+            | other -> failtestf "expected cancelled side question, got %A" other
+
+            let! created =
+                send (
+                    Request.Channel(
+                        "create",
+                        ChannelRequest.Create(
+                            ChannelKind.Group,
+                            "Side question",
+                            4,
+                            [ ChannelMemberSpec.Human "user"
+                              ChannelMemberSpec.Session(session, Some "worker") ],
+                            None
+                        )
+                    )
+                )
+
+            let channel =
+                match created with
+                | Notification.Channel(_, ChannelReply.Created snapshot) -> snapshot.channel_id
+                | other -> failtestf "expected a channel, got %A" other
+
+            let! _ = send (Request.Channel("channel-details", ChannelRequest.Subscribe(Some channel)))
+
+            let entered, _, release = hold ()
+            model.Reply("channel answer", [])
+
+            let side = send (Request.Btw("mention-side", session, "second slow question"))
+
+            do! wait entered "second side question reaches the provider"
+
+            let! posted = send (Request.Channel("post", ChannelRequest.Post(channel, None, "@worker please reply")))
+
+            match posted with
+            | Notification.Channel(_, ChannelReply.Posted _) -> ()
+            | other -> failtestf "expected a correlated post receipt, got %A" other
+
+            do! Task.Delay(100, requestTimeout.Token)
+
+            Expect.hasLength model.Requests 3 "the mention waits for the held side question"
+
+            release.SetResult()
+            let! reply = side
+
+            Expect.equal reply (Notification.Btw("mention-side", session, "private answer")) "correlated side reply"
+
+            let! _ =
+                client.WaitFor(
+                    (function
+                    | Notification.ChannelMessage(id, Some target, _, message) when
+                        id = channel && target = session && message.content = "channel answer"
+                        ->
+                        Some message
+                    | _ -> None),
+                    "the only mention is delivered after the slot releases",
+                    cancellation = requestTimeout.Token
+                )
+
+            let entered, cancelled, _ = hold ()
+
+            let! sent =
+                connection.Send(Request.Btw("disconnect-side", session, "last slow question"), requestTimeout.Token)
+
+            Expect.isOk sent "the last side question was sent"
+            do! wait entered "last side question reaches the provider"
+            do! connection.Close()
+            do! wait cancelled "disconnect cancels the provider"
+        }
+
+    testList
+        "side-question transport"
+        [ testList
+              "integration"
+              [ testCaseTask "one socket can cancel a side question, queue a channel mention and disconnect in flight"
+                <| fun () ->
+                    Fixtures.withDirectory "side-socket" (fun root ->
+                        task {
+                            let directory = Path.Combine(root, "host")
+                            let model = FakeModel()
+                            use stop = new CancellationTokenSource()
+
+                            let ready =
+                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let server =
+                                AgentBackend.start
+                                    (factory model)
+                                    directory
+                                    None
+                                    ignore
+                                    (fun () -> ready.SetResult())
+                                    stop.Token
+
+                            do!
+                                withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            let! first = Task.WhenAny(ready.Task, server).WaitAsync within
+
+                                            if obj.ReferenceEquals(first, server) then
+                                                let! result = server
+                                                result |> Result.defaultWith failtest
+                                                failtest "The host stopped before listening."
+
+                                            let! result = SocketClientConnection.AttachRunning(directory, stop.Token)
+                                            let connection = result |> Result.defaultWith failtest
+
+                                            do!
+                                                withAsyncCleanup (fun () -> exercise model root connection) (fun () ->
+                                                    task { do! connection.Close() })
+                                        })
+                                    (fun () ->
+                                        task {
+                                            stop.Cancel()
+                                            let! _ = server.WaitAsync within
+                                            return ()
+                                        })
+                        }) ]
+          testList
+              "e2e"
+              [ testCaseTask "standalone keeps sending while a side question is active"
+                <| fun () ->
+                    Fixtures.withDirectory "side-standalone" (fun root ->
+                        task {
+                            let model = FakeModel()
+
+                            let! result =
+                                AgentBackend.standalone
+                                    (factory model)
+                                    (Path.Combine(root, "host"))
+                                    (fun _ ->
+                                        InProcessTransport.create (fun connection _ _ ->
+                                            task {
+                                                do! exercise model root connection
+                                                return Ok()
+                                            }))
+                                    CancellationToken.None
+
+                            Expect.equal result (Ok()) "standalone disconnected cleanly"
+                        }) ] ]
+
 let private subscriptionTests =
     testList
         "session subscriptions/integration"
@@ -4193,7 +4889,23 @@ let private subscriptionTests =
                                                           "the selector resolves before creation"
 
                                                       let! _ = a.Idle(session, sequence + 1L)
+                                                      model.Reply("private socket answer", [])
+
+                                                      let! side =
+                                                          a.Ask(
+                                                              Request.Btw("side", session, "private socket question")
+                                                          )
+
+                                                      Expect.equal
+                                                          side
+                                                          (Notification.Btw("side", session, "private socket answer"))
+                                                          "socket reply belongs to caller"
+
                                                       let! _ = b.Ask(Request.HostStatus "barrier")
+
+                                                      Expect.isFalse
+                                                          (b.Received |> List.contains side)
+                                                          "reply was not broadcast"
 
                                                       let details client =
                                                           (client: Client).Received
@@ -4559,5 +5271,7 @@ let tests =
           planModeTests
           delegationTests
           asyncDeletionTests
+          skillRetentionTests
+          sideQuestionTransportTests
           subscriptionTests
           hostStatusTests ]

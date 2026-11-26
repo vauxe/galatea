@@ -69,6 +69,21 @@ module internal BackendProjection =
     let messageText (MessageId id) = id
     let taskText (TaskId id) = id
 
+    let spend (usage: Usage) : ContextSpendSnapshot =
+        { input = usage.input
+          output = usage.output
+          cache_read = usage.cacheRead
+          cache_write = usage.cacheWrite }
+
+    let cacheAudit (summary: CacheAuditSummary) : CacheAuditSnapshot =
+        { recorded_turns = summary.recordedTurns
+          comparable_pairs = summary.comparablePairs
+          latest_hit_rate = summary.latestHitRate
+          overall_hit_rate = summary.overallHitRate
+          total_usage = spend summary.totalUsage
+          estimated_prior_input_shortfall = summary.estimatedShortfall
+          notable_shortfalls = summary.notableShortfalls }
+
     let contextBreakdown (value: ContextBreakdown) : ContextBreakdownSnapshot =
         { context_window = value.contextWindow
           reserved_output = value.reservedOutput
@@ -84,11 +99,12 @@ module internal BackendProjection =
           summary_and_notices_tokens = value.summaryAndNoticesTokens
           microcompacted_results = value.microcompactedResults
           image_parts = value.imageParts
-          spent =
-            { input = value.spent.input
-              output = value.spent.output
-              cache_read = value.spent.cacheRead
-              cache_write = value.spent.cacheWrite }
+          cache_audit =
+            if value.cacheAudit.totalUsage = Usage.zero then
+                None
+            else
+                Some(cacheAudit value.cacheAudit)
+          spent = spend value.spent
           top_consumers =
             value.topConsumers
             |> List.map (fun consumer ->

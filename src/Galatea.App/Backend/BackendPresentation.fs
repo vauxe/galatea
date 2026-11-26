@@ -166,7 +166,7 @@ type internal ControlAction =
     /// Interrupt the current model step.
     | Stop
     | Close
-    | Compact
+    | Compact of string option
     | Rewind of before: string
     | Fork of selector: string * before: string option
     | Budget of int64 option
@@ -178,7 +178,7 @@ module internal Controls =
         match request with
         | ControlRequest.Cancel session -> Ok(session, ControlAction.Stop)
         | ControlRequest.Close session -> Ok(session, ControlAction.Close)
-        | ControlRequest.Compact session -> Ok(session, ControlAction.Compact)
+        | ControlRequest.Compact(session, focus) -> Ok(session, ControlAction.Compact focus)
         | ControlRequest.Rewind(session, before) -> Ok(session, ControlAction.Rewind before)
         | ControlRequest.Fork(session, selector, before) -> Ok(session, ControlAction.Fork(selector, before))
         | ControlRequest.Budget(_, tokens) when tokens < 0L -> Error "The budget must not be negative."

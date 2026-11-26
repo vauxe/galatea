@@ -625,7 +625,77 @@ let private historyHitIds (text: string) =
               yield fields[0].Substring("session_id=".Length), message.Substring("message_id=".Length) ]
 
 let private compactionTests =
-    [ testCaseTask "microcompaction pins the cutoff across turns without changing retained results"
+    [ testCase "request preview reads the cold prefix, attached branch and queue without changing the next request"
+      <| fun () ->
+          let mutable prefix = "first"
+
+          use f =
+              fixture (fun config ->
+                  { config with
+                      instructions = (fun _ _ -> prefix)
+                      contextWindow = fun _ -> 12L })
+
+          let s = createdIn f (settings PermissionMode.Ask)
+          let now = DateTimeOffset.UtcNow
+          let append body = f.store.Append(s.id, body, now).message
+          let abandoned = append (MessageBody.Assistant(turn "abandoned" []))
+          f.store.MoveHead(s.id, None) |> ignore
+          let prior = append (MessageBody.Assistant(turn "prior" []))
+
+          append (
+              MessageBody.Result("archived", TaskReply.Finished(Outcome.Returned [ Part.Text(String('x', 500_000)) ]))
+          )
+          |> ignore
+
+          let boundary = append (MessageBody.Summary "boundary")
+          let last = append (MessageBody.Assistant(turn "after summary" []))
+
+          let queued =
+              f.store.Queue(s.id, MessageBody.Input(Source.User, [ Part.Text "later" ]), now)
+              |> Result.defaultWith failtest
+
+          let before = f.store.PreviewInputs s.id
+          let inspect () = f.host.PreviewRequest(s.id).Value
+          let first = inspect ()
+          Expect.isFalse first.frozen "prefix starts cold"
+          Expect.equal first.request.instructions "first" "cold instructions rendered"
+          Expect.equal first.session.head (Some last.id) "head before queued input"
+          Expect.equal first.summaryBoundary (Some boundary.id) "effective path boundary"
+          Expect.equal (first.request.messages |> List.map _.id) [ boundary.id; last.id ] "effective suffix only"
+          Expect.equal (first.queuedInputs |> List.map _.id) [ queued.message.id ] "queue kept separate"
+
+          Expect.equal
+              (List.map _.messageId first.cacheTurns)
+              [ prior.id; last.id ]
+              "audit crosses summary and excludes abandoned turns"
+
+          Expect.isFalse
+              (first.cacheTurns |> List.exists (fun t -> t.messageId = abandoned.id))
+              "abandoned usage excluded"
+
+          Expect.equal first.cacheTurns[1].comparison CacheComparison.Summary "reset recorded"
+          Expect.equal first.cacheSummary.totalUsage (Usage.add (turn "" []).usage (turn "" []).usage) "projected usage"
+          prefix <- "second"
+          let second = inspect ()
+          Expect.isFalse second.frozen "read did not freeze"
+          Expect.equal second.request.instructions "second" "subsequent cold render observes changes"
+
+          Expect.isTrue
+              (Context.needsCompaction second.contextWindow second.reservedOutput second.estimatedInput)
+              "compaction would be needed"
+
+          Expect.equal second.cutoff None "read did not pin a cutoff"
+          Expect.isFalse second.anchored "stored usage does not install a live anchor"
+
+          Expect.equal
+              (f.host.ContextBreakdown(s.id).Value.cacheAudit)
+              second.cacheSummary
+              "same branch diagnostics in context"
+
+          Expect.equal (f.store.PreviewInputs s.id) before "head and queued input stayed intact"
+          Expect.isEmpty f.model.Requests "no model call"
+
+      testCaseTask "microcompaction pins the cutoff across turns without changing retained results"
       <| fun () ->
           task {
               let mutable window = 1_000L
@@ -679,6 +749,11 @@ let private compactionTests =
                   "the request prefix is identical"
 
               expectNoArchive f s.id
+              let preview = f.host.PreviewRequest(s.id).Value
+              Expect.isTrue preview.frozen "running the step froze the prefix"
+              Expect.equal preview.cutoff (Some old.id) "inspection uses the pinned cutoff"
+              Expect.equal preview.cleared (Set.singleton old.id) "cleared result reported by identity"
+              Expect.equal preview.request.messages[2] cleared "preview matches effective model content"
               let laterStored = f.store.Messages s.id
               Expect.equal laterStored[old.id] old "later requests still preserve the SQLite result"
 
@@ -686,9 +761,30 @@ let private compactionTests =
                   second.messages
                   |> List.map (fun message -> if message.id = old.id then old else message)
 
-              Expect.equal (Context.selectMicrocompactCutoff rawSecond) (Some recent.id) "a sliding cutoff would move"
+              Expect.equal
+                  (Context.selectMicrocompaction (fun _ -> None) None rawSecond
+                   |> Option.map _.cutoff)
+                  (Some recent.id)
+                  "a sliding cutoff would move"
 
               window <- 100_000L
+              f.model.Reply(fun _ -> turn "private response" [])
+              let! answer = f.host.SideQuestion(s.id, "why this result?", CancellationToken.None)
+              Expect.equal answer (Ok "private response") "side turn completes"
+              let side = List.last f.model.Requests
+
+              Expect.equal
+                  { side with
+                      messages = side.messages |> List.take preview.request.messages.Length }
+                  preview.request
+                  "pinned replay preserved"
+
+              let afterSide = f.host.PreviewRequest(s.id).Value
+
+              Expect.equal
+                  (afterSide.cutoff, afterSide.frozen, afterSide.request)
+                  (preview.cutoff, true, preview.request)
+                  "view stays pinned"
 
               Expect.isOk (f.host.Bind(s.id, fun settings -> Ok { settings with model = "other" })) "rebind model"
               Expect.isTrue (f.host.SyncTools(s.id, Set.add "probe")) "sync tools"
@@ -759,7 +855,7 @@ let private compactionTests =
               use f =
                   fixture (fun c ->
                       { c with
-                          instructions = fun s -> prefix + defaultArg s.settings.instructions "" })
+                          instructions = fun s _ -> prefix + defaultArg s.settings.instructions "" })
 
               let s =
                   createdIn
@@ -786,7 +882,11 @@ let private compactionTests =
                       |> List.filter (fun spec -> current.settings.tools.Contains spec.name)
 
                   let expected =
-                      Context.estimateInput None (f.config.instructions current).Length tools path
+                      Context.estimateInput
+                          None
+                          (f.config.instructions current (tools |> List.map _.name |> Set.ofList)).Length
+                          tools
+                          path
 
                   let actual = report ()
                   Expect.isFalse actual.anchoredToReported change
@@ -978,7 +1078,8 @@ let private compactionTests =
 
               Expect.equal
                   (resumed.messages |> List.map _.body)
-                  [ summaryWithHistory "file work\n\nRecently referenced files:\n- second.fs\n- first.fs"
+                  [ summaryWithHistory
+                        "file work\n\nRecently referenced files:\n- second.fs\n- first.fs\n\nNewest completed exchange:\nUser: Inspect files\nAssistant: first observation\nAssistant: latest observation"
                     MessageBody.Input(Source.User, [ Part.Text "pending question" ]) ]
                   "the summary preserves file recency and keeps the pending question"
 
@@ -1002,7 +1103,7 @@ let private compactionTests =
                   fixture (fun c ->
                       { c with
                           instructions =
-                              fun current ->
+                              fun current _ ->
                                   reads <- reads + 1
                                   prefix + " " + current.settings.directory })
 
@@ -1085,7 +1186,162 @@ let private compactionFallbackTests =
           { turn "partial reply" [] with
               stop = StopReason.Other "pause_turn" } ]
 
-    [ testCaseTask "manual compaction reuses frozen instructions, ordered tools and the pinned message prefix"
+    [ testCaseTask "side questions refuse queued, suspended and unpaired work and release normal wakes"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let root = createdIn f (settings PermissionMode.Ask)
+              let s = childOf f root
+
+              let ask session =
+                  f.host.SideQuestion(session, "side question", CancellationToken.None)
+
+              f.model.ReplyAsync(fun _ cancellation ->
+                  task {
+                      do! f.release.Task.WaitAsync cancellation
+                      return turn "" [ call "discard" "probe" "{}" ]
+                  })
+
+              let side = ask s.id
+              do! eventually (fun () -> f.model.Requests.Length = 1) "side provider started"
+              let! busy = ask s.id
+              Expect.isError busy "busy slot rejected"
+              let before = f.host.PreviewRequest(s.id).Value
+              Expect.isFalse before.frozen "side turn did not install cold prefix"
+              Expect.isEmpty before.request.messages "question was transient"
+              f.model.Reply(fun _ -> turn "ordinary reply" [])
+              send f s.id "normal input"
+              f.release.SetResult()
+              let! rejected = side
+              Expect.isError rejected "tool call rejected"
+              do! settle f
+
+              Expect.equal
+                  (f.Bodies s.id)
+                  [ MessageBody.Input(Source.User, [ Part.Text "normal input" ])
+                    MessageBody.Assistant(turn "ordinary reply" []) ]
+                  "ordinary wake ran once"
+
+              Expect.isEmpty (f.store.Tasks s.id) "side call never dispatched"
+
+              for session in [ s.id; root.id ] do
+                  Expect.equal
+                      (f.store.Session session).Value.spent
+                      (Usage.add (turn "" []).usage (turn "" []).usage)
+                      "discarded turn charged including root"
+
+              let callsBeforeRefusals = f.model.Requests.Length
+              let queued = createdIn f (settings PermissionMode.Ask)
+
+              f.store.Queue(queued.id, MessageBody.Input(Source.User, [ Part.Text "queued" ]), DateTimeOffset.UtcNow)
+              |> Result.defaultWith failtest
+              |> ignore
+
+              let! refused = ask queued.id
+              Expect.isError refused "queued work rejected"
+              let orphan = createdIn f (settings PermissionMode.Ask)
+
+              f.store.Append(
+                  orphan.id,
+                  MessageBody.Assistant(turn "" [ call "missing" "probe" "{}" ]),
+                  DateTimeOffset.UtcNow
+              )
+              |> ignore
+
+              let! refused = ask orphan.id
+              Expect.isError refused "unanswered call rejected"
+              let waiting = createdIn f (settings PermissionMode.Ask)
+              f.model.Reply(fun _ -> turn "" [ call "ask" "ask_user" """{"question":"continue?"}""" ])
+              send f waiting.id "ask me"
+              do! settle f
+              Expect.isTrue (f.host.PreviewRequest(waiting.id).Value.suspended) "suspended after step completed"
+              let! refused = ask waiting.id
+              Expect.isError refused "suspended turn rejected"
+
+              Expect.hasLength
+                  f.model.Requests
+                  (callsBeforeRefusals + 1)
+                  "only the ordinary waiting turn contacted the provider"
+          }
+
+      testCaseTask "side questions enforce both budget gates and refuse oversized or incomplete turns"
+      <| fun () ->
+          task {
+              let mutable window = 500_000L
+
+              use f =
+                  fixture (fun config ->
+                      { config with
+                          contextWindow = fun _ -> window })
+
+              let root = createdIn f (settings PermissionMode.Ask)
+              let child = childOf f root
+
+              let ask () =
+                  f.host.SideQuestion(child.id, "private", CancellationToken.None)
+
+              for id in [ root.id; child.id ] do
+                  f.store.UpdateSession(id, fun s -> { s with budget = Some 0L }) |> ignore
+                  let! result = ask ()
+                  Expect.isError result "root and child budget each gate the call"
+                  f.store.UpdateSession(id, fun s -> { s with budget = None }) |> ignore
+
+              window <- 1L
+              let! result = ask ()
+              Expect.isError result "overfull request refused"
+              Expect.isEmpty f.model.Requests "admission failures do not call the provider"
+              window <- 500_000L
+
+              for rejected in
+                  [ { turn "partial" [] with
+                        stop = StopReason.OutputLimit }
+                    turn "  " [] ] do
+                  f.model.Reply(fun _ -> rejected)
+                  let! result = ask ()
+                  Expect.isError result "discard incomplete or blank answer"
+
+              Expect.equal
+                  (f.store.Session child.id).Value.spent
+                  (Usage.add (turn "" []).usage (turn "" []).usage)
+                  "both unusable turns charged"
+
+              Expect.isEmpty (f.store.Log child.id) "no transcript rows after rejection"
+          }
+
+      testCaseTask "side question interruption charges a late return and keeps the original session"
+      <| fun () ->
+          task {
+              use f = fixture id
+              let s = createdIn f (settings PermissionMode.Ask)
+              let before = f.host.PreviewRequest(s.id).Value
+
+              f.model.ReplyAsync(fun _ cancel ->
+                  task {
+                      use _onCancel = cancel.Register(fun () -> f.release.TrySetResult() |> ignore)
+                      do! f.release.Task.WaitAsync within
+                      return turn "late answer" []
+                  })
+
+              let answer = f.host.SideQuestion(s.id, "side", CancellationToken.None)
+              do! eventually (fun () -> f.model.Requests.Length = 1) "request started"
+              f.host.Interrupt s.id
+              let! rejected = answer
+              Expect.isError rejected "stop cancels side question"
+              let after = f.host.PreviewRequest(s.id).Value
+
+              Expect.equal
+                  { after with
+                      session =
+                          { after.session with
+                              spent = before.session.spent } }
+                  before
+                  "only spend changed"
+
+              Expect.equal after.session.spent (turn "" []).usage "late completion charged"
+              Expect.sequenceEqual f.events [ Event.SessionChanged s.id ] "only the step release is published"
+          }
+
+      testCaseTask "manual compaction reuses frozen instructions, ordered tools and the pinned message prefix"
       <| fun () ->
           task {
               let mutable instructions = "first instructions"
@@ -1095,7 +1351,7 @@ let private compactionFallbackTests =
                       { c with
                           contextWindow = fun _ -> 1_000L
                           reservedOutput = fun _ -> 100L
-                          instructions = fun _ -> instructions })
+                          instructions = fun _ _ -> instructions })
 
               let s =
                   createdIn
@@ -1287,11 +1543,17 @@ let private compactionFallbackTests =
               f.model.Fail(contextLimit false)
               f.model.Fail(contextLimit false)
               f.model.Reply(fun _ -> turn "complete" [])
-              Expect.isOk (f.host.Compact s.id) "root compaction starts"
+              Expect.isOk (f.host.Compact(s.id, "preserve the decisions")) "root compaction starts"
               do! settle f
 
               match f.model.Requests with
               | [ _; lean; reduced ] ->
+                  for candidate in [ f.model.Requests.Head; lean; reduced ] do
+                      Expect.stringContains
+                          (Transcript.formatBody (List.last candidate.messages).body)
+                          "Summary focus: preserve the decisions"
+                          "focus survives every attempt"
+
                   let prompt = List.last lean.messages
                   Expect.equal lean.messages [ first; last; prompt ] "full lean request"
                   Expect.equal reduced.messages.Head.id (MessageId "compaction-prefix") "synthetic user prefix"
@@ -1304,7 +1566,11 @@ let private compactionFallbackTests =
                       "token estimate increases"
               | other -> failtestf "Expected prefix, lean and trimmed requests, got %d." other.Length
 
-              Expect.equal (f.Bodies s.id) [ summaryWithHistory "complete" ] "the trimmed retry succeeded"
+              Expect.equal
+                  (f.Bodies s.id)
+                  [ summaryWithHistory "complete\n\nNewest completed exchange:\nUser: x\nAssistant: y" ]
+                  "the trimmed retry succeeded"
+
               Expect.equal stops 0 "manual compaction bypasses the root Stop hook"
           }
 
@@ -1317,7 +1583,7 @@ let private compactionFallbackTests =
               use f =
                   fixture (fun c ->
                       { c with
-                          instructions = fun _ -> rendered
+                          instructions = fun _ _ -> rendered
                           contextWindow = fun _ -> window
                           reservedOutput = fun _ -> 0L })
 
@@ -1384,7 +1650,7 @@ let private compactionFallbackTests =
                   use f =
                       fixture (fun c ->
                           { c with
-                              instructions = fun _ -> instructions })
+                              instructions = fun _ _ -> instructions })
 
                   let s = createdIn f (settings PermissionMode.Ask)
                   let answer = turn "answer" []
@@ -1472,7 +1738,8 @@ let private compactionFallbackTests =
 
                       Expect.equal
                           failed.messages.Head.body
-                          (summaryWithHistory "proactive summary\n\nRecently referenced files:\n- second.fs\n- first.fs")
+                          (summaryWithHistory
+                              "proactive summary\n\nRecently referenced files:\n- second.fs\n- first.fs\n\nNewest completed exchange:\nUser: Inspect files\nAssistant: first observation\nAssistant: latest observation")
                           "freshly summarized history"
                   else
                       Expect.notEqual failed.messages[2] old "normal step used the new cutoff"
@@ -1536,7 +1803,12 @@ let private compactionFallbackTests =
 
                   Expect.equal
                       reduced.messages
-                      (Context.applyMicrocompact (Some recent.id) failed.messages @ [ prompt ])
+                      (Context.applyMicrocompact
+                          (Some
+                              { cutoff = recent.id
+                                cleared = Set.singleton recent.id })
+                          failed.messages
+                       @ [ prompt ])
                       "the reduction clears the later result in place and keeps the tool pairs"
 
                   Expect.notEqual reduced.messages[4] recent "the later result is now a placeholder"
@@ -1605,7 +1877,8 @@ let private compactionFallbackTests =
 
               Expect.equal
                   (resumed.messages |> List.map _.body)
-                  [ summaryWithHistory "continuation\n\nRecently referenced files:\n- second.fs\n- first.fs"
+                  [ summaryWithHistory
+                        "continuation\n\nRecently referenced files:\n- second.fs\n- first.fs\n\nNewest completed exchange:\nUser: Inspect files\nAssistant: first observation\nAssistant: latest observation"
                     MessageBody.Input(Source.User, [ Part.Text "pending input" ]) ]
                   "the summary keeps recent files from trimmed history and preserves pending input"
 
@@ -3230,7 +3503,7 @@ let private lifecycleRegressions =
                   fixture (fun c ->
                       { c with
                           instructions =
-                              fun _ ->
+                              fun _ _ ->
                                   entered.SetResult()
                                   release.Task.WaitAsync(within).GetAwaiter().GetResult()
                                   "instructions" })
@@ -3291,6 +3564,10 @@ let private yieldTests =
                       MessageBody.Result("park", TaskReply.Finished(Outcome.Returned [ Part.Text "posted" ]))
 
                   Expect.equal (List.last (f.Bodies s.id)) result "the paired result is durable"
+                  f.model.Reply(fun _ -> turn "side answer" [])
+                  let! answer = f.host.SideQuestion(s.id, "why was this posted?", CancellationToken.None)
+                  Expect.equal answer (Ok "side answer") "a completed yielded result permits a side question"
+                  Expect.equal (List.last (f.Bodies s.id)) result "the yielded head stays idle"
 
                   Expect.equal
                       (Seq.last f.events)
@@ -3312,7 +3589,7 @@ let private yieldTests =
 
                   send f s.id "worker replied"
                   do! settle f
-                  Expect.hasLength f.model.Requests 2 "new input starts exactly one model step"
+                  Expect.hasLength f.model.Requests 3 "new input starts exactly one model step after the side question"
                   Expect.equal (lastText (List.rev (f.Bodies s.id))) (Some "finished") "new input completed"
               }
           testCaseTask "inputs queued before the first step do not rerun a yielded turn"
@@ -3742,7 +4019,7 @@ let tests =
                         use f =
                             fixture (fun config ->
                                 { config with
-                                    instructions = fun _ -> instructions.Value })
+                                    instructions = fun _ _ -> instructions.Value })
 
                         let defaults = settings PermissionMode.Ask
                         let first = createdIn f defaults
@@ -4200,7 +4477,8 @@ let tests =
 
                         Expect.equal
                             (f.Bodies s.id)
-                            [ summaryWithHistory "the summary" ]
+                            [ summaryWithHistory
+                                  "the summary\n\nNewest completed exchange:\nUser: question\nAssistant: answer" ]
                             "the active path starts at the summary"
 
                         Expect.equal (f.store.Messages s.id).Count 4 "earlier messages are kept"
@@ -4211,11 +4489,18 @@ let tests =
 
                         Expect.equal
                             (f.Bodies s.id)
-                            [ summaryWithHistory "new summary" ]
+                            [ summaryWithHistory
+                                  "new summary\n\nNewest completed exchange:\nUser: question\nAssistant: answer" ]
                             "the new summary includes the history hint"
 
                         let bodies = f.store.Log s.id |> List.map _.message.body
-                        Expect.contains bodies (summaryWithHistory "the summary") "the earlier summary stays in SQLite"
+
+                        Expect.contains
+                            bodies
+                            (summaryWithHistory
+                                "the summary\n\nNewest completed exchange:\nUser: question\nAssistant: answer")
+                            "the earlier summary stays in SQLite"
+
                         expectNoArchive f s.id
                     }
 
@@ -4494,7 +4779,11 @@ let tests =
 
                         send f s.id "one"
                         do! settle f
-                        let summary = summaryWithHistory "the summary"
+
+                        let summary =
+                            summaryWithHistory
+                                "the summary\n\nNewest completed exchange:\nUser: one\nAssistant: first answer"
+
                         f.model.Reply(fun _ -> turn "the summary" [])
                         f.model.Reply(fun _ -> turn "after summary" [])
                         send f s.id "next question"
@@ -5082,6 +5371,10 @@ let tests =
                         Expect.isTrue parked "the tool turn parks with background tasks running"
                         Expect.equal f.model.Requests.Length 4 "the question parks the fourth request"
                         Expect.isFalse (f.host.IsStepping s.id) "the turn is parked"
+
+                        Expect.isTrue
+                            (f.host.PreviewRequest(s.id).Value.suspended)
+                            "preview identifies the parked tool turn"
 
                         Expect.equal
                             (f.host.Rewind(s.id, head))

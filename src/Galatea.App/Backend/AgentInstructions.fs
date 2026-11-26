@@ -12,6 +12,8 @@ open Galatea.App.Common
 /// user instructions, workspace instructions, and workspace memory.
 module internal AgentInstructions =
     let private maximumFileBytes = 65_536
+    let private maximumWorkspaceBytes = 65_536
+    let private separator = "\n\n"
     let maximumMemoryLines = 200
     let maximumMemoryBytes = 16_384
 
@@ -85,9 +87,9 @@ module internal AgentInstructions =
                 || attributes.HasFlag FileAttributes.ReparsePoint
                 || attributes.HasFlag FileAttributes.Device
             then
-                Some(label + " (" + path + ") was skipped: it must be a regular file without links.")
+                Some(Error(label + " (" + path + ") was skipped: it must be a regular file without links."))
             else
-                Some(label + " (" + path + "):\n" + read path)
+                Some(Ok(label + " (" + path + "):\n" + read path))
         with
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> None
@@ -96,7 +98,7 @@ module internal AgentInstructions =
         | :? UnauthorizedAccessException
         | :? NotSupportedException
         | :? DecoderFallbackException as failure ->
-            Some(label + " (" + path + ") could not be read: " + failure.Message)
+            Some(Error(label + " (" + path + ") could not be read: " + failure.Message))
 
     let private readInstruction label path =
         readFile label path (fun file ->
@@ -127,7 +129,9 @@ module internal AgentInstructions =
 
     let private projectMemory directory working path =
         match resolveMemoryDirectory directory working with
-        | Ok resolved -> readFile "Project memory" path (fun _ -> readMemory (Path.Combine(resolved, "MEMORY.md")))
+        | Ok resolved ->
+            readFile "Project memory" path (fun _ -> readMemory (Path.Combine(resolved, "MEMORY.md")))
+            |> Option.map (Result.defaultWith id)
         | Error reason -> Some("Project memory (" + path + ") was skipped: " + reason)
 
     let private folders (working: string) =
@@ -147,6 +151,60 @@ module internal AgentInstructions =
 
         up (Path.TrimEndingDirectorySeparator working) [] 128
 
+    let private workspaceEntry working canRead folder =
+        let path = Path.Combine(folder, "AGENTS.md")
+
+        readInstruction "Workspace instructions" path
+        |> Option.map (function
+            | Error diagnostic -> diagnostic, None
+            | Ok full ->
+                let relative = Path.GetRelativePath(working, path)
+                let hint = if canRead then " Use read to inspect it." else ""
+
+                let pointer =
+                    $"Workspace instructions (%s{relative}) omitted to fit the workspace budget.%s{hint}"
+
+                let extra = Encoding.UTF8.GetByteCount full - Encoding.UTF8.GetByteCount pointer
+
+                if extra <= 0 then
+                    full, None
+                else
+                    pointer, Some(extra, full))
+
+    let private renderWorkspace entries =
+        let separatorBytes = Encoding.UTF8.GetByteCount separator
+
+        let cost (text: string) =
+            Encoding.UTF8.GetByteCount text + separatorBytes
+        // Charge a separator per entry and credit the absent trailing separator once.
+        let capacity = maximumWorkspaceBytes + separatorBytes
+        let reserved = entries |> List.sumBy (fst >> cost)
+        let omission = "Outer workspace instructions omitted to fit the workspace budget."
+
+        let rec reserve remaining kept =
+            function
+            | (brief, _) as entry :: outer when cost brief <= remaining ->
+                reserve (remaining - cost brief) (entry :: kept) outer
+            | _ -> remaining, List.rev kept
+
+        let remaining, retained =
+            if reserved <= capacity then
+                capacity - reserved, entries
+            else
+                reserve (capacity - cost omission) [] entries
+
+        let _, rendered =
+            ((remaining, []), retained)
+            ||> List.fold (fun (free, outerFirst) (brief, upgrade) ->
+                match upgrade with
+                | Some(extra, full) when extra <= free -> free - extra, full :: outerFirst
+                | _ -> free, brief :: outerFirst)
+
+        if reserved <= capacity then
+            rendered
+        else
+            omission :: rendered
+
     let build directory working (tools: Set<string>) (profile: SessionProfile option) instructions =
         match profile with
         | Some { rawPrompt = true } -> defaultArg instructions ""
@@ -165,17 +223,19 @@ module internal AgentInstructions =
               yield "Working directory: " + working
               yield!
                   readInstruction "User instructions" (Path.Combine(directory, "AGENTS.md"))
+                  |> Option.map (Result.defaultWith id)
                   |> Option.toList
               if persona.IsNone then
                   for text in Option.toList instructions do
                       yield "Session instructions:\n" + text
-              for folder in folders working do
-                  yield!
-                      readInstruction "Workspace instructions" (Path.Combine(folder, "AGENTS.md"))
-                      |> Option.toList
+              yield!
+                  folders working
+                  |> List.rev
+                  |> List.choose (workspaceEntry working (tools.Contains "read"))
+                  |> renderWorkspace
               yield "Project memory file (optional persistent notes across sessions): " + memory
               yield! projectMemory directory working memory |> Option.toList ]
-            |> String.concat "\n\n"
+            |> String.concat separator
 
     let forMode mode instructions =
         if mode = Galatea.Agent.PermissionMode.Plan then

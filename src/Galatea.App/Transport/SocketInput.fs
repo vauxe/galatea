@@ -80,6 +80,9 @@ module internal SocketInput =
                 use connection =
                     CancellationTokenSource.CreateLinkedTokenSource(cancellation, writer.Cancellation)
 
+                use sideQuestionLifetime =
+                    CancellationTokenSource.CreateLinkedTokenSource cancellation
+
                 let token = connection.Token
 
                 let send = NotificationLine.encode >> writer.Send
@@ -99,7 +102,7 @@ module internal SocketInput =
                         (Some(Request.id request))
                         "The host stopped before answering the request."
 
-                let respond request =
+                let respond request (token: CancellationToken) =
                     task {
                         try
                             let! response = handlers.request request token
@@ -139,6 +142,8 @@ module internal SocketInput =
                 let requests =
                     Channel.CreateBounded<Request>(BoundedChannelOptions(8, SingleReader = true, SingleWriter = true))
 
+                let sideQuestions = SideQuestionRequests()
+
                 let dispatch () =
                     task {
                         let mutable pending = true
@@ -153,7 +158,17 @@ module internal SocketInput =
                                 if token.IsCancellationRequested then
                                     unavailable request
                                 else
-                                    do! respond request
+                                    match request with
+                                    | Request.Btw _ ->
+                                        // Admission reserves the Session in order. The reply can arrive after later requests.
+                                        if
+                                            not (
+                                                sideQuestions.TryStart(fun () ->
+                                                    respond request sideQuestionLifetime.Token)
+                                            )
+                                        then
+                                            send (SideQuestionRequests.Busy request)
+                                    | _ -> do! respond request token
                     }
 
                 let receive () =
@@ -176,7 +191,7 @@ module internal SocketInput =
                                 | Some(Ok line) ->
                                     match Protocol.decode ClientLimits.maxObjectUtf8Bytes line with
                                     | Error detail -> send (Notification.Problem detail)
-                                    | Ok(Request.QuitAgent _ as request) -> do! respond request
+                                    | Ok(Request.QuitAgent _ as request) -> do! respond request token
                                     | Ok request ->
                                         try
                                             do! requests.Writer.WriteAsync(request, token)
@@ -197,7 +212,10 @@ module internal SocketInput =
                         let processing = dispatch ()
                         do! receive ()
                         requests.Writer.TryComplete() |> ignore
+                        // Writer cancellation can occur under its output lock. Cancel model work here.
+                        do! sideQuestionLifetime.CancelAsync()
                         do! processing
+                        do! sideQuestions.Complete()
                         do! writer.Complete()
                     with
                     | :? SqliteException as failure -> fail handlers failure

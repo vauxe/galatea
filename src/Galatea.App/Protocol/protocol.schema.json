@@ -523,6 +523,36 @@
       ],
       "additionalProperties": false
     },
+    "ControlWire.Compact": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "control": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        },
+        "focus": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 4096,
+          "description": "At most 4096 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "control",
+        "session"
+      ],
+      "additionalProperties": false
+    },
     "ControlWire.Fork": {
       "type": "object",
       "properties": {
@@ -749,6 +779,36 @@
       ],
       "additionalProperties": false
     },
+    "HistoryWire.RequestPreview": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "view": {
+          "type": "string",
+          "const": "request_preview"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "view",
+        "session_id",
+        "offset"
+      ],
+      "additionalProperties": false
+    },
     "ProfileWire.List": {
       "type": "object",
       "properties": {
@@ -915,6 +975,36 @@
         "session_id",
         "question_id",
         "text"
+      ],
+      "additionalProperties": false
+    },
+    "RequestWire.Btw": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 256,
+          "description": "At most 256 UTF-8 bytes."
+        },
+        "question": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 32768,
+          "description": "At most 32768 UTF-8 bytes."
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "session_id",
+        "question"
       ],
       "additionalProperties": false
     },
@@ -1947,6 +2037,31 @@
           "properties": {
             "kind": {
               "type": "string",
+              "const": "btw"
+            },
+            "id": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "answer": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "session",
+            "answer"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
               "const": "host_status"
             },
             "id": {
@@ -2006,6 +2121,23 @@
           "required": [
             "kind",
             "draft"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "request_preview"
+            },
+            "preview": {
+              "$ref": "#/$defs/RequestPreviewSnapshot"
+            }
+          },
+          "required": [
+            "kind",
+            "preview"
           ],
           "additionalProperties": false
         },
@@ -2078,6 +2210,356 @@
       ],
       "additionalProperties": false
     },
+    "RequestPreviewSnapshot": {
+      "type": "object",
+      "properties": {
+        "preview_at_current_head": {
+          "$ref": "#/$defs/RequestPreviewHead"
+        },
+        "offset": {
+          "type": "integer"
+        },
+        "next_offset": {
+          "type": "integer"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequestToolSnapshot"
+          },
+          "maxItems": 64
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequestMessageSnapshot"
+          },
+          "maxItems": 64
+        },
+        "queued": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RequestMessageSnapshot"
+          },
+          "maxItems": 64
+        },
+        "cache_turns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CacheTurnSnapshot"
+          },
+          "maxItems": 64
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "preview_at_current_head",
+        "offset",
+        "tools",
+        "messages",
+        "queued",
+        "cache_turns",
+        "notes"
+      ],
+      "additionalProperties": false
+    },
+    "RequestPreviewHead": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "head": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "permission_mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "ask",
+            "plan",
+            "bypass"
+          ]
+        },
+        "summary_boundary": {
+          "type": "string"
+        },
+        "prefix_frozen": {
+          "type": "boolean"
+        },
+        "instructions": {
+          "$ref": "#/$defs/RedactedContent"
+        },
+        "catalog_sha256": {
+          "type": "string"
+        },
+        "queued_ids_sha256": {
+          "type": "string"
+        },
+        "queued_count": {
+          "type": "integer"
+        },
+        "suspended_tool_turn": {
+          "type": "boolean"
+        },
+        "prospective_compaction": {
+          "type": "boolean"
+        },
+        "estimated_input": {
+          "type": "integer"
+        },
+        "anchored_to_reported": {
+          "type": "boolean"
+        },
+        "cutoff": {
+          "type": "string"
+        },
+        "reserved_output": {
+          "type": "integer"
+        },
+        "context_window": {
+          "type": "integer"
+        },
+        "cache_audit": {
+          "$ref": "#/$defs/CacheAuditSnapshot"
+        }
+      },
+      "required": [
+        "session",
+        "model",
+        "permission_mode",
+        "prefix_frozen",
+        "instructions",
+        "catalog_sha256",
+        "queued_ids_sha256",
+        "queued_count",
+        "suspended_tool_turn",
+        "prospective_compaction",
+        "estimated_input",
+        "anchored_to_reported",
+        "reserved_output",
+        "context_window",
+        "cache_audit"
+      ],
+      "additionalProperties": false
+    },
+    "RedactedContent": {
+      "type": "object",
+      "properties": {
+        "redaction": {
+          "type": "string"
+        },
+        "bytes": {
+          "type": "integer"
+        },
+        "sha256": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "redaction",
+        "bytes",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "CacheAuditSnapshot": {
+      "type": "object",
+      "properties": {
+        "recorded_turns": {
+          "type": "integer"
+        },
+        "comparable_pairs": {
+          "type": "integer"
+        },
+        "latest_hit_rate": {
+          "type": "number"
+        },
+        "overall_hit_rate": {
+          "type": "number"
+        },
+        "total_usage": {
+          "$ref": "#/$defs/ContextSpendSnapshot"
+        },
+        "estimated_prior_input_shortfall": {
+          "type": "integer"
+        },
+        "notable_shortfalls": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "recorded_turns",
+        "comparable_pairs",
+        "total_usage",
+        "estimated_prior_input_shortfall",
+        "notable_shortfalls"
+      ],
+      "additionalProperties": false
+    },
+    "ContextSpendSnapshot": {
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "integer"
+        },
+        "output": {
+          "type": "integer"
+        },
+        "cache_read": {
+          "type": "integer"
+        },
+        "cache_write": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "cache_read",
+        "cache_write"
+      ],
+      "additionalProperties": false
+    },
+    "RequestToolSnapshot": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "name_bytes": {
+          "type": "integer"
+        },
+        "name_sha256": {
+          "type": "string"
+        },
+        "description": {
+          "$ref": "#/$defs/RedactedContent"
+        },
+        "schema": {
+          "$ref": "#/$defs/RedactedContent"
+        }
+      },
+      "required": [
+        "label",
+        "name_bytes",
+        "name_sha256",
+        "description",
+        "schema"
+      ],
+      "additionalProperties": false
+    },
+    "RequestMessageSnapshot": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "cleared": {
+          "type": "boolean"
+        },
+        "text_bytes": {
+          "type": "integer"
+        },
+        "image_parts": {
+          "type": "integer"
+        },
+        "media_bytes": {
+          "type": "integer"
+        },
+        "payload": {
+          "$ref": "#/$defs/RedactedContent"
+        }
+      },
+      "required": [
+        "message",
+        "role",
+        "cleared",
+        "text_bytes",
+        "image_parts",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "CacheTurnSnapshot": {
+      "type": "object",
+      "properties": {
+        "message": {
+          "type": "string"
+        },
+        "model_sha256": {
+          "type": "string"
+        },
+        "usage": {
+          "$ref": "#/$defs/ContextSpendSnapshot"
+        },
+        "hit_rate": {
+          "type": "number"
+        },
+        "comparison": {
+          "$ref": "#/$defs/CacheComparisonSnapshot"
+        }
+      },
+      "required": [
+        "message",
+        "model_sha256",
+        "usage",
+        "comparison"
+      ],
+      "additionalProperties": false
+    },
+    "CacheComparisonSnapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "reset"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "comparable"
+            },
+            "estimated_prior_input_shortfall": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "estimated_prior_input_shortfall"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
     "ContextBreakdownSnapshot": {
       "type": "object",
       "properties": {
@@ -2123,6 +2605,9 @@
         "image_parts": {
           "type": "integer"
         },
+        "cache_audit": {
+          "$ref": "#/$defs/CacheAuditSnapshot"
+        },
         "spent": {
           "$ref": "#/$defs/ContextSpendSnapshot"
         },
@@ -2151,30 +2636,6 @@
         "image_parts",
         "spent",
         "top_consumers"
-      ],
-      "additionalProperties": false
-    },
-    "ContextSpendSnapshot": {
-      "type": "object",
-      "properties": {
-        "input": {
-          "type": "integer"
-        },
-        "output": {
-          "type": "integer"
-        },
-        "cache_read": {
-          "type": "integer"
-        },
-        "cache_write": {
-          "type": "integer"
-        }
-      },
-      "required": [
-        "input",
-        "output",
-        "cache_read",
-        "cache_write"
       ],
       "additionalProperties": false
     },

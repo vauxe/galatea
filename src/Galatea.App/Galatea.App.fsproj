@@ -206,6 +206,7 @@
     <Compile Include="Backend/AgentInstructions.fs" />
     <Compile Include="Backend/BackendContent.fs" />
     <Compile Include="Backend/BackendProjection.fs" />
+    <Compile Include="Backend/RequestInspection.fs" />
     <Compile Include="Backend/BackendPresentation.fs" />
     <Compile Include="Backend/ChannelRouting.fs" />
     <Compile Include="Backend/Composition.fs" />
@@ -216,6 +217,7 @@
     <Compile Include="Transport/SocketClientConnection.fs" />
     <Compile Include="CliArgs.fs" />
     <Compile Include="PrintClient.fs" />
+    <Compile Include="DebugRequest.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

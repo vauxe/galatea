@@ -137,6 +137,16 @@ module internal CliArgs =
         | prompt :: rest when parsed.prompt.IsNone -> collect seen { parsed with prompt = Some prompt } rest
         | _ -> Error "Supply at most one positional prompt."
 
+    let debugRequest =
+        function
+        | [| "debug"; "request"; session |]
+        | [| "debug"; "request"; session; "--json" |] as args when
+            not (session.StartsWith("-", StringComparison.Ordinal))
+            ->
+            RequestChecks.identity "session" session
+            |> Result.map (fun id -> id, args.Length = 4)
+        | _ -> Error "Usage: galatea debug request <session> [--json]"
+
     let parse cwd arguments =
         result {
             let! parsed =

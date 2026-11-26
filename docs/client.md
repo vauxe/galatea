@@ -34,11 +34,12 @@ Every request JSON object requires `kind` and a nonempty `id`. Unknown, duplicat
 | `host_status` | Read live host metrics, open Sessions, and unfinished tasks | `host_status` |
 | `delete_session` | Delete a Session and all descendants | `deleted` |
 | `message` | Append user text and attachments (creating a root Session for a new selector) | `accepted` |
+| `btw` | Ask an ephemeral side question against an idle Session's context | `btw` |
 | `answer` | Answer an open permission prompt or `ask_user` question | `accepted` |
 | `control` | Change or control a Session (see [Controls](#controls)) | `accepted` |
 | `sessions` | List Sessions with optional filters and pagination | `sessions` |
 | `rename` | Change a Session's display title | `renamed` |
-| `history` | Read conversation pages, retained text, a user input draft, or a context breakdown | `history` |
+| `history` | Read conversation pages, retained text, a user input draft, a context breakdown, or a redacted request preview | `history` |
 | `settings` | Read or update backend configuration, reload tools, or inspect available tools | `settings` or `capabilities` |
 | `profile` | List, read, save, or delete root Session templates | `profile` |
 | `channel` | Manage members, post, trigger, read, or subscribe to a channel | `channel` |
@@ -93,7 +94,7 @@ The host commits before sending `accepted`. Reusing `id` with the same payload r
 |---|---|---|
 | `cancel` | `session` | Interrupt the active model step; background tasks continue. |
 | `close` | `session` | Close the Session and descendants, stop their work, and refuse new input. |
-| `compact` | `session` | Request a full compaction summary. The host refuses it while a step is running or a turn is suspended. |
+| `compact` | `session`, optional `focus` (up to 4 KiB UTF-8) | Request a full compaction summary, optionally steered by `focus`. The host refuses it while a step is running or a turn is suspended. |
 | `rewind` | `session`, `before_input` | Move `head` to the parent of the named user input on the active path. |
 | `fork` | `session`, `selector`, optional `before_input` | Create a new Session from the active path (optionally ending before `before_input`). |
 | `budget` | `session`, `tokens` | Set token budget (`0` clears it). |
@@ -109,6 +110,10 @@ An open permission prompt or `ask_user` question keeps the turn suspended. Both 
 ```
 
 Use the `input_draft` history view to fetch a rewound user input's text for restoring into the composer.
+
+### Side questions
+
+`btw` takes a canonical `session_id` (nonblank up to 256 UTF-8 bytes) and `question` (nonblank up to 32 KiB UTF-8). The host admits it only for an open, idle Session with no suspended turn, unfinished tasks, or queued work, and dispatches the model call without blocking subsequent requests (such as `control` `cancel`) on the same connection. The correlated `btw` reply carries `id`, `session`, and `answer` to the requesting client only, leaving the message tree and `ContextView` unchanged while recording reported token spend. See [Ephemeral side questions](agent.md#ephemeral-side-questions).
 
 ### Permission prompts and questions
 
@@ -208,6 +213,7 @@ Channels persist in `channels.sqlite` (schema v1). Closing or deleting a Session
 | `problem` | Refusal, error, or host diagnostic. The nested `problem` object contains `code`, `text`, and optional `id` (request ID) and `session` fields. |
 | `quitting` | Host shutdown started (carries requester's `id`; cleanup may still be finishing). |
 | `subscribed` | Reply to `subscribe`: `id` and optional canonical `session_id`. |
+| `btw` | Caller-local reply to `btw`: `id`, `session`, and `answer`. |
 | `host_status` | Reply to `host_status`: `id` and `status`. |
 | `deleted` | Reply to `delete_session`: `id`, canonical `session_id`, and `deleted_count`. |
 | `sessions`, `history`, `settings`, `capabilities` | Query replies with `id` and typed `items`. |
@@ -274,7 +280,8 @@ A `task` carries `id`, `session`, `call_id`, `name`, `arguments`, `state` (`pend
 - `conversation` carries a `page` with messages along the active path (oldest first) and their referenced tasks. The request supports an exclusive `after` store position for gap repair and a backward `cursor` anchored to the first page's history position. A rewind that modifies the path after that position invalidates the cursor. Text search keeps the issuing turn of any matching result.
 - `record_text` carries a `slice` of a UTF-8 byte range from one field on a message (`record` is the message ID) or tool call (`record` is `<messageId>/<callId>`). `field` defaults to `text` and also accepts `reasoning`, `arguments`, `diff`, or `part:<index>` for inline or saved text parts. Slices align to UTF-8 character boundaries. The byte length of `text` equals `range_end - range_start`. `complete` is true when `range_end` reaches `total_bytes`.
 - `input_draft` carries a `draft` with stored user input text. Use it to restore a rewound prompt into the composer.
-- `context` takes only `session_id` and returns `breakdown`. The reply includes `context_window`, `reserved_output`, `usable_window`, `estimated_input`, and `anchored_to_reported`. The token categories are `system_instructions_tokens`, `builtin_tools_tokens`, `mcp_tools_tokens`, `user_tokens`, `assistant_tokens`, `tool_results_tokens`, and `summary_and_notices_tokens`. It also includes `microcompacted_results`, `image_parts`, `spent` with `input`, `output`, `cache_read`, and `cache_write`, and up to five `top_consumers` with `kind`, `label`, and `estimated_tokens`. See [Context breakdown](agent.md#context-breakdown) for accounting.
+- `context` takes only `session_id` and returns `breakdown`. The reply includes `context_window`, `reserved_output`, `usable_window`, `estimated_input`, and `anchored_to_reported`. The token categories are `system_instructions_tokens`, `builtin_tools_tokens`, `mcp_tools_tokens`, `user_tokens`, `assistant_tokens`, `tool_results_tokens`, and `summary_and_notices_tokens`. It also includes `microcompacted_results`, `image_parts`, optional `cache_audit`, `spent` with `input`, `output`, `cache_read`, and `cache_write`, and up to five `top_consumers` with `kind`, `label`, and `estimated_tokens`. See [Context breakdown](agent.md#context-breakdown) for accounting.
+- `request_preview` takes `session_id` and a nonnegative `offset`, returning bounded 64-entry pages in `preview`. Each page carries `preview_at_current_head` (Session/head/model/mode metadata, `prefix_frozen`, host-redacted `instructions` byte count and SHA-256 fingerprint, `queued_count`, `suspended_tool_turn`, `prospective_compaction`, token estimates, and summary `cache_audit`), plus paged `tools`, `messages`, `queued`, `cache_turns`, `notes`, and optional `next_offset`. Arbitrary instruction text, untrusted tool descriptions/schemas, and conversation payloads are redacted on the host and never emitted as plaintext.
 
 The protocol has no file-browsing endpoints; local clients complete `@path` directly against the working directory.
 

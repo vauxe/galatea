@@ -202,6 +202,11 @@ module internal ClientRuntimeEvents =
             ClientPanels.map
                 (fun panel ->
                     { panel with
+                        notice =
+                            if panel.name = PanelKind.Btw && panel.request.IsSome then
+                                Some "Connection dropped before the answer arrived."
+                            else
+                                panel.notice
                         request = panel.request |> Option.filter retained.ContainsKey })
                 (ClientChannels.disconnected state.pending next),
             []

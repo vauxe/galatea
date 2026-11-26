@@ -50,7 +50,12 @@ module internal HostModel =
         else
             Ok text
 
-    let summarize config current prefixRequest summaryInput recordUsage (cancellation: CancellationToken) =
+    let withFocus focus prompt =
+        focus
+        |> Option.map (fun text -> prompt + "\n\nSummary focus: " + text)
+        |> Option.defaultValue prompt
+
+    let summarize config current focus prefixRequest summaryInput plan recordUsage (cancellation: CancellationToken) =
         let attempt request =
             task {
                 cancellation.ThrowIfCancellationRequested()
@@ -61,9 +66,10 @@ module internal HostModel =
                 return result
             }
 
-        let prompt = compactionPrompt config current "Write the summary now."
+        let prompt =
+            compactionPrompt config current (withFocus focus "Write the summary now.")
 
-        let rec lean reductions messages =
+        let rec lean reductions messages plan =
             task {
                 let request =
                     Context.build current.settings Loop.compactionInstructions [] (messages @ [ prompt ])
@@ -75,27 +81,77 @@ module internal HostModel =
                     && not error.started
                     && reductions > 0
                     ->
-                    let reduced =
-                        match Context.selectMicrocompactCutoff messages with
-                        | Some cutoff -> Some(Context.applyMicrocompact (Some cutoff) messages)
-                        | None -> Context.trimForCompaction messages
-
-                    match reduced with
-                    | Some kept -> return! lean (reductions - 1) kept
-                    | None -> return Error error.message
+                    match Context.selectMicrocompaction config.loadedSkill plan messages with
+                    | Some next ->
+                        let kept = Context.applyMicrocompact (Some next) messages
+                        return! lean (reductions - 1) kept (Some next)
+                    | None ->
+                        match Context.trimForCompaction messages with
+                        | Some kept -> return! lean (reductions - 1) kept plan
+                        | None -> return Error error.message
                 | Error error -> return Error error.message
             }
 
         match prefixRequest with
-        | None -> lean 2 summaryInput
+        | None -> lean 2 summaryInput plan
         | Some request ->
             task {
                 match! attempt request with
                 | Ok turn ->
                     match summaryText turn with
                     | Ok text -> return Ok text
-                    | Error _ -> return! lean 2 summaryInput
+                    | Error _ -> return! lean 2 summaryInput plan
                 | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
-                    return! lean 2 summaryInput
+                    return! lean 2 summaryInput plan
                 | Error error -> return Error error.message
             }
+
+    let sideQuestion
+        (config: HostConfig)
+        (current: Session)
+        question
+        view
+        request
+        recordUsage
+        (cancellation: CancellationToken)
+        =
+        task {
+            let input =
+                { id = MessageId(Guid.NewGuid().ToString("N"))
+                  session = current.id
+                  parent = current.head
+                  at = config.clock ()
+                  body =
+                    MessageBody.Input(
+                        Source.User,
+                        [ Part.Text(question + "\n\nAnswer this side question in text only. Do not call tools.") ]
+                    ) }
+
+            let request =
+                { request with
+                    messages = request.messages @ [ input ] }
+
+            if
+                Context.needsCompaction
+                    (config.contextWindow current.settings)
+                    (config.reservedOutput current.settings)
+                    (Context.estimate view request)
+            then
+                return Error "The side question exceeds the Session context window."
+            else
+                let! reply = (config.model current.settings).stream request (fun _ _ -> ()) cancellation
+
+                match reply with
+                | Error error -> return Error error.message
+                | Ok turn ->
+                    recordUsage turn.usage
+                    cancellation.ThrowIfCancellationRequested()
+                    let text = Loop.textOf turn.parts
+
+                    if not turn.calls.IsEmpty then
+                        return Error "The model requested tools for a text-only side question."
+                    elif turn.stop <> StopReason.Natural || String.IsNullOrWhiteSpace text then
+                        return Error "The model returned an incomplete or empty side answer."
+                    else
+                        return Ok text
+        }

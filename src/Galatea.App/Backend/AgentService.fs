@@ -158,9 +158,7 @@ type internal AgentService
         | _, None, _ -> rootCatalog
         | _, Some _, true -> writableChildCatalog
 
-    let instructions (settings: Settings) available profile =
-        let tools = Set.intersect settings.tools (toolNames available)
-
+    let instructions (settings: Settings) tools profile =
         AgentInstructions.build directory settings.directory tools profile settings.instructions
         |> AgentInstructions.forMode settings.mode
 
@@ -168,12 +166,10 @@ type internal AgentService
         let snapshot = currentTools ()
 
         { HostConfig.defaults model snapshot.tools with
+            loadedSkill = SkillTool.loadedName
             instructions =
-                fun session ->
-                    instructions
-                        session.settings
-                        (toolCatalog session.settings.mode session.parent session.workspaceWrite)
-                        (channels.Profile(BackendProjection.sessionText session.root))
+                fun session offered ->
+                    instructions session.settings offered (channels.Profile(BackendProjection.sessionText session.root))
             planTools = snapshot.planTools
             childTools = snapshot.childTools
             writableChildTools = snapshot.writableChildTools
@@ -393,6 +389,16 @@ type internal AgentService
             channelEvent
             |> Option.iter (fun event -> router.OnEvent(BackendProjection.sessionText id, event)))
 
+    member _.Compact(id, focus) =
+        focus
+        |> traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes)
+        |> Result.bind (fun value -> agent.Compact(id, ?focus = value))
+
+    member _.SideQuestion(id, question, cancellation) =
+        match RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes question with
+        | Ok value -> agent.SideQuestion(SessionId id, value, cancellation)
+        | Error reason -> Task.FromResult(Error reason)
+
     member _.Host = agent
 
     member _.Store = store
@@ -600,6 +606,20 @@ type internal AgentService
         |> Option.map (fun (session, log, tasks) -> BackendProjection.ofLog session log tasks)
         |> ofOption "Session is unavailable."
 
+    member _.RequestPreview(id, offset) =
+        let directory = store.SessionDirectory id
+
+        let mediaLength (FileRef reference) =
+            BackendFiles.resolve directory reference
+            |> Result.bind HostFilePath.resolveRealPath
+            |> Result.toOption
+            |> Option.filter (HostFilePath.within directory)
+            |> Option.bind BackendFiles.length
+
+        agent.PreviewRequest id
+        |> ofOption "Session is unavailable."
+        |> Result.bind (RequestInspection.page mediaLength offset)
+
     member _.ContextBreakdown(id) =
         agent.ContextBreakdown id |> ofOption "Session is unavailable."
 
@@ -699,7 +719,7 @@ type internal AgentService
     /// Reads the instructions before creating the Session so publication can use the cached context estimate.
     member _.PrepareRootSession
         (
-            settings,
+            settings: Settings,
             profile,
             id,
             selector,
@@ -709,7 +729,10 @@ type internal AgentService
             ?budget: int64
         ) =
         let length =
-            instructions settings (toolCatalog settings.mode (None: SessionId option) false) profile
+            let available =
+                toolCatalog settings.mode (None: SessionId option) false |> toolNames
+
+            instructions settings (Set.intersect settings.tools available) profile
             |> String.length
 
         let publish () = publishSession id

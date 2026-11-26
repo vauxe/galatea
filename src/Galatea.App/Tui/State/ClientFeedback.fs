@@ -9,6 +9,7 @@ type ClientOperation =
     | Answer
     | Sessions
     | Rename
+    | Btw
     | Control
     | Profiles
     | HostStatus
@@ -49,6 +50,7 @@ type ClientOperation =
     static member ofHistory(request: HistoryRead) =
         match request.view with
         | HistoryReadView.InputDraft _ -> ClientOperation.Control
+        | HistoryReadView.RequestPreview _
         | HistoryReadView.Context -> ClientOperation.Context
         | HistoryReadView.RecordText _ -> ClientOperation.RecordText
         | HistoryReadView.Conversation query when query.query.IsSome -> ClientOperation.Search
@@ -60,6 +62,7 @@ type ClientOperation =
         | Request.Answer _ -> ClientOperation.Answer
         | Request.Sessions _ -> ClientOperation.Sessions
         | Request.Rename _ -> ClientOperation.Rename
+        | Request.Btw _ -> ClientOperation.Btw
         | Request.Control _ -> ClientOperation.Control
         | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)

@@ -197,13 +197,34 @@ module internal CommandSuggestions =
         else
             let after = ed.Text.Substring 1
 
-            if after.Contains '\n' || after.Contains '/' then
+            let parsed = CommandCompletion.slashArgument ed.Text
+
+            if parsed.IsNone && (after.Contains '\n' || after.Contains '/') then
                 None
             else
-                let choices = choicesForQuery after state
+                let query, choices =
+                    match parsed with
+                    | None -> after, choicesForQuery after state
+                    | Some(name, argument) ->
+                        let choices =
+                            choicesForQuery name state
+                            |> List.filter (fun choice -> choice.name = name)
+                            |> List.map (fun choice ->
+                                let action =
+                                    match choice.action with
+                                    | ClientAction.AskSideQuestion _ -> ClientAction.AskSideQuestion argument
+                                    | ClientAction.CompactContext _ when argument <> "" ->
+                                        ClientAction.CompactContext(Some argument)
+                                    | action -> action
+
+                                { choice with
+                                    action = action
+                                    disabledReason = CommandAvailability.reason state action })
+
+                        name, choices
 
                 let completion =
-                    CommandCompletion.empty |> CommandCompletion.updateQuery after choices
+                    CommandCompletion.empty |> CommandCompletion.updateQuery query choices
 
                 let count = CommandCompletion.matches completion |> List.length
 

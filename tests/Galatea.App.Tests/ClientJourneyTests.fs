@@ -1465,7 +1465,7 @@ let tests =
                                     let! awaited116 = nextUserRequest reader writer cancellation
 
                                     match awaited116 with
-                                    | Request.Control(_, ControlRequest.Compact target) ->
+                                    | Request.Control(_, ControlRequest.Compact(target, None)) ->
                                         Expect.equal
                                             target
                                             "created-session"

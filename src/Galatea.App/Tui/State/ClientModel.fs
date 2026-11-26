@@ -238,6 +238,7 @@ type PanelState =
     | Call of string
     | Item of ItemInspectionState
     | Diagnostics of ItemInspectionState
+    | Btw of question: string * answer: string option
     | Help
     | Notice
     | Rename
@@ -266,6 +267,7 @@ type PanelState =
         | PanelState.Call _ -> PanelKind.Call
         | PanelState.Item _ -> PanelKind.Item
         | PanelState.Diagnostics _ -> PanelKind.Diagnostics
+        | PanelState.Btw _ -> PanelKind.Btw
         | PanelState.Help -> PanelKind.Help
         | PanelState.Notice -> PanelKind.Notice
         | PanelState.Rename -> PanelKind.Rename
@@ -278,6 +280,7 @@ module PanelState =
         | PanelKind.Settings -> Some(PanelState.Settings(None, None, false))
         | PanelKind.Profiles -> Some(PanelState.Profiles [])
         | PanelKind.Channels -> Some(PanelState.Channels { ids = []; next = None })
+        | PanelKind.Btw
         | PanelKind.ChannelDetail
         | PanelKind.SettingsDetail
         | PanelKind.ProfileDetail
@@ -899,7 +902,8 @@ type ClientAction =
     | SetShellMode of bool
     | SetShellSharing of bool
     | StopAgent
-    | CompactContext
+    | CompactContext of focus: string option
+    | AskSideQuestion of string
     | CyclePermissionMode
     | TogglePlanMode
     /// Replaces the `@query` being typed with `@path `.

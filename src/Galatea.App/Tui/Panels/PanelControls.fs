@@ -561,6 +561,7 @@ module internal PanelControls =
                       | PanelState.PathPicker picker -> "Choose " + picker.target.label
                       | _ -> "Choose path"
                   | PanelKind.Notice -> "Alerts"
+                  | PanelKind.Btw -> "Side question"
                   | PanelKind.Help -> "Shortcuts"
                   | PanelKind.Close -> "Close session"
                   | PanelKind.Leave -> "Leave"
@@ -582,7 +583,11 @@ module internal PanelControls =
                   else
                       []
 
-              let statusSpans = feedbackSpans loading
+              let statusSpans =
+                  if panel.name = PanelKind.Btw then
+                      loading
+                  else
+                      feedbackSpans loading
 
               let emblem =
                   Ui.span

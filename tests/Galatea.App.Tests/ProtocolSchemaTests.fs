@@ -66,6 +66,19 @@ let private generate () =
 
     let collaborationField typeName fieldName : JsonNode option =
         match typeName, fieldName with
+        | "RequestWire.Btw", "session_id" -> Some(identity ())
+        | "RequestWire.Btw", "question"
+        | "ControlWire.Compact", "focus" ->
+            let limit =
+                if fieldName = "focus" then
+                    ClientLimits.maxFocusUtf8Bytes
+                else
+                    ClientLimits.maxQuestionUtf8Bytes
+
+            let schema = nonBlankText ()
+            schema["maxLength"] <- JsonValue.Create limit
+            schema["description"] <- JsonValue.Create $"At most %d{limit} UTF-8 bytes."
+            Some schema
         | "RequestWire.Submit", "max_budget" ->
             let schema = valueSchema "integer"
             schema["minimum"] <- JsonValue.Create 1
@@ -73,6 +86,14 @@ let private generate () =
         | "SettingsWire.Reload", "operation" ->
             let schema = valueSchema "string"
             schema["const"] <- JsonValue.Create "reload"
+            Some schema
+        | "HistoryWire.RequestPreview", "view" ->
+            let schema = valueSchema "string"
+            schema["const"] <- JsonValue.Create "request_preview"
+            Some schema
+        | "HistoryWire.RequestPreview", "offset" ->
+            let schema = valueSchema "integer"
+            schema["minimum"] <- JsonValue.Create 0
             Some schema
         | "HistoryWire.Context", "view" ->
             let schema = valueSchema "string"
@@ -128,6 +149,8 @@ let private generate () =
             valueSchema "string"
         elif target = typeof<int64> || target = typeof<int> then
             valueSchema "integer"
+        elif target = typeof<float> then
+            valueSchema "number"
         elif target = typeof<bool> then
             valueSchema "boolean"
         elif isOption target then
@@ -199,6 +222,12 @@ let private generate () =
 
                     if typeName = "ContextBreakdownSnapshot" && field.Name = "top_consumers" then
                         schema["maxItems"] <- JsonValue.Create 5
+
+                    if
+                        typeName = "RequestPreviewSnapshot"
+                        && List.contains field.Name [ "tools"; "messages"; "queued"; "cache_turns" ]
+                    then
+                        schema["maxItems"] <- JsonValue.Create ClientLimits.requestPreviewPageSize
 
                     schema
 
@@ -286,6 +315,19 @@ let tests =
 
               Expect.equal committed generated "review the wire change and regenerate with GALATEA_UPDATE_SCHEMA=1"
 
+          testCase "side question session identity uses the shared constraint"
+          <| fun () ->
+              use document = JsonDocument.Parse(generate ())
+              let definitions = document.RootElement.GetProperty "$defs"
+
+              let properties =
+                  definitions.GetProperty("RequestWire.Btw").GetProperty("properties")
+
+              let identity = properties.GetProperty "session_id"
+              Expect.equal (identity.GetProperty("pattern").GetString()) @"\S" "nonblank identity"
+              Expect.equal (identity.GetProperty("maxLength").GetInt32()) 256 "maximum length"
+              Expect.equal (identity.GetProperty("description").GetString()) "At most 256 UTF-8 bytes." "byte limit"
+
           testCase "rewind schema requires the Session and input and the host replies with a receipt"
           <| fun () ->
               use schema = JsonDocument.Parse(generate ())
@@ -313,6 +355,27 @@ let tests =
                   (Protocol.encode receipt |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes)
                   (Ok receipt)
                   "standard control receipt"
+
+          testCase "request preview uses a correlated strict history view"
+          <| fun () ->
+              let request =
+                  Request.ReadHistory(
+                      "inspect",
+                      { session = "s"
+                        view = HistoryReadView.RequestPreview 64 }
+                  )
+
+              let encoded = ClientProtocol.encode request
+              Expect.stringContains encoded "\"view\":\"request_preview\"" "dedicated history view"
+              Expect.equal (Protocol.decode ClientLimits.maxObjectUtf8Bytes encoded) (Ok request) "request round-trip"
+
+              for invalid in
+                  [ encoded.Replace("64", "-1")
+                    encoded.Replace("64", "null")
+                    encoded.Replace("64", "64,\"extra\":0") ] do
+                  Expect.isError
+                      (Protocol.decode ClientLimits.maxObjectUtf8Bytes invalid)
+                      "strict request shape and range"
 
           testCase "context history request and response round-trip with the shared schema"
           <| fun () ->

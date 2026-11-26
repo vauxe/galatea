@@ -95,6 +95,7 @@ type Request =
     | Profile of id: string * request: ProfileRequest
     | Channel of id: string * request: ChannelRequest
     | Subscribe of id: string * session: string option
+    | Btw of id: string * session: string * question: string
     | HostStatus of id: string
     | DeleteSession of id: string * session: string * force: bool
     | QuitAgent of id: string
@@ -112,6 +113,7 @@ module Request =
         | Request.Profile(id, _)
         | Request.Channel(id, _)
         | Request.Subscribe(id, _)
+        | Request.Btw(id, _, _)
         | Request.HostStatus id
         | Request.DeleteSession(id, _, _)
         | Request.QuitAgent id -> id
@@ -190,6 +192,7 @@ type Notification =
     | ChannelMessage of channel_id: string * session_id: string option * handle: string * message: ChannelMessage
     | ChannelDelta of channel_id: string * session_id: string * handle: string * text: string
     | Subscribed of id: string * session_id: string option
+    | Btw of id: string * session: string * answer: string
     | HostStatus of id: string * status: HostStatusSnapshot
     | Deleted of id: string * session_id: string * deleted_count: int
 
@@ -205,6 +208,7 @@ module Response =
         | Notification.Profile(id, _) -> Some id
         | Notification.Channel(id, _) -> Some id
         | Notification.Subscribed(id, _) -> Some id
+        | Notification.Btw(id, _, _) -> Some id
         | Notification.HostStatus(id, _) -> Some id
         | Notification.Deleted(id, _, _) -> Some id
         | Notification.Quitting id -> Some id
@@ -226,6 +230,7 @@ module Response =
             | Request.HostStatus _, Notification.HostStatus _
             | Request.DeleteSession _, Notification.Deleted _
             | Request.QuitAgent _, Notification.Quitting _ -> true
+            | Request.Btw(_, session, _), Notification.Btw(_, target, _) -> target = session
             | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
             | Request.Profile(_, req), Notification.Profile(_, reply) -> ProfileRequest.matches req reply
             | Request.Channel(_, req), Notification.Channel(_, reply) -> ChannelRequest.matches req reply
@@ -248,6 +253,12 @@ module RequestWire =
           session_id: string
           question_id: string
           text: string }
+
+    type Btw =
+        { kind: string
+          id: string
+          session_id: string
+          question: string }
 
     type Quit = { kind: string; id: string }
 
@@ -409,7 +420,18 @@ module Protocol =
           (fun root ->
               StrictJson.decodeElement<RequestWire.HostStatus> root
               |> Result.map (fun _ -> Request.HostStatus id))
-          "delete_session", deleteSession id ]
+          "delete_session", deleteSession id
+          "btw",
+          (fun root ->
+              result {
+                  let! wire = StrictJson.decodeElement<RequestWire.Btw> root
+                  let! session = identity "$.session_id" wire.session_id
+
+                  let! question =
+                      RequestChecks.boundedText "$.question" ClientLimits.maxQuestionUtf8Bytes wire.question
+
+                  return Request.Btw(id, session, question)
+              }) ]
 
     let private readId (root: JsonElement) =
         match root.EnumerateObject() |> Seq.filter _.NameEquals("id") |> Seq.toList with

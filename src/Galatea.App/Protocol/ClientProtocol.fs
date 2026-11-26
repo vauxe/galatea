@@ -7,6 +7,14 @@ open Galatea.App.Common
 module ClientProtocol =
     let encode request =
         match request with
+        | Request.Btw(id, session, question) ->
+            HostJson.serialize (
+                { kind = "btw"
+                  id = id
+                  session_id = session
+                  question = question }
+                : RequestWire.Btw
+            )
         | Request.Answer(id, session, question, answer) ->
             HostJson.serialize (
                 { kind = "answer"
@@ -90,7 +98,7 @@ module ClientProtocol =
 
         if root.ValueKind = JsonValueKind.Object then
             match memberText HostJson.tag with
-            | Some("history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted" | "profile" | "channel") ->
+            | Some("btw" | "history" | "sessions" | "settings" | "capabilities" | "renamed" | "subscribed" | "host_status" | "deleted" | "profile" | "channel") ->
                 memberText "id"
             | _ -> None
         else

@@ -151,7 +151,180 @@ let private breakpointCount (body: JsonNode) =
 let private renderingTests =
     testList
         "rendering"
-        [ testCase "All dialects and context accounting omit display-only tool diffs"
+        [ testCaseTask "side questions preserve each dialect's rendered prefix, native replay and cache identity"
+          <| fun () ->
+              Fixtures.withDirectory "side-prefix" (fun directory ->
+                  task {
+                      for kind in
+                          [ ProviderKind.OpenAi
+                            ProviderKind.ChatGpt
+                            ProviderKind.Anthropic
+                            ProviderKind.OpenAiCompat ] do
+                          let model = resolved kind "fixture-model"
+
+                          let render, turn =
+                              match kind with
+                              | ProviderKind.OpenAi
+                              | ProviderKind.ChatGpt ->
+                                  ResponsesDialect.render,
+                                  ResponsesDialect.decode model "" (element responsesTurn) |> decoded
+                              | ProviderKind.Anthropic ->
+                                  MessagesDialect.render,
+                                  MessagesDialect.decode model (element messagesTurn) |> decoded
+                              | ProviderKind.OpenAiCompat ->
+                                  ChatDialect.render, ChatDialect.decode model (element chatTurn) |> decoded
+
+                          let mutable captured = None
+
+                          let adapter =
+                              { stream =
+                                  fun req _ _ ->
+                                      captured <- Some req
+
+                                      Task.FromResult(
+                                          Ok
+                                              { emptyTurn "fixture-model" with
+                                                  parts = [ Part.Text "answer" ] }
+                                      ) }
+
+                          use store = Store.Open(Path.Combine(directory, kind.key))
+
+                          use host =
+                              new Host(
+                                  store,
+                                  { HostConfig.defaults (fun _ -> adapter) [] with
+                                      instructions = fun _ _ -> "frozen system text" }
+                              )
+
+                          let session =
+                              host.CreateSession
+                                  { settings "fixture-model" with
+                                      tools = Set.singleton "session_history" }
+                              |> Result.defaultWith failtest
+
+                          let append body =
+                              store.Append(session.id, body, DateTimeOffset.UtcNow) |> ignore
+
+                          append (user "hello")
+                          append (MessageBody.Assistant turn)
+
+                          append (
+                              MessageBody.Result("call_1", TaskReply.Finished(Outcome.Returned [ Part.Text "one" ]))
+                          )
+
+                          let check yielded =
+                              task {
+                                  let prefix = (host.PreviewRequest session.id).Value.request
+                                  let! answer = host.SideQuestion(session.id, "my question", CancellationToken.None)
+                                  Expect.equal answer (Ok "answer") "only caller gets text"
+                                  let side = captured.Value
+                                  let last = List.last side.messages
+                                  Expect.equal last.session session.id "cache key uses final message Session"
+
+                                  Expect.equal
+                                      { side with
+                                          messages = List.take prefix.messages.Length side.messages }
+                                      prefix
+                                      "native replay, tools and instructions are identical"
+
+                                  let before, after = render model noImages prefix, render model noImages side
+
+                                  let field =
+                                      if kind = ProviderKind.OpenAi || kind = ProviderKind.ChatGpt then
+                                          "input"
+                                      else
+                                          "messages"
+
+                                  let prior = (nonNull before[field]).AsArray()
+                                  let items = (nonNull after[field]).AsArray()
+
+                                  if kind = ProviderKind.Anthropic then
+                                      let breakpoints (messages: JsonArray) =
+                                          [ for i in 0 .. messages.Count - 1 do
+                                                let blocks = (nonNull ((nonNull messages[i])["content"])).AsArray()
+
+                                                for j in 0 .. blocks.Count - 1 do
+                                                    match (nonNull blocks[j])["cache_control"] with
+                                                    | null -> ()
+                                                    | control -> yield i, j, str control["type"] ]
+
+                                      let beforeBreakpoints, afterBreakpoints =
+                                          if yielded then
+                                              [ (1, 2, "ephemeral"); (2, 0, "ephemeral") ],
+                                              [ (1, 2, "ephemeral"); (2, 1, "ephemeral") ]
+                                          else
+                                              [ (2, 0, "ephemeral"); (3, 0, "ephemeral") ],
+                                              [ (3, 0, "ephemeral"); (4, 0, "ephemeral") ]
+
+                                      Expect.equal (breakpoints prior) beforeBreakpoints "prefix cache breakpoints"
+
+                                      Expect.equal
+                                          (breakpoints items)
+                                          afterBreakpoints
+                                          "side question cache breakpoints"
+
+                                      Expect.equal
+                                          items.Count
+                                          (prior.Count + (if yielded then 0 else 1))
+                                          "role grouping"
+
+                                      Expect.equal
+                                          (str (at "tools.0.cache_control.type" after))
+                                          "ephemeral"
+                                          "tool breakpoint"
+
+                                      for field in [ "system"; "tools" ] do
+                                          Expect.isTrue (JsonNode.DeepEquals(before[field], after[field])) field
+
+                                      for index in
+                                          [ 0
+                                            1
+                                            if not yielded then
+                                                3 ] do
+                                          Expect.isTrue
+                                              (JsonNode.DeepEquals(prior[index], items[index]))
+                                              "unchanged message"
+
+                                      let result = "messages.2.content.0"
+
+                                      for field in [ "type"; "tool_use_id"; "content" ] do
+                                          let path = result + "." + field
+                                          Expect.isTrue (JsonNode.DeepEquals(at path before, at path after)) path
+
+                                      let question =
+                                          if yielded then
+                                              "messages.2.content.1.text"
+                                          else
+                                              "messages.4.content.0.text"
+
+                                      Expect.equal
+                                          (str (at $"messages.{items.Count - 1}.role" after))
+                                          "user"
+                                          "question role"
+
+                                      Expect.stringStarts (str (at question after)) "my question\n" "question block"
+                                  else
+                                      Expect.equal items.Count (prior.Count + 1) "one transient user item"
+                                      items.RemoveAt(items.Count - 1)
+
+                                      Expect.isTrue
+                                          (JsonNode.DeepEquals(before, after))
+                                          ("rendered prefix: " + kind.key)
+                              }
+
+                          if kind = ProviderKind.Anthropic then
+                              do! check true
+
+                          append (
+                              MessageBody.Assistant
+                                  { emptyTurn "fixture-model" with
+                                      parts = [ Part.Text "done" ] }
+                          )
+
+                          do! check false
+                  })
+
+          testCase "All dialects and context accounting omit display-only tool diffs"
           <| fun () ->
               let requestWith parts =
                   request "fixture-model" [ MessageBody.Result("call_1", TaskReply.Finished(Outcome.Returned parts)) ]

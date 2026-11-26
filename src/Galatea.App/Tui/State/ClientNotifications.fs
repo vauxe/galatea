@@ -554,6 +554,7 @@ module internal ClientNotifications =
                     |> Option.defaultValue state.messageOrder }
 
         match pending, problem.id with
+        | Some { request = Request.Btw _ }, Some _ -> next, []
         | Some request, Some problemId ->
             let applies =
                 match request.context with
@@ -913,6 +914,7 @@ module internal ClientNotifications =
                     pending = state.pending.Remove id }
 
             match reply with
+            | HistoryReply.RequestPreview _ -> next, []
             | HistoryReply.Context breakdown ->
                 ClientPanels.reply
                     pending
@@ -1294,6 +1296,20 @@ module internal ClientNotifications =
 
     let updateNotification notification (state: ClientSnapshot) =
         match notification with
+        | Notification.Btw(id, session, answer) ->
+            match state.pending.TryFind id with
+            | Some({ request = Request.Btw(_, target, question) } as pending) when target = session ->
+                ClientPanels.reply
+                    pending
+                    id
+                    (fun panel ->
+                        { panel with
+                            request = None
+                            state = PanelState.Btw(question, Some answer) })
+                    { state with
+                        pending = state.pending.Remove id },
+                []
+            | _ -> state, []
         | Notification.Profile(id, reply) -> ClientManagementReplies.profileReply id reply state
         | Notification.HostStatus(id, status) -> ClientManagementReplies.hostStatus id status state
         | Notification.Deleted(id, session, count) -> ClientManagementReplies.deleted id session count state

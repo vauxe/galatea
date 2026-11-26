@@ -74,6 +74,16 @@ module SkillTool =
         | :? UnauthorizedAccessException as failure -> Error $"%s{path}: %s{failure.Message}"
 
 
+    let private parse arguments =
+        ToolJson.parseObject [ "name" ] arguments
+        |> Result.bind (fun root -> ToolJson.optionalString root "name")
+
+    let internal loadedName (call: ToolCall) =
+        if call.name = "skill" then
+            parse call.arguments |> Result.toOption |> Option.flatten
+        else
+            None
+
     let private adapter (skills: ActivatedSkill list) : ToolAdapter =
         let listed =
             catalog (List.truncate describedSkills skills)
@@ -81,10 +91,6 @@ module SkillTool =
                    "\n(More Skills are available; call skill without a name to list them.)"
                else
                    "")
-
-        let parse arguments =
-            ToolJson.parseObject [ "name" ] arguments
-            |> Result.bind (fun root -> ToolJson.optionalString root "name")
 
         { spec =
             { name = "skill"

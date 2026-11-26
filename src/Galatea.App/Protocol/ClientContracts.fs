@@ -47,6 +47,15 @@ module internal RequestChecks =
         check (not (isBlank value)) (path + " must be nonempty.")
         |> Result.map (fun () -> value)
 
+    let boundedText path maximum text =
+        if
+            not (isBlank text)
+            && (utf8Length text |> Option.exists (fun length -> length <= maximum))
+        then
+            Ok text
+        else
+            Error $"%s{path} must be nonempty and at most %d{maximum} UTF-8 bytes."
+
     let instructionText path text =
         check
             (utf8Length text
@@ -259,6 +268,7 @@ module ConversationQuery =
 
 [<RequireQualifiedAccess>]
 type HistoryReadView =
+    | RequestPreview of offset: int
     | InputDraft of RecordId
     | Context
     | RecordText of record: RecordId * field: RecordField * range: HistoryRange
@@ -270,6 +280,13 @@ type HistoryRead =
 
 /// Shapes of the `history` requests, one per view. Field names are the JSON member names.
 module HistoryWire =
+    type RequestPreview =
+        { kind: string
+          id: string
+          view: string
+          session_id: string
+          offset: int }
+
     type Context =
         { kind: string
           id: string
@@ -320,6 +337,17 @@ module HistoryRead =
 
     let private session (value: string) =
         RequestChecks.nonBlank "$.session_id" value
+
+    let private requestPreview root =
+        result {
+            let! wire = StrictJson.decodeElement<HistoryWire.RequestPreview> root
+            let! session = session wire.session_id
+            do! check (wire.offset >= 0) "$.offset must be nonnegative."
+
+            return
+                { session = session
+                  view = HistoryReadView.RequestPreview wire.offset }
+        }
 
     let private inputDraft root =
         result {
@@ -378,6 +406,7 @@ module HistoryRead =
             "view"
             [ "input_draft", inputDraft
               "context", context
+              "request_preview", requestPreview
               "record_text", recordText
               "conversation", conversation ]
             root
@@ -387,6 +416,15 @@ module HistoryRead =
         let session = request.session
 
         match request.view with
+        | HistoryReadView.RequestPreview offset ->
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  view = "request_preview"
+                  session_id = session
+                  offset = offset }
+                : HistoryWire.RequestPreview
+            )
         | HistoryReadView.Context ->
             HostJson.serialize (
                 { kind = kind
@@ -451,7 +489,7 @@ module BindingRequest =
 type ControlRequest =
     | Cancel of session: string
     | Close of session: string
-    | Compact of session: string
+    | Compact of session: string * focus: string option
     | Rewind of session: string * beforeInput: string
     | Fork of session: string * selector: string * beforeInput: string option
     | Budget of session: string * tokens: int64
@@ -464,6 +502,13 @@ module ControlWire =
           id: string
           control: string
           session: string }
+
+    type Compact =
+        { kind: string
+          id: string
+          control: string
+          session: string
+          focus: string option }
 
     type Rewind =
         { kind: string
@@ -537,7 +582,17 @@ module ControlRequest =
             "control"
             [ "cancel", simple ControlRequest.Cancel
               "close", simple ControlRequest.Close
-              "compact", simple ControlRequest.Compact
+              "compact",
+              (fun root ->
+                  result {
+                      let! wire = StrictJson.decodeElement<ControlWire.Compact> root
+
+                      let! focus =
+                          wire.focus
+                          |> traverseOption (RequestChecks.boundedText "$.focus" ClientLimits.maxFocusUtf8Bytes)
+
+                      return ControlRequest.Compact(wire.session, focus)
+                  })
               "rewind",
               (fun r ->
                   StrictJson.decodeElement<ControlWire.Rewind> r
@@ -568,7 +623,15 @@ module ControlRequest =
         match control with
         | ControlRequest.Cancel session -> simple "cancel" session
         | ControlRequest.Close session -> simple "close" session
-        | ControlRequest.Compact session -> simple "compact" session
+        | ControlRequest.Compact(session, focus) ->
+            HostJson.serialize (
+                { kind = kind
+                  id = id
+                  control = "compact"
+                  session = session
+                  focus = focus }
+                : ControlWire.Compact
+            )
         | ControlRequest.Rewind(session, before) ->
             HostJson.serialize (
                 { kind = kind

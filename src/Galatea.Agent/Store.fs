@@ -16,6 +16,17 @@ type Store
 
     static let newId () = Guid.NewGuid().ToString("N")
 
+    static let connect directory mode =
+        new SqliteConnection(
+            SqliteConnectionStringBuilder(
+                DataSource = Path.Combine(directory, "agent.sqlite"),
+                Mode = mode,
+                Pooling = false,
+                DefaultTimeout = 10
+            )
+                .ToString()
+        )
+
     static let toUnix (time: DateTimeOffset) = time.ToUnixTimeMilliseconds()
 
     static let ofUnix (value: int64) =
@@ -691,18 +702,7 @@ type Store
                 FileShare.ReadWrite
             )
 
-        let connect mode =
-            new SqliteConnection(
-                SqliteConnectionStringBuilder(
-                    DataSource = Path.Combine(directory, "agent.sqlite"),
-                    Mode = mode,
-                    Pooling = false,
-                    DefaultTimeout = 10
-                )
-                    .ToString()
-            )
-
-        let writeConnection = connect SqliteOpenMode.ReadWriteCreate
+        let writeConnection = connect directory SqliteOpenMode.ReadWriteCreate
 
         try
             writeConnection.Open()
@@ -739,7 +739,7 @@ type Store
 
                 transaction.Commit()
 
-            let readConnection = connect SqliteOpenMode.ReadOnly
+            let readConnection = connect directory SqliteOpenMode.ReadOnly
 
             try
                 readConnection.Open()
@@ -1148,6 +1148,22 @@ type Store
 
                     hits |> Seq.truncate limit |> List.ofSeq, hits.Count > limit)
 
+    /// Reads at most limit original attached rows, newest first, including ancestors behind a Summary.
+    member internal _.RecentBranch(SessionId session, MessageId head, limit: int) =
+        read (fun transaction ->
+            query
+                transaction
+                """WITH RECURSIVE recent(id, parent_id, depth) AS (
+                       SELECT id, parent_id, 0 FROM messages WHERE id = @head AND session_id = @session AND queued = 0
+                       UNION ALL
+                       SELECT m.id, m.parent_id, r.depth + 1 FROM recent r JOIN messages m ON m.id = r.parent_id
+                       WHERE r.depth + 1 < @limit AND m.session_id = @session AND m.queued = 0
+                   )
+                   SELECT m.id, m.session_id, m.parent_id, m.created_at, m.body
+                   FROM recent r JOIN messages m ON m.id = r.id ORDER BY r.depth;"""
+                [ "@head", box head; "@session", box session; "@limit", box limit ]
+                readMessage)
+
     member internal _.ActiveBranch(id: SessionId) =
         read (fun transaction -> activeBranchIn transaction id)
 
@@ -1316,6 +1332,52 @@ type Store
                 [ "@id", box id ]
                 readMessage
             |> List.tryHead)
+
+    member internal _.PreviewInputs(SessionId id as session) =
+        read (fun transaction ->
+            sessionIn transaction session
+            |> Option.map (fun current ->
+                let queued =
+                    query
+                        transaction
+                        $"SELECT %s{messageColumns} FROM messages WHERE session_id = @session AND queued > 0 ORDER BY seq;"
+                        [ "@session", box id ]
+                        readMessage
+
+                current, queued))
+
+    member internal _.PreviewHistory(current: Session) =
+        // Archive scans should not make a caller holding the host gate wait for the store's shared reader.
+        use reader = connect directory SqliteOpenMode.ReadOnly
+        reader.Open()
+        use transaction = reader.BeginTransaction(deferred = true)
+
+        let path = pathIn transaction current.id current.head false false
+
+        let audit =
+            query
+                transaction
+                (branch
+                 + """ SELECT b.kind, b.id,
+                            CASE WHEN b.kind = 'assistant' THEN json_extract(m.body, @assistantModel) END,
+                            CASE WHEN b.kind = 'assistant' THEN json_extract(m.body, @assistantUsage) END
+                       FROM branch b CROSS JOIN messages m ON m.id = b.id
+                       WHERE b.kind IN ('summary', 'assistant') ORDER BY b.depth DESC;""")
+                ([ "@assistantModel", box StorePath.assistantModel
+                   "@assistantUsage", box StorePath.assistantUsage ]
+                 @ branchParameters current.id current.head true false)
+                (fun row ->
+                    if row.GetString 0 = "summary" then
+                        CacheAuditEntry.Summary
+                    else
+                        CacheAuditEntry.Assistant(
+                            MessageId(row.GetString 1),
+                            row.GetString 2,
+                            Json.read<Usage> (row.GetString 3)
+                        ))
+
+        transaction.Commit()
+        path, audit
 
     member internal _.ActivePath(session) =
         read (fun transaction ->

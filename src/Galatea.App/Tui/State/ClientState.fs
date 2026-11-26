@@ -56,7 +56,7 @@ module internal ClientState =
         | ClientAction.CyclePermissionMode
         | ClientAction.TogglePlanMode -> Some ClientOperation.Binding
         | ClientAction.StopAgent
-        | ClientAction.CompactContext
+        | ClientAction.CompactContext _
         | ClientAction.ForkConversation
         | ClientAction.ForkBeforePrompt _
         | ClientAction.ConfirmCloseSession

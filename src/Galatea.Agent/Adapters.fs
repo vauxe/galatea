@@ -128,13 +128,14 @@ type ToolSnapshot =
 type HostConfig =
     {
         model: Settings -> ModelAdapter
+        loadedSkill: ToolCall -> string option
         tools: ToolAdapter list
         planTools: ToolAdapter list
         childTools: ToolAdapter list
         writableChildTools: ToolAdapter list
         toolSnapshot: (unit -> ToolSnapshot) option
         childDirectory: string -> string -> Result<string, string>
-        instructions: Session -> string
+        instructions: Session -> Set<string> -> string
         stop: Session -> string -> CancellationToken -> Task<Result<unit, string>>
         permissionScope: Scope -> Result<Scope, string>
         rules: unit -> Rules
@@ -159,13 +160,14 @@ type HostConfig =
 module HostConfig =
     let defaults model tools =
         { model = model
+          loadedSkill = fun _ -> None
           tools = tools
           planTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
           childTools = tools |> List.filter (fun tool -> tool.kind = ToolKind.Read)
           writableChildTools = []
           toolSnapshot = None
           childDirectory = fun _ _ -> Error "Writable child Sessions are unavailable."
-          instructions = fun _ -> ""
+          instructions = fun _ _ -> ""
           stop = fun _ _ _ -> Task.FromResult(Ok())
           permissionScope = Ok
           rules = fun () -> Permissions.empty

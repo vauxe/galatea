@@ -706,7 +706,7 @@ let private unitTests =
               Expect.equal (ClientState.composerEditor openRoom).Text "" "private draft stays private"
 
               for action in
-                  [ ClientAction.CompactContext
+                  [ ClientAction.CompactContext None
                     ClientAction.ForkConversation
                     ClientAction.CyclePermissionMode
                     ClientAction.OpenPanel PanelKind.Rewind
@@ -718,7 +718,7 @@ let private unitTests =
 
               let returned =
                   openRoom
-                  |> apply ClientAction.CompactContext
+                  |> apply (ClientAction.CompactContext None)
                   |> note (Notification.ChannelDeleted "room")
 
               Expect.isNone returned.notice "channel conditions stay in Alerts after returning to a private Session"

@@ -26,6 +26,7 @@ module internal InProcessTransport =
         let notifications = Channel.CreateUnbounded<Notification>()
         let stop = new CancellationTokenSource()
         let sends = new SemaphoreSlim(1, 1)
+        let sideQuestions = SideQuestionRequests()
         let mutable handlers: ClientHandlers option = None
         let admitted = HashSet<string>()
         let mutable queued = 0
@@ -33,10 +34,15 @@ module internal InProcessTransport =
         let mutable subscribed: string option = None
         let mutable channelSubscription: string option = None
 
-        let complete () =
+        let closeNotifications () =
             lock gate (fun () ->
                 closed <- true
                 notifications.Writer.TryComplete() |> ignore)
+
+        let complete () =
+            closeNotifications ()
+            stop.Cancel()
+            sideQuestions.Complete()
 
         let publish notification =
             lock gate (fun () ->
@@ -52,6 +58,25 @@ module internal InProcessTransport =
                     else
                         queued <- queued + 1
                         notifications.Writer.TryWrite notification |> ignore)
+
+        let respond (current: ClientHandlers) request cancellation =
+            task {
+                let! result = current.request request cancellation
+
+                lock gate (fun () ->
+                    match result with
+                    | Notification.Accepted(_, session, _, _) -> admitted.Add session |> ignore
+                    | Notification.Subscribed(_, target) -> subscribed <- target
+                    | Notification.Channel(_, ChannelReply.Subscribed target) ->
+                        channelSubscription <- target |> Option.map (fun snapshot -> snapshot.channel_id)
+                    | _ -> ()
+
+                    publish result)
+
+                match result with
+                | Notification.Quitting _ -> current.stop ()
+                | _ -> ()
+            }
 
         let connection =
             { new IClientConnection with
@@ -90,33 +115,33 @@ module internal InProcessTransport =
                                     handlers
                                     |> Option.defaultWith (fun () -> invalidOp "The application is not ready."))
 
-                            try
-                                let! result = current.request request linked.Token
+                            match request with
+                            | Request.Btw _ ->
+                                let run () =
+                                    task {
+                                        try
+                                            do! respond current request stop.Token
+                                        with
+                                        | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                                        // boundary: An escaping side-question handler fault stops the host.
+                                        | failure -> current.failed failure
+                                    }
 
-                                lock gate (fun () ->
-                                    match result with
-                                    | Notification.Accepted(_, session, _, _) -> admitted.Add session |> ignore
-                                    | Notification.Subscribed(_, target) -> subscribed <- target
-                                    | Notification.Channel(_, ChannelReply.Subscribed target) ->
-                                        channelSubscription <-
-                                            target |> Option.map (fun snapshot -> snapshot.channel_id)
-                                    | _ -> ()
-
-                                    publish result)
-
-                                match result with
-                                | Notification.Quitting _ -> current.stop ()
-                                | _ -> ()
+                                if not (sideQuestions.TryStart run) then
+                                    publish (SideQuestionRequests.Busy request)
 
                                 return Ok()
-                            with
-                            | :? OperationCanceledException as failure when linked.IsCancellationRequested ->
-                                return raise failure
-                            // ClientHandlers.respond already answered handler faults; what escapes stops the host.
-                            | failure ->
-                                current.failed failure
-
-                                return raise failure
+                            | _ ->
+                                try
+                                    do! respond current request linked.Token
+                                    return Ok()
+                                with
+                                | :? OperationCanceledException as failure when linked.IsCancellationRequested ->
+                                    return raise failure
+                                // boundary: ClientHandlers.respond already answered handler faults; what escapes stops the host.
+                                | failure ->
+                                    current.failed failure
+                                    return raise failure
                         finally
                             if not urgent then
                                 sends.Release() |> ignore
@@ -125,9 +150,7 @@ module internal InProcessTransport =
                 member _.Reconnect _ =
                     Task.FromResult(Error "A standalone host has no separate connection to reopen.")
 
-                member _.Close() =
-                    complete ()
-                    Task.CompletedTask }
+                member _.Close() = complete () }
 
         interface ClientTransport with
             member _.Instance = instance
@@ -148,8 +171,7 @@ module internal InProcessTransport =
 
             member _.Run(current, cancellation) =
                 task {
-                    use linked =
-                        CancellationTokenSource.CreateLinkedTokenSource(cancellation, stop.Token)
+                    use _hostStop = cancellation.Register(fun () -> stop.Cancel())
 
                     lock gate (fun () ->
                         handlers <- Some current
@@ -159,24 +181,25 @@ module internal InProcessTransport =
                         task {
                             let sessions = lock gate (fun () -> List.ofSeq admitted)
                             let! result = current.waitForCompletion sessions token
-                            complete ()
+                            do! sideQuestions.Complete().WaitAsync(token)
+                            closeNotifications ()
                             return result
                         }
 
                     try
-                        return! runClient connection finishInput linked.Token
-                    with :? OperationCanceledException when linked.IsCancellationRequested ->
-                        return raise (OperationCanceledException(cancellation))
+                        try
+                            return! runClient connection finishInput stop.Token
+                        with :? OperationCanceledException when stop.IsCancellationRequested ->
+                            return raise (OperationCanceledException(cancellation))
+                    finally
+                        stop.Cancel()
                 }
 
-            member _.Complete() =
-                complete ()
-                Task.FromResult()
+            member _.Complete() = task { do! complete () }
 
         interface IDisposable with
             member _.Dispose() =
-                complete ()
-                stop.Cancel()
+                complete().GetAwaiter().GetResult()
                 stop.Dispose()
                 sends.Dispose()
 

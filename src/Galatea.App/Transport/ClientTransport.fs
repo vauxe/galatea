@@ -44,6 +44,33 @@ module internal ClientHandlers =
                 return problem ProblemCode.Internal ("The host could not complete the request: " + failure.Message)
         }
 
+type internal SideQuestionRequests() =
+    let gate = obj ()
+    let active = ResizeArray<Task>()
+    let mutable closed = false
+
+    member _.TryStart(start: unit -> Task<unit>) =
+        lock gate (fun () ->
+            active.RemoveAll(_.IsCompleted) |> ignore
+
+            if closed || active.Count >= 8 then
+                false
+            else
+                active.Add(start ())
+                true)
+
+    member _.Complete() =
+        lock gate (fun () ->
+            closed <- true
+            Task.WhenAll(active.ToArray()))
+
+    static member Busy request =
+        Notification.Problem
+            { id = Some(Request.id request)
+              session = None
+              code = ProblemCode.Unavailable
+              text = "This connection has too many pending side questions." }
+
 type internal ClientTransport =
     inherit IDisposable
     abstract Instance: string

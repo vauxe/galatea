@@ -27,6 +27,21 @@ module CommandCompletion =
     let selected completion =
         completion.matches |> List.tryItem completion.index
 
+    let slashArgument (input: string) =
+        if input.StartsWith("/", StringComparison.Ordinal) then
+            let token = input.Substring(1)
+            let split = token.IndexOfAny [| ' '; '\t'; '\r'; '\n' |]
+
+            let name =
+                (if split < 0 then token else token.Substring(0, split)).ToLowerInvariant()
+
+            match name with
+            | "btw"
+            | "compact" -> Some(name, if split < 0 then "" else token.Substring(split).Trim())
+            | _ -> None
+        else
+            None
+
     let private aliases name =
         match name with
         | "clear" -> [ "new"; "new session" ]

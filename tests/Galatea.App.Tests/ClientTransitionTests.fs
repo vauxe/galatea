@@ -142,6 +142,100 @@ let tests =
                         "/new session"
                         "the input snapshot retains its draft"
 
+                testCase "pasting a multiline slash argument keeps intent and validates before clearing the draft"
+                <| fun () ->
+                    let attached =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> ClientTransition.update (ClientEvent.Received(Notification.Session session))
+                        |> fst
+
+                    let applyTo state action = apply action state |> fst
+                    let typed = applyTo attached (ClientAction.TypeComposerText "/btw ")
+                    let pasted = applyTo typed (ClientAction.PasteComposerText " first\r\nsecond ")
+                    let _, effects = apply ClientAction.ComposerEnter pasted
+
+                    Expect.exists
+                        effects
+                        (function
+                        | ClientEffect.Send(Request.Btw(_, "s", "first\nsecond")) -> true
+                        | _ -> false)
+                        "the pasted argument is sent as a side question"
+
+                    let literal = applyTo pasted ClientAction.ComposerDismiss
+                    let _, effects = apply ClientAction.ComposerEnter literal
+                    Expect.equal (message effects).text "/btw  first\nsecond " "Escape sends the literal draft"
+
+                    let whole = applyTo attached (ClientAction.PasteComposerText "/btw whole paste")
+                    let _, effects = apply ClientAction.ComposerEnter whole
+                    Expect.equal (message effects).text "/btw whole paste" "whole-command paste stays literal"
+
+                    let oversized =
+                        applyTo
+                            typed
+                            (ClientAction.PasteComposerText(String('é', ClientLimits.maxQuestionUtf8Bytes / 2 + 1)))
+
+                    let kept, effects = apply ClientAction.ComposerEnter oversized
+                    Expect.isEmpty effects "oversized argument is refused locally"
+
+                    Expect.equal
+                        (ClientState.composerEditor kept).Text
+                        (ClientState.composerEditor oversized).Text
+                        "draft stays intact"
+
+                testCase "side answers, disconnects and late refusals stay with the requesting panel"
+                <| fun () ->
+                    let receive value =
+                        ClientTransition.update (ClientEvent.Received value)
+
+                    let attached =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> receive (Notification.Session session)
+                        |> fst
+
+                    let opened, effects = apply (ClientAction.AskSideQuestion "private words") attached
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Btw(id, "s", "private words")) -> Some id
+                            | _ -> None)
+
+                    let other, _ = receive (Notification.Btw(id, "elsewhere", "wrong")) opened
+                    Expect.equal other.panel opened.panel "same ID on another Session cannot settle panel"
+
+                    let problem =
+                        Notification.Problem
+                            { id = Some id
+                              session = None
+                              code = ProblemCode.Refused
+                              text = "private refusal" }
+
+                    let failed, _ = receive problem opened
+                    Expect.equal failed.panel.Value.notice (Some "private refusal") "error is in the panel"
+                    let closed, effects = apply ClientAction.Escape opened
+                    Expect.isEmpty effects "Esc sends no cancel"
+                    let late, _ = receive problem closed
+                    Expect.isNone late.panel "dismissed panel stays closed"
+                    Expect.equal late.records attached.records "no transcript entry"
+
+                    Expect.isFalse
+                        (late.feedback.conditions
+                         |> Map.exists (fun _ condition -> condition.text = "private refusal"))
+                        "late error does not become shared feedback"
+
+                    let disconnected, _ =
+                        ClientTransition.update (ClientEvent.Disconnected "lost") opened
+
+                    Expect.isSome disconnected.panel.Value.notice "pending side request reports disconnect"
+                    let _, effects = ClientTransition.update ClientEvent.Reconnected disconnected
+
+                    Expect.isFalse
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Btw _) -> true
+                             | _ -> false))
+                        "no retry"
+
                 testCase "omni acceptance checks current availability and preserves a non-slash draft"
                 <| fun () ->
                     let initial =
@@ -495,12 +589,12 @@ let tests =
                                  id :: previous, next, newer)
                              ([ initial ], returned, refreshed))
 
-                    let compacting, effects = apply ClientAction.CompactContext latest
+                    let compacting, effects = apply (ClientAction.CompactContext None) latest
 
                     let compact =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(Request.Control(id, ControlRequest.Compact "s")) -> Some id
+                            | ClientEffect.Send(Request.Control(id, ControlRequest.Compact("s", None))) -> Some id
                             | _ -> None)
 
                     Expect.equal

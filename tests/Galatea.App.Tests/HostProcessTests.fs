@@ -1498,10 +1498,230 @@ let private guideTest =
                         (fun () -> stopHost host)
             }))
 
+let private debugRequestTests =
+    testList
+        "debug request"
+        [ testList
+              "unit"
+              [ testCase "CLI accepts only a Session and optional trailing JSON flag"
+                <| fun () ->
+                    let parse args =
+                        CliArgs.debugRequest (Array.ofList ("debug" :: "request" :: args))
+
+                    Expect.equal (parse [ "stored" ]) (Ok("stored", false)) "text default"
+                    Expect.equal (parse [ "stored"; "--json" ]) (Ok("stored", true)) "JSON flag"
+
+                    for invalid in
+                        [ []
+                          [ "--json" ]
+                          [ "stored"; "extra" ]
+                          [ "stored"; "--other" ]
+                          [ "stored"; "--json"; "--json" ] ] do
+                        Expect.isError (parse invalid) "invalid invocation" ]
+
+          testList
+              "integration"
+              [ testCaseTask "absent host leaves the application directory untouched"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Path.Combine(root, "data")
+                            let! code, output, error = command data root [ "debug"; "request"; "stored"; "--json" ]
+                            Expect.equal code 2 "host unavailable"
+                            Expect.isEmpty output "no preview"
+                            Expect.stringContains error "No background host is running" "actionable diagnostic"
+                            Expect.isFalse (Directory.Exists data) "read-only command never starts a host"
+                        })
+
+                testCaseTask "socket CLI redacts instructions, MCP metadata and conversation bodies across pages"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        task {
+                            let data = Path.Combine(root, "data")
+                            Galatea.App.Common.AgentDirectory.initialize data
+                            let secret = "seeded-secret-do-not-print"
+                            File.WriteAllText(Path.Combine(root, "AGENTS.md"), secret + "-workspace")
+                            let script = Path.Combine(root, "mcp.sh")
+                            File.WriteAllText(script, mcpFixtureScript.Replace("Held call", secret + "-description"))
+
+                            File.WriteAllText(
+                                Config.configurationPath data,
+                                JsonSerializer.Serialize
+                                    {| mcp =
+                                        [ {| prefix = "private"
+                                             command = "/bin/sh"
+                                             args = [ script; Path.Combine(root, "pid"); "tool" ]
+                                             required = true |} ] |}
+                            )
+
+                            let current =
+                                use store = agentStore data
+
+                                let settings =
+                                    { providerProfile = None
+                                      instructions = Some(secret + "-session")
+                                      model = "fixture"
+                                      effort = None
+                                      mode = PermissionMode.Ask
+                                      directory = root
+                                      tools = set [ "read"; "mcp__private__hold" ] }
+
+                                let now = DateTimeOffset.UtcNow
+
+                                let s =
+                                    store.CreateSession(
+                                        settings,
+                                        None,
+                                        None,
+                                        now,
+                                        id = Selectors.session "stored",
+                                        selector = "stored"
+                                    )
+                                    |> Result.defaultWith failtest
+
+                                let folder = store.SessionDirectory s.id
+                                Directory.CreateDirectory folder |> ignore
+                                let file = secret + "-image.png"
+                                File.WriteAllBytes(Path.Combine(folder, file), [| 1uy; 2uy; 3uy |])
+
+                                store.Append(
+                                    s.id,
+                                    MessageBody.Input(Source.User, [ Part.Image(FileRef file, "image/png") ]),
+                                    now
+                                )
+                                |> ignore
+
+                                for _ in 1..64 do
+                                    store.Append(
+                                        s.id,
+                                        MessageBody.Input(Source.User, [ Part.Text(secret + "-text") ]),
+                                        now
+                                    )
+                                    |> ignore
+
+                                let append read =
+                                    let turn =
+                                        { model = "fixture"
+                                          parts = [ Part.Text secret ]
+                                          native = Some secret
+                                          reasoning = Some secret
+                                          calls = []
+                                          stop = StopReason.Natural
+                                          usage =
+                                            { input = 8000L
+                                              output = 1L
+                                              cacheRead = read
+                                              cacheWrite = 128L } }
+
+                                    store.Append(s.id, MessageBody.Assistant turn, now) |> ignore
+
+                                append 0L
+                                append 6000L
+                                s
+
+                            use host = start data root [ "host" ]
+
+                            do!
+                                Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            do! waitForHost host
+
+                                            for json in [ false; true ] do
+                                                let args =
+                                                    [ "debug"; "request"; "stored" ]
+                                                    @ (if json then [ "--json" ] else [])
+
+                                                let! code, output, error = command data root args
+                                                Expect.equal code 0 error
+
+                                                Expect.isFalse
+                                                    ((output + error).Contains secret)
+                                                    "all secret-bearing sources stay on host"
+
+                                                Expect.isFalse
+                                                    (output.Contains "mcp__private__hold")
+                                                    "external name is redacted"
+
+                                                Expect.stringContains output "[redacted]" "redaction is explicit"
+
+                                                Expect.stringContains
+                                                    output
+                                                    "same-model provider switches"
+                                                    "interpretation boundary"
+
+                                                if json then
+                                                    let preview =
+                                                        HostJson.decode<RequestPreviewSnapshot> (parse output)
+                                                        |> Result.defaultWith failtest
+
+                                                    let head = preview.preview_at_current_head
+
+                                                    Expect.equal
+                                                        head.session
+                                                        (BackendProjection.sessionText current.id)
+                                                        "stored Session"
+
+                                                    Expect.isFalse
+                                                        head.prefix_frozen
+                                                        "read-only CLI never freezes the prefix"
+
+                                                    Expect.hasLength preview.messages 67 "all pages"
+
+                                                    Expect.equal
+                                                        (preview.messages.Head.image_parts,
+                                                         preview.messages.Head.media_bytes)
+                                                        (1, Some 3L)
+                                                        "media length without decoding image bytes"
+
+                                                    Expect.hasLength preview.cache_turns 2 "both turns"
+
+                                                    Expect.equal
+                                                        head.cache_audit.latest_hit_rate
+                                                        (Some 0.75)
+                                                        "latest hit fraction"
+
+                                                    Expect.equal
+                                                        head.cache_audit.estimated_prior_input_shortfall
+                                                        2000L
+                                                        "notable shortfall"
+
+                                                    let mcp =
+                                                        preview.tools |> List.find (fun t -> t.label = "[redacted]")
+
+                                                    let fingerprint =
+                                                        Galatea.App.Common.Utf8.encode (secret + "-description")
+                                                        |> Galatea.App.Common.ContentDigest.compute
+                                                        |> Galatea.App.Common.ContentDigest.toText
+
+                                                    Expect.equal
+                                                        mcp.description.sha256
+                                                        fingerprint
+                                                        "fingerprint of actual offered MCP description"
+
+                                                    Expect.equal
+                                                        (List.map _.label preview.tools)
+                                                        [ "[redacted]"; "read" ]
+                                                        "ordinal order before redaction"
+                                                else
+                                                    Expect.stringContains
+                                                        output
+                                                        "Request preview at current head"
+                                                        "preview scope"
+
+                                                    Expect.stringContains
+                                                        output
+                                                        "latest hit 75%"
+                                                        "human-readable audit"
+                                        })
+                                    (fun () -> stopHost host)
+                        }) ] ]
+
 let tests =
     testList
         "host processes"
-        [ cliTests
+        [ debugRequestTests
+          cliTests
           testList "print admission/unit" [ printAdmissionTests ]
           printProcessTests
           reloadProcessTests

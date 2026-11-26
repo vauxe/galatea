@@ -360,6 +360,7 @@ let private usage (output: TextWriter) =
     output.WriteLine "    --workdir <dir>  Override the working directory or the directory searched by --continue."
     output.WriteLine "    --provider <name>  --model <id>  --effort <level>"
     output.WriteLine "    --permission-mode auto|ask|plan|bypass  --max-budget <tokens>"
+    output.WriteLine "  galatea debug request <session> [--json]  Preview the request at the current head."
     output.WriteLine "  galatea list            List Sessions: selector, state, title, and working directory."
     output.WriteLine "  galatea status [--watch] [--json]  Inspect the running host and its open Sessions."
 
@@ -452,6 +453,13 @@ let private run arguments =
     | args when args[0] = "attach" -> complete (Error "Usage: galatea attach [session]")
     | args when args[0] = "backup" -> complete (Error "Usage: galatea backup <destination>")
     | args when args[0] = "restore" -> complete (Error "Usage: galatea restore <source>")
+    | args when Array.tryHead args = Some "debug" ->
+        match CliArgs.debugRequest args with
+        | Error reason -> complete (Error reason)
+        | Ok(session, json) ->
+            withShutdown (fun cancellation ->
+                withHost false cancellation (DebugRequest.run session json Console.Out cancellation)
+                |> finish)
     | [| "status" |] -> status false false
     | [| "status"; "--watch" |] -> status true false
     | [| "status"; "--json" |] -> status false true

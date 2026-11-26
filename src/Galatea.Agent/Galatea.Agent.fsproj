@@ -13,6 +13,7 @@
     <Compile Include="Classifier.fs" />
     <Compile Include="HostState.fs" />
     <Compile Include="Loop.fs" />
+    <Compile Include="SummaryRetention.fs" />
     <Compile Include="SessionHistory.fs" />
     <Compile Include="Recovery.fs" />
     <Compile Include="HostHistory.fs" />

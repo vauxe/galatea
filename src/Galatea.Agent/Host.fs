@@ -203,10 +203,6 @@ type Host(store: Store, config: HostConfig) as this =
 
         instructionSnapshots[current.id] <- current.settings.directory, snapshot
 
-    let instructions current =
-        lock gate (fun () -> frozenInstructions current)
-        |> Option.defaultWith (fun () -> config.instructions current)
-
     let freezeInstructions current rendered =
         lock gate (fun () ->
             if (frozenInstructions current).IsNone then
@@ -218,17 +214,68 @@ type Host(store: Store, config: HostConfig) as this =
     let contextView id =
         lock gate (fun () -> HostState.contextView id state)
 
-    let instructionLength current = (instructions current).Length
+    let renderPrefix current (tools: ToolSpec list) frozen =
+        frozen
+        |> Option.defaultWith (fun () -> config.instructions current (tools |> List.map _.name |> Set.ofList))
+
+    let captureRequest (current: Session) adapters =
+        let view = HostState.contextView current.id state
+        let frozen = frozenInstructions current
+        let tools = offeredTools adapters current
+
+        let assemble path =
+            let rendered = renderPrefix current tools frozen
+
+            Context.build current.settings rendered tools (Context.applyMicrocompact view.Compaction path)
+
+        view, frozen.IsSome, assemble
+
+    let inspectHead id =
+        lock gate (fun () ->
+            store.PreviewInputs id
+            |> Option.map (fun (current, queued) ->
+                let adapters = catalog.Adapters current
+                current, queued, suspended.ContainsKey id, adapters, captureRequest current adapters))
+        |> Option.bind (fun (current, queued, suspendedTurn, adapters, (view, frozen, assemble)) ->
+            let path, audit = store.PreviewHistory current
+
+            if current.head.IsSome && path.IsEmpty then
+                None
+            else
+                let preview =
+                    Context.preview
+                        current
+                        (assemble path)
+                        path
+                        view
+                        frozen
+                        queued
+                        suspendedTurn
+                        (config.contextWindow current.settings)
+                        (config.reservedOutput current.settings)
+                        audit
+
+                Some(preview, adapters))
+
+    let instructionLength current =
+        let frozen = lock gate (fun () -> frozenInstructions current)
+
+        frozen
+        |> Option.map String.length
+        |> Option.defaultWith (fun () ->
+            (renderPrefix current (offeredTools (catalog.Adapters current) current) None).Length)
 
     let estimateContext preparedInstructionLength (current: Session) path =
         let view = contextView current.id
-        let messages = Context.applyMicrocompact view.Cutoff path
+        let messages = Context.applyMicrocompact view.Compaction path
+        let tools = offeredTools (catalog.Adapters current) current
 
         let length =
             preparedInstructionLength
-            |> Option.defaultWith (fun () -> instructionLength current)
+            |> Option.defaultWith (fun () ->
+                (renderPrefix current tools (lock gate (fun () -> frozenInstructions current))).Length)
 
-        Context.estimateInput view.ReportedInputAnchor length (offeredTools (catalog.Adapters current) current) messages
+        Context.estimateInput view.ReportedInputAnchor length tools messages
 
     let clearContext id =
         match instructionSnapshots.TryGetValue id with
@@ -582,11 +629,28 @@ type Host(store: Store, config: HostConfig) as this =
     /// Charges a Session and, for a child, its root, so the root's spend covers the whole tree.
     let addSpend id usage = store.AddSpend(id, usage)
 
-    let compact (current: Session) prefixRequest (summaryInput: Message list) (cancellation: CancellationToken) =
+    let compact
+        (current: Session)
+        focus
+        prefixRequest
+        (summaryInput: Message list)
+        plan
+        (cancellation: CancellationToken)
+        =
         task {
             let fullPath = store.Path current.id
 
-            match! HostModel.summarize config current prefixRequest summaryInput (addSpend current.id) cancellation with
+            match!
+                HostModel.summarize
+                    config
+                    current
+                    focus
+                    prefixRequest
+                    summaryInput
+                    plan
+                    (addSpend current.id)
+                    cancellation
+            with
             | Ok text ->
                 cancellation.ThrowIfCancellationRequested()
                 let trailing = Loop.trailingInputs fullPath
@@ -606,32 +670,50 @@ type Host(store: Store, config: HostConfig) as this =
                             "\n\nRecently referenced files:\n"
                             + (files |> List.map (fun p -> "- " + p) |> String.concat "\n")
 
-                    text
-                    + recent
-                    + "\n\nUse session_history to search or read earlier messages from before this summary."
+                    text + recent
+
 
                 let parent =
                     match trailing with
                     | first :: _ -> first.parent
                     | [] -> (List.last fullPath).id |> Some
 
-                let appended =
-                    lock gate (fun () ->
-                        if isOpen current.id then
-                            cancellation.ThrowIfCancellationRequested()
-                            let appended = store.AppendSummary(current.id, parent, summary, trailing, now ())
+                let tools = offeredTools (catalog.Adapters current) current
 
-                            if not appended.IsEmpty then
-                                clearContext current.id
+                let capacity =
+                    Context.summaryCapacity
+                        (config.contextWindow current.settings)
+                        (config.reservedOutput current.settings)
+                        (renderPrefix current tools None)
+                        tools
+                        fullPath.Head
+                        trailing
 
-                            appended
-                        else
-                            [])
+                let readPage head =
+                    store.RecentBranch(current.id, head, 256)
 
-                for message in appended do
-                    publish (Event.MessageAppended message)
+                match SummaryRetention.compose config.loadedSkill readPage parent summary capacity cancellation with
+                | Error reason ->
+                    append current.id (MessageBody.Notice("Compaction failed: " + reason)) |> ignore
+                    return false
+                | Ok summary ->
+                    let appended =
+                        lock gate (fun () ->
+                            if isOpen current.id then
+                                cancellation.ThrowIfCancellationRequested()
+                                let appended = store.AppendSummary(current.id, parent, summary, trailing, now ())
 
-                return not appended.IsEmpty
+                                if not appended.IsEmpty then
+                                    clearContext current.id
+
+                                appended
+                            else
+                                [])
+
+                    for message in appended do
+                        publish (Event.MessageAppended message)
+
+                    return not appended.IsEmpty
             | Error error ->
                 append current.id (MessageBody.Notice("Compaction failed: " + error)) |> ignore
 
@@ -968,31 +1050,28 @@ type Host(store: Store, config: HostConfig) as this =
             let path = store.Path current.id
             let after = List.tryLast path |> Option.map _.id
 
-            let offered = offeredTools adapters current
-
             let buildRequest path =
-                let rendered = instructions current
-                freezeInstructions current rendered
-                Context.build current.settings rendered offered path
+                let view, _, assemble = lock gate (fun () -> captureRequest current adapters)
+                let request = assemble path
+                freezeInstructions current request.instructions
+                view, request
 
-            let build cutoff =
-                buildRequest (Context.applyMicrocompact cutoff path)
-
-            let view = contextView current.id
-            let cutoff = view.Cutoff
-            let request = build cutoff
+            let view, request = buildRequest path
             let window = config.contextWindow current.settings
             let reserved = config.reservedOutput current.settings
 
             let! prepared =
                 if Context.needsCompaction window reserved (Context.estimate view.ReportedInputAnchor request) then
                     task {
-                        let candidate = Context.selectMicrocompactCutoff path
+                        let candidate =
+                            Context.selectMicrocompaction config.loadedSkill view.Compaction path
 
                         let candidateRequest =
                             match candidate with
-                            | Some next when candidate <> cutoff -> build (Some next)
-                            | _ -> request
+                            | Some _ ->
+                                { request with
+                                    messages = Context.applyMicrocompact candidate path }
+                            | None -> request
 
                         let fits =
                             let input = Context.estimate None candidateRequest
@@ -1003,25 +1082,26 @@ type Host(store: Store, config: HostConfig) as this =
                                                                   / 100M
 
                         match candidate with
-                        | Some next when candidate <> cutoff && fits ->
+                        | Some next when fits ->
                             let pinned =
                                 lock gate (fun () ->
                                     cancellation.ThrowIfCancellationRequested()
 
                                     if isOpen current.id then
-                                        updateState (HostState.setMicrocompactCutoff current.id next)
+                                        updateState (HostState.setMicrocompaction current.id next)
                                         true
                                     else
                                         false)
 
                             return if pinned then Some(after, candidateRequest) else None
                         | _ ->
-                            let! compacted = compact current None candidateRequest.messages cancellation
+                            let plan = Option.orElse view.Compaction candidate
+                            let! compacted = compact current None None candidateRequest.messages plan cancellation
 
                             return
                                 if compacted then
                                     let path = store.Path current.id
-                                    Some(List.tryLast path |> Option.map _.id, buildRequest path)
+                                    Some(List.tryLast path |> Option.map _.id, snd (buildRequest path))
                                 else
                                     None
                     }
@@ -1037,7 +1117,8 @@ type Host(store: Store, config: HostConfig) as this =
                     task {
                         match! HostModel.stream config current after request cancellation with
                         | Error error when error.kind = ProviderErrorKind.ContextLimit && not error.started ->
-                            let! compacted = compact current None request.messages cancellation
+                            let plan = (contextView current.id).Compaction
+                            let! compacted = compact current None None request.messages plan cancellation
 
                             if compacted then
                                 let path = store.Path current.id
@@ -1047,7 +1128,7 @@ type Host(store: Store, config: HostConfig) as this =
                                         config
                                         current
                                         (List.tryLast path |> Option.map _.id)
-                                        (buildRequest path)
+                                        (snd (buildRequest path))
                                         cancellation
                             else
                                 return Error error
@@ -1223,39 +1304,15 @@ type Host(store: Store, config: HostConfig) as this =
             isolatedInputs.Remove id
         | _ -> false
 
-    let finishStep id (token: CancellationTokenSource) progressed =
+    let publishStepRelease id (token: CancellationTokenSource) settle =
         let published =
             TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
 
         try
             lock gate (fun () ->
                 stepTokens.Remove id |> ignore
-
-                let released = not (suspended.ContainsKey id) && releaseIsolatedInput id
                 stepPublications.Add(id, published)
-
-                let again =
-                    transition (fun current ->
-                        let next, again = HostState.loopEnded id current
-
-                        let again =
-                            again
-                            || (released
-                                && not token.IsCancellationRequested
-                                && store.HasQueued(id, requiringStep = true))
-
-                        if again && not shutdown.IsCancellationRequested && isOpen id then
-                            HostState.wake id next
-                        else
-                            HostState.resetTurnSteps id next, false)
-
-                if again then
-                    scheduleLoop id progressed
-                elif not shutdown.IsCancellationRequested && isOpen id then
-                    store.TryMarkClean(id, Recovery.plan)
-
-                    if progressed && (session id).parent.IsSome then
-                        childFinished id)
+                settle ())
 
             publish (Event.SessionChanged id)
         finally
@@ -1264,6 +1321,33 @@ type Host(store: Store, config: HostConfig) as this =
                 published.SetResult())
 
             token.Dispose()
+
+    let finishStep id (token: CancellationTokenSource) progressed =
+        publishStepRelease id token (fun () ->
+            let released = not (suspended.ContainsKey id) && releaseIsolatedInput id
+
+            let again =
+                transition (fun current ->
+                    let next, again = HostState.loopEnded id current
+
+                    let again =
+                        again
+                        || (released
+                            && not token.IsCancellationRequested
+                            && store.HasQueued(id, requiringStep = true))
+
+                    if again && not shutdown.IsCancellationRequested && isOpen id then
+                        HostState.wake id next
+                    else
+                        HostState.resetTurnSteps id next, false)
+
+            if again then
+                scheduleLoop id progressed
+            elif not shutdown.IsCancellationRequested && isOpen id then
+                store.TryMarkClean(id, Recovery.plan)
+
+                if progressed && (session id).parent.IsSome then
+                    childFinished id)
 
     let runLoop id (token: CancellationTokenSource) previouslyProgressed =
         task {
@@ -1432,35 +1516,11 @@ type Host(store: Store, config: HostConfig) as this =
         estimateContext (Some length) current path
 
     member _.ContextBreakdown(id: SessionId) =
-        lock gate (fun () ->
-            store.ActivePath id
-            |> Option.map (fun (current, path) ->
-                let adapters = catalog.Adapters current
+        inspectHead id
+        |> Option.map (fun (preview, adapters) ->
+            Context.breakdown (fun name -> adapters.TryFind name |> Option.bind ToolAdapter.mcpPrefix) preview)
 
-                current,
-                path,
-                HostState.contextView id state,
-                frozenInstructions current,
-                adapters,
-                offeredTools adapters current))
-        |> Option.map (fun (current, path, view, instructions, adapters, tools) ->
-            let length =
-                instructions
-                |> Option.defaultWith (fun () -> config.instructions current)
-                |> String.length
-
-            let prefix name =
-                adapters.TryFind name |> Option.bind ToolAdapter.mcpPrefix
-
-            Context.breakdown
-                (config.contextWindow current.settings)
-                (config.reservedOutput current.settings)
-                length
-                tools
-                prefix
-                view
-                path
-                current.spent)
+    member _.PreviewRequest(id: SessionId) = inspectHead id |> Option.map fst
 
     member _.IsStepping(id: SessionId) : bool = isStepping id
 
@@ -1796,9 +1856,83 @@ type Host(store: Store, config: HostConfig) as this =
                             deleting.Remove session |> ignore)
         }
 
+    member _.SideQuestion(id: SessionId, question: string, cancellation: CancellationToken) =
+        let run (current: Session) view assemble path (token: CancellationTokenSource) =
+            task {
+                try
+                    try
+                        token.Token.ThrowIfCancellationRequested()
+
+                        return!
+                            HostModel.sideQuestion
+                                config
+                                current
+                                question
+                                view
+                                (assemble path)
+                                (addSpend id)
+                                token.Token
+                    with :? OperationCanceledException when token.IsCancellationRequested ->
+                        return Error "The side question was cancelled or timed out."
+                finally
+                    publishStepRelease id token (fun () ->
+                        let again = transition (HostState.loopEnded id)
+
+                        if again && not shutdown.IsCancellationRequested && isOpen id then
+                            wake id)
+            }
+
+        lock gate (fun () ->
+            let admitted =
+                requireOpen id
+                |> Result.bind (fun current ->
+                    if shutdown.IsCancellationRequested then
+                        Error "The host is stopping."
+                    elif budgetSpent current then
+                        Error "The Session budget is spent."
+                    elif
+                        isStepping id
+                        || suspended.ContainsKey id
+                        || stepPublications.ContainsKey id
+                        || isolatedInputs.ContainsKey id
+                        || store.HasQueued id
+                        || not (store.UnfinishedTasks id).IsEmpty
+                    then
+                        Error "Side questions require an idle Session."
+                    else
+                        let path = store.Path id
+
+                        let pendingInput =
+                            match List.tryLast path with
+                            | Some { body = MessageBody.Input _ } -> true
+                            | _ -> false
+
+                        if pendingInput || not (Loop.completeToolHistory path) then
+                            Error "The Session has unfinished main work."
+                        else
+                            let view, _, assemble = captureRequest current (catalog.Adapters current)
+
+                            let token =
+                                CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, cancellation)
+
+                            token.CancelAfter(TimeSpan.FromSeconds 60.)
+                            transition (HostState.tryBegin id) |> ignore
+                            stepTokens.Add(id, token)
+
+                            let worker =
+                                Task.Run<Result<string, string>>(fun () ->
+                                    run current view.ReportedInputAnchor assemble path token)
+
+                            track id worker
+                            Ok worker)
+
+            match admitted with
+            | Ok worker -> worker
+            | Error reason -> Task.FromResult(Error reason))
+
     /// Summarizes the active path now, as the loop does near the context limit. It occupies the Session
     /// like a step, so Interrupt stops it and input waits for it; a busy Session is refused.
-    member _.Compact(id: SessionId) =
+    member _.Compact(id: SessionId, ?focus: string) =
         lock gate (fun () ->
             match requireOpen id with
             | Error message -> Error message
@@ -1822,14 +1956,20 @@ type Host(store: Store, config: HostConfig) as this =
                                 match store.Path id with
                                 | [] -> ()
                                 | path ->
-                                    let view = contextView id
-                                    let messages = Context.applyMicrocompact view.Cutoff path
-                                    let offered = offeredTools (catalog.Adapters current) current
-                                    let prompt = HostModel.compactionPrompt config current Loop.compactionInstructions
-                                    let rendered = instructions current
+                                    let view, _, assemble =
+                                        lock gate (fun () -> captureRequest current (catalog.Adapters current))
+
+                                    let request = assemble path
+
+                                    let prompt =
+                                        HostModel.compactionPrompt
+                                            config
+                                            current
+                                            (HostModel.withFocus focus Loop.compactionInstructions)
 
                                     let candidate =
-                                        Context.build current.settings rendered offered (messages @ [ prompt ])
+                                        { request with
+                                            messages = request.messages @ [ prompt ] }
 
                                     let window = config.contextWindow current.settings
                                     let reserved = config.reservedOutput current.settings
@@ -1844,10 +1984,17 @@ type Host(store: Store, config: HostConfig) as this =
                                             None
                                         else
                                             token.Token.ThrowIfCancellationRequested()
-                                            freezeInstructions current rendered
+                                            freezeInstructions current request.instructions
                                             Some candidate
 
-                                    let! _ = compact current prefixRequest messages token.Token
+                                    let! _ =
+                                        compact
+                                            current
+                                            focus
+                                            prefixRequest
+                                            request.messages
+                                            view.Compaction
+                                            token.Token
 
                                     ()
                             with

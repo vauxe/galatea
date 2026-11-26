@@ -24,7 +24,7 @@ module CommandAvailability =
         match state.active, action with
         | _, ClientAction.PasteImage -> ClientDrafts.attachmentReason state
         | ActiveSurface.Channel _,
-          (ClientAction.CompactContext | ClientAction.CyclePermissionMode | ClientAction.TogglePlanMode | ClientAction.ForkConversation | ClientAction.ForkBeforePrompt _ | ClientAction.RewindPrompt _ | ClientAction.ConfirmCloseSession | ClientAction.SubmitSessionTitle | ClientAction.SetBinding _ | ClientAction.SetShellMode _ | ClientAction.SetShellSharing _ | ClientAction.OpenModelSettings | ClientAction.BrowseSetting _ | ClientAction.BrowseTools | ClientAction.SearchHistory _ | ClientAction.OpenCall _ | ClientAction.InspectConversationItem _ | ClientAction.ToggleDetails _ | ClientAction.LoadHistory _ | ClientAction.LoadRecordText _ | ClientAction.CopyItem _) ->
+          (ClientAction.AskSideQuestion _ | ClientAction.CompactContext _ | ClientAction.CyclePermissionMode | ClientAction.TogglePlanMode | ClientAction.ForkConversation | ClientAction.ForkBeforePrompt _ | ClientAction.RewindPrompt _ | ClientAction.ConfirmCloseSession | ClientAction.SubmitSessionTitle | ClientAction.SetBinding _ | ClientAction.SetShellMode _ | ClientAction.SetShellSharing _ | ClientAction.OpenModelSettings | ClientAction.BrowseSetting _ | ClientAction.BrowseTools | ClientAction.SearchHistory _ | ClientAction.OpenCall _ | ClientAction.InspectConversationItem _ | ClientAction.ToggleDetails _ | ClientAction.LoadHistory _ | ClientAction.LoadRecordText _ | ClientAction.CopyItem _) ->
             Some "Available in a private Session."
         | ActiveSurface.Channel _, (ClientAction.OpenPanel panel | ClientAction.SwitchPanel panel) when
             privatePanel panel
@@ -50,18 +50,28 @@ module CommandAvailability =
         let view = ClientState.conversation state
 
         let controlsSession =
-            List.contains
-                action
-                [ ClientAction.StopAgent
-                  ClientAction.CompactContext
-                  ClientAction.CyclePermissionMode
-                  ClientAction.TogglePlanMode
-                  ClientAction.OpenPanel PanelKind.Close ]
+            match action with
+            | ClientAction.StopAgent
+            | ClientAction.AskSideQuestion _
+            | ClientAction.CompactContext _
+            | ClientAction.CyclePermissionMode
+            | ClientAction.TogglePlanMode
+            | ClientAction.OpenPanel PanelKind.Close -> true
+            | _ -> false
 
         let needsSession =
             controlsSession || action = ClientAction.OpenPanel PanelKind.Rewind
 
         match action with
+        | ClientAction.AskSideQuestion "" -> Some "Type /btw followed by your question."
+        | ClientAction.AskSideQuestion question when
+            System.Text.Encoding.UTF8.GetByteCount question > ClientLimits.maxQuestionUtf8Bytes
+            ->
+            Some $"The side question exceeds %d{ClientLimits.maxQuestionUtf8Bytes} UTF-8 bytes."
+        | ClientAction.CompactContext(Some focus) when
+            System.Text.Encoding.UTF8.GetByteCount focus > ClientLimits.maxFocusUtf8Bytes
+            ->
+            Some $"The compaction focus exceeds %d{ClientLimits.maxFocusUtf8Bytes} UTF-8 bytes."
         | ClientAction.OpenExternalEditor -> ClientState.externalEditorReason state
         | ClientAction.Quit
         | ClientAction.PasteImage

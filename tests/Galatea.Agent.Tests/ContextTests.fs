@@ -1,6 +1,7 @@
 module Galatea.Agent.ContextTests
 
 open System
+open System.Threading
 open Expecto
 open FsCheck
 open FsCheck.FSharp
@@ -58,6 +59,14 @@ let private filters: SessionHistory.MessageFilters =
       since = None
       until = None }
 
+let private auditEntries (messages: Message list) =
+    messages
+    |> List.choose (fun message ->
+        match message.body with
+        | MessageBody.Summary _ -> Some CacheAuditEntry.Summary
+        | MessageBody.Assistant turn -> Some(CacheAuditEntry.Assistant(message.id, turn.model, turn.usage))
+        | _ -> None)
+
 let private readOptions: SessionHistory.ReadOptions =
     { target = session
       selection = SessionHistory.ReadSelection.Filtered filters
@@ -95,6 +104,81 @@ let tests =
                     Expect.equal (ids (Context.path messages (Some(MessageId "c")))) [ "a"; "b"; "c" ] "active branch"
                     Expect.equal (ids (Context.path messages (Some(MessageId "x")))) [ "a"; "x" ] "other branch"
                     Expect.isEmpty (Context.path messages None) "empty Session"
+
+                testCase "cache audit compares adjacent reported inputs within summary and model boundaries"
+                <| fun () ->
+                    let recorded id model input read write =
+                        let usage =
+                            { input = input
+                              output = 10L
+                              cacheRead = read
+                              cacheWrite = write }
+
+                        let turn =
+                            { model = model
+                              usage = usage
+                              parts = []
+                              calls = []
+                              native = None
+                              reasoning = None
+                              stop = StopReason.Natural }
+
+                        message id None (MessageBody.Assistant turn)
+
+                    let branch =
+                        [ recorded "a" "anthropic" 9000L 0L 8000L
+                          message "u" None (user "continue")
+                          recorded "b" "anthropic" 10000L 7976L 950L
+                          recorded "c" "anthropic" 8000L 6000L 0L
+                          message "s" None (MessageBody.Summary "boundary")
+                          recorded "d" "anthropic" 3000L 0L 0L
+                          recorded "e" "responses" 5000L 3000L 0L
+                          recorded "f" "responses" 6000L 5120L 0L
+                          recorded "g" "chat" 4000L 0L 0L
+                          recorded "h" "chat" 0L 0L 0L
+                          recorded "i" "chat" 6000L 0L 0L
+                          recorded "j" "chat" 8000L 4000L 0L ]
+
+                    let summary, turns = Context.cacheAudit (auditEntries branch)
+
+                    Expect.equal
+                        (List.map _.comparison turns)
+                        [ CacheComparison.FirstTurn
+                          CacheComparison.Comparable 1024L
+                          CacheComparison.Comparable 2000L
+                          CacheComparison.Summary
+                          CacheComparison.ModelChanged
+                          CacheComparison.Comparable 0L
+                          CacheComparison.ModelChanged
+                          CacheComparison.MissingInput
+                          CacheComparison.MissingInput
+                          CacheComparison.Comparable 2000L ]
+                        "gap retains breakpoint noise and resets on either side of missing usage"
+
+                    Expect.equal summary.recordedTurns 10 "all persisted assistants"
+                    Expect.equal summary.comparablePairs 4 "only adjacent comparable pairs"
+                    Expect.equal summary.latestHitRate (Some 0.5) "current input denominator"
+                    Expect.equal turns[7].hitRate None "missing input has no hit rate"
+
+                    Expect.equal
+                        summary.totalUsage
+                        { input = 59000L
+                          cacheRead = 26096L
+                          cacheWrite = 8950L
+                          output = 100L }
+                        "raw normalized provider usage"
+
+                    Expect.equal summary.overallHitRate (Some(26096. / 59000.)) "weighted by input"
+
+                    Expect.equal
+                        (summary.notableShortfalls, summary.estimatedShortfall)
+                        (2, 4000L)
+                        "ignore gaps up to one breakpoint"
+
+                    let empty, rows = Context.cacheAudit []
+                    Expect.isEmpty rows "cold branch"
+                    Expect.isNone empty.latestHitRate "no latest usage"
+                    Expect.isNone empty.overallHitRate "no overall usage"
 
                 testCase "path starts at the latest summary"
                 <| fun () ->
@@ -193,8 +277,18 @@ let tests =
                           cacheRead = 1_250L
                           cacheWrite = 500L }
 
-                    let report view =
-                        Context.breakdown 12_000L 2_000L 400 tools prefix view path spend
+                    let report (view: ContextView) =
+                        let current = { historySession with spent = spend }
+
+                        let request =
+                            Context.build
+                                settings
+                                (String('i', 400))
+                                tools
+                                (Context.applyMicrocompact view.Compaction path)
+
+                        Context.preview current request path view true [] false 12_000L 2_000L (auditEntries path)
+                        |> Context.breakdown prefix
 
                     let anchor = Some(MessageId "turn")
                     let full = report (ContextView.Full anchor)
@@ -223,13 +317,17 @@ let tests =
                     let sizes = full.topConsumers |> List.map _.estimatedTokens
                     Expect.equal sizes (List.sortDescending sizes) "descending cost"
 
-                    let cutoff = Some(MessageId "old")
-                    let compacted = report (ContextView.Microcompacted(MessageId "old"))
+                    let plan =
+                        { cutoff = MessageId "old"
+                          cleared = Set.singleton (MessageId "old") }
+
+                    let compacted = report (ContextView.Microcompacted plan)
                     Expect.isFalse compacted.anchoredToReported "old reported input includes replaced bytes"
 
                     Expect.equal
                         compacted.estimatedInput
-                        (Context.applyMicrocompact cutoff path |> Context.estimateInput None 400 tools)
+                        (Context.applyMicrocompact (Some plan) path
+                         |> Context.estimateInput None 400 tools)
                         "estimates the active tombstone"
 
                     Expect.equal compacted.microcompactedResults 1 "one result replaced"
@@ -241,6 +339,58 @@ let tests =
                         "no replaced image"
 
                     Expect.isTrue (compacted.toolResultsTokens < full.toolResultsTokens) "tombstone saves context"
+
+                testCase "summary capacity includes the new prefix, tools, trailing input and reserved output"
+                <| fun () ->
+                    let user = message "u" (Some "older") (user "short question")
+                    let full = [ user; message "a" (Some "u") (assistant 0L (String('A', 20_000))) ]
+
+                    let pending =
+                        [ message "p" (Some "a") (MessageBody.Input(Source.User, [ Part.Text(String('p', 600)) ])) ]
+
+                    let tools =
+                        [ { name = "tool"
+                            description = String('t', 300)
+                            schema = "{}" } ]
+
+                    let instructions = String('i', 500)
+                    let window, reserve = 720L, 180L
+
+                    let capacity =
+                        Context.summaryCapacity window reserve instructions tools user pending
+
+                    let text =
+                        SummaryRetention.compose
+                            (fun _ -> None)
+                            (fun head -> if head = (List.last full).id then List.rev full else [])
+                            (Some (List.last full).id)
+                            "summary"
+                            capacity
+                            CancellationToken.None
+                        |> Result.defaultWith failtest
+
+                    Expect.stringContains text "User: short question" "small passage survives"
+                    Expect.stringContains text "Assistant: [Passage omitted." "oversize passage has a lookup hint"
+
+                    let resulting value =
+                        Context.build
+                            settings
+                            instructions
+                            tools
+                            ({ user with
+                                body = MessageBody.Summary value }
+                             :: pending)
+
+                    Expect.isFalse
+                        (Context.needsCompaction window reserve (Context.estimate None (resulting text)))
+                        "persisted summary fits"
+
+                    Expect.isTrue
+                        (Context.needsCompaction
+                            window
+                            reserve
+                            (Context.estimate None (resulting (String('x', int capacity + 1)))))
+                        "one more character crosses the exact budget"
 
                 testCase "compaction triggers when input and reserved output reach the window"
                 <| fun () ->
@@ -263,7 +413,7 @@ let tests =
                                         (if i = 0 then None else Some(string (i - 1)))
                                         (result id (String('x', size))))
 
-                            let selected = Context.selectMicrocompactCutoff path
+                            let selected = Context.selectMicrocompaction (fun _ -> None) None path
 
                             let expectedIndex =
                                 oversized
@@ -285,11 +435,11 @@ let tests =
                                     oversized
                                     path
 
-                            selected = (expectedIndex |> Option.map (string >> MessageId))
+                            (selected |> Option.map _.cutoff) = (expectedIndex |> Option.map (string >> MessageId))
                             && Context.applyMicrocompact selected path = expected
                     )
 
-                testCase "missing cutoff and started calls leave their original messages intact"
+                testCase "no plan and started calls leave their original messages intact"
                 <| fun () ->
                     let started =
                         MessageBody.Result("pending", TaskReply.Started(TaskId "t", FileRef "output"))
@@ -298,11 +448,17 @@ let tests =
                         [ message "a" None started
                           message "b" (Some "a") (result "other" (String('x', 1_001))) ]
 
-                    Expect.equal (Context.applyMicrocompact (Some(MessageId "missing")) path) path "unknown cutoff"
-                    Expect.equal (Context.applyMicrocompact None path) path "no cutoff"
+                    Expect.equal (Context.applyMicrocompact None path) path "no plan"
+
+                    let expanded =
+                        path
+                        @ List.replicate Context.microcompactKeepRecent (message "c" (Some "b") (user "recent"))
+
+                    let plan = Context.selectMicrocompaction (fun _ -> None) None expanded
+                    Expect.isSome plan "the oversized result can be cleared"
 
                     Expect.equal
-                        (Context.applyMicrocompact (Some(MessageId "b")) path |> List.head)
+                        (Context.applyMicrocompact plan expanded |> List.head)
                         (List.head path)
                         "started result keeps the task handle"
 
