@@ -1415,6 +1415,7 @@ let private pendingImagesTest =
                                 Expect.equal message.text "" "empty text is valid with an image"
                                 Expect.equal message.attachments [ path 2 ] "protocol carries the staged image path"
                                 Expect.isTrue (File.Exists(path 2)) "still present while admission waits"
+                                do! presentation.WaitForAbsent("Image: clip-2.png", token)
 
                                 do!
                                     peer.Notify(
@@ -2142,6 +2143,8 @@ let tests =
                                                     ),
                                                     cancellation.Token
                                                 )
+
+                                            do! presentation.WaitFor("PID", cancellation.Token)
 
                                             Expect.isFalse
                                                 (presentation.ScreenContains "Launch mode")

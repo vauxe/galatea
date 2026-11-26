@@ -19,6 +19,22 @@ Test projects live under `tests/` and are discovered from `galatea.slnx`. Every 
 - **Property tests**: Use bounded FsCheck properties via Expecto for core invariants, preserving shrinking and replay diagnostics. Keep concrete interruption and recovery scenarios as example tests.
 - **Fixtures and prerequisites**: Use `tests/GitFixture.fs` to isolate Git environment and config without mutating the parent process. Shared virtual terminals live in `tests/TerminalSupport`. Linux shell integration tests require `bubblewrap` with PID and network namespace support. App integration tests use `curl`, Python 3, live Unix listeners, and loopback binding to exercise shell isolation.
 
+### Reproduce CI checks locally
+
+From the repository root, run the CI lint, unit, integration, and end-to-end checks with locked restore.
+
+```sh
+CI=true dotnet run --project tools/Build -- --target check
+```
+
+After the build, run the terminal lifecycle tests with one thread-pool worker to expose async ordering races.
+
+```sh
+DOTNET_PROCESSOR_COUNT=1 DOTNET_ThreadPool_ForceMinWorkerThreads=1 DOTNET_ThreadPool_ForceMaxWorkerThreads=1 timeout 30s dotnet tests/Galatea.Terminal.Tests/bin/Debug/net10.0/Galatea.Terminal.Tests.dll --filter 'Galatea.Terminal.ui app.integration.lifecycle'
+```
+
+Set `DOTNET_PROCESSOR_COUNT=1` or `DOTNET_PROCESSOR_COUNT=2` when running integration suites locally to help catch timing races before pushing to CI.
+
 ## Client acceptance
 
 Client acceptance covers automated component/PTY regressions and human checks in real terminal windows. Use [Client protocol](client.md), [TUI architecture](tui-architecture.md), and [Terminal client](terminal-client.md) as the owning contracts.

@@ -289,11 +289,12 @@ let tests =
                     withClient (fun presentation reader writer _ _ cancellation ->
                         task {
                             let session =
-                                match sessionNotice "keys" "main" None SessionRunState.Idle 0 with
+                                match sessionNotice "keys" "main" (Some "Key bindings") SessionRunState.Idle 0 with
                                 | Notification.Session snapshot -> snapshot
                                 | _ -> failtest "Expected Session fixture."
 
                             do! send writer (Notification.Session session) cancellation
+                            do! presentation.WaitFor("Key bindings", cancellation)
                             presentation.Push("\u001b[Z")
 
                             let! request = nextUserRequest reader writer cancellation
@@ -322,7 +323,8 @@ let tests =
                             let! model = read reader cancellation
 
                             match model with
-                            | SettingsRequest(id, _) -> do! respond writer "settings" id settings cancellation
+                            | Request.Settings(id, SettingsRequest.Get None) ->
+                                do! respond writer "settings" id settings cancellation
                             | other -> failtestf "Expected model picker settings, got %A" other
 
                             do! presentation.WaitFor("Select model", cancellation) |> waitUnit
@@ -1509,6 +1511,7 @@ let tests =
                                 do! send writer (Notification.Settings(id, SettingsFixtures.defaults)) cancellation
                             | other -> failtestf "Expected Config query, got %A" other
 
+                            do! presentation.WaitFor("https://api.openai.com/v1", cancellation)
                             do! presentation.WaitForFocusedMetric("settings:entry:settings-filter", cancellation)
                             presentation.Push "MCP mounts"
                             do! presentation.TabToMetric("settings:list:settings-fields", cancellation)
@@ -1552,6 +1555,7 @@ let tests =
                                 do! send writer (Notification.Settings(id, settings)) cancellation
                             | other -> failtestf "Expected Config query, got %A" other
 
+                            do! presentation.WaitFor("https://api.openai.com/v1", cancellation)
                             do! presentation.WaitForFocusedMetric("settings:entry:settings-filter", cancellation)
                             presentation.Push "Hooks · stop"
                             do! presentation.TabToMetric("settings:list:settings-fields", cancellation)
@@ -1796,7 +1800,7 @@ let tests =
                 <| fun () ->
                     task {
                         do!
-                            withClient (fun presentation _ writer _ _ cancellation ->
+                            withClient (fun presentation reader writer _ _ cancellation ->
                                 task {
                                     let rootSession =
                                         { session = "sess-root"
@@ -1934,15 +1938,25 @@ let tests =
                                          || presentation.ScreenContains "Discard default edits")
                                         "Config omits redundant Save defaults and Discard default edits buttons"
 
-                                    // Down + Right on Session · Reasoning effort directly sends ControlRequest.Bind and displays ✓ header feedback on confirmation!
-                                    presentation.Push("\u001b[B\u001b[C")
+                                    presentation.Push("\u001b[B")
 
                                     do!
                                         presentation.WaitFor(
                                             "How much the model thinks before replying.",
                                             cancellation
                                         )
-                                        |> waitUnit
+
+                                    presentation.Push("\u001b[C")
+
+                                    let! requested = nextUserRequest reader writer cancellation
+
+                                    match requested with
+                                    | Request.Control(_, ControlRequest.Bind("sess-root", change)) ->
+                                        Expect.equal
+                                            change.reasoning_effort
+                                            (Some None)
+                                            "Right clears reasoning effort"
+                                    | other -> failtestf "Expected reasoning effort binding, got %A" other
 
                                     do!
                                         send
