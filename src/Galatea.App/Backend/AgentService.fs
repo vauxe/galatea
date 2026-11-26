@@ -208,7 +208,6 @@ type internal AgentService
             publish = fun event -> this.OnEvent event }
 
     let agent = new Host(store, hostConfig)
-    let mutable disposed = false
 
     let context: ProjectionContext =
         { instance = transport.Instance
@@ -334,6 +333,26 @@ type internal AgentService
             |> Option.iter (fun observed ->
                 Presentation.session publicationContext observed presentation
                 |> publishPresentation))
+
+    let close =
+        // Host and router disposal join background work that can need the shared pool.
+        lazy
+            Task.Factory.StartNew(
+                Action(fun () ->
+                    try
+                        settingsChanges.Close().GetAwaiter().GetResult()
+                        router.Stop()
+                        (agent :> IDisposable).Dispose()
+                    finally
+                        try
+                            (router :> IDisposable).Dispose()
+                        finally
+                            (channels :> IDisposable).Dispose()
+                            sessionChanges.Dispose()),
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            )
 
     member private _.OnEvent event =
         lock gate (fun () ->
@@ -749,17 +768,7 @@ type internal AgentService
         | None -> store.Session(Selectors.session text) |> ofOption "Session is unavailable."
 
     interface IDisposable with
-        member _.Dispose() =
-            if not disposed then
-                disposed <- true
+        member _.Dispose() = close.Value.GetAwaiter().GetResult()
 
-                try
-                    settingsChanges.Close().GetAwaiter().GetResult()
-                    router.Stop()
-                    (agent :> IDisposable).Dispose()
-                finally
-                    try
-                        (router :> IDisposable).Dispose()
-                    finally
-                        (channels :> IDisposable).Dispose()
-                        sessionChanges.Dispose()
+    interface IAsyncDisposable with
+        member _.DisposeAsync() = ValueTask(close.Value)

@@ -2,6 +2,7 @@ namespace Galatea.Terminal
 
 open System
 open System.Buffers
+open System.Collections.Concurrent
 open System.IO
 open System.Runtime.InteropServices
 open System.Text
@@ -55,6 +56,46 @@ module internal Libc =
     [<DllImport("libc", SetLastError = true)>]
     extern int isatty(int descriptor)
 
+type private TerminalReader(read: CancellationToken -> CancellationToken -> byte array) =
+    let stop = new CancellationTokenSource()
+
+    let requests =
+        new BlockingCollection<CancellationToken * TaskCompletionSource<byte array>>(1)
+
+    let thread =
+        Thread(
+            ThreadStart(fun () ->
+                for cancellation, reply in requests.GetConsumingEnumerable() do
+                    try
+                        reply.SetResult(read stop.Token cancellation)
+                    with
+                    | :? OperationCanceledException as error -> reply.SetCanceled error.CancellationToken
+                    // boundary: Report a native read failure to the UI loop that owns the device.
+                    | error -> reply.SetException error)
+        )
+
+    do
+        thread.IsBackground <- true
+        thread.Name <- "terminal-input"
+        thread.Start()
+
+    member _.Read cancellation =
+        let reply =
+            TaskCompletionSource<byte array>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        if not (requests.TryAdd((cancellation, reply))) then
+            invalidOp "Terminal input already has a read queued."
+
+        reply.Task
+
+    interface IDisposable with
+        member _.Dispose() =
+            stop.Cancel()
+            requests.CompleteAdding()
+            thread.Join()
+            requests.Dispose()
+            stop.Dispose()
+
 /// A Unix terminal on standard input and output. It uses the terminal
 /// directly rather than System.Console, whose input handling changes terminal
 /// modes on its own.
@@ -67,6 +108,7 @@ type UnixTerminalDevice() =
     let mutable raw = false
     let gate = obj ()
     let mutable registration: PosixSignalRegistration option = None
+    let mutable reader: TerminalReader option = None
     let buffer = Array.zeroCreate<byte> 8192
 
     let sizeRequest = if OperatingSystem.IsMacOS() then 0x40087468un else 0x5413un
@@ -76,6 +118,38 @@ type UnixTerminalDevice() =
             if raw then
                 Libc.tcsetattr (input, 0, original) |> ignore
                 raw <- false)
+
+    let read (stop: CancellationToken) (cancellation: CancellationToken) =
+        let descriptors = [| PollDescriptor(Descriptor = input, Events = 1s) |]
+        let mutable result = None
+
+        // Poll briefly so cancellation, such as a terminal handoff, stops reading.
+        while result.IsNone do
+            stop.ThrowIfCancellationRequested()
+            cancellation.ThrowIfCancellationRequested()
+            descriptors[0].Returned <- 0s
+
+            let ready = Libc.poll (descriptors, 1un, 50)
+
+            if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
+                raise (IOException "Cannot wait for terminal input.")
+            elif ready > 0 then
+                let count = Libc.read (input, buffer, unativeint buffer.Length)
+
+                if count > 0n then
+                    result <- Some(Array.sub buffer 0 (int count))
+                elif count = 0n then
+                    result <- Some [||]
+                elif
+                    match Marshal.GetLastPInvokeError() with
+                    | 4 -> false
+                    | 11 when OperatingSystem.IsLinux() -> false
+                    | 35 when OperatingSystem.IsMacOS() -> false
+                    | _ -> true
+                then
+                    raise (IOException "Cannot read from the terminal.")
+
+        result.Value
 
     do AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> restore ())
 
@@ -132,12 +206,16 @@ type UnixTerminalDevice() =
 
                 if registration.IsNone then
                     registration <-
-                        Some(PosixSignalRegistration.Create(PosixSignal.SIGWINCH, fun _ -> resized.Trigger())))
+                        Some(PosixSignalRegistration.Create(PosixSignal.SIGWINCH, fun _ -> resized.Trigger()))
+
+                if reader.IsNone then
+                    reader <- Some(new TerminalReader(read)))
 
         member _.Stop() =
-            restore ()
-
             lock gate (fun () ->
+                reader |> Option.iter (fun active -> (active :> IDisposable).Dispose())
+                reader <- None
+                restore ()
                 registration |> Option.iter _.Dispose()
                 registration <- None
 
@@ -146,39 +224,10 @@ type UnixTerminalDevice() =
                     writer <- -1)
 
         member _.Read(cancellation) =
-            Task.Run<byte array>(
-                (fun () ->
-                    let descriptors = [| PollDescriptor(Descriptor = input, Events = 1s) |]
-                    let mutable result: byte array option = None
-
-                    // Poll briefly so cancellation, such as a terminal handoff, stops reading.
-                    while result.IsNone do
-                        cancellation.ThrowIfCancellationRequested()
-                        descriptors[0].Returned <- 0s
-
-                        let ready = Libc.poll (descriptors, 1un, 50)
-
-                        if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
-                            raise (IOException "Cannot wait for terminal input.")
-                        elif ready > 0 then
-                            let count = Libc.read (input, buffer, unativeint buffer.Length)
-
-                            if count > 0n then
-                                result <- Some(Array.sub buffer 0 (int count))
-                            elif count = 0n then
-                                result <- Some [||]
-                            elif
-                                match Marshal.GetLastPInvokeError() with
-                                | 4 -> false
-                                | 11 when OperatingSystem.IsLinux() -> false
-                                | 35 when OperatingSystem.IsMacOS() -> false
-                                | _ -> true
-                            then
-                                raise (IOException "Cannot read from the terminal.")
-
-                    result.Value),
-                cancellation
-            )
+            lock gate (fun () ->
+                match reader with
+                | Some active -> active.Read cancellation
+                | None -> invalidOp "Terminal input is not started.")
 
         member _.Write(text: string, cancellation) =
             if writer < 0 then

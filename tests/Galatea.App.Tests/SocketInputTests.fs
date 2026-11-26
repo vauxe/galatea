@@ -145,13 +145,12 @@ let tests =
 
                       Expect.isTrue refused "overflow receives a problem before closure"
                   }))
-          testCaseTask "a Rename during connect follows the initial snapshot exactly once" (fun () ->
+          testCaseTask "a Session rename during connect follows the initial snapshot exactly once" (fun () ->
               withDirectory "socket-snapshot-" (fun directory ->
                   task {
                       use _claim = BackendDiscovery.claimSupervisor directory |> ok
                       use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                       use transport = SocketInput.create directory 1 ignore
-                      use release = new ManualResetEventSlim(false)
                       use store = Store.Open(Config.storeDirectory directory)
                       let configuration = ClientSettings.State(directory, Config.parse "{}" |> ok)
 
@@ -184,20 +183,50 @@ let tests =
                       use service =
                           new AgentService(directory, configuration, store, transport, services, ignore)
 
-                      let scanning =
-                          TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                      let handler =
-                          handlers transport.Instance (ClientHandlers.respond (AgentRequests.handle service))
+                      let renaming =
+                          TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously)
 
                       let server =
                           transport.Run(
-                              { handler with
+                              { handlers transport.Instance (ClientHandlers.respond (AgentRequests.handle service)) with
                                   snapshots =
                                       fun () ->
-                                          scanning.SetResult(Monitor.IsEntered transport.PublicationGate)
-                                          release.Wait stop.Token
-                                          AgentRequests.snapshots service transport.Mode () },
+                                          try
+                                              Expect.isTrue
+                                                  (Monitor.IsEntered transport.PublicationGate)
+                                                  "snapshot acquisition shares the publication lock"
+
+                                              // Rename can commit while the snapshot holds its publication. Run it
+                                              // on a dedicated thread so the blocked snapshot needs no pool work.
+                                              let rename =
+                                                  Task.Factory.StartNew(
+                                                      Action(fun () ->
+                                                          store.UpdateSession(
+                                                              session.id,
+                                                              fun s -> { s with title = Some "after" }
+                                                          )
+                                                          |> ignore
+
+                                                          service.PublishSession session.id),
+                                                      stop.Token,
+                                                      TaskCreationOptions.LongRunning,
+                                                      TaskScheduler.Default
+                                                  )
+
+                                              Expect.isTrue
+                                                  (SpinWait.SpinUntil(
+                                                      (fun () ->
+                                                          store.Session session.id |> Option.bind _.title = Some
+                                                              "after"),
+                                                      TimeSpan.FromSeconds 5.
+                                                  ))
+                                                  "Rename commits while connect holds the publication lock"
+
+                                              renaming.SetResult rename
+                                              AgentRequests.snapshots service transport.Mode ()
+                                          with error ->
+                                              renaming.TrySetException error |> ignore
+                                              reraise () },
                               stop.Token
                           )
 
@@ -208,26 +237,8 @@ let tests =
                                       use! stream = connectSocket (sharedSocketPath directory) stop.Token
                                       let reader = BoundedLineReader(stream, ClientLimits.maxObjectUtf8Bytes)
 
-                                      let! atomic = scanning.Task.WaitAsync stop.Token
-                                      Expect.isTrue atomic "snapshot acquisition shares the publication lock"
-
-                                      let renaming =
-                                          handler.request
-                                              (Request.Rename("rename", { session_id = id; title = "after" }))
-                                              stop.Token
-
-                                      try
-                                          do!
-                                              eventually
-                                                  5.
-                                                  "Rename commits while connect holds the publication lock"
-                                                  (fun () ->
-                                                      store.Session session.id |> Option.bind _.title = Some "after")
-                                      finally
-                                          release.Set()
-
-                                      let! renamed = renaming.WaitAsync stop.Token
-                                      Expect.equal renamed (Notification.Renamed("rename", id)) "Rename completed"
+                                      let! request = renaming.Task.WaitAsync stop.Token
+                                      do! request.WaitAsync stop.Token
 
                                       let read () =
                                           task {
@@ -275,7 +286,6 @@ let tests =
                                   })
                               (fun () ->
                                   task {
-                                      release.Set()
                                       stop.Cancel()
                                       let! result = server
                                       Expect.isOk result "the server shuts down"
@@ -476,6 +486,38 @@ let tests =
                       Expect.isSome saved "the Session persists"
                       Expect.isFalse saved.Value.closed "quit leaves the Session available"
                   }))
+          testCaseTask
+              "a shared client immediately reconnects at capacity while another client stays connected"
+              (fun () ->
+                  withBackend 2 (fun _ directory path _ _ ->
+                      task {
+                          use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                          use! writer = connectSocket path deadline.Token
+                          let writerReader = BoundedLineReader(writer, ClientLimits.maxObjectUtf8Bytes)
+                          let! _ = receive writerReader deadline.Token
+                          let! attached = SocketClientConnection.AttachRunning(directory, deadline.Token)
+                          let mutable connection = attached |> ok
+
+                          do!
+                              withAsyncCleanup
+                                  (fun () ->
+                                      task {
+                                          for _ in 1..10 do
+                                              do! connection.Close()
+                                              let! reconnected = connection.Reconnect deadline.Token
+                                              connection <- reconnected |> ok
+
+                                          let! reply =
+                                              post
+                                                  writer
+                                                  writerReader
+                                                  "still-live"
+                                                  """{"kind":"sessions","id":"still-live"}"""
+
+                                          Expect.equal (kind reply) "sessions" "the original writer stays connected"
+                                      })
+                                  (fun () -> task { do! connection.Close() })
+                      }))
           testCaseTask "shared client repairs another windows messages after a multi-page disconnect gap"
           <| fun () ->
               task {

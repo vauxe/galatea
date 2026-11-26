@@ -565,6 +565,41 @@ let tests =
                         Expect.equal device.Stops 1 "cancelled startup restores the device"
                     }
 
+                testCaseTask "lifecycle joins pending cancellation callbacks when stopping during suspension"
+                <| fun () ->
+                    task {
+                        let inner = TestTerminalDevice(24, 3)
+                        let device = LifecycleDevice(inner, ignore, ignore)
+                        let app = UiApp(device, fun () -> Ui.text "READY")
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let running = app.RunAsync cancellation.Token
+                        let mutable callbackRan = false
+                        let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
+
+                        do!
+                            Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! waitScreen inner "READY"
+
+                                        app.Post(fun () ->
+                                            app.Suspend(fun token ->
+                                                registration <- token.Register(fun () -> callbackRan <- true)
+                                                app.Stop()
+                                                Task.FromResult ignore))
+
+                                        do! awaitRun running
+                                        Expect.isTrue callbackRan "run completion waits for the cancellation callback"
+                                        Expect.equal device.Stops 1 "suspension restores the terminal once"
+                                    })
+                                (fun () ->
+                                    task {
+                                        app.Stop()
+                                        do! awaitRun running
+                                        registration.Dispose()
+                                    })
+                    }
+
                 testCaseTask "updates publish before drawing and completion follows output"
                 <| fun () ->
                     task {

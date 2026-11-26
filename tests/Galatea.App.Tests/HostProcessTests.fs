@@ -154,30 +154,46 @@ let private withDirectory action =
 let private commandWithInput data work arguments (input: string) =
     task {
         use child = start data work arguments
-        let output = child.StandardOutput.ReadToEndAsync()
-        let errors = child.StandardError.ReadToEndAsync()
-        do! child.StandardInput.WriteAsync input
-        child.StandardInput.Close()
+        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+        let token = deadline.Token
 
         return!
-            (Galatea.TestSupport.withAsyncCleanup
+            Galatea.TestSupport.withAsyncCleanup
                 (fun () ->
                     task {
-                        let! awaited4 = Galatea.TestSupport.TestWait.ForExit(child, 10000)
-                        Expect.isTrue (awaited4) "command exits promptly"
-                        let! awaited15 = output
-                        let! awaited16 = errors
-                        return child.ExitCode, awaited15, awaited16
+                        let output = child.StandardOutput.ReadToEndAsync token
+                        let errors = child.StandardError.ReadToEndAsync token
+
+                        try
+                            do! child.StandardInput.WriteAsync(input.AsMemory(), token)
+                            child.StandardInput.Close()
+                            do! child.WaitForExitAsync token
+                            let! stdout = output
+                            let! stderr = errors
+                            return child.ExitCode, stdout, stderr
+                        with :? OperationCanceledException when token.IsCancellationRequested ->
+                            return failtestf "Timed out running galatea %s" (String.concat " " arguments)
                     })
                 (fun () ->
                     task {
                         if not child.HasExited then
                             child.Kill(true)
                             return! Galatea.TestSupport.TestWait.Exit(child)
-                    }))
+                    })
     }
 
 let private command data work arguments = commandWithInput data work arguments ""
+
+let private stopBackgroundHostOnExit data root =
+    { new IAsyncDisposable with
+        member _.DisposeAsync() =
+            ValueTask(
+                task {
+                    if Fixtures.hasSharedHost data then
+                        let! code, _, errors = command data root [ "stop" ]
+                        Expect.equal code 0 errors
+                }
+            ) }
 
 let private stopHost (child: Process) =
     task {
@@ -2084,8 +2100,25 @@ let tests =
                                                                 Fixtures.hasSharedHost data || host.HasExited)
 
                                                         use client = new Client(data, work)
-                                                        let! _ = client.Message "launch" "main" "run-shell"
-                                                        do! waitUntil "shell starts" (fun () -> File.Exists marker)
+                                                        let! receipt = client.Message "launch" "main" "run-shell"
+
+                                                        try
+                                                            do!
+                                                                waitUntil "shell starts" (fun () ->
+                                                                    File.Exists marker)
+                                                        with :? AssertException as failure ->
+                                                            use store = agentStore data
+                                                            let session = SessionId(nonNull (text "session" receipt))
+                                                            let tasks = store.Tasks session |> List.map _.state
+                                                            let transcript = store.Path session |> List.map _.body
+
+                                                            failtestf
+                                                                "%s (%s, %d provider requests). Tasks: %A. Transcript: %A"
+                                                                failure.Message
+                                                                ending
+                                                                provider.RequestCount
+                                                                tasks
+                                                                transcript
 
                                                         Expect.isTrue
                                                             (File.Exists marker)
@@ -2253,25 +2286,21 @@ let tests =
                                 task {
                                     let data = Path.Combine(root, "data")
 
-                                    try
-                                        let! code, output, errors = command data root [ "list" ]
-                                        Expect.equal code 0 errors
-                                        Expect.equal output "" "a new application directory has no Sessions"
-                                        Expect.isTrue (Fixtures.hasSharedHost data) "the background host keeps running"
+                                    use _host = stopBackgroundHostOnExit data root
 
-                                        let! code, output, errors = command data root [ "list" ]
-                                        Expect.equal code 0 errors
-                                        Expect.equal output "" "a second command attaches to the same host"
+                                    let! code, output, errors = command data root [ "list" ]
+                                    Expect.equal code 0 errors
+                                    Expect.equal output "" "a new application directory has no Sessions"
+                                    Expect.isTrue (Fixtures.hasSharedHost data) "the background host keeps running"
 
-                                        let! code, _, errors = command data root [ "stop" ]
-                                        Expect.equal code 0 errors
+                                    let! code, output, errors = command data root [ "list" ]
+                                    Expect.equal code 0 errors
+                                    Expect.equal output "" "a second command attaches to the same host"
 
-                                        do!
-                                            waitUntil "background host stops" (fun () ->
-                                                not (Fixtures.hasSharedHost data))
-                                    finally
-                                        if Fixtures.hasSharedHost data then
-                                            command data root [ "stop" ] |> fun work -> work.Wait()
+                                    let! code, _, errors = command data root [ "stop" ]
+                                    Expect.equal code 0 errors
+
+                                    do! waitUntil "background host stops" (fun () -> not (Fixtures.hasSharedHost data))
                                 }
                     }
                 testCaseTask "CLI list and stop drain snapshots across multiple Session pages"
@@ -2281,53 +2310,51 @@ let tests =
                             let data = Path.Combine(root, "data")
                             let selectors = [ for index in 1..40 -> sprintf "session-%02d" index ]
 
-                            try
-                                let! code, _, errors = command data root [ "list" ]
-                                Expect.equal code 0 errors
+                            use _host = stopBackgroundHostOnExit data root
 
-                                do
-                                    use store = Store.Open(Config.storeDirectory data)
+                            let! code, _, errors = command data root [ "list" ]
+                            Expect.equal code 0 errors
 
-                                    let settings =
-                                        { providerProfile = None
-                                          instructions = None
-                                          model = "echo"
-                                          effort = None
-                                          directory = root
-                                          tools = Set.empty
-                                          mode = PermissionMode.Ask }
+                            do
+                                use store = Store.Open(Config.storeDirectory data)
 
-                                    for selector in selectors do
-                                        store.CreateSession(
-                                            settings,
-                                            None,
-                                            None,
-                                            DateTimeOffset.UtcNow,
-                                            SessionId selector
-                                        )
-                                        |> Result.defaultWith failtest
-                                        |> ignore
+                                let settings =
+                                    { providerProfile = None
+                                      instructions = None
+                                      model = "echo"
+                                      effort = None
+                                      directory = root
+                                      tools = Set.empty
+                                      mode = PermissionMode.Ask }
 
-                                let! code, output, errors = command data root [ "list" ]
-                                Expect.equal code 0 errors
+                                for selector in selectors do
+                                    store.CreateSession(
+                                        settings,
+                                        None,
+                                        None,
+                                        DateTimeOffset.UtcNow,
+                                        SessionId selector
+                                    )
+                                    |> Result.defaultWith failtest
+                                    |> ignore
 
-                                let listed =
-                                    output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                                    |> Array.map (fun line -> line.Split('\t')[0])
+                            let! code, output, errors = command data root [ "list" ]
+                            Expect.equal code 0 errors
 
-                                Expect.equal (Set.ofArray listed) (Set.ofList selectors) "all pages complete"
-                                Expect.hasLength listed selectors.Length "each Session appears once"
+                            let listed =
+                                output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                                |> Array.map (fun line -> line.Split('\t')[0])
 
-                                let! code, output, errors = command data root [ "stop"; selectors.Head ]
-                                Expect.equal code 0 errors
-                                Expect.stringContains output selectors.Head "the targeted stop receives its receipt"
+                            Expect.equal (Set.ofArray listed) (Set.ofList selectors) "all pages complete"
+                            Expect.hasLength listed selectors.Length "each Session appears once"
 
-                                let! code, _, errors = command data root [ "stop" ]
-                                Expect.equal code 0 errors
-                                do! waitUntil "background host stops" (fun () -> not (Fixtures.hasSharedHost data))
-                            finally
-                                if Fixtures.hasSharedHost data then
-                                    command data root [ "stop" ] |> fun work -> work.Wait()
+                            let! code, output, errors = command data root [ "stop"; selectors.Head ]
+                            Expect.equal code 0 errors
+                            Expect.stringContains output selectors.Head "the targeted stop receives its receipt"
+
+                            let! code, _, errors = command data root [ "stop" ]
+                            Expect.equal code 0 errors
+                            do! waitUntil "background host stops" (fun () -> not (Fixtures.hasSharedHost data))
                         })
 
                 testCaseTask "concurrent launches share one background host"
@@ -2339,22 +2366,20 @@ let tests =
                                 task {
                                     let data = Path.Combine(root, "data")
 
-                                    try
-                                        let! results =
-                                            System.Threading.Tasks.Task.WhenAll(
-                                                [| command data root [ "list" ]; command data root [ "list" ] |]
-                                            )
+                                    use _host = stopBackgroundHostOnExit data root
 
-                                        for code, _, errors in results do
-                                            Expect.equal code 0 ("both launches attach: " + errors)
+                                    let! results =
+                                        System.Threading.Tasks.Task.WhenAll(
+                                            [| command data root [ "list" ]; command data root [ "list" ] |]
+                                        )
 
-                                        Expect.isTrue (Fixtures.hasSharedHost data) "one host serves the directory"
-                                        let! code, _, errors = command data root [ "host" ]
-                                        Expect.equal code 2 "a second host cannot open the same directory"
-                                        Expect.stringContains errors BackendDiscovery.supervisorBusy "lock refusal"
-                                    finally
-                                        if Fixtures.hasSharedHost data then
-                                            command data root [ "stop" ] |> fun work -> work.Wait()
+                                    for code, _, errors in results do
+                                        Expect.equal code 0 ("both launches attach: " + errors)
+
+                                    Expect.isTrue (Fixtures.hasSharedHost data) "one host serves the directory"
+                                    let! code, _, errors = command data root [ "host" ]
+                                    Expect.equal code 2 "a second host cannot open the same directory"
+                                    Expect.stringContains errors BackendDiscovery.supervisorBusy "lock refusal"
                                 }
                     }
                 testCaseTask "stop refuses an absent host"

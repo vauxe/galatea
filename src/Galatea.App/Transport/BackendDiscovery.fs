@@ -224,10 +224,19 @@ module internal BackendDiscovery =
                 let! directory = directoryPath directory
                 let! expected = checkedPath directory
                 do! check (path = expected) "The host socket must be inside the application directory."
-                let! entry = inspect path |> ofOption "The host socket does not exist."
-                do! requireSocket entry
-                return! privateSocket directory entry
+
+                match inspect path with
+                | None -> return false
+                | Some entry ->
+                    do! requireSocket entry
+                    do! privateSocket directory entry
+                    return true
             })
+
+    let listenerAbsent (error: SocketException) =
+        error.SocketErrorCode = SocketError.ConnectionRefused
+        || error.SocketErrorCode = SocketError.AddressNotAvailable
+        || error.NativeErrorCode = 2 // ENOENT on Linux and macOS
 
     let running directory =
         attempt (fun () ->
@@ -243,12 +252,18 @@ module internal BackendDiscovery =
                     let! parent = inspect directory |> ofOption "The application directory does not exist."
                     do! requirePrivate directoryMode parent
 
-                    use socket =
-                        new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified, Blocking = false)
-
                     try
-                        // The host sets permissions before Listen. A bound path alone can be seen during startup.
-                        socket.Connect(UnixDomainSocketEndPoint path)
+                        do
+                            use socket =
+                                new Socket(
+                                    AddressFamily.Unix,
+                                    SocketType.Stream,
+                                    ProtocolType.Unspecified,
+                                    Blocking = false
+                                )
+
+                            // The host sets permissions before Listen. A bound path alone can be seen during startup.
+                            socket.Connect(UnixDomainSocketEndPoint path)
 
                         match inspect path with
                         | None -> return None
@@ -256,9 +271,6 @@ module internal BackendDiscovery =
                             do! requireSocket current
                             do! requirePrivate fileMode current
                             return Some path
-                    with :? SocketException as error when
-                        error.SocketErrorCode = SocketError.ConnectionRefused
-                        || error.SocketErrorCode = SocketError.AddressNotAvailable
-                        || (inspect path).IsNone ->
+                    with :? SocketException as error when listenerAbsent error ->
                         return None
             })

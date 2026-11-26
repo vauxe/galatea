@@ -148,7 +148,7 @@ Startup waits until the socket accepts connections and sends the host greeting. 
 | socket write/flush timeout | 10 seconds |
 | unread standalone notifications | 4,096 |
 
-The host refuses excess connections and disconnects slow clients that exceed the output queue or write timeout. See [Client protocol](client.md#local-access) for framing details.
+The host refuses excess live connections. When a peer has closed, the host finishes that connection's teardown before reusing its slot. The client reconnects directly to a verified socket and starts host discovery only when the listener is absent. Slow clients that exceed the output queue or write timeout are disconnected. See [Client protocol](client.md#local-access) for framing details.
 
 ## Backend configuration
 

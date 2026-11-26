@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.IO
 open System.Net.Sockets
+open System.Runtime.InteropServices
 open System.Text
 open System.Threading
 open System.Threading.Channels
@@ -13,6 +14,22 @@ open Galatea.App.Common
 open Galatea.Protocol
 
 module internal SocketInput =
+    module private Native =
+        [<DllImport("libc")>]
+        extern nativeint recv(SafeSocketHandle socket, byte& buffer, unativeint length, int flags)
+
+    let private peekFlags =
+        let dontWait = if OperatingSystem.IsMacOS() then 0x80 else 0x40
+        0x2 ||| dontWait // MSG_PEEK | MSG_DONTWAIT
+
+    let private peerClosed (socket: Socket) =
+        try
+            let mutable value = 0uy
+            // A single peek distinguishes EOF from an idle socket even while its reader drains bytes.
+            Native.recv (socket.SafeHandle, &value, 1un, peekFlags) = 0n
+        with :? ObjectDisposedException ->
+            true
+
     type private SocketTransport(directory: string, maximumClients: int, ready: unit -> unit) =
         let instance = Guid.NewGuid().ToString("N")
         let publicationGate = obj ()
@@ -196,35 +213,68 @@ module internal SocketInput =
                     CancellationTokenSource.CreateLinkedTokenSource(cancellation, shutdown.Token)
 
                 let token = linked.Token
-                let active = ResizeArray<Task>()
+                let active = ResizeArray<Socket * CancellationTokenSource * Task>()
+
+                let prune () =
+                    active.RemoveAll(fun (_, stop, client) ->
+                        if client.IsCompleted then
+                            stop.Dispose()
+                            true
+                        else
+                            false)
+                    |> ignore
+
+                let makeRoom () =
+                    task {
+                        prune ()
+
+                        if active.Count >= maximumClients then
+                            match active |> Seq.tryFind (fun (client, _, _) -> peerClosed client) with
+                            | Some(_, stop, client) ->
+                                do! stop.CancelAsync()
+                                do! client.WaitAsync token
+                                prune ()
+                            | None -> ()
+                    }
+
+                let serveClient (socket: Socket) stop =
+                    task {
+                        use client = socket
+
+                        try
+                            do! serve handlers client stop
+                        with
+                        | :? SocketException
+                        | :? IOException
+                        | :? ObjectDisposedException -> ()
+                        // boundary: Unexpected client teardown faults stop the listener before the task is pruned.
+                        | failure -> fail handlers failure
+                    }
 
                 let! failure =
                     task {
                         try
                             while not token.IsCancellationRequested do
                                 let! socket = listener.AcceptAsync token
-                                active.RemoveAll(fun client -> client.IsCompletedSuccessfully) |> ignore
+                                let mutable admitted = false
 
-                                if
-                                    active.Count >= maximumClients
-                                    || token.IsCancellationRequested
-                                    || (socket.Poll(0, SelectMode.SelectRead) && socket.Available = 0)
-                                then
-                                    socket.Dispose()
-                                else
-                                    let serveClient () =
-                                        task {
-                                            use client = socket
+                                try
+                                    if not (peerClosed socket) then
+                                        do! makeRoom ()
 
-                                            try
-                                                do! serve handlers client token
-                                            with
-                                            | :? SocketException
-                                            | :? IOException
-                                            | :? ObjectDisposedException -> ()
-                                        }
+                                        if active.Count < maximumClients && not token.IsCancellationRequested then
+                                            let stop = CancellationTokenSource.CreateLinkedTokenSource token
 
-                                    active.Add(Task.Run(Func<Task>(fun () -> serveClient ())))
+                                            active.Add(
+                                                socket,
+                                                stop,
+                                                Task.Run(Func<Task>(fun () -> serveClient socket stop.Token))
+                                            )
+
+                                            admitted <- true
+                                finally
+                                    if not admitted then
+                                        socket.Dispose()
 
                             return None
                         with
@@ -233,8 +283,12 @@ module internal SocketInput =
                         | failure -> return Some failure
                     }
 
-                linked.Cancel()
-                do! Task.WhenAll active
+                try
+                    linked.Cancel()
+                    do! Task.WhenAll(active |> Seq.map (fun (_, _, client) -> client))
+                finally
+                    for _, stop, _ in active do
+                        stop.Dispose()
 
                 if fatal.Task.IsCompletedSuccessfully then
                     raise fatal.Task.Result

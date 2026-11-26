@@ -34,7 +34,7 @@ let private withListener packet action =
             use! accepted = listener.AcceptAsync stop.Token
             use stream = new NetworkStream(accepted)
             do! stream.WriteAsync(Encoding.UTF8.GetBytes(packet: string).AsMemory(), stop.Token)
-            return! action directory path stream attaching stop.Token
+            return! action path listener stream attaching stop.Token
         })
 
 let tests =
@@ -66,6 +66,46 @@ let tests =
                                   Expect.isError outcome "attachment requires valid host metadata"
                               })
               })
+          testCaseTask "reconnect verifies the socket and returns a live listener's greeting failure" (fun () ->
+              withListener (Protocol.encode hello + "\n") (fun path (listener: Socket) _ attaching cancellation ->
+                  task {
+                      let! outcome = attaching
+                      let connection = outcome |> ok
+
+                      do!
+                          withAsyncCleanup
+                              (fun () ->
+                                  task {
+                                      let owner = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+                                      File.SetUnixFileMode(path, owner ||| UnixFileMode.GroupRead)
+                                      let! insecure = connection.Reconnect cancellation
+                                      Expect.isError insecure "wrong socket permissions fail before connecting"
+                                      Expect.isFalse (listener.Poll(0, SelectMode.SelectRead)) "no probe connected"
+
+                                      File.SetUnixFileMode(path, owner)
+                                      let reconnecting = connection.Reconnect cancellation
+                                      use! accepted = listener.AcceptAsync cancellation
+                                      use rejected = new NetworkStream(accepted)
+
+                                      do!
+                                          rejected.WriteAsync(
+                                              Encoding.UTF8.GetBytes("{invalid}\n").AsMemory(),
+                                              cancellation
+                                          )
+
+                                      let! failed = reconnecting
+
+                                      Expect.equal
+                                          failed
+                                          (Error "The shared host did not send a valid host greeting.")
+                                          "the first connection carries the greeting"
+
+                                      Expect.isFalse
+                                          (listener.Poll(0, SelectMode.SelectRead))
+                                          "the live listener is not retried"
+                                  })
+                              (fun () -> task { do! connection.Close() })
+                  }))
           testCaseTask "the greeting, buffered notifications, and replies share one ordered stream" (fun () ->
               let snapshot = Notification.StartupNotice("fixture", 0, "buffered after greeting")
 

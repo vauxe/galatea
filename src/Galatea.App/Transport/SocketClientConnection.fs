@@ -10,6 +10,15 @@ open System.Threading.Tasks
 open Galatea.App.Common
 open Galatea.Protocol
 
+type private AttachmentFailure =
+    | ListenerAbsent of string
+    | AttachmentRejected of string
+
+    member this.Detail =
+        match this with
+        | ListenerAbsent detail
+        | AttachmentRejected detail -> detail
+
 type internal SocketClientConnection private (directory, stream: NetworkStream, reader: BoundedLineReader, greeting) =
     static let maximumBytes = ClientLimits.maxObjectUtf8Bytes
 
@@ -124,19 +133,16 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
             }
 
         member _.Reconnect cancellation =
-            task {
-                match! Supervisor.ensure directory cancellation with
-                | Error detail -> return Error detail
-                | Ok path -> return! SocketClientConnection.Attach(directory, path, cancellation)
-            }
+            SocketClientConnection.Connect(directory, cancellation)
 
         member _.Close() = close.Value
 
-    static member Attach(directory, path, cancellation: CancellationToken) =
+    static member private TryAttach(directory, path, cancellation: CancellationToken) =
         task {
             match BackendDiscovery.verifySocket directory path with
-            | Error detail -> return Error detail
-            | Ok() ->
+            | Error detail -> return Error(AttachmentRejected detail)
+            | Ok false -> return Error(ListenerAbsent "The host socket does not exist.")
+            | Ok true ->
                 use timeout = CancellationTokenSource.CreateLinkedTokenSource cancellation
                 timeout.CancelAfter(TimeSpan.FromSeconds 15.)
 
@@ -144,10 +150,12 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                     new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
 
                 let mutable attached = false
+                let mutable connected = false
 
                 try
                     try
                         do! socket.ConnectAsync(UnixDomainSocketEndPoint path, timeout.Token)
+                        connected <- true
                         let stream = new NetworkStream(socket, ownsSocket = true)
 
                         try
@@ -158,7 +166,8 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                                 let connection = new SocketClientConnection(directory, stream, reader, greeting)
                                 attached <- true
                                 return Ok(connection :> IClientConnection)
-                            | _ -> return Error "The shared host did not send a valid host greeting."
+                            | _ ->
+                                return Error(AttachmentRejected "The shared host did not send a valid host greeting.")
                         finally
                             if not attached then
                                 stream.Dispose()
@@ -166,12 +175,38 @@ type internal SocketClientConnection private (directory, stream: NetworkStream, 
                         if not attached then
                             socket.Dispose()
                 with
-                | :? SocketException as failure -> return Error("Cannot connect to the shared host. " + failure.Message)
-                | :? IOException as failure -> return Error("Cannot connect to the shared host. " + failure.Message)
+                | :? SocketException as failure when not connected && BackendDiscovery.listenerAbsent failure ->
+                    return Error(ListenerAbsent("Cannot connect to the shared host. " + failure.Message))
+                | :? SocketException as failure ->
+                    return Error(AttachmentRejected("Cannot connect to the shared host. " + failure.Message))
+                | :? IOException as failure ->
+                    return Error(AttachmentRejected("Cannot connect to the shared host. " + failure.Message))
                 | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                     return
-                        Error
-                            "The shared host did not respond within 15 seconds. Check supervisor.log or the terminal running galatea host."
+                        Error(
+                            AttachmentRejected
+                                "The shared host did not respond within 15 seconds. Check supervisor.log or the terminal running galatea host."
+                        )
+        }
+
+    static member Attach(directory, path, cancellation) =
+        task {
+            let! outcome = SocketClientConnection.TryAttach(directory, path, cancellation)
+            return outcome |> Result.mapError _.Detail
+        }
+
+    static member Connect(directory, cancellation) =
+        task {
+            match BackendDiscovery.socketPath directory with
+            | Error detail -> return Error detail
+            | Ok path ->
+                match! SocketClientConnection.TryAttach(directory, path, cancellation) with
+                | Ok connection -> return Ok connection
+                | Error(AttachmentRejected detail) -> return Error detail
+                | Error(ListenerAbsent _) ->
+                    match! Supervisor.ensure directory cancellation with
+                    | Error detail -> return Error detail
+                    | Ok path -> return! SocketClientConnection.Attach(directory, path, cancellation)
         }
 
     static member AttachRunning(directory, cancellation) =

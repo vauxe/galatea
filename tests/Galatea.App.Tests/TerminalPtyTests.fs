@@ -1227,7 +1227,9 @@ let private runKeyboardWorkflow () =
 
             write "\u0012"
             until (fun () -> screen.Contains "Filter history…") "Ctrl+R opens the prompt history drawer"
-            write "retained\r"
+            write "retained"
+            until (fun () -> screen.Contains "▍ retained prompt") "the filtered prompt is selected"
+            write "\r"
 
             until
                 (fun () ->
@@ -1732,11 +1734,10 @@ printf 'edited PTY draft' > "$1"
                                         do!
                                             Fixtures.eventually
                                                 8.
-                                                "the editor receives SIGINT and its files are removed"
+                                                "the editor receives SIGINT and the UI resumes after cleanup"
                                                 (fun () ->
-                                                    readScreen ()
-
-                                                    File.Exists interruptReceived
+                                                    screenShows "interrupt PTY draft"
+                                                    && File.Exists interruptReceived
                                                     && Array.isEmpty (
                                                         editorTemp.GetFileSystemInfos("galatea-editor-*")
                                                     ))
@@ -1878,6 +1879,17 @@ printf 'edited PTY draft' > "$1"
                         })
         })
 
+// These scenarios synchronously pump a real PTY while their socket fixture runs on the pool.
+let private runPty (scenario: unit -> Task<unit>) =
+    Task.Factory
+        .StartNew(
+            Func<Task<unit>>(scenario),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default
+        )
+        .Unwrap()
+
 let tests =
     testList
         "terminal PTY"
@@ -1889,7 +1901,7 @@ let tests =
                         if not (OperatingSystem.IsLinux()) then
                             skiptest "Linux PTY required"
 
-                        do! run ()
+                        do! runPty run
                     }
                 testCaseTask "one interactive workflow runs in a real PTY"
                 <| fun () ->
@@ -1897,7 +1909,7 @@ let tests =
                         if not (OperatingSystem.IsLinux()) then
                             skiptest "Linux PTY required"
 
-                        do! runKeyboardWorkflow ()
+                        do! runPty runKeyboardWorkflow
                     }
                 testCaseTask "the terminal receives a reply through a real host and local Responses SSE"
                 <| fun () ->

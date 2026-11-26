@@ -142,17 +142,19 @@ type UiApp
             run.Phase <- UiRunPhase.Running)
 
     let releaseRun run =
-        requestStop run
+        task {
+            requestStop run
 
-        try
-            run.CancellationCompletion.GetAwaiter().GetResult()
-        finally
-            lock lifecycleGate (fun () ->
-                try
-                    (run.Inbox :> IDisposable).Dispose()
-                    run.Cancellation.Dispose()
-                finally
-                    currentRun <- None)
+            try
+                do! run.CancellationCompletion
+            finally
+                lock lifecycleGate (fun () ->
+                    try
+                        (run.Inbox :> IDisposable).Dispose()
+                        run.Cancellation.Dispose()
+                    finally
+                        currentRun <- None)
+        }
 
     let mutable theme = Theme.Plain
     let mutable capabilities: TerminalCapabilities option = None
@@ -1274,6 +1276,11 @@ type UiApp
     member this.RunAsync(cancellation: CancellationToken) : Task =
         task {
             let run = acquireRun cancellation
+
+            use _run =
+                { new IAsyncDisposable with
+                    member _.DisposeAsync() = ValueTask(releaseRun run) }
+
             let buffered = Queue<UiDelivery>()
 
             try
@@ -1297,6 +1304,4 @@ type UiApp
             finally
                 while buffered.Count > 0 do
                     (buffered.Dequeue() :> IDisposable).Dispose()
-
-                releaseRun run
         }

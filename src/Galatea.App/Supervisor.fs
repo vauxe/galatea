@@ -94,10 +94,13 @@ module internal Supervisor =
     /// The running shared host's socket path, starting the background host when none runs.
     let ensure directory (cancellation: CancellationToken) =
         task {
+            cancellation.ThrowIfCancellationRequested()
+
             match BackendDiscovery.running directory with
             | Error detail -> return Error detail
             | Ok(Some path) -> return Ok path
             | Ok None ->
+                cancellation.ThrowIfCancellationRequested()
                 use child = launch directory
                 use _stdout = child.StandardOutput
                 use stderr = child.StandardError
