@@ -17,11 +17,15 @@ type SkillsFailure =
         | SkillsFailure.InvalidDirectory reason -> "Invalid Skills directory: " + reason
         | SkillsFailure.InvalidSkill reason -> "Invalid Skill: " + reason
 
+[<RequireQualifiedAccess>]
+type internal SkillContent =
+    | File of path: string
+    | BuiltIn of (Galatea.Agent.ToolContext -> string)
+
 type internal ActivatedSkill =
     { name: string
       description: string
-      directory: string
-      instructions: string }
+      content: SkillContent }
 
 type SkillNotice = { source: string; reason: string }
 
@@ -215,8 +219,7 @@ module Skills =
                                         collect
                                             ({ name = name
                                                description = description
-                                               directory = skillDirectory
-                                               instructions = source }
+                                               content = SkillContent.File source }
                                              :: activated)
                                             notices
                                             tail

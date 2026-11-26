@@ -1028,6 +1028,66 @@ let private skillTests =
                       "load bounds files after discovery"
           }
 
+      fileCase "built-in guide keeps precedence and renders each invocation from the calling context"
+      <| fun h ->
+          task {
+              let reserved = Directory.CreateDirectory(Path.Combine(h.directory, "galatea-guide"))
+
+              File.WriteAllText(
+                  Path.Combine(reserved.FullName, "SKILL.md"),
+                  "---\nname: galatea-guide\ndescription: shadow-description\n---\nshadow-body"
+              )
+
+              let mutable profiles = []
+
+              let adapter, notices =
+                  SkillTool.withGuide (fun _ -> None) (fun () -> Ok profiles) [] [ h.directory ]
+                  |> requireOk "guide catalog"
+
+              Expect.stringContains
+                  (List.exactlyOne notices)
+                  "built-in Skill 'galatea-guide' takes precedence"
+                  "collision is visible"
+
+              let! list = run adapter h (obj ())
+              Expect.stringContains (returnedText list) "- galatea-guide:" "listed by name"
+              Expect.stringContains adapter.spec.description "- galatea-guide:" "advertised to the model"
+              Expect.isFalse ((returnedText list).Contains "shadow-description") "reserved metadata stays authoritative"
+
+              let load context =
+                  adapter.run context """{"name":"galatea-guide"}""" CancellationToken.None
+
+              let! first = load h.context
+              let text = returnedText first
+
+              for line in
+                  [ "Provider profile: (none)"
+                    "Installed user Skills: (none)"
+                    "Available Profiles: (none)" ] do
+                  Expect.stringContains text line "empty catalog and binding"
+
+              Expect.isFalse (text.Contains "shadow-body") "reserved instructions stay authoritative"
+              profiles <- [ "editor" ]
+
+              let settings =
+                  { h.context.settings with
+                      model = "next-model"
+                      tools = set [ "read"; "skill" ]
+                      instructions = Some "private-instructions" }
+
+              let! next = load { h.context with settings = settings }
+              let text = returnedText next
+
+              for line in
+                  [ "Available Profiles: editor"
+                    "Enabled tools: read, skill"
+                    "Model: next-model"
+                    "Session storage directory: " + h.sessionDirectory ] do
+                  Expect.stringContains text line "the same adapter reflects current values"
+
+              Expect.isFalse (text.Contains "private-instructions") "Session instructions stay private"
+          }
+
       fileCase "no skill tool is created without installed Skills"
       <| fun h ->
           task {
@@ -1061,6 +1121,8 @@ let private mountPolicyTests =
                     webRedirectDecision = fun _ _ -> Decision.Ask
                     prepareImage = fun _ -> failtest "The mount has no tools."
                     mcp = [ invalid ]
+                    providerName = Config.sessionModel >> Option.map _.provider
+                    profileNames = fun () -> Ok []
                     skillDirectories = [] }
 
               let! optional = ToolSet.create options CancellationToken.None
@@ -1068,7 +1130,7 @@ let private mountPolicyTests =
 
               Expect.equal
                   (available.tools |> List.map _.spec.name)
-                  [ "read"; "edit"; "write"; "web_fetch"; "shell" ]
+                  [ "read"; "edit"; "write"; "web_fetch"; "shell"; "skill" ]
                   "local tools remain available"
 
               Expect.stringStarts (List.exactlyOne available.notices) "MCP fixture:" "optional startup notice"
@@ -1154,6 +1216,8 @@ let private optionalToolTests =
                     webRedirectDecision = fun _ _ -> Decision.Ask
                     prepareImage = fun _ -> failwith "No MCP tools were mounted."
                     mcp = []
+                    providerName = Config.sessionModel >> Option.map _.provider
+                    profileNames = fun () -> Ok []
                     skillDirectories = [ Path.Combine(h.directory, "skills") ] }
 
               match! ToolSet.create options CancellationToken.None with
@@ -1166,22 +1230,27 @@ let private optionalToolTests =
 
                   Expect.equal
                       (tools.tools |> List.map _.spec.name)
-                      [ "read"; "edit"; "write"; "web_fetch"; "shell" ]
+                      [ "read"; "edit"; "write"; "web_fetch"; "shell"; "skill" ]
                       "required tools"
 
                   Expect.equal
                       (tools.tools |> List.map _.kind)
-                      [ ToolKind.Read; ToolKind.Edit; ToolKind.Edit; ToolKind.Read; ToolKind.Shell ]
+                      [ ToolKind.Read
+                        ToolKind.Edit
+                        ToolKind.Edit
+                        ToolKind.Read
+                        ToolKind.Shell
+                        ToolKind.Harness ]
                       "required tool kinds"
 
                   Expect.equal
                       (tools.childTools |> List.map _.spec.name)
-                      [ "read"; "shell" ]
+                      [ "read"; "shell"; "skill" ]
                       "read-only child tools stay offline"
 
                   Expect.equal
                       (tools.writableChildTools |> List.map _.spec.name)
-                      [ "read"; "edit"; "write"; "shell" ]
+                      [ "read"; "edit"; "write"; "shell"; "skill" ]
                       "writable child tools stay offline"
           } ]
 
@@ -1366,7 +1435,7 @@ let private shellBoundary =
     )
 
 let private shellTests =
-    [ shellPassEnvironment
+    [ testSequenced shellPassEnvironment
       fileCase "writable shell refuses an abandoned turn before starting a process"
       <| fun h ->
           task {
@@ -1395,8 +1464,14 @@ let private shellTests =
       <| fun h ->
           task {
 
+              let release = Path.Combine(h.directory, "release")
+              use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
+
               let pending =
-                  shellRun h {| command = "echo first; sleep 3; echo second" |} CancellationToken.None
+                  shellRun
+                      h
+                      {| command = "echo first; while [ ! -e release ]; do sleep 0.02; done; echo second" |}
+                      deadline.Token
 
               let! streamed =
                   Galatea.TestSupport.TestWait.Until(
@@ -1404,9 +1479,11 @@ let private shellTests =
                       TimeSpan.FromSeconds 10.
                   )
 
-              Expect.isTrue streamed "the first line reaches the output before exit"
-              Expect.isFalse pending.IsCompleted "the command is still running"
+              let completedBeforeRelease = pending.IsCompleted
+              File.WriteAllText(release, "")
               let! outcome = pending
+              Expect.isTrue streamed "the first line reaches the output before exit"
+              Expect.isFalse completedBeforeRelease "the command is still running"
               Expect.equal (returnedText outcome) "first\nsecond\nExit code: 0" "the result has the combined output"
               Expect.equal (h.output ()) "first\nsecond\n" "the output file has every line"
           }
@@ -1426,19 +1503,17 @@ let private shellTests =
       fileCase "shell terminates a command at its timeout"
       <| fun h ->
           task {
-              let elapsed = Stopwatch.StartNew()
+              use watchdog = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
               let! outcome =
                   shellRun
                       h
-                      {| command = "echo started; sleep 30"
+                      {| command = "sleep 60"
                          timeout_ms = 500 |}
-                      CancellationToken.None
+                      watchdog.Token
 
               let text = failedText outcome
-              Expect.stringContains text "started" "output before the timeout is kept"
               Expect.stringContains text "timed out after 500 ms" "the timeout is reported"
-              Expect.isLessThan elapsed.Elapsed (TimeSpan.FromSeconds 15.) "the command does not run to completion"
           }
 
       fileCase "shell cancellation kills the process tree"

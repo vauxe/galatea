@@ -7,7 +7,7 @@ open System.Text
 open Galatea.Agent
 open Galatea.App.Common
 
-/// The `skill` tool lists installed Skills and loads one SKILL.md. Skill text cannot grant authority.
+/// Lists available Skills and loads instructions for the calling Session.
 module SkillTool =
     [<Literal>]
     let private maximumInstructionBytes = 256 * 1024
@@ -17,7 +17,7 @@ module SkillTool =
     let private describedSkills = 64
 
     /// Discovers Skills in order; the first Skill with a name wins. Returns Skills and notices.
-    let internal discover (directories: string list) =
+    let private discover (reserved: Set<string>) (directories: string list) =
         let names = HashSet<string>(StringComparer.Ordinal)
 
         let rec collect skills notices remaining =
@@ -34,12 +34,14 @@ module SkillTool =
                     let skills, notices =
                         ((skills, notices), found)
                         ||> List.fold (fun (skills, notices) skill ->
-                            if names.Add skill.name then
+                            let source = Path.Combine(directory, skill.name, "SKILL.md")
+
+                            if reserved.Contains skill.name then
+                                skills, $"%s{source}: built-in Skill '%s{skill.name}' takes precedence" :: notices
+                            elif names.Add skill.name then
                                 skill :: skills, notices
                             else
-                                skills,
-                                $"%s{skill.instructions}: duplicate Skill name '%s{skill.name}' was skipped"
-                                :: notices)
+                                skills, $"%s{source}: duplicate Skill name '%s{skill.name}' was skipped" :: notices)
 
                     collect skills notices rest)
 
@@ -50,34 +52,29 @@ module SkillTool =
         |> List.map (fun skill -> $"- %s{skill.name}: %s{skill.description}")
         |> String.concat "\n"
 
-    let private load (skills: ActivatedSkill list) (name: string) =
-        match
-            skills
-            |> List.tryFind (fun skill -> String.Equals(skill.name, name, StringComparison.Ordinal))
+    let private loadFile name (path: string) =
+        try
+            if HostFilePath.containsLink path then
+                Error $"%s{path}: SKILL.md path must not contain links."
+            else
+                let bytes =
+                    BoundedIO.readDirectFile maximumInstructionBytes "Skill instructions" path
+
+                let body = Utf8.decode bytes
+
+                Ok
+                    $"Skill %s{name}\nDirectory: %s{(Path.GetDirectoryName path)}\nRead files it mentions relative to that directory.\n\n%s{body}"
         with
-        | None -> Error $"Unknown Skill '%s{name}'. Call skill without a name to list installed Skills."
-        | Some skill ->
-            try
-                if HostFilePath.containsLink skill.instructions then
-                    Error $"%s{skill.instructions}: SKILL.md path must not contain links."
-                else
-                    let bytes =
-                        BoundedIO.readDirectFile maximumInstructionBytes "Skill instructions" skill.instructions
+        | :? DecoderFallbackException -> Error $"%s{path} is not UTF-8 text."
+        | :? FileNotFoundException
+        | :? DirectoryNotFoundException -> Error $"%s{path} no longer exists."
+        | :? InvalidDataException as failure -> Error $"%s{path}: %s{failure.Message}"
+        | :? IOException as failure -> Error $"%s{path}: %s{failure.Message}"
+        | :? NotSupportedException as failure -> Error $"%s{path}: %s{failure.Message}"
+        | :? UnauthorizedAccessException as failure -> Error $"%s{path}: %s{failure.Message}"
 
-                    let body = Utf8.decode bytes
 
-                    Ok
-                        $"Skill %s{skill.name}\nDirectory: %s{skill.directory}\nRead files it mentions relative to that directory.\n\n%s{body}"
-            with
-            | :? DecoderFallbackException -> Error $"%s{skill.instructions} is not UTF-8 text."
-            | :? FileNotFoundException
-            | :? DirectoryNotFoundException -> Error $"%s{skill.instructions} no longer exists."
-            | :? InvalidDataException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
-            | :? IOException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
-            | :? NotSupportedException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
-            | :? UnauthorizedAccessException as failure -> Error $"%s{skill.instructions}: %s{failure.Message}"
-
-    let internal adapter (skills: ActivatedSkill list) : ToolAdapter =
+    let private adapter (skills: ActivatedSkill list) : ToolAdapter =
         let listed =
             catalog (List.truncate describedSkills skills)
             + (if skills.Length > describedSkills then
@@ -102,7 +99,7 @@ module SkillTool =
           inlineWait = fun _ -> TimeSpan.FromSeconds 30.
           target = fun _ arguments -> parse arguments |> Result.map (fun _ -> Target.Nothing)
           run =
-            fun _ arguments cancellation ->
+            fun context arguments cancellation ->
                 task {
                     cancellation.ThrowIfCancellationRequested()
 
@@ -111,12 +108,72 @@ module SkillTool =
                         | Error reason -> Outcome.Failed reason
                         | Ok None -> Outcome.Returned [ Part.Text(catalog skills) ]
                         | Ok(Some name) ->
-                            match load skills name with
+                            let content =
+                                match skills |> List.tryFind (fun skill -> skill.name = name) with
+                                | Some { content = SkillContent.BuiltIn render } -> Ok(render context)
+                                | Some { content = SkillContent.File path } -> loadFile name path
+                                | None ->
+                                    Error
+                                        $"Unknown Skill '%s{name}'. Call skill without a name to list installed Skills."
+
+                            match content with
                             | Ok text -> Outcome.Returned [ Part.Text text ]
                             | Error reason -> Outcome.Failed reason
                 } }
 
     /// Discovers installed Skills and returns a tool when at least one is available.
     let create directories =
-        discover directories
+        discover Set.empty directories
         |> Result.map (fun (skills, notices) -> (if skills.IsEmpty then None else Some(adapter skills)), notices)
+
+    let private guideText =
+        lazy
+            (use stream =
+                typeof<ActivatedSkill>.Assembly.GetManifestResourceStream "Galatea.guide.md"
+                |> Option.ofObj
+                |> Option.defaultWith (fun () -> invalidOp "Missing bundled Galatea guide.")
+
+             use reader = new StreamReader(stream)
+             reader.ReadToEnd().TrimEnd())
+
+    let internal withGuide providerName profileNames prefixes directories =
+        let name = "galatea-guide"
+
+        discover (Set.singleton name) directories
+        |> Result.map (fun (files, notices) ->
+            let names values =
+                match List.sort values with
+                | [] -> "(none)"
+                | sorted -> String.concat ", " sorted
+
+            let render (context: ToolContext) =
+                let settings = context.settings
+
+                let profiles =
+                    match profileNames () with
+                    | Ok available -> names available
+                    | Error _ -> "(unavailable)"
+
+                String.concat
+                    "\n"
+                    [ guideText.Value
+                      ""
+                      "## Current Session"
+                      "Working directory: " + context.directory
+                      "Session storage directory: " + context.sessionDirectory
+                      "Model: " + settings.model
+                      "Provider profile: " + defaultArg (providerName settings) "(none)"
+                      $"Permission mode: %A{settings.mode}"
+                      "Enabled tools: " + names (Set.toList settings.tools)
+                      "Mounted MCP servers: " + names prefixes
+                      "Installed user Skills: "
+                      + names (files |> List.map (fun (skill: ActivatedSkill) -> skill.name))
+                      "Available Profiles: " + profiles ]
+
+            let guide =
+                { name = name
+                  description =
+                    "Explain Galatea commands, permissions and this Session's runtime configuration offline."
+                  content = SkillContent.BuiltIn render }
+
+            adapter (guide :: files), notices)

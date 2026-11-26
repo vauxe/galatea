@@ -222,6 +222,7 @@
   <ItemGroup>
     <EmbeddedResource Include="default-config.json" LogicalName="Galatea.default-config.json" />
     <EmbeddedResource Include="Providers/models.json" LogicalName="Galatea.models.json" />
+    <EmbeddedResource Include="Guide.md" LogicalName="Galatea.guide.md" />
     <EmbeddedResource Include="Instructions.md" LogicalName="Galatea.instructions.md" />
   </ItemGroup>
 

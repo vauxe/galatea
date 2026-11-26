@@ -19,6 +19,8 @@ type internal ToolSetOptions =
         prepareImage: byte array -> Result<string * byte array, string>
         hooks: unit -> HooksConfiguration
         mcp: McpMountOptions list
+        providerName: Settings -> string option
+        profileNames: unit -> Result<string list, string>
         /// Directories whose subdirectories hold `SKILL.md` files.
         skillDirectories: string list
     }
@@ -84,7 +86,7 @@ module internal ToolSet =
             ShellTool.create options.shell options.shellEnvironment ShellAccess.ChildWorkspace
 
         let build skill external =
-            let skills = Option.toList skill
+            let skills = [ skill ]
             let tools = files @ [ web; shell ] @ skills @ external
 
             match
@@ -174,7 +176,11 @@ module internal ToolSet =
                                 | Error reason -> return Error reason
                                 | Ok(mounts, mcpNotices) ->
                                     return
-                                        SkillTool.create options.skillDirectories
+                                        SkillTool.withGuide
+                                            options.providerName
+                                            options.profileNames
+                                            (mounts |> List.map (fst >> _.prefix))
+                                            options.skillDirectories
                                         |> Result.bind (fun (skill, skillNotices) ->
                                             build skill (mounts |> List.rev |> List.collect (snd >> _.tools))
                                             |> Result.map (fun snapshot ->

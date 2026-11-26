@@ -215,7 +215,7 @@ Choosing **Always allow** on a permission prompt atomically appends suggested ru
 
 ### Skills
 
-At startup and on reload, Galatea scans `<GALATEA_HOME>/skills/` for directories containing UTF-8 `SKILL.md` files with YAML `name` and `description` frontmatter. The `skill` tool lists installed Skills and loads one by name (if no valid Skills exist, `skill` is omitted from the tool list). Invalid individual Skills produce notices. A symbolic link at `skills/` refuses startup or reload. For duplicate names, the first discovered wins. See [Execution](execution.md#skills).
+At startup and on reload, Galatea scans `<GALATEA_HOME>/skills/` for directories containing UTF-8 `SKILL.md` files with YAML `name` and `description` frontmatter. The `skill` tool lists installed Skills and loads one by name. Invalid individual Skills produce notices. A symbolic link at `skills/` refuses startup or reload. The built-in guide takes precedence over user Skills. See [Skills](execution.md#skills).
 
 ### MCP mounts
 

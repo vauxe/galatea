@@ -207,6 +207,38 @@ let private stopHost (child: Process) =
                 return failtest "foreground shutdown did not complete"
     }
 
+let private waitForHost (host: Process) =
+    task {
+        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+        let exited = host.WaitForExitAsync(deadline.Token)
+        let diagnostics = StringBuilder()
+        let mutable ready = false
+        let mutable draining = false
+
+        try
+            while not ready do
+                deadline.Token.ThrowIfCancellationRequested()
+                let line = host.StandardError.ReadLineAsync(deadline.Token).AsTask()
+                let! finished = Task.WhenAny(line :> Task, exited)
+
+                if finished = exited && not draining then
+                    draining <- true
+                    // Collect buffered stderr even if a descendant still holds the pipe.
+                    deadline.CancelAfter(TimeSpan.FromMilliseconds 250.)
+
+                let! message = line
+
+                match Option.ofObj message with
+                | None -> failtestf "Host exited before readiness. stderr:\n%O" diagnostics
+                | Some message ->
+                    diagnostics.AppendLine message |> ignore
+                    ready <- message.Contains("Host ready.", StringComparison.Ordinal)
+        with :? OperationCanceledException when deadline.IsCancellationRequested ->
+            failtestf "Host readiness deadline expired (exited=%b). stderr:\n%O" host.HasExited diagnostics
+
+        deadline.Cancel()
+    }
+
 let private mcpFixtureScript =
     """#!/bin/sh
 if [ -n "$3" ]; then
@@ -466,8 +498,7 @@ let private printProcessTests =
                               Galatea.TestSupport.withAsyncCleanup
                                   (fun () ->
                                       task {
-                                          let! ready = host.StandardError.ReadLineAsync()
-                                          Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+                                          do! waitForHost host
                                           use client = new Client(data, root)
 
                                           let! _ =
@@ -664,13 +695,12 @@ let private printProcessTests =
                       use provider = new MockProviderServer(emitDeltas = false)
                       provider.Configure data
                       use host = start data root [ "host" ]
-                      let! ready = host.StandardError.ReadLineAsync()
-                      Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
 
                       do!
                           Galatea.TestSupport.withAsyncCleanup
                               (fun () ->
                                   task {
+                                      do! waitForHost host
                                       let prompt = "UTF-8 " + String.replicate 8000 "你好"
                                       let! code, body, errors = commandWithInput data root [ "--print" ] prompt
                                       Expect.equal code 0 errors
@@ -712,8 +742,7 @@ let private printProcessTests =
                               Galatea.TestSupport.withAsyncCleanup
                                   (fun () ->
                                       task {
-                                          let! ready = host.StandardError.ReadLineAsync()
-                                          Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+                                          do! waitForHost host
 
                                           let! code, body, errors =
                                               command
@@ -774,8 +803,7 @@ let private printProcessTests =
                           Galatea.TestSupport.withAsyncCleanup
                               (fun () ->
                                   task {
-                                      let! ready = host.StandardError.ReadLineAsync()
-                                      Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+                                      do! waitForHost host
                                       use child = start data root [ "-p"; "hold-response" ]
                                       child.StandardInput.Close()
                                       let errors = child.StandardError.ReadToEndAsync()
@@ -852,8 +880,7 @@ let private suspendedRetirementTest =
                     Galatea.TestSupport.withAsyncCleanup
                         (fun () ->
                             task {
-                                let! ready = host.StandardError.ReadLineAsync()
-                                Expect.stringContains (nonNull ready) "Host ready." "host mounted the fixture"
+                                do! waitForHost host
                                 use client = new Client(data, root)
                                 let! _ = client.Message "prompt" "shared" "Start the MCP tool"
 
@@ -931,6 +958,8 @@ let private forcedRetirementTest =
                       webRedirectDecision = fun _ _ -> Decision.Ask
                       prepareImage = fun _ -> failtest "The fixture has no images."
                       mcp = [ mount ]
+                      providerName = Config.sessionModel >> Option.map _.provider
+                      profileNames = fun () -> Ok []
                       skillDirectories = [] }
 
                 let! created = ToolSet.create options CancellationToken.None
@@ -1031,8 +1060,7 @@ let private reloadProcessTests =
                           Galatea.TestSupport.withAsyncCleanup
                               (fun () ->
                                   task {
-                                      let! ready = host.StandardError.ReadLineAsync()
-                                      Expect.stringContains (nonNull ready) "Host ready." "foreground fixture"
+                                      do! waitForHost host
                                       use client = new Client(data, root)
 
                                       let settings id operation =
@@ -1101,6 +1129,25 @@ let private reloadProcessTests =
 
                                                       text "selector" snapshot, names)
                                                   |> Map.ofList
+                                          }
+
+                                      let skillDescription id =
+                                          task {
+                                              client.Send
+                                                  {| kind = "settings"
+                                                     id = id
+                                                     operation = "capabilities"
+                                                     session_id = "default"
+                                                     query = "skill" |}
+
+                                              let! result = client.Until(hasId id)
+                                              Expect.equal (text "kind" result) "capabilities" (result.GetRawText())
+
+                                              let skill =
+                                                  result.GetProperty("items").GetProperty("entries").EnumerateArray()
+                                                  |> Seq.exactlyOne
+
+                                              return text "description" skill |> nonNull
                                           }
 
                                       do! initialize "default" None
@@ -1209,11 +1256,18 @@ let private reloadProcessTests =
 
                                                       let! skillResult = settings "add-skill" "reload"
                                                       items skillResult |> ignore
+                                                      let! description = skillDescription "catalog-added"
+
+                                                      Expect.stringContains
+                                                          description
+                                                          "example: Example skill"
+                                                          "reload publishes the new Skill"
+
                                                       let! selected = selectedTools "skill-selection"
 
                                                       Expect.isTrue
                                                           (selected["default"].Contains "skill")
-                                                          "default root picks up installed Skill"
+                                                          "the default root keeps the Skill tool"
 
                                                       Expect.equal
                                                           selected["limited"]
@@ -1319,11 +1373,22 @@ let private reloadProcessTests =
                                                       File.Delete(Path.Combine(skill, "SKILL.md"))
                                                       let! rescanned = settings "remove-skill" "reload"
                                                       items rescanned |> ignore
-                                                      let! selected = selectedTools "skill-removed"
+                                                      let! description = skillDescription "catalog-removed"
 
                                                       Expect.isFalse
+                                                          (description.Contains("example: Example skill"))
+                                                          "reload removes retired Skill metadata"
+
+                                                      Expect.stringContains
+                                                          description
+                                                          "galatea-guide:"
+                                                          "the guide stays discoverable"
+
+                                                      let! selected = selectedTools "skill-removed"
+
+                                                      Expect.isTrue
                                                           (selected["default"].Contains "skill")
-                                                          "the last Skill disappears from open Sessions"
+                                                          "the built-in guide remains available after removing the last user Skill"
                                                   })
                                               (fun () ->
                                                   File.WriteAllText(release, "")
@@ -1334,6 +1399,105 @@ let private reloadProcessTests =
           suspendedRetirementTest
           forcedRetirementTest ]
 
+let private guideTest =
+    testCaseTask "model loads the offline guide with the active host and Session configuration" (fun () ->
+        withDirectory (fun root ->
+            task {
+                let data = Path.Combine(root, "data")
+
+                use provider =
+                    new MockProviderServer(
+                        toolCall =
+                            { id = "guide-call"
+                              name = "skill"
+                              arguments = """{"name":"galatea-guide"}""" }
+                    )
+
+                let skill = Directory.CreateDirectory(Path.Combine(data, "skills", "review"))
+
+                File.WriteAllText(
+                    Path.Combine(skill.FullName, "SKILL.md"),
+                    "---\nname: review\ndescription: Private description\n---\nprivate-skill-body"
+                )
+
+                let profiles = Directory.CreateDirectory(Path.Combine(data, "profiles"))
+
+                File.WriteAllText(
+                    Path.Combine(profiles.FullName, "reader.md"),
+                    "---\nname: reader\n---\nprivate-profile-body"
+                )
+
+                let server = Path.Combine(root, "mcp.sh")
+                File.WriteAllText(server, mcpFixtureScript)
+
+                File.WriteAllText(
+                    Config.configurationPath data,
+                    JsonSerializer.Serialize
+                        {| providers = provider.Providers
+                           model = provider.ModelConfig
+                           mcp =
+                            [ {| prefix = "sample"
+                                 command = "/bin/sh"
+                                 args = [ server; Path.Combine(root, "pid"); "tool"; ""; "private-mount-arg" ]
+                                 required = true |} ] |}
+                )
+
+                use host = start data root [ "host" ]
+
+                do!
+                    Galatea.TestSupport.withAsyncCleanup
+                        (fun () ->
+                            task {
+                                do! waitForHost host
+
+                                let! code, _, errors =
+                                    command
+                                        data
+                                        root
+                                        [ "-p"; "--permission-mode"; "bypass"; "Describe this Session" ]
+
+                                Expect.equal code 0 errors
+                                use store = agentStore data
+                                let session = store.OpenRootSessions() |> List.exactlyOne
+
+                                let guide =
+                                    store.Path session.id
+                                    |> List.pick (fun message ->
+                                        match message.body with
+                                        | MessageBody.Result("guide-call",
+                                                             TaskReply.Finished(Outcome.Returned [ Part.Text guide ])) ->
+                                            Some guide
+                                        | _ -> None)
+
+                                for expected in
+                                    [ "# Galatea guide"
+                                      "Working directory: " + root
+                                      "Model: mock-model"
+                                      "Provider profile: mock"
+                                      "Permission mode: Bypass"
+                                      "Enabled tools: " + String.concat ", " session.settings.tools
+                                      "Mounted MCP servers: sample"
+                                      "Installed user Skills: review"
+                                      "Available Profiles: reader" ] do
+                                    Expect.stringContains
+                                        guide
+                                        expected
+                                        "the guide uses the current binding and mounted catalog"
+
+                                for privateValue in
+                                    [ "GALATEA_FIXTURE_KEY"
+                                      "local-fixture"
+                                      provider.Endpoint
+                                      "private-mount-arg"
+                                      "private-profile-body"
+                                      "private-skill-body" ] do
+                                    Expect.isFalse
+                                        (guide.Contains(privateValue, StringComparison.Ordinal))
+                                        "only public names reach the guide"
+                            })
+                        (fun () -> stopHost host)
+            }))
+
 let tests =
     testList
         "host processes"
@@ -1343,7 +1507,36 @@ let tests =
           reloadProcessTests
           testList
               "integration"
-              [ testCaseTask "CLI guidance help does not initialize application data"
+              [ guideTest
+                testCaseTask "mock provider serves consecutive POSTs on one connection"
+                <| fun () ->
+                    task {
+                        use provider = new MockProviderServer()
+                        let mutable connections = 0
+                        use handler = new Net.Http.SocketsHttpHandler(UseProxy = false)
+
+                        handler.PlaintextStreamFilter <-
+                            fun context _ ->
+                                Interlocked.Increment(&connections) |> ignore
+                                ValueTask.FromResult context.PlaintextStream
+
+                        use http = new Net.Http.HttpClient(handler)
+
+                        http.DefaultRequestHeaders.Authorization <-
+                            Net.Http.Headers.AuthenticationHeaderValue("Bearer", "local-fixture")
+
+                        for _ in 1..2 do
+                            use body = new Net.Http.StringContent("""{"input":[]}""")
+                            use! response = http.PostAsync(provider.Endpoint + "responses", body)
+                            response.EnsureSuccessStatusCode() |> ignore
+                            let! reply = response.Content.ReadAsStringAsync()
+                            Expect.stringContains reply "response.completed" "the complete SSE response is readable"
+
+                        Expect.equal connections 1 "both requests reuse the socket"
+                        Expect.equal provider.RequestCount 2 "the server received both requests"
+                    }
+
+                testCaseTask "CLI guidance help does not initialize application data"
                 <| fun () ->
                     task {
                         do!

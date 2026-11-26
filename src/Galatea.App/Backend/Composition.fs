@@ -135,6 +135,8 @@ module internal Composition =
                             >> Result.map (fun image -> image.mediaType, image.bytes)
                           hooks = fun () -> settings.Current.hooks
                           mcp = startup.mcp
+                          providerName = Config.sessionModel >> Option.map _.provider
+                          profileNames = fun () -> Profiles.list directory
                           skillDirectories = [ Path.Combine(directory, "skills") ] }
 
                     let! toolSet = ToolSet.create options cancellation

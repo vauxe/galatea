@@ -13,7 +13,7 @@ Text from a model, tool output, file, or package can never grant authority. Conf
 | `write` | `Edit` | 30 s | `path`, `content`. Creates or atomically replaces a file. |
 | `web_fetch` | `Read` | 30 s | Root-only HTTP or HTTPS GET with `url` and optional `max_chars` (1,000–100,000, default 30,000). See [Web fetch](#web-fetch). |
 | `shell` | `Shell` | 3 s | `command`, optional `background`, `timeout_ms`, `description`, and root-only `network`. See [Shell](#shell). |
-| `skill` | `Harness` | 30 s | Optional `name`. Lists installed Skills or loads one Skill's instructions (omitted if no valid Skills exist). |
+| `skill` | `Harness` | 30 s | Optional `name`. Lists available Skills or loads one Skill’s instructions. |
 | `mcp__<prefix>__<server_tool>` | `External` | 30 s | Mounted MCP server tool. See [MCP](#mcp). |
 | `agent` | `Agent` | none | Spawns a child Session in the background. See [Delegation](agent.md#delegation). |
 | `agent_send`, `task_stop` | `Agent`, `Harness` | 10 s | Sends follow-up input to a child or stops a task. See [Delegation](agent.md#delegation). |
@@ -78,13 +78,15 @@ The writable directories are the Session's working directory and a private tempo
 
 - **Discovery**: Publishes tools under the mount prefix with unique names and JSON object schemas. Exceeding 256 pages or 4,096 tools closes the client and fails the mount (producing a startup notice if optional, or failing startup if `required: true`).
 - **Authority**: Stdio commands run with the host account. They start with the filtered development environment and receive the host variables explicitly named in their mount's `env`. HTTP mounts send bearer tokens only to the configured origin. The server enforces its own resource access independently of the Session working directory.
-- **Reconnection and results**: Dropped connections reconnect and re-initialize on the next call using the mounted catalog. Failed or timed-out calls return a tool error without replaying remote effects. Decoded image items up to 20 MiB are prepared and saved like file reads; unsupported media or oversized images appear as text notes.
+- **Reconnection and results**: Dropped connections reconnect and re-initialize on the next call using the mounted catalog. Reconnection gives the old HTTP session up to one second to finish its DELETE request, within the new call’s deadline. Failed or timed-out calls return a tool error without replaying remote effects. Decoded image items up to 20 MiB are prepared and saved like file reads; unsupported media or oversized images appear as text notes.
 
 - **Reload**. The host mounts additions and replacements before publishing the new catalog. It reuses structurally unchanged mounts. Failed required mounts, invalid Skills directories, and conflicting tool names preserve the active catalog. Shutdown closes any retired mounts still draining after five seconds. See [Loop](agent.md#loop) for the lifetime of adapters from retired mounts.
 
 ## Skills
 
-Skills stay in `<GALATEA_HOME>/skills/`. The host rescans them when it reloads the tool catalog. Open root Sessions drop removed tools. Sessions that selected the entire prior root tool set also receive new tools. The host refreshes their instructions after any active model step. Loading a Skill returns its instructions only and grants no filesystem or execution permission. Any scripts referenced by a Skill run through `shell` under the normal sandbox and permission rules.
+The host includes the offline `galatea-guide` Skill. Call `skill` with no arguments to discover it or with `{"name":"galatea-guide"}` to load it. The guide describes CLI and terminal controls and reports the calling Session’s directories, model, provider profile name, permission mode and selected tools. It lists mounted MCP prefixes, installed user Skills and available Profile names. A user Skill with the same name produces a startup or reload notice, and the built-in guide keeps its name.
+
+User Skills stay in `<GALATEA_HOME>/skills/`. The host rescans them when it reloads the tool catalog. Open root Sessions drop removed tools. Sessions that selected the entire prior root tool set also receive new tools. The host refreshes their instructions after any active model step. Loading a Skill returns its instructions only and grants no filesystem or execution permission. Any scripts referenced by a Skill run through `shell` under the normal sandbox and permission rules.
 
 ## Lifecycle hooks
 
