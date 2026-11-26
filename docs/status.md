@@ -17,7 +17,7 @@ This page records compatibility baselines, known limits, and verification bounda
 ## Tools and providers
 
 - Tool reload refreshes the mounted catalog and open root Sessions, while running subprocesses keep their launch environment.
-- Linux bubblewrap isolation can fail to launch a shell if a host socket disappears while bubblewrap prepares its mounts; the offline seccomp filter covers x86-64 and arm64. macOS Seatbelt execution still requires a host run.
+- The Linux offline seccomp filter covers x86-64 and arm64. macOS Seatbelt execution still requires a host run.
 - Background shell commands terminate when the host exits and recover as `Unknown` (their output files remain readable).
 - Third-party Chat Completions endpoints and live providers—including ChatGPT browser login, account eligibility, subscription inference, and SSH port forwarding—are not yet qualified.
 - ChatGPT registration and sign-out are CLI-only (`galatea auth`); the terminal client has no account controls.
@@ -43,7 +43,7 @@ This page records compatibility baselines, known limits, and verification bounda
 
 - Project `.galatea/config.json` sets Session model defaults only; parent-directory discovery, trust registries, and project hooks are intentionally absent.
 - Writable child directories are caller-managed; concurrent writers need independent copies without hardlinks across workspaces.
-- Linux isolates IP and abstract Unix sockets in a private network namespace and masks application data for the shell's lifetime, but pathname Unix sockets created outside masked paths after launch (or bound via relative paths) can remain reachable.
+- Linux offline commands run in a private network namespace and deny `AF_UNIX` `socket` calls via seccomp, so commands that need local pathname Unix sockets require online mode or macOS.
 - macOS Seatbelt permits the host loopback interface, which sandboxed commands share with loopback services.
 - On Linux, the shell sandbox overlays existing `.git/hooks` read-only while other Git metadata inside the workspace stays writable. See the [deployment checklist](../SECURITY.md#deployment-checklist).
 - User `!` commands use `setsid` process-group termination on Linux/WSL2 when available and process-tree fallback on macOS (not yet verified on a macOS host).

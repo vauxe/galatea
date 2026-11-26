@@ -23,7 +23,6 @@ type SandboxPolicy =
       tempDirectory: string
       dataDirectory: string
       readOnlyPaths: string list
-      hiddenSockets: string list
       access: ShellAccess }
 
 type Sandbox =
@@ -65,7 +64,6 @@ module Sandbox =
                   tempDirectory = tempDirectory
                   dataDirectory = dataDirectory
                   readOnlyPaths = [ hooks ]
-                  hiddenSockets = []
                   access = access }
         }
 
@@ -84,7 +82,7 @@ module Sandbox =
                 parent :: ancestors parent
             | _ -> []
 
-        policy.dataDirectory :: (policy.readOnlyPaths @ policy.hiddenSockets)
+        policy.dataDirectory :: policy.readOnlyPaths
         |> List.collect ancestors
         |> List.distinct
         |> List.sort
@@ -115,8 +113,6 @@ module Sandbox =
               yield! [ "--unshare-net"; "--unshare-ipc"; "--seccomp"; "3" ] ]
         @ (policy.readOnlyPaths
            |> List.collect (fun path -> [ "--ro-bind-try"; path; path ]))
-        @ (policy.hiddenSockets
-           |> List.collect (fun path -> [ "--ro-bind"; "/dev/null"; path ]))
         @ [ "--tmpfs"; policy.dataDirectory; "--remount-ro"; policy.dataDirectory ]
         @ [ if hidesRun policy then
                 yield! [ "--tmpfs"; "/run"; "--remount-ro"; "/run" ]
@@ -149,16 +145,15 @@ module Sandbox =
 
             let instructions =
                 [| loadWord, 0uy, 0uy, 4u
-                   jumpEqual, 0uy, 14uy, architecture
+                   jumpEqual, 0uy, 13uy, architecture
                    loadWord, 0uy, 0uy, 0u
-                   jumpAtLeast, 12uy, 0uy, 0x40000000u
-                   jumpEqual, 11uy, 0uy, 425u // io_uring_setup
-                   jumpEqual, 10uy, 0uy, 426u // io_uring_enter
-                   jumpEqual, 9uy, 0uy, 427u // io_uring_register
-                   jumpEqual, 0uy, 7uy, socket
-                   // Only families that use the private network namespace or local socket paths.
+                   jumpAtLeast, 11uy, 0uy, 0x40000000u
+                   jumpEqual, 10uy, 0uy, 425u // io_uring_setup
+                   jumpEqual, 9uy, 0uy, 426u // io_uring_enter
+                   jumpEqual, 8uy, 0uy, 427u // io_uring_register
+                   jumpEqual, 0uy, 6uy, socket
+                   // Only allow socket families and protocols confined to the private network namespace.
                    loadWord, 0uy, 0uy, 16u
-                   jumpEqual, 5uy, 0uy, 1u // AF_UNIX
                    jumpEqual, 4uy, 0uy, 2u // AF_INET
                    jumpEqual, 3uy, 0uy, 10u // AF_INET6
                    jumpEqual, 0uy, 3uy, 16u // AF_NETLINK
@@ -256,86 +251,17 @@ module Sandbox =
         | :? IOException
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
-    [<DllImport("libc", EntryPoint = "realpath", SetLastError = true)>]
-    extern nativeint private realPath([<MarshalAs(UnmanagedType.LPUTF8Str)>] string path, nativeint buffer)
-
-    [<DllImport("libc", EntryPoint = "free")>]
-    extern void private free(nativeint buffer)
-
-    let internal socketPathError error =
-        match error with
-        | 2
-        | 13
-        | 20 -> Ok None // ENOENT, EACCES, ENOTDIR
-        | 36
-        | 40 when OperatingSystem.IsLinux() -> Ok None // ENAMETOOLONG, ELOOP
-        | 62
-        | 63 when OperatingSystem.IsMacOS() -> Ok None // ELOOP, ENAMETOOLONG
-        | _ -> Error(System.ComponentModel.Win32Exception(error).Message)
-
-    let internal hostSockets lines (policy: SandboxPolicy) =
-        // Pathname Unix sockets can cross Linux network namespaces even on read-only mounts.
-        let masked path =
-            HostFilePath.within policy.dataDirectory path
-            || (hidesRun policy && HostFilePath.within "/run" path)
-
-        let resolve socket =
-            let resolved = realPath (socket, 0n)
-
-            if resolved = 0n then
-                let error = Marshal.GetLastPInvokeError()
-
-                if masked socket && not (Array.contains ".." (socket.Split('/'))) then
-                    Ok None
-                else
-                    socketPathError error
-                    |> Result.mapError (fun reason -> $"Cannot resolve host socket %s{socket}: %s{reason}")
-            else
-                try
-                    let path = Marshal.PtrToStringUTF8 resolved |> nonNull
-                    Ok(if masked path then None else Some path)
-                finally
-                    free resolved
-
-        let sockets =
-            lines
-            |> Seq.choose (fun (line: string) ->
-                let fields = line.Split(' ', 8, StringSplitOptions.RemoveEmptyEntries)
-
-                if fields.Length = 8 && Path.IsPathFullyQualified fields[7] then
-                    Some fields[7]
-                else
-                    None)
-            |> Seq.distinct
-            |> Seq.choose (fun socket ->
-                match resolve socket with
-                | Ok None -> None
-                | Ok(Some path) -> Some(Ok path)
-                | Error reason -> Some(Error reason))
-            |> Seq.distinct
-            |> Seq.truncate 4097
-            |> List.ofSeq
-
-        if sockets.Length > 4096 then
-            Error "Too many host Unix socket paths to mask."
-        else
-            traverse id sockets
-
     let internal command sandbox access workdir tempDirectory invocation =
         match sandbox with
         | Bubblewrap(program, dataDirectory) ->
             result {
                 let! policy = policy access dataDirectory workdir tempDirectory
 
-                let! filter, hiddenSockets =
+                let! filter =
                     if offline access then
-                        result {
-                            let! filter = offlineFilter ()
-                            let! sockets = hostSockets (File.ReadLines "/proc/net/unix") policy
-                            return Some filter, sockets
-                        }
+                        offlineFilter () |> Result.map Some
                     else
-                        Ok(None, [])
+                        Ok None
 
                 // An attempted bind below the .git file of a worktree fails with ENOTDIR.
                 let! readOnlyPaths =
@@ -345,8 +271,7 @@ module Sandbox =
 
                 let policy =
                     { policy with
-                        readOnlyPaths = List.choose id readOnlyPaths
-                        hiddenSockets = hiddenSockets }
+                        readOnlyPaths = List.choose id readOnlyPaths }
 
                 return program, bubblewrapArguments policy invocation, policy.workdir, filter
             }

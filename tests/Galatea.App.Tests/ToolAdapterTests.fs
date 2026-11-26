@@ -649,50 +649,8 @@ let private targetTests =
               Expect.isError ((FileTools.edit h.tracker).target s "[]") "arguments must be an object"
           } ]
 
-let private socketDiscovery =
-    fileCase "offline socket discovery skips unrelated looping paths"
-    <| fun h ->
-        task {
-            let loop = Path.Combine(h.sessionDirectory, "loop")
-            Directory.CreateSymbolicLink(loop, "loop") |> ignore
-
-            let path = Path.Combine(h.directory, "valid.sock")
-
-            use socket =
-                new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
-
-            socket.Bind(UnixDomainSocketEndPoint path)
-
-            let policy =
-                { workdir = h.directory
-                  tempDirectory = h.directory
-                  dataDirectory = h.sessionDirectory
-                  readOnlyPaths = []
-                  hiddenSockets = []
-                  access = ShellAccess.Workspace NetworkAccess.Offline }
-
-            let listing file =
-                "0: 00000002 00000000 00010000 0001 01 1 " + file
-
-            Expect.equal
-                (Sandbox.hostSockets [ listing loop; listing (Path.Combine(loop, "stale.sock")); listing path ] policy)
-                (HostFilePath.resolveRealPath path |> Result.map List.singleton)
-                "a healthy socket still gets masked"
-        }
-
 let private sandboxTests =
-    [ testCase "host socket discovery only skips unconnectable errno values"
-      <| fun () ->
-          for errno in [ 2; 13; 20 ] do
-              Expect.equal (Sandbox.socketPathError errno) (Ok None) "missing or inaccessible"
-
-          if OperatingSystem.IsLinux() then
-              for errno in [ 36; 40 ] do
-                  Expect.equal (Sandbox.socketPathError errno) (Ok None) "overlong or looping"
-
-          for errno in [ 5; 12; 24; 116 ] do
-              Expect.isError (Sandbox.socketPathError errno) "an unexpected filesystem failure refuses the sandbox"
-      fileCase "symlink resolution spends one budget across parents and targets"
+    [ fileCase "symlink resolution spends one budget across parents and targets"
       <| fun h ->
           task {
               let path index =
@@ -719,7 +677,6 @@ let private sandboxTests =
                 tempDirectory = "/scratch"
                 dataDirectory = "/project space/state"
                 readOnlyPaths = [ "/project space/.git/hooks" ]
-                hiddenSockets = [ "/home/service.sock" ]
                 access = ShellAccess.Workspace NetworkAccess.Offline }
 
           Expect.equal
@@ -747,9 +704,6 @@ let private sandboxTests =
                 "--ro-bind-try"
                 "/project space/.git/hooks"
                 "/project space/.git/hooks"
-                "--ro-bind"
-                "/dev/null"
-                "/home/service.sock"
                 "--tmpfs"
                 "/project space/state"
                 "--remount-ro"
@@ -776,7 +730,6 @@ let private sandboxTests =
                 tempDirectory = "/private/var/temp"
                 dataDirectory = "/project with \"quotes\" and \\slash/state"
                 readOnlyPaths = [ "/project/.git/hooks" ]
-                hiddenSockets = []
                 access = ShellAccess.Workspace NetworkAccess.Offline }
 
           let expected =
@@ -843,7 +796,6 @@ let private sandboxTests =
                         tempDirectory = h.sessionDirectory
                         dataDirectory = state
                         readOnlyPaths = [ actualHooks ]
-                        hiddenSockets = []
                         access = ShellAccess.Workspace NetworkAccess.Offline })
                   "links resolve before mounting writable or protected paths"
           }
@@ -1611,8 +1563,8 @@ import socket
 import sys
 
 assert not os.path.exists(sys.argv[1])
-for operation in (lambda: open(sys.argv[1]), lambda: open(sys.argv[1], "w"),
-                  lambda: socket.socket(socket.AF_UNIX).connect(sys.argv[2])):
+assert not os.path.exists(sys.argv[2])
+for operation in (lambda: open(sys.argv[1]), lambda: open(sys.argv[1], "w")):
     try:
         operation()
     except OSError as failure:
@@ -1624,18 +1576,28 @@ with socket.socket() as external:
     external.settimeout(1)
     assert external.connect_ex(("198.51.100.1", 80)) == errno.ENETUNREACH
 
-for family, address in [(socket.AF_INET, ("127.0.0.1", 0)),
-                        (socket.AF_UNIX, os.path.join(os.environ["TMPDIR"], "local.sock"))]:
-    with socket.socket(family) as listener, socket.socket(family) as client:
-        listener.settimeout(1)
-        client.settimeout(1)
-        listener.bind(address)
-        listener.listen()
-        client.connect(listener.getsockname())
-        connection, _ = listener.accept()
-        with connection:
-            client.sendall(b"local")
-            assert connection.recv(5) == b"local"
+try:
+    socket.socket(socket.AF_UNIX)
+except OSError as failure:
+    assert failure.errno == errno.EPERM, failure
+else:
+    raise AssertionError("offline socket(AF_UNIX) succeeded")
+
+left, right = socket.socketpair(socket.AF_UNIX)
+with left, right:
+    left.sendall(b"x")
+    assert right.recv(1) == b"x"
+
+with socket.socket(socket.AF_INET) as listener, socket.socket(socket.AF_INET) as client:
+    listener.settimeout(1)
+    client.settimeout(1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    client.connect(listener.getsockname())
+    connection, _ = listener.accept()
+    with connection:
+        client.sendall(b"x")
+        assert connection.recv(1) == b"x"
 
 libc = ctypes.CDLL(None, use_errno=True)
 assert libc.syscall(425, 1, ctypes.byref(ctypes.create_string_buffer(128))) == -1
@@ -2433,6 +2395,6 @@ let tests =
                @ pathPermissionTests
                @ skillTests
                @ optionalToolTests)
-          testList "integration" (fifoTests @ [ shellBoundary; socketDiscovery ] @ shellTests @ mountPolicyTests)
+          testList "integration" (fifoTests @ [ shellBoundary ] @ shellTests @ mountPolicyTests)
           testList "diff/unit" diffTests
           testList "fetch/unit" webTests ]

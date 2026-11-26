@@ -67,7 +67,7 @@ The host requires `bwrap` on Linux/WSL2 and `/usr/bin/sandbox-exec` on macOS, fa
 
 | platform | kernel policy |
 |---|---|
-| Linux and WSL2 | Bubblewrap mounts the host filesystem read-only, provides private `/dev` and `/proc`, and masks the application data directory. Offline commands use private network and IPC namespaces. The network namespace has its own loopback, and seccomp allows Unix, IPv4, IPv6, and route netlink sockets while denying `io_uring`. The offline sandbox covers `/run` when it is outside the work and temp directories and masks visible host Unix sockets with absolute paths at launch. |
+| Linux and WSL2 | Bubblewrap mounts the host filesystem read-only, provides private `/dev` and `/proc`, and masks the application data directory. Offline commands use private network and IPC namespaces. The network namespace has its own loopback, and seccomp allows IPv4, IPv6, and route netlink sockets while denying `AF_UNIX` `socket` calls and `io_uring` (anonymous `socketpair` IPC still works). The offline sandbox also covers `/run` when it is outside the work and temp directories. |
 | macOS | Seatbelt denies data-directory reads, writes, and Unix socket connections. The offline profile allows loopback IP and Unix sockets in the command's private temporary directory. See [platform limits](status.md#deployment-limits). |
 
 The writable directories are the Session's working directory and a private temporary directory for that command. Galatea exports its path as `TMPDIR`, `TMP`, and `TEMP` and removes it when the shell settles. The read-only shell has no writable directory. Existing `<workdir>/.git/hooks` stays read-only after symlink resolution. The filesystem outside application data remains readable where the host account has read access.
